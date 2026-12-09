@@ -1,0 +1,184 @@
+-- Fleet 2.0 Production Bootstrap Script for DigitalOcean Managed PostgreSQL 16
+--
+-- Prerequisites:
+--   1. Create database `fleet_2_0` in the DigitalOcean Control Panel (or via `doadmin`).
+--   2. Replace BOTH CHANGE_ME_* passwords below with strong, unique generated secrets
+--      (NEVER reuse local dev passwords from db/init.sql).
+--   3. Connect to database `fleet_2_0` as `doadmin` (non-superuser role):
+--        psql "postgresql://doadmin:<DOADMIN_PASSWORD>@<HOST>:<PORT>/fleet_2_0?sslmode=require" \
+--            -v ON_ERROR_STOP=1 -f db/prod_bootstrap.sql
+--
+-- Notes for DigitalOcean Managed PostgreSQL 16:
+--   - `doadmin` is NOT a superuser and does NOT own `SCHEMA public`; this script
+--     intentionally avoids any REVOKE/ALTER statements on `SCHEMA public`.
+--   - `doadmin` temporarily receives membership in `sync_writer` and `web_app` so it
+--     can assign schema ownership and create `pos_mirror` tables as `sync_writer`,
+--     then revokes those memberships at the end.
+
+-- 1. Create least-privilege roles (replace placeholder passwords before running!)
+CREATE ROLE sync_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    PASSWORD 'CHANGE_ME_STRONG_SYNC_WRITER_PASSWORD';
+
+CREATE ROLE web_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    PASSWORD 'CHANGE_ME_STRONG_WEB_APP_PASSWORD';
+
+-- 2. Configure default search paths per role
+ALTER ROLE web_app SET search_path TO ops, pos_mirror;
+ALTER ROLE sync_writer SET search_path TO pos_mirror;
+
+-- 3. Ensure both roles can connect cleanly to fleet_2_0
+GRANT CONNECT ON DATABASE fleet_2_0 TO web_app, sync_writer;
+
+-- 4. Grant temporary role membership to doadmin for PostgreSQL 16 ownership setup
+GRANT sync_writer TO doadmin;
+GRANT web_app TO doadmin;
+
+-- 5. Create separated schemas with explicit ownership
+CREATE SCHEMA IF NOT EXISTS pos_mirror AUTHORIZATION sync_writer;
+CREATE SCHEMA IF NOT EXISTS ops AUTHORIZATION web_app;
+
+-- 6. Enforce strict two-schema isolation (scoped strictly to ops and pos_mirror)
+REVOKE ALL ON SCHEMA ops FROM PUBLIC, sync_writer;
+REVOKE ALL ON SCHEMA pos_mirror FROM PUBLIC, web_app;
+
+GRANT USAGE ON SCHEMA pos_mirror TO web_app;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE sync_writer IN SCHEMA pos_mirror
+    GRANT SELECT ON TABLES TO web_app;
+
+-- 7. Create all 5 pos_mirror tables owned by sync_writer
+SET ROLE sync_writer;
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_owners (
+    owner_id INTEGER PRIMARY KEY,
+    owner_name VARCHAR(50) NOT NULL,
+    officer_name VARCHAR(30),
+    status_id INTEGER,
+    status VARCHAR(15) NOT NULL,
+    tco INTEGER DEFAULT 0,
+    corp_email VARCHAR(150),
+    cell_phone VARCHAR(15),
+    phone VARCHAR(15),
+    address VARCHAR(50),
+    city VARCHAR(25),
+    state VARCHAR(2),
+    zip VARCHAR(5),
+    a_num VARCHAR(8),
+    sms_enabled BOOLEAN DEFAULT FALSE,
+    date_hire TIMESTAMP,
+    pos_exp_date TIMESTAMP,
+    pos_note TEXT,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_medallions (
+    taxi_id INTEGER PRIMARY KEY,
+    medallion_no VARCHAR(20) NOT NULL UNIQUE,
+    plate VARCHAR(20),
+    vin VARCHAR(50),
+    make_year VARCHAR(4),
+    maker VARCHAR(10),
+    model VARCHAR(15),
+    wav_accessible BOOLEAN DEFAULT FALSE,
+    ezpass_num VARCHAR(20),
+    status_id INTEGER NOT NULL,
+    status VARCHAR(15) NOT NULL,
+    owner_id INTEGER NOT NULL,
+    owner_name VARCHAR(50) NOT NULL,
+    company_name VARCHAR(30),
+    owner_email VARCHAR(50),
+    address VARCHAR(50),
+    city VARCHAR(25),
+    state VARCHAR(2),
+    zip VARCHAR(5),
+    mail_address VARCHAR(50),
+    mail_city VARCHAR(20),
+    mail_state VARCHAR(2),
+    mail_zip VARCHAR(5),
+    dr_manager_id INTEGER DEFAULT 0,
+    dr_manager_lease NUMERIC(12, 2) DEFAULT 0,
+    man_driver VARCHAR(61) DEFAULT '',
+    current_driver_id INTEGER DEFAULT 0,
+    date_checkout TIMESTAMP,
+    tlc_inspection_due TIMESTAMP,
+    milerun_due TIMESTAMP,
+    state_insp_due TIMESTAMP,
+    registr_exp TIMESTAMP,
+    ins_company VARCHAR(50),
+    ins_policy VARCHAR(30),
+    ins_policy_to TIMESTAMP,
+    wcomp_company VARCHAR(50),
+    wcomp_policy VARCHAR(30),
+    wcomp_policy_to TIMESTAMP,
+    pos_note VARCHAR(2000),
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_drivers (
+    driver_id INTEGER PRIMARY KEY,
+    first_name VARCHAR(20),
+    last_name VARCHAR(25),
+    middle_initial VARCHAR(1),
+    nickname VARCHAR(20),
+    cell_phone VARCHAR(15),
+    home_phone VARCHAR(15),
+    email VARCHAR(500),
+    hack_license VARCHAR(12),
+    tlc_exp TIMESTAMP,
+    dmv_license VARCHAR(25),
+    dmv_state VARCHAR(2),
+    dmv_exp TIMESTAMP,
+    date_hire TIMESTAMP,
+    status_id INTEGER NOT NULL,
+    balance NUMERIC(12, 2) DEFAULT 0,
+    medallion_no VARCHAR(20),
+    plate VARCHAR(20),
+    lease_type_id INTEGER DEFAULT 0,
+    lease_type_txt VARCHAR(50),
+    driver_rate INTEGER DEFAULT 0,
+    deposit VARCHAR(50),
+    compliance NUMERIC(10, 2),
+    pause INTEGER,
+    alert BOOLEAN DEFAULT FALSE,
+    alert_message TEXT,
+    pos_note TEXT,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_presets (
+    driver_preset_id INTEGER PRIMARY KEY,
+    driver_id INTEGER NOT NULL,
+    expense_type_id INTEGER NOT NULL,
+    expense_type VARCHAR(50) NOT NULL,
+    amount NUMERIC(12, 2) DEFAULT 0,
+    su_amount NUMERIC(12, 2),
+    date_from TIMESTAMP,
+    date_to TIMESTAMP,
+    period INTEGER DEFAULT 0,
+    day_of_period INTEGER DEFAULT 0,
+    per_type VARCHAR(50) NOT NULL,
+    total_amount NUMERIC(12, 2) DEFAULT 0,
+    amount_left NUMERIC(12, 2) DEFAULT 0,
+    pause BOOLEAN DEFAULT FALSE,
+    deleted BOOLEAN DEFAULT FALSE,
+    note VARCHAR(50),
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_sync_heartbeat (
+    id SERIAL PRIMARY KEY,
+    job_name VARCHAR(100) NOT NULL UNIQUE,
+    last_success_at TIMESTAMPTZ,
+    rows_synced INTEGER NOT NULL DEFAULT 0,
+    status VARCHAR(50) NOT NULL,
+    error_message TEXT
+);
+
+RESET ROLE;
+
+-- 8. Grant read-only SELECT access on all pos_mirror tables to web_app
+GRANT SELECT ON ALL TABLES IN SCHEMA pos_mirror TO web_app;
+
+-- 9. Clean up temporary doadmin role memberships
+REVOKE sync_writer FROM doadmin;
+REVOKE web_app FROM doadmin;

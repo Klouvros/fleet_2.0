@@ -1,6 +1,9 @@
 import os
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -8,17 +11,51 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Load local development environment variables
 load_dotenv(BASE_DIR / ".env")
 
-SECRET_KEY = os.getenv(
-    "DJANGO_SECRET_KEY",
-    "dev-insecure-fleet-2-0-secret-key-change-in-prod",
+DEFAULT_DEV_SECRET_KEY = "dev-insecure-fleet-2-0-secret-key-change-in-prod"
+INSECURE_SECRET_PREFIXES = (
+    "dev-insecure",
+    "django-insecure",
+    "change-me",
+    "replace-me",
 )
 
+IS_TESTING = "pytest" in sys.modules or "test" in sys.argv
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", DEFAULT_DEV_SECRET_KEY)
+
 DEBUG = os.getenv("DJANGO_DEBUG", "False").lower() in ("true", "1", "yes")
+
+
+def validate_production_secret_key(*, debug: bool, secret_key: str) -> None:
+    """Fail fast at startup when DEBUG=False and SECRET_KEY is missing or a dev placeholder."""
+    if debug:
+        return
+    cleaned = (secret_key or "").strip()
+    if (
+        not cleaned
+        or cleaned == DEFAULT_DEV_SECRET_KEY
+        or len(cleaned) < 32
+        or cleaned.lower().startswith(INSECURE_SECRET_PREFIXES)
+    ):
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a strong production secret (>=32 chars, "
+            "not a dev placeholder) when DJANGO_DEBUG=False."
+        )
+
+
+if not IS_TESTING:
+    validate_production_secret_key(debug=DEBUG, secret_key=SECRET_KEY)
 
 ALLOWED_HOSTS = [
     host.strip()
     for host in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
     if host.strip()
+]
+
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",")
+    if origin.strip()
 ]
 
 INSTALLED_APPS = [
@@ -38,6 +75,7 @@ AUTH_USER_MODEL = "core.User"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -78,6 +116,9 @@ DATABASES = {
         "PASSWORD": os.getenv("DB_WEB_APP_PASSWORD", "fleet_local_webapp_pass"),
         "HOST": os.getenv("POSTGRES_HOST", "localhost"),
         "PORT": os.getenv("POSTGRES_PORT", "5433"),
+        "OPTIONS": {
+            "sslmode": os.getenv("POSTGRES_SSLMODE", "prefer"),
+        },
         "TEST": {
             "NAME": os.getenv("POSTGRES_TEST_DB", "test_fleet_2_0"),
         },
@@ -102,12 +143,84 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+USE_SPACES = os.getenv("USE_SPACES", "false").strip().lower() in ("true", "1", "yes")
+
+
+def build_storages_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_testing: bool = False,
+) -> dict:
+    """Build Django 5.2 STORAGES configuration for local FileSystemStorage or DO Spaces."""
+    source = os.environ if env is None else env
+    use_spaces = str(source.get("USE_SPACES", "false")).strip().lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+    staticfiles_backend = (
+        "whitenoise.storage.CompressedStaticFilesStorage"
+        if is_testing
+        else "whitenoise.storage.CompressedManifestStaticFilesStorage"
+    )
+
+    if use_spaces:
+        default_storage = {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": str(source.get("SPACES_BUCKET_NAME", "")).strip(),
+                "region_name": str(source.get("SPACES_REGION_NAME", "")).strip(),
+                "endpoint_url": str(source.get("SPACES_ENDPOINT_URL", "")).strip(),
+                "access_key": str(source.get("SPACES_ACCESS_KEY_ID", "")).strip(),
+                "secret_key": str(source.get("SPACES_SECRET_ACCESS_KEY", "")).strip(),
+                "default_acl": "private",
+                "querystring_auth": True,
+                "file_overwrite": False,
+                "signature_version": "s3v4",
+                "addressing_style": "virtual",
+            },
+        }
+    else:
+        default_storage = {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+        }
+
+    return {
+        "default": default_storage,
+        "staticfiles": {
+            "BACKEND": staticfiles_backend,
+        },
+    }
+
+
+# Prevent boto3>=1.36 checksum header mismatches against DigitalOcean Spaces
+if USE_SPACES:
+    os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+
+STORAGES = build_storages_config(is_testing=IS_TESTING)
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Authentication routing (self-registration disabled)
 LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/ops/"
 LOGOUT_REDIRECT_URL = "/login/"
+
+# Required for split-screen same-origin PDF iframe preview
+X_FRAME_OPTIONS = "SAMEORIGIN"
+
+# Production security hardening when DJANGO_DEBUG=False
+if not DEBUG:
+    # Caddy terminates TLS and redirects HTTP->HTTPS; keep False so local 127.0.0.1 /healthz/ returns 200
+    SECURE_SSL_REDIRECT = False
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = False
 
 # Email / SMTP & Contract Alerts Configuration (local defaults use console backend unless EMAIL_HOST is set)
 EMAIL_HOST = os.getenv("EMAIL_HOST", "")

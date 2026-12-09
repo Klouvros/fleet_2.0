@@ -10,6 +10,12 @@ from sync_worker.seed_mock_pos import get_sync_writer_connection, seed_mock_pos
 TEST_DB_NAME = os.getenv("POSTGRES_TEST_DB", "test_fleet_2_0")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def configure_test_static_root(tmp_path_factory):
+    """Point STATIC_ROOT at an existing temp dir so WhiteNoise emits zero warnings in pytest."""
+    settings.STATIC_ROOT = tmp_path_factory.mktemp("staticfiles")
+
+
 @pytest.fixture(scope="session")
 def django_db_setup(django_db_blocker):
     """

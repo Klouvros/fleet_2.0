@@ -406,9 +406,21 @@ def stream_contract_pdf(request, doc_id: int):
         raise Http404("Contract PDF file not found.")
 
     try:
+        from botocore.exceptions import ClientError
+    except ImportError:
+        ClientError = None  # type: ignore[assignment]
+
+    try:
+        # Stream strictly via storage API (.open("rb")) — never touch .path (fails on S3/Spaces)
         file_handle = document.pdf_file.open("rb")
     except FileNotFoundError as exc:
         raise Http404("Contract PDF file missing on storage.") from exc
+    except Exception as exc:
+        if ClientError is not None and isinstance(exc, ClientError):
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in ("NoSuchKey", "404", "NotFound"):
+                raise Http404("Contract PDF object missing on Spaces storage.") from exc
+        raise
 
     filename = os.path.basename(document.pdf_file.name)
     response = FileResponse(file_handle, content_type="application/pdf")

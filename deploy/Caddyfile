@@ -1,0 +1,25 @@
+# Fleet 2.0 Caddy Reverse Proxy Configuration
+# Install to /etc/caddy/Caddyfile and set APP_DOMAIN in /etc/caddy/caddy.env
+# (or replace {$APP_DOMAIN} with your production hostname, e.g. ops.yourdomain.com).
+#
+# Caddy handles automatic Let's Encrypt HTTPS and HTTP->HTTPS redirects.
+# Django owns X-Frame-Options (SAMEORIGIN for split-screen PDF iframes)
+# and Strict-Transport-Security so headers are never duplicated.
+
+{$APP_DOMAIN} {
+    encode gzip zstd
+
+    request_body {
+        max_size 25MB
+    }
+
+    header {
+        -Server
+        Referrer-Policy "same-origin"
+        X-Content-Type-Options "nosniff"
+    }
+
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
