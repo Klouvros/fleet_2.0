@@ -1,0 +1,97 @@
+from django.contrib import admin
+
+from apps.pos_mirror.models import (
+    PosDriver,
+    PosDriverPreset,
+    PosMedallion,
+    PosSyncHeartbeat,
+)
+
+
+class ReadOnlyPosAdmin(admin.ModelAdmin):
+    """Strictly read-only ModelAdmin for unmanaged pos_mirror tables."""
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(PosMedallion)
+class PosMedallionAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "taxi_id",
+        "medallion_no",
+        "plate",
+        "owner_name",
+        "company_name",
+        "status",
+        "dr_manager_lease",
+        "tlc_inspection_due",
+        "synced_at",
+    )
+    list_filter = ("status", "wav_accessible")
+    search_fields = (
+        "medallion_no",
+        "plate",
+        "vin",
+        "owner_name",
+        "company_name",
+        "owner_email",
+    )
+
+
+@admin.register(PosDriver)
+class PosDriverAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "driver_id",
+        "full_name",
+        "hack_license",
+        "medallion_no",
+        "status_id",
+        "balance",
+        "synced_at",
+    )
+    list_filter = ("status_id", "alert", "lease_type_txt")
+    search_fields = (
+        "first_name",
+        "last_name",
+        "nickname",
+        "email",
+        "cell_phone",
+        "hack_license",
+        "medallion_no",
+    )
+
+
+@admin.register(PosDriverPreset)
+class PosDriverPresetAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "driver_preset_id",
+        "driver_id",
+        "expense_type",
+        "amount",
+        "per_type",
+        "amount_left",
+        "pause",
+        "deleted",
+        "synced_at",
+    )
+    list_filter = ("expense_type", "per_type", "pause", "deleted")
+    search_fields = ("expense_type", "per_type", "note")
+
+
+@admin.register(PosSyncHeartbeat)
+class PosSyncHeartbeatAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "job_name",
+        "status",
+        "rows_synced",
+        "last_success_at",
+    )
+    list_filter = ("status",)
+    search_fields = ("job_name",)

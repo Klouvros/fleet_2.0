@@ -1,0 +1,164 @@
+from django.db import models
+
+
+class PosMedallion(models.Model):
+    taxi_id = models.IntegerField(primary_key=True)
+    medallion_no = models.CharField(max_length=20, unique=True)
+    plate = models.CharField(max_length=20, null=True, blank=True)
+    vin = models.CharField(max_length=50, null=True, blank=True)
+    make_year = models.CharField(max_length=4, null=True, blank=True)
+    maker = models.CharField(max_length=10, null=True, blank=True)
+    model = models.CharField(max_length=15, null=True, blank=True)
+    wav_accessible = models.BooleanField(default=False, null=True, blank=True)
+    ezpass_num = models.CharField(max_length=20, null=True, blank=True)
+    status_id = models.IntegerField()
+    status = models.CharField(max_length=15)
+    owner_id = models.IntegerField()
+    owner_name = models.CharField(max_length=50)
+    company_name = models.CharField(max_length=30, null=True, blank=True)
+    owner_email = models.CharField(max_length=50, null=True, blank=True)
+    address = models.CharField(max_length=50, null=True, blank=True)
+    city = models.CharField(max_length=25, null=True, blank=True)
+    state = models.CharField(max_length=2, null=True, blank=True)
+    zip = models.CharField(max_length=5, null=True, blank=True)
+    mail_address = models.CharField(max_length=50, null=True, blank=True)
+    mail_city = models.CharField(max_length=20, null=True, blank=True)
+    mail_state = models.CharField(max_length=2, null=True, blank=True)
+    mail_zip = models.CharField(max_length=5, null=True, blank=True)
+    dr_manager_id = models.IntegerField(default=0, null=True, blank=True)
+    dr_manager_lease = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, null=True, blank=True
+    )
+    man_driver = models.CharField(max_length=61, default="", null=True, blank=True)
+    current_driver_id = models.IntegerField(default=0, null=True, blank=True)
+    date_checkout = models.DateTimeField(null=True, blank=True)
+    tlc_inspection_due = models.DateTimeField(null=True, blank=True)
+    milerun_due = models.DateTimeField(null=True, blank=True)
+    state_insp_due = models.DateTimeField(null=True, blank=True)
+    registr_exp = models.DateTimeField(null=True, blank=True)
+    ins_company = models.CharField(max_length=50, null=True, blank=True)
+    ins_policy = models.CharField(max_length=30, null=True, blank=True)
+    ins_policy_to = models.DateTimeField(null=True, blank=True)
+    wcomp_company = models.CharField(max_length=50, null=True, blank=True)
+    wcomp_policy = models.CharField(max_length=30, null=True, blank=True)
+    wcomp_policy_to = models.DateTimeField(null=True, blank=True)
+    pos_note = models.CharField(max_length=2000, null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_medallions"
+        ordering = ["medallion_no"]
+        verbose_name = "POS Medallion"
+        verbose_name_plural = "POS Medallions"
+
+    def __str__(self) -> str:
+        return f"{self.medallion_no} - {self.owner_name}"
+
+
+class PosDriver(models.Model):
+    driver_id = models.IntegerField(primary_key=True)
+    first_name = models.CharField(max_length=20, null=True, blank=True)
+    last_name = models.CharField(max_length=25, null=True, blank=True)
+    middle_initial = models.CharField(max_length=1, null=True, blank=True)
+    nickname = models.CharField(max_length=20, null=True, blank=True)
+    cell_phone = models.CharField(max_length=15, null=True, blank=True)
+    home_phone = models.CharField(max_length=15, null=True, blank=True)
+    email = models.CharField(max_length=500, null=True, blank=True)
+    hack_license = models.CharField(max_length=12, null=True, blank=True)
+    tlc_exp = models.DateTimeField(null=True, blank=True)
+    dmv_license = models.CharField(max_length=25, null=True, blank=True)
+    dmv_state = models.CharField(max_length=2, null=True, blank=True)
+    dmv_exp = models.DateTimeField(null=True, blank=True)
+    date_hire = models.DateTimeField(null=True, blank=True)
+    status_id = models.IntegerField()
+    balance = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, null=True, blank=True
+    )
+    medallion_no = models.CharField(max_length=20, null=True, blank=True)
+    plate = models.CharField(max_length=20, null=True, blank=True)
+    lease_type_id = models.IntegerField(default=0, null=True, blank=True)
+    lease_type_txt = models.CharField(max_length=50, null=True, blank=True)
+    driver_rate = models.IntegerField(default=0, null=True, blank=True)
+    deposit = models.CharField(max_length=50, null=True, blank=True)
+    compliance = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    pause = models.IntegerField(null=True, blank=True)
+    alert = models.BooleanField(default=False, null=True, blank=True)
+    alert_message = models.TextField(null=True, blank=True)
+    pos_note = models.TextField(null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_drivers"
+        ordering = ["driver_id"]
+        verbose_name = "POS Driver"
+        verbose_name_plural = "POS Drivers"
+
+    @property
+    def full_name(self) -> str:
+        parts = [self.first_name, self.middle_initial, self.last_name]
+        return " ".join(part.strip() for part in parts if part and part.strip())
+
+    def __str__(self) -> str:
+        name = self.full_name or self.nickname or f"Driver {self.driver_id}"
+        return f"{self.driver_id} - {name}"
+
+
+class PosDriverPreset(models.Model):
+    driver_preset_id = models.IntegerField(primary_key=True)
+    driver_id = models.IntegerField()
+    expense_type_id = models.IntegerField()
+    expense_type = models.CharField(max_length=50)
+    amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, null=True, blank=True
+    )
+    su_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    date_from = models.DateTimeField(null=True, blank=True)
+    date_to = models.DateTimeField(null=True, blank=True)
+    period = models.IntegerField(default=0, null=True, blank=True)
+    day_of_period = models.IntegerField(default=0, null=True, blank=True)
+    per_type = models.CharField(max_length=50)
+    total_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, null=True, blank=True
+    )
+    amount_left = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, null=True, blank=True
+    )
+    pause = models.BooleanField(default=False, null=True, blank=True)
+    deleted = models.BooleanField(default=False, null=True, blank=True)
+    note = models.CharField(max_length=50, null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_driver_presets"
+        ordering = ["driver_preset_id"]
+        verbose_name = "POS Driver Preset"
+        verbose_name_plural = "POS Driver Presets"
+
+    def __str__(self) -> str:
+        return f"{self.driver_preset_id} - Driver {self.driver_id} ({self.expense_type})"
+
+
+class PosSyncHeartbeat(models.Model):
+    id = models.AutoField(primary_key=True)
+    job_name = models.CharField(max_length=100, unique=True)
+    last_success_at = models.DateTimeField(null=True, blank=True)
+    rows_synced = models.IntegerField()
+    status = models.CharField(max_length=50)
+    error_message = models.TextField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_sync_heartbeat"
+        ordering = ["-last_success_at"]
+        verbose_name = "POS Sync Heartbeat"
+        verbose_name_plural = "POS Sync Heartbeats"
+
+    def __str__(self) -> str:
+        return f"{self.job_name} ({self.status})"

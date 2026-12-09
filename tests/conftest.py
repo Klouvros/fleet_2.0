@@ -1,0 +1,43 @@
+import os
+
+import pytest
+from django.conf import settings
+from django.core.management import call_command
+from django.db import connections
+
+from sync_worker.seed_mock_pos import get_sync_writer_connection, seed_mock_pos
+
+TEST_DB_NAME = os.getenv("POSTGRES_TEST_DB", "test_fleet_2_0")
+
+
+@pytest.fixture(scope="session")
+def django_db_setup(django_db_blocker):
+    """
+    Use the pre-created test_fleet_2_0 database (initialized by db/init.sql)
+    instead of pytest-django's default setup_databases(), so web_app never
+    requires CREATEDB privileges.
+    """
+    with django_db_blocker.unblock():
+        connections.close_all()
+        settings.DATABASES["default"]["NAME"] = TEST_DB_NAME
+        connections.databases["default"]["NAME"] = TEST_DB_NAME
+        connections["default"].settings_dict["NAME"] = TEST_DB_NAME
+        connections["default"].close()
+        call_command("migrate", verbosity=0, interactive=False)
+
+
+@pytest.fixture
+def sync_writer_conn():
+    """Direct psycopg connection as sync_writer against test_fleet_2_0."""
+    conn = get_sync_writer_connection(dbname=TEST_DB_NAME)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def seeded_pos_mirror(sync_writer_conn):
+    """Ensure test_fleet_2_0's pos_mirror tables have fresh synthetic data."""
+    seed_mock_pos(sync_writer_conn)
+    return sync_writer_conn

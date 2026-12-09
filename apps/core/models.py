@@ -1,0 +1,55 @@
+from django.conf import settings
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+
+class User(AbstractUser):
+    class UserType(models.TextChoices):
+        STAFF = "STAFF", "Staff"
+        DRIVER = "DRIVER", "Driver"
+        OWNER = "OWNER", "Owner"
+
+    user_type = models.CharField(
+        max_length=20,
+        choices=UserType.choices,
+        default=UserType.STAFF,
+        db_index=True,
+    )
+    pos_driver_id = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        db_index=True,
+    )
+    pos_owner_id = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        db_index=True,
+    )
+
+    @property
+    def primary_role_group(self) -> str:
+        group = self.groups.first()
+        return group.name if group else "Unassigned"
+
+
+class AuditLog(models.Model):
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+    )
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    module = models.CharField(max_length=100, db_index=True)
+    record_id = models.CharField(max_length=100, db_index=True)
+    action = models.CharField(max_length=50, db_index=True)
+    diff_json = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-timestamp"]
+
+    def __str__(self) -> str:
+        return f"{self.module}:{self.record_id} ({self.action})"

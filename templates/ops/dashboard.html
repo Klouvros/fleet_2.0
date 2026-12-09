@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Operations Dashboard</h1>
+        <p class="text-sm text-slate-500 mt-1">Read-only overview mirrored from the POS system.</p>
+    </div>
+
+    <!-- Summary Counts -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Medallions</div>
+            <div class="mt-2 flex items-baseline gap-2">
+                <span class="text-3xl font-bold text-slate-900">{{ active_medallions_count }}</span>
+                <span class="text-sm text-slate-500">of {{ total_medallions_count }} total</span>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Drivers</div>
+            <div class="mt-2 flex items-baseline gap-2">
+                <span class="text-3xl font-bold text-slate-900">{{ active_drivers_count }}</span>
+                <span class="text-sm text-slate-500">of {{ total_drivers_count }} total</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Medallions Search + Table -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">POS Medallions</h2>
+                <p class="text-xs text-slate-500">Live read-only view from <code>pos_mirror.pos_medallions</code></p>
+            </div>
+
+            <form method="get" action="{% url 'ops_dashboard' %}" class="w-full sm:w-80">
+                <input type="search"
+                       name="q"
+                       value="{{ query }}"
+                       placeholder="Search medallion, plate, owner, company, status..."
+                       hx-get="{% url 'ops_dashboard' %}"
+                       hx-trigger="keyup changed delay:250ms, search"
+                       hx-target="#medallions-table-container"
+                       hx-push-url="true"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </form>
+        </div>
+
+        <div id="medallions-table-container">
+            {% include "ops/_medallions_table.html" %}
+        </div>
+    </section>
+</div>
+{% endblock %}
