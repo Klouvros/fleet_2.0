@@ -1,0 +1,204 @@
+{% extends "base.html" %}
+
+{% block title %}Upload Contract &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+    <div class="flex items-center justify-between">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Upload &amp; Entry
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Split-Screen Contract Entry</h1>
+        </div>
+        <a href="{% url 'contracts_dashboard' %}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back to Contracts
+        </a>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <!-- Left Pane: Live Embedded PDF Preview -->
+        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden sticky top-4">
+            <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+                <span class="text-sm font-semibold text-slate-800">PDF Preview</span>
+                <span id="pdf-preview-label" class="text-xs text-slate-500">
+                    {% if current_doc_url %}Showing existing current contract PDF{% else %}Select a PDF to preview{% endif %}
+                </span>
+            </div>
+
+            <div class="relative bg-slate-100 min-h-[680px] flex items-center justify-center">
+                <iframe id="pdf-preview-frame"
+                        src="{{ current_doc_url }}"
+                        title="Contract PDF Preview"
+                        class="w-full h-[680px] border-0 {% if not current_doc_url %}hidden{% endif %}"></iframe>
+                <div id="pdf-preview-empty"
+                     class="text-center p-8 text-slate-500 {% if current_doc_url %}hidden{% endif %}">
+                    <p class="text-sm font-medium text-slate-700">No PDF loaded</p>
+                    <p class="text-xs mt-1">Choose a local PDF file or select an existing contract medallion to preview its current document.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Right Pane: Structured Entry Form -->
+        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+            <form method="post" enctype="multipart/form-data" class="space-y-5" id="contract-upload-form">
+                {% csrf_token %}
+
+                {% if form.non_field_errors %}
+                    <div class="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+                        {% for err in form.non_field_errors %}
+                            <div>{{ err }}</div>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+
+                <!-- Kept OUTSIDE the HTMX prefill swap target so selected PDF & medallion input persist cleanly -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-4 border-b border-slate-200">
+                    <div>
+                        <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            Medallion # *
+                        </label>
+                        <input type="text"
+                               name="medallion_no"
+                               id="id_medallion_no"
+                               list="pos-medallions-datalist"
+                               value="{{ form.medallion_no.value|default:selected_medallion_no }}"
+                               placeholder="e.g. 1A32"
+                               required
+                               hx-get="{% url 'contracts_htmx_prefill' %}"
+                               hx-trigger="change"
+                               hx-target="#prefill-fields-container"
+                               hx-include="[name='medallion_no']"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <datalist id="pos-medallions-datalist">
+                            {% for med_no, company, owner in pos_medallions %}
+                                <option value="{{ med_no }}">{{ company|default:owner }}</option>
+                            {% endfor %}
+                        </datalist>
+                        {% for err in form.medallion_no.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+
+                    <div>
+                        <label for="id_pdf_file" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            Contract PDF *
+                        </label>
+                        <input type="file"
+                               name="pdf_file"
+                               id="id_pdf_file"
+                               accept=".pdf,application/pdf"
+                               required
+                               class="w-full text-sm text-slate-700 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800">
+                        {% for err in form.pdf_file.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <!-- HTMX Prefill Target Container -->
+                <div id="prefill-fields-container">
+                    {% include "contracts/_upload_form_panel.html" %}
+                </div>
+            </form>
+        </section>
+    </div>
+</div>
+
+<script>
+(function () {
+    const fileInput = document.getElementById("id_pdf_file");
+    const iframe = document.getElementById("pdf-preview-frame");
+    const emptyState = document.getElementById("pdf-preview-empty");
+    const previewLabel = document.getElementById("pdf-preview-label");
+    let currentBlobUrl = null;
+
+    function showPreview(url, labelText) {
+        if (url) {
+            iframe.src = url;
+            iframe.classList.remove("hidden");
+            emptyState.classList.add("hidden");
+            previewLabel.textContent = labelText;
+        } else {
+            iframe.removeAttribute("src");
+            iframe.classList.add("hidden");
+            emptyState.classList.remove("hidden");
+            previewLabel.textContent = "Select a PDF to preview";
+        }
+    }
+
+    if (fileInput) {
+        fileInput.addEventListener("change", function () {
+            if (currentBlobUrl) {
+                URL.revokeObjectURL(currentBlobUrl);
+                currentBlobUrl = null;
+            }
+            const file = fileInput.files && fileInput.files[0];
+            if (file) {
+                currentBlobUrl = URL.createObjectURL(file);
+                showPreview(currentBlobUrl, "Local preview: " + file.name);
+            } else {
+                const panel = document.getElementById("upload-prefill-panel");
+                const existingUrl = panel ? panel.dataset.currentDocUrl : "";
+                showPreview(existingUrl, existingUrl ? "Showing existing current contract PDF" : "");
+            }
+        });
+    }
+
+    function updateCutoffPreview() {
+        const expInput = document.getElementById("id_expiration_date");
+        const noticeInput = document.getElementById("id_notice_days");
+        const output = document.getElementById("notice-cutoff-preview");
+        if (!expInput || !noticeInput || !output) return;
+
+        const expVal = expInput.value;
+        const noticeDays = parseInt(noticeInput.value || "0", 10);
+        if (!expVal || isNaN(noticeDays)) {
+            output.textContent = "—";
+            return;
+        }
+        const parts = expVal.split("-").map(Number);
+        if (parts.length !== 3) {
+            output.textContent = "—";
+            return;
+        }
+        const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+        dt.setUTCDate(dt.getUTCDate() - noticeDays);
+        const yyyy = dt.getUTCFullYear();
+        const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+        const dd = String(dt.getUTCDate()).padStart(2, "0");
+        output.textContent = yyyy + "-" + mm + "-" + dd;
+    }
+
+    function bindCutoffListeners() {
+        const expInput = document.getElementById("id_expiration_date");
+        const noticeInput = document.getElementById("id_notice_days");
+        if (expInput) {
+            expInput.addEventListener("input", updateCutoffPreview);
+            expInput.addEventListener("change", updateCutoffPreview);
+        }
+        if (noticeInput) {
+            noticeInput.addEventListener("input", updateCutoffPreview);
+            noticeInput.addEventListener("change", updateCutoffPreview);
+        }
+        updateCutoffPreview();
+    }
+
+    document.body.addEventListener("htmx:afterSwap", function (evt) {
+        if (evt.detail.target && evt.detail.target.id === "prefill-fields-container") {
+            bindCutoffListeners();
+            // Only switch iframe to existing contract PDF if staff has not already selected a local file
+            const hasLocalFile = fileInput && fileInput.files && fileInput.files.length > 0;
+            if (!hasLocalFile) {
+                const panel = document.getElementById("upload-prefill-panel");
+                const existingUrl = panel ? panel.dataset.currentDocUrl : "";
+                showPreview(existingUrl, existingUrl ? "Showing existing current contract PDF" : "");
+            }
+        }
+    });
+
+    bindCutoffListeners();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+
+{% block title %}Contracts &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Medallion Management Contracts</h1>
+            <p class="text-sm text-slate-500 mt-1">Track renewal notice cutoffs, versioned PDFs, and automated notifications.</p>
+        </div>
+
+        {% if can_write %}
+            <a href="{% url 'contracts_upload' %}"
+               class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
+                + Upload / Enter Contract
+            </a>
+        {% endif %}
+    </div>
+
+    <!-- Summary KPI Cards -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Tracked</div>
+            <div class="mt-2 text-2xl font-bold text-slate-900">{{ kpis.total_tracked }}</div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Uncontracted Active POS</div>
+            <div class="mt-2 text-2xl font-bold text-amber-600">{{ kpis.uncontracted_active }}</div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-red-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-red-600">Urgent (&le;14d / Overdue)</div>
+            <div class="mt-2 text-2xl font-bold text-red-700">{{ kpis.urgent_count }}</div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-amber-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-amber-700">Review Window (15&ndash;60d)</div>
+            <div class="mt-2 text-2xl font-bold text-amber-700">{{ kpis.review_window_count }}</div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Auto-Email Enabled</div>
+            <div class="mt-2 text-2xl font-bold text-emerald-700">{{ kpis.auto_email_enabled }}</div>
+        </div>
+    </div>
+
+    <!-- Tabs + Search/Filter -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 pt-4 pb-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div class="flex items-center gap-2">
+                <a href="{% url 'contracts_dashboard' %}?tab=tracked{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'tracked' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    Tracked Contracts ({{ kpis.total_tracked }})
+                </a>
+                <a href="{% url 'contracts_dashboard' %}?tab=missing{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'missing' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    Missing Contracts ({{ kpis.uncontracted_active }})
+                </a>
+            </div>
+
+            <form method="get"
+                  action="{% url 'contracts_dashboard' %}"
+                  class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input type="hidden" name="tab" value="{{ tab }}">
+                <input type="search"
+                       name="q"
+                       value="{{ query }}"
+                       placeholder="Search medallion or counterparty..."
+                       hx-get="{% url 'contracts_dashboard' %}"
+                       hx-trigger="keyup changed delay:250ms, search"
+                       hx-target="#contracts-table-container"
+                       hx-include="closest form"
+                       hx-push-url="true"
+                       class="w-full sm:w-64 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+
+                {% if tab == 'tracked' %}
+                    <select name="status"
+                            hx-get="{% url 'contracts_dashboard' %}"
+                            hx-trigger="change"
+                            hx-target="#contracts-table-container"
+                            hx-include="closest form"
+                            hx-push-url="true"
+                            class="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <option value="">All Statuses</option>
+                        {% for value, label in status_choices %}
+                            <option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                {% endif %}
+            </form>
+        </div>
+
+        <div id="contracts-table-container">
+            {% include "contracts/_contracts_table.html" %}
+        </div>
+    </section>
+</div>
+{% endblock %}
