@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "apps.core.apps.CoreConfig",
     "apps.pos_mirror.apps.PosMirrorConfig",
+    "apps.contracts.apps.ContractsConfig",
 ]
 
 # Custom User model MUST be configured before the first migration
@@ -107,3 +108,37 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/ops/"
 LOGOUT_REDIRECT_URL = "/login/"
+
+# Email / SMTP & Contract Alerts Configuration (local defaults use console backend unless EMAIL_HOST is set)
+EMAIL_HOST = os.getenv("EMAIL_HOST", "")
+EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587") or "587")
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() in ("true", "1", "yes")
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "ops@fleet.local")
+EMAIL_BACKEND = (
+    "django.core.mail.backends.smtp.EmailBackend"
+    if EMAIL_HOST
+    else "django.core.mail.backends.console.EmailBackend"
+)
+
+CONTRACTS_OPS_EMAILS = [
+    email.strip()
+    for email in os.getenv("CONTRACTS_OPS_EMAILS", "").split(",")
+    if email.strip()
+]
+CONTRACTS_MGMT_EMAILS = [
+    email.strip()
+    for email in os.getenv("CONTRACTS_MGMT_EMAILS", "").split(",")
+    if email.strip()
+]
+CONTRACTS_MGMT_SMS_NUMBERS = [
+    phone.strip()
+    for phone in os.getenv("CONTRACTS_MGMT_SMS_NUMBERS", "").split(",")
+    if phone.strip()
+]
+
+# Optional JustCall SMS configuration for urgent contract escalations
+JUSTCALL_API_KEY = os.getenv("JUSTCALL_API_KEY", "")
+JUSTCALL_API_SECRET = os.getenv("JUSTCALL_API_SECRET", "")
+JUSTCALL_FROM_NUMBER = os.getenv("JUSTCALL_FROM_NUMBER", "")

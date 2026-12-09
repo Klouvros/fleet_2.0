@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+
+{% block title %}{{ contract.medallion_no }} Contract &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / {{ contract.medallion_no }}
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">
+                Medallion <span class="font-mono">{{ contract.medallion_no }}</span>
+            </h1>
+            <p class="text-sm text-slate-500">{{ contract.counterparty_name }} &middot; {{ contract.counterparty_email }}</p>
+        </div>
+
+        <div class="flex items-center gap-3">
+            {% if contract.current_doc_id %}
+                <a href="{% url 'contracts_document_pdf' contract.current_doc_id %}"
+                   target="_blank"
+                   class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50">
+                    Open Current PDF
+                </a>
+            {% endif %}
+            {% if can_write %}
+                <a href="{% url 'contracts_upload_medallion' contract.medallion_no %}"
+                   class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800">
+                    Upload Renewal / Addendum
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Contract Terms Summary -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm lg:col-span-2">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">Master Contract Terms</h2>
+            <dl class="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm">
+                <div>
+                    <dt class="text-xs text-slate-500">Status</dt>
+                    <dd class="font-semibold text-slate-900 mt-0.5">{{ contract.status }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Monthly Fee</dt>
+                    <dd class="font-mono font-semibold text-slate-900 mt-0.5">${{ contract.monthly_fee|floatformat:2 }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Auto-Email</dt>
+                    <dd class="mt-0.5">{% include "contracts/_auto_email_toggle.html" %}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Effective Date</dt>
+                    <dd class="font-medium text-slate-900 mt-0.5">{{ contract.effective_date|date:"Y-m-d" }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Expiration Date</dt>
+                    <dd class="font-medium text-slate-900 mt-0.5">{{ contract.expiration_date|date:"Y-m-d" }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Notice Cutoff ({{ contract.notice_days }}d)</dt>
+                    <dd class="font-semibold text-slate-900 mt-0.5">{{ contract.notice_cutoff_date|date:"Y-m-d" }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Auto-Renew</dt>
+                    <dd class="text-slate-900 mt-0.5">{% if contract.auto_renew %}Yes ({{ contract.renewal_term_months }} mos){% else %}No{% endif %}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Counterparty Phone</dt>
+                    <dd class="text-slate-900 mt-0.5">{{ contract.counterparty_phone|default:"-" }}</dd>
+                </div>
+                <div>
+                    <dt class="text-xs text-slate-500">Last Updated</dt>
+                    <dd class="text-slate-900 mt-0.5">{{ contract.updated_at|date:"Y-m-d H:i" }} UTC by {{ contract.updated_by.username }}</dd>
+                </div>
+            </dl>
+
+            {% if contract.notes %}
+                <div class="mt-4 pt-4 border-t border-slate-100">
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">Notes</div>
+                    <pre class="text-xs text-slate-700 whitespace-pre-wrap font-sans">{{ contract.notes }}</pre>
+                </div>
+            {% endif %}
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">POS Mirror Reference</h2>
+            {% if pos_medallion %}
+                <dl class="space-y-2.5 text-sm">
+                    <div class="flex justify-between">
+                        <dt class="text-slate-500">Plate</dt>
+                        <dd class="font-mono text-slate-900">{{ pos_medallion.plate|default:"-" }}</dd>
+                    </div>
+                    <div class="flex justify-between">
+                        <dt class="text-slate-500">POS Status</dt>
+                        <dd class="font-medium text-slate-900">{{ pos_medallion.status }}</dd>
+                    </div>
+                    <div class="flex justify-between">
+                        <dt class="text-slate-500">Owner</dt>
+                        <dd class="text-slate-900">{{ pos_medallion.owner_name }}</dd>
+                    </div>
+                    <div class="flex justify-between">
+                        <dt class="text-slate-500">Company</dt>
+                        <dd class="text-slate-900">{{ pos_medallion.company_name|default:"-" }}</dd>
+                    </div>
+                    <div class="flex justify-between">
+                        <dt class="text-slate-500">Mgr Lease</dt>
+                        <dd class="font-mono text-slate-900">${{ pos_medallion.dr_manager_lease|floatformat:2 }}</dd>
+                    </div>
+                </dl>
+            {% else %}
+                <p class="text-sm text-slate-500">No matching row found in <code>pos_mirror.pos_medallions</code>.</p>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Document Version History -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200">
+            <h2 class="text-base font-semibold text-slate-900">Document Version History</h2>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-3">Version</th>
+                        <th class="px-5 py-3">Type</th>
+                        <th class="px-5 py-3">Effective</th>
+                        <th class="px-5 py-3">Expiration</th>
+                        <th class="px-5 py-3 text-right">Monthly Fee</th>
+                        <th class="px-5 py-3">Uploaded By</th>
+                        <th class="px-5 py-3 text-right">PDF</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for doc in documents %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-3 font-mono font-semibold text-slate-900">
+                                v{{ doc.version_number }}
+                                {% if contract.current_doc_id == doc.id %}
+                                    <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">CURRENT</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-5 py-3 text-slate-700">{{ doc.doc_type }}</td>
+                            <td class="px-5 py-3 text-slate-600">{{ doc.effective_date|date:"Y-m-d" }}</td>
+                            <td class="px-5 py-3 text-slate-600">{{ doc.expiration_date|date:"Y-m-d" }}</td>
+                            <td class="px-5 py-3 text-right font-mono text-slate-700">${{ doc.monthly_fee|floatformat:2 }}</td>
+                            <td class="px-5 py-3 text-slate-600">{{ doc.uploaded_by.username }} &middot; {{ doc.uploaded_at|date:"Y-m-d H:i" }}</td>
+                            <td class="px-5 py-3 text-right">
+                                <a href="{% url 'contracts_document_pdf' doc.id %}"
+                                   target="_blank"
+                                   class="text-xs font-medium text-blue-700 hover:underline">
+                                    View PDF
+                                </a>
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="7" class="px-5 py-6 text-center text-slate-500">No documents uploaded yet.</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <!-- Alert Delivery History -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200">
+            <h2 class="text-base font-semibold text-slate-900">Alert Log</h2>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-3">Sent At</th>
+                        <th class="px-5 py-3">Milestone</th>
+                        <th class="px-5 py-3">Channel</th>
+                        <th class="px-5 py-3">Recipient</th>
+                        <th class="px-5 py-3">Status</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for log in alert_logs %}
+                        <tr>
+                            <td class="px-5 py-3 text-slate-600">{{ log.sent_at|date:"Y-m-d H:i" }} UTC</td>
+                            <td class="px-5 py-3 font-medium text-slate-900">{{ log.milestone }}</td>
+                            <td class="px-5 py-3 uppercase text-xs text-slate-600">{{ log.channel }}</td>
+                            <td class="px-5 py-3 text-slate-700">{{ log.recipient }}</td>
+                            <td class="px-5 py-3 text-xs font-medium">{{ log.delivery_status }}</td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="5" class="px-5 py-6 text-center text-slate-500">No alerts sent for this contract yet.</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</div>
+{% endblock %}

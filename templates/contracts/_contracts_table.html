@@ -1,0 +1,139 @@
+<div class="overflow-x-auto">
+    {% if tab == 'missing' %}
+        <table class="min-w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-5 py-3">Medallion #</th>
+                    <th class="px-5 py-3">Plate</th>
+                    <th class="px-5 py-3">POS Owner / Company</th>
+                    <th class="px-5 py-3">POS Email</th>
+                    <th class="px-5 py-3 text-right">POS Mgr Lease</th>
+                    <th class="px-5 py-3 text-right">Action</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for med in missing_medallions %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-3.5 font-mono font-semibold text-slate-900">{{ med.medallion_no }}</td>
+                        <td class="px-5 py-3.5 font-mono text-slate-700">{{ med.plate|default:"-" }}</td>
+                        <td class="px-5 py-3.5">
+                            <div class="font-medium text-slate-900">{{ med.company_name|default:med.owner_name }}</div>
+                            {% if med.company_name %}
+                                <div class="text-xs text-slate-500">{{ med.owner_name }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-5 py-3.5 text-slate-600">{{ med.owner_email|default:"-" }}</td>
+                        <td class="px-5 py-3.5 text-right font-mono text-slate-700">
+                            {% if med.dr_manager_lease %}${{ med.dr_manager_lease|floatformat:2 }}{% else %}-{% endif %}
+                        </td>
+                        <td class="px-5 py-3.5 text-right">
+                            {% if can_write %}
+                                <a href="{% url 'contracts_upload_medallion' med.medallion_no %}"
+                                   class="inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition">
+                                    Add Contract
+                                </a>
+                            {% else %}
+                                <span class="text-xs text-slate-400">Read-Only</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-5 py-8 text-center text-slate-500">
+                            All active POS medallions have tracked contracts{% if query %} matching "{{ query }}"{% endif %}.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% else %}
+        <table class="min-w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-5 py-3">Medallion #</th>
+                    <th class="px-5 py-3">Counterparty</th>
+                    <th class="px-5 py-3">Status</th>
+                    <th class="px-5 py-3 text-right">Monthly Fee</th>
+                    <th class="px-5 py-3">Notice Cutoff</th>
+                    <th class="px-5 py-3">Expiration</th>
+                    <th class="px-5 py-3">Auto-Email</th>
+                    <th class="px-5 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for contract in contracts %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-3.5 font-mono font-semibold text-slate-900">
+                            <a href="{% url 'contracts_detail' contract.medallion_no %}" class="hover:underline">
+                                {{ contract.medallion_no }}
+                            </a>
+                        </td>
+                        <td class="px-5 py-3.5">
+                            <div class="font-medium text-slate-900">{{ contract.counterparty_name }}</div>
+                            <div class="text-xs text-slate-500">{{ contract.counterparty_email }}</div>
+                        </td>
+                        <td class="px-5 py-3.5">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium border {% if contract.status == 'EXECUTED' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif contract.status == 'SENT' %}bg-blue-50 text-blue-700 border-blue-200{% elif contract.status == 'DRAFT' %}bg-slate-100 text-slate-700 border-slate-200{% elif contract.status == 'TERMINATED' %}bg-red-50 text-red-700 border-red-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
+                                {{ contract.status }}
+                            </span>
+                        </td>
+                        <td class="px-5 py-3.5 text-right font-mono text-slate-700">
+                            ${{ contract.monthly_fee|floatformat:2 }}
+                        </td>
+                        <td class="px-5 py-3.5">
+                            <div class="text-slate-900 font-medium">{{ contract.notice_cutoff_date|date:"Y-m-d" }}</div>
+                            {% if contract.urgency_level == 'urgent' %}
+                                <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
+                                    {% if contract.days_to_cutoff < 0 %}Overdue ({{ contract.days_to_cutoff }}d){% else %}{{ contract.days_to_cutoff }}d left{% endif %}
+                                </span>
+                            {% elif contract.urgency_level == 'review' %}
+                                <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                    {{ contract.days_to_cutoff }}d left
+                                </span>
+                            {% elif contract.urgency_level == 'safe' %}
+                                <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    {{ contract.days_to_cutoff }}d left
+                                </span>
+                            {% else %}
+                                <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-500 border border-slate-200">
+                                    Closed
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-5 py-3.5 text-slate-600">
+                            {{ contract.expiration_date|date:"Y-m-d" }}
+                        </td>
+                        <td class="px-5 py-3.5">
+                            {% include "contracts/_auto_email_toggle.html" %}
+                        </td>
+                        <td class="px-5 py-3.5 text-right whitespace-nowrap space-x-2">
+                            <a href="{% url 'contracts_detail' contract.medallion_no %}"
+                               class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline">
+                                History
+                            </a>
+                            {% if contract.current_doc_id %}
+                                <a href="{% url 'contracts_document_pdf' contract.current_doc_id %}"
+                                   target="_blank"
+                                   class="text-xs font-medium text-blue-700 hover:underline">
+                                    PDF
+                                </a>
+                            {% endif %}
+                            {% if can_write %}
+                                <a href="{% url 'contracts_upload_medallion' contract.medallion_no %}"
+                                   class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                    Update
+                                </a>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="px-5 py-8 text-center text-slate-500">
+                            No tracked contracts found{% if query %} matching "{{ query }}"{% endif %}.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% endif %}
+</div>

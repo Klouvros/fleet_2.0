@@ -16,21 +16,28 @@
         </div>
 
         <nav class="flex-1 px-3 py-4 space-y-1 text-sm">
+            {% with path=request.path %}
             <a href="{% url 'ops_dashboard' %}"
-               class="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-800 text-white font-medium">
+               class="flex items-center justify-between px-3 py-2.5 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                 <span>Dashboard</span>
-                <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                {% if path == '/ops/' %}
+                    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                {% endif %}
             </a>
+
+            <a href="{% url 'contracts_dashboard' %}"
+               class="flex items-center justify-between px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/contracts/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span>Contracts</span>
+                {% if '/ops/contracts/' in path %}
+                    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                {% endif %}
+            </a>
+            {% endwith %}
 
             <div class="pt-4 pb-1 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Upcoming Modules
             </div>
 
-            {% comment %}Disabled Phase 1+ module placeholders{% endcomment %}
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
-                <span>Contracts</span>
-                <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
-            </span>
             <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Onboarding</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
@@ -54,7 +61,7 @@
         </nav>
 
         <div class="px-6 py-4 border-t border-slate-800 text-xs text-slate-500">
-            Phase 0 &middot; Core Shell
+            Fleet 2.0 &middot; Operations
         </div>
     </aside>
 
@@ -106,6 +113,15 @@
 
         <!-- Page Content -->
         <main class="flex-1 p-6 max-w-7xl w-full mx-auto">
+            {% if messages %}
+                <div class="mb-4 space-y-2">
+                    {% for message in messages %}
+                        <div class="rounded-lg border px-4 py-3 text-sm {% if message.tags == 'error' %}bg-red-50 border-red-200 text-red-700{% else %}bg-emerald-50 border-emerald-200 text-emerald-800{% endif %}">
+                            {{ message }}
+                        </div>
+                    {% endfor %}
+                </div>
+            {% endif %}
             {% block content %}{% endblock %}
         </main>
     </div>
