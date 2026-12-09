@@ -1,7 +1,7 @@
 {% if can_write %}
     <form method="post"
-          action="{% url 'contracts_toggle_auto_email' contract.medallion_no %}"
-          hx-post="{% url 'contracts_toggle_auto_email' contract.medallion_no %}"
+          action="{% url 'contracts_toggle_auto_email' contract.pos_owner_id %}"
+          hx-post="{% url 'contracts_toggle_auto_email' contract.pos_owner_id %}"
           hx-swap="outerHTML">
         {% csrf_token %}
         <button type="submit"

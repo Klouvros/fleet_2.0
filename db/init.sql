@@ -37,6 +37,28 @@ ALTER DEFAULT PRIVILEGES FOR ROLE sync_writer IN SCHEMA pos_mirror
 -- Create pos_mirror tables owned by sync_writer
 SET ROLE sync_writer;
 
+CREATE TABLE pos_mirror.pos_owners (
+    owner_id INTEGER PRIMARY KEY,
+    owner_name VARCHAR(50) NOT NULL,
+    officer_name VARCHAR(30),
+    status_id INTEGER,
+    status VARCHAR(15) NOT NULL,
+    tco INTEGER DEFAULT 0,
+    corp_email VARCHAR(150),
+    cell_phone VARCHAR(15),
+    phone VARCHAR(15),
+    address VARCHAR(50),
+    city VARCHAR(25),
+    state VARCHAR(2),
+    zip VARCHAR(5),
+    a_num VARCHAR(8),
+    sms_enabled BOOLEAN DEFAULT FALSE,
+    date_hire TIMESTAMP,
+    pos_exp_date TIMESTAMP,
+    pos_note TEXT,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE pos_mirror.pos_medallions (
     taxi_id INTEGER PRIMARY KEY,
     medallion_no VARCHAR(20) NOT NULL UNIQUE,
@@ -167,6 +189,28 @@ ALTER DEFAULT PRIVILEGES FOR ROLE sync_writer IN SCHEMA pos_mirror
     GRANT SELECT ON TABLES TO web_app;
 
 SET ROLE sync_writer;
+
+CREATE TABLE pos_mirror.pos_owners (
+    owner_id INTEGER PRIMARY KEY,
+    owner_name VARCHAR(50) NOT NULL,
+    officer_name VARCHAR(30),
+    status_id INTEGER,
+    status VARCHAR(15) NOT NULL,
+    tco INTEGER DEFAULT 0,
+    corp_email VARCHAR(150),
+    cell_phone VARCHAR(15),
+    phone VARCHAR(15),
+    address VARCHAR(50),
+    city VARCHAR(25),
+    state VARCHAR(2),
+    zip VARCHAR(5),
+    a_num VARCHAR(8),
+    sms_enabled BOOLEAN DEFAULT FALSE,
+    date_hire TIMESTAMP,
+    pos_exp_date TIMESTAMP,
+    pos_note TEXT,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
 
 CREATE TABLE pos_mirror.pos_medallions (
     taxi_id INTEGER PRIMARY KEY,

@@ -1,12 +1,13 @@
 """
-Standalone Mock POS Seeder for Phase 0.
+Standalone Mock POS Seeder for Local Development & Testing.
 
 Connects strictly as the `sync_writer` PostgreSQL role (which owns `pos_mirror`
 and has zero access to `ops`) and idempotently upserts:
-- 15 realistic NYC medallions (`pos_mirror.pos_medallions`)
+- 10 realistic NYC owners (`pos_mirror.pos_owners`, including multi-medallion owners with tco > 1)
+- 15 realistic NYC medallions (`pos_mirror.pos_medallions`) linked to those 10 owner_ids
 - 20 synthetic drivers (`pos_mirror.pos_drivers`)
 - 25 active driver presets (`pos_mirror.pos_driver_presets`)
-- 1 fresh `pos_mirror.pos_sync_heartbeat` record (`rows_synced = 60`)
+- 1 fresh `pos_mirror.pos_sync_heartbeat` record (`rows_synced = 70`)
 """
 
 import argparse
@@ -29,6 +30,53 @@ def _utc_naive(days_offset: int) -> datetime:
     )
 
 
+def _build_mock_owners() -> list[tuple]:
+    # 10 realistic owners matching owner_ids 501..510 referenced by the 15 mock medallions
+    rows = [
+        # (owner_id, owner_name, officer_name, status_id, status, tco, corp_email,
+        #  cell_phone, phone, address, city, state, zip, a_num, sms_enabled,
+        #  hire_days, exp_days, note)
+        (501, "Harbor Cab Holdings LLC", "Arthur Pendelton", 1, "ACTIVE", 3, "billing@harborcab.example", "917-555-1101", "212-555-0101", "41-12 24th St", "Long Island City", "NY", "11101", "A100501", True, -1400, 120, "Multi-medallion owner (3 medallions)"),
+        (502, "Midtown Transit Group", "Miriam Goldstein", 1, "ACTIVE", 2, "ops@midtowntransit.example", "917-555-1102", "212-555-0102", "34-08 Northern Blvd", "Long Island City", "NY", "11101", "A100502", True, -1250, 75, "WAV fleet operator (2 medallions)"),
+        (503, "Queensboro Medallion Corp", "Rohan Kulkarni", 1, "ACTIVE", 2, "finance@queensboro.example", "917-555-1103", "718-555-0103", "37-15 35th Ave", "Astoria", "NY", "11101", "A100503", False, -980, 180, "2 active medallions"),
+        (504, "East River Mobility LLC", "Hector Salgado", 1, "ACTIVE", 2, "accounts@eastriver.example", "917-555-1104", "212-555-0104", "11-20 46th Rd", "Long Island City", "NY", "11101", "A100504", True, -840, 45, "Renewal discussion upcoming"),
+        (505, "Brooklyn Yellow Fleet Inc", "Daniela Rossini", 1, "ACTIVE", 1, "admin@bkfleet.example", "917-555-1105", "718-555-0105", "620 Bergen St", "Brooklyn", "NY", "11238", "A100505", False, -720, 210, "Single medallion owner"),
+        (506, "Hudson Metro Leasing", "Bernard Kline", 2, "INACTIVE", 1, "lease@hudsonmetro.example", "917-555-1106", "212-555-0106", "531 W 45th St", "New York", "NY", "10036", "A100506", False, -1100, -15, "Medallion in storage"),
+        (507, "Sunnyside Transit LLC", "Gregory Osei", 2, "INACTIVE", 1, "office@sunnyside.example", "917-555-1107", "718-555-0107", "45-18 Queens Blvd", "Sunnyside", "NY", "11104", "A100507", False, -900, 10, "Pending transfer"),
+        (508, "Bronx River Cab Co", "Imran Qureshi", 1, "ACTIVE", 1, "support@bronxriver.example", "917-555-1108", "718-555-0108", "890 Hunts Point Ave", "Bronx", "NY", "10474", "A100508", True, -640, 155, ""),
+        (509, "Gramercy Fleet Associates", "Natalie Cho", 1, "ACTIVE", 1, "team@gramercyfleet.example", "917-555-1109", "212-555-0109", "215 E 23rd St", "New York", "NY", "10010", "A100509", False, -520, 95, "Vehicle in TLC re-inspection"),
+        (510, "Flatiron Medallion Trust", "Josephine Bell", 1, "ACTIVE", 1, "trust@flatironmed.example", "917-555-1110", "212-555-0110", "38-18 33rd St", "Long Island City", "NY", "11101", "A100510", True, -430, 260, ""),
+    ]
+
+    prepared = []
+    for (
+        owner_id, owner_name, officer_name, status_id, status, tco, corp_email,
+        cell_phone, phone, address, city, state, zip_code, a_num, sms_enabled,
+        hire_days, exp_days, note,
+    ) in rows:
+        prepared.append((
+            owner_id,
+            owner_name,
+            officer_name,
+            status_id,
+            status,
+            tco,
+            corp_email,
+            cell_phone,
+            phone,
+            address,
+            city,
+            state,
+            zip_code,
+            a_num,
+            sms_enabled,
+            _utc_naive(hire_days),
+            _utc_naive(exp_days),
+            note,
+        ))
+    return prepared
+
+
 def _build_mock_medallions() -> list[tuple]:
     rows = [
         # (taxi_id, medallion_no, plate, vin, make_year, maker, model, wav, ezpass,
@@ -40,16 +88,16 @@ def _build_mock_medallions() -> list[tuple]:
         (103, "3C47", "Y203347C", "4T1B11HK2PU100103", "2022", "TOYOTA", "RAV4", False, "00812340103", 1, "ACTIVE", 503, "Rohan Kulkarni", "Queensboro Med Corp", "finance@queensboro.example", "37-15 35th Ave", "Astoria", "NY", "11101", 10, Decimal("750.00"), "David Mensah", 1003, 60, 29, "Hereford Insurance", "HF-442103", "NYSIF", "WC-770103", ""),
         (104, "4D88", "Y204488C", "5TDKRKEC4PS100104", "2024", "TOYOTA", "SIENNA", True, "00812340104", 1, "ACTIVE", 504, "Hector Salgado", "East River Mobility", "accounts@eastriver.example", "11-20 46th Rd", "Long Island City", "NY", "11101", 12, Decimal("845.00"), "Elena Volkov", 1004, 14, 7, "Hereford Insurance", "HF-442104", "NYSIF", "WC-770104", "TLC inspection due soon"),
         (105, "5E19", "Y205519C", "4T1B11HK5PU100105", "2023", "TOYOTA", "CAMRY", False, "00812340105", 1, "ACTIVE", 505, "Daniela Rossini", "Brooklyn Yellow Flt", "admin@bkfleet.example", "620 Bergen St", "Brooklyn", "NY", "11238", 11, Decimal("760.00"), "Tariq Hassan", 1005, 81, 35, "American Transit Ins", "AT-889105", "NYSIF", "WC-770105", ""),
-        (106, "6F05", "Y206605C", "2T3RWRFV9PW100106", "2023", "TOYOTA", "RAV4", False, "00812340106", 1, "ACTIVE", 506, "Kostas Papadopoulos", "Astoria Taxi Prtnrs", "partners@astoriataxi.example", "28-40 Steinway St", "Astoria", "NY", "11103", 10, Decimal("775.00"), "Jean-Luc Pierre", 1006, 33, 19, "American Transit Ins", "AT-889106", "NYSIF", "WC-770106", ""),
-        (107, "7G61", "Y207761C", "4T1B11HK9PU100107", "2021", "TOYOTA", "CAMRY", False, "00812340107", 2, "STORAGE", 507, "bernard.kline", "Hudson Metro Lease", "lease@hudsonmetro.example", "531 W 45th St", "New York", "NY", "10036", 0, Decimal("0.00"), "", 0, 5, 3, "Hereford Insurance", "HF-442107", "NYSIF", "WC-770107", "Vehicle in yard awaiting body shop"),
-        (108, "8H23", "Y208823C", "5TDKRKEC1PS100108", "2024", "TOYOTA", "SIENNA", True, "00812340108", 1, "ACTIVE", 508, "Samira Haddad", "Triborough Fleet", "mgmt@triborough.example", "43-01 21st St", "Long Island City", "NY", "11101", 12, Decimal("835.00"), "Wei Chen", 1008, 72, 24, "American Transit Ins", "AT-889108", "NYSIF", "WC-770108", "WAV equipped"),
-        (109, "9J74", "Y209974C", "4T1B11HK1PU100109", "2022", "TOYOTA", "CAMRY", False, "00812340109", 1, "ACTIVE", 509, "Vincent Morales", "Liberty Cab Vent", "info@libertycab.example", "1240 Southern Blvd", "Bronx", "NY", "10459", 10, Decimal("740.00"), "Fatima Diallo", 1009, 51, 21, "Hereford Insurance", "HF-442109", "NYSIF", "WC-770109", ""),
-        (110, "1K55", "Y210155C", "2T3RWRFV3PW100110", "2023", "TOYOTA", "RAV4", False, "00812340110", 1, "ACTIVE", 510, "Rachel Sterling", "Empire City Meds", "desk@empiremed.example", "31-10 Thomson Ave", "Long Island City", "NY", "11101", 11, Decimal("785.00"), "Samuel Okafor", 1010, 40, 15, "American Transit Ins", "AT-889110", "NYSIF", "WC-770110", ""),
-        (111, "2L90", "Y211290C", "4T1B11HK6PU100111", "2020", "TOYOTA", "CAMRY", False, "00812340111", 2, "STORAGE", 511, "Gregory Osei", "Sunnyside Transit", "office@sunnyside.example", "45-18 Queens Blvd", "Sunnyside", "NY", "11104", 0, Decimal("0.00"), "", 0, 9, 4, "Hereford Insurance", "HF-442111", "NYSIF", "WC-770111", "Stored pending medallion transfer"),
-        (112, "3M12", "Y212312C", "5TDKRKEC7PS100112", "2024", "TOYOTA", "SIENNA", True, "00812340112", 1, "ACTIVE", 512, "Evelyn Kowalski", "Chelsea Yellow Hldg", "ap@chelseayellow.example", "518 W 27th St", "New York", "NY", "10001", 12, Decimal("850.00"), "Rosa Delgado", 1012, 90, 42, "American Transit Ins", "AT-889112", "NYSIF", "WC-770112", "New 2024 Sienna WAV"),
-        (113, "4N68", "Y213468C", "4T1B11HK8PU100113", "2022", "TOYOTA", "CAMRY", False, "00812340113", 1, "ACTIVE", 513, "Imran Qureshi", "Bronx River Cab Co", "support@bronxriver.example", "890 Hunts Point Ave", "Bronx", "NY", "10474", 10, Decimal("730.00"), "Kofi Boateng", 1013, 27, 11, "Hereford Insurance", "HF-442113", "NYSIF", "WC-770113", ""),
-        (114, "5P04", "Y214504C", "2T3RWRFV7PW100114", "2021", "TOYOTA", "RAV4", False, "00812340114", 2, "STORAGE", 514, "Natalie Cho", "Gramercy Fleet Asc", "team@gramercyfleet.example", "215 E 23rd St", "New York", "NY", "10010", 0, Decimal("0.00"), "", 0, 12, 6, "American Transit Ins", "AT-889114", "NYSIF", "WC-770114", "Scheduled for TLC re-inspection"),
-        (115, "6R81", "Y215681C", "5TDKRKEC9PS100115", "2023", "TOYOTA", "SIENNA", True, "00812340115", 1, "ACTIVE", 515, "Josephine Bell", "Flatiron Med Trust", "trust@flatironmed.example", "38-18 33rd St", "Long Island City", "NY", "11101", 11, Decimal("815.00"), "Lukas Novak", 1015, 65, 28, "Hereford Insurance", "HF-442115", "NYSIF", "WC-770115", ""),
+        (106, "6F05", "Y206605C", "2T3RWRFV9PW100106", "2023", "TOYOTA", "RAV4", False, "00812340106", 1, "ACTIVE", 501, "Arthur Pendelton", "Harbor Cab Holdings", "billing@harborcab.example", "41-12 24th St", "Long Island City", "NY", "11101", 10, Decimal("775.00"), "Jean-Luc Pierre", 1006, 33, 19, "American Transit Ins", "AT-889106", "NYSIF", "WC-770106", ""),
+        (107, "7G61", "Y207761C", "4T1B11HK9PU100107", "2021", "TOYOTA", "CAMRY", False, "00812340107", 2, "STORAGE", 506, "Bernard Kline", "Hudson Metro Lease", "lease@hudsonmetro.example", "531 W 45th St", "New York", "NY", "10036", 0, Decimal("0.00"), "", 0, 5, 3, "Hereford Insurance", "HF-442107", "NYSIF", "WC-770107", "Vehicle in yard awaiting body shop"),
+        (108, "8H23", "Y208823C", "5TDKRKEC1PS100108", "2024", "TOYOTA", "SIENNA", True, "00812340108", 1, "ACTIVE", 502, "Miriam Goldstein", "Midtown Transit Grp", "ops@midtowntransit.example", "34-08 Northern Blvd", "Long Island City", "NY", "11101", 12, Decimal("835.00"), "Wei Chen", 1008, 72, 24, "American Transit Ins", "AT-889108", "NYSIF", "WC-770108", "WAV equipped"),
+        (109, "9J74", "Y209974C", "4T1B11HK1PU100109", "2022", "TOYOTA", "CAMRY", False, "00812340109", 1, "ACTIVE", 503, "Rohan Kulkarni", "Queensboro Med Corp", "finance@queensboro.example", "37-15 35th Ave", "Astoria", "NY", "11101", 10, Decimal("740.00"), "Fatima Diallo", 1009, 51, 21, "Hereford Insurance", "HF-442109", "NYSIF", "WC-770109", ""),
+        (110, "1K55", "Y210155C", "2T3RWRFV3PW100110", "2023", "TOYOTA", "RAV4", False, "00812340110", 1, "ACTIVE", 501, "Arthur Pendelton", "Harbor Cab Holdings", "billing@harborcab.example", "41-12 24th St", "Long Island City", "NY", "11101", 11, Decimal("785.00"), "Samuel Okafor", 1010, 40, 15, "American Transit Ins", "AT-889110", "NYSIF", "WC-770110", ""),
+        (111, "2L90", "Y211290C", "4T1B11HK6PU100111", "2020", "TOYOTA", "CAMRY", False, "00812340111", 2, "STORAGE", 507, "Gregory Osei", "Sunnyside Transit", "office@sunnyside.example", "45-18 Queens Blvd", "Sunnyside", "NY", "11104", 0, Decimal("0.00"), "", 0, 9, 4, "Hereford Insurance", "HF-442111", "NYSIF", "WC-770111", "Stored pending medallion transfer"),
+        (112, "3M12", "Y212312C", "5TDKRKEC7PS100112", "2024", "TOYOTA", "SIENNA", True, "00812340112", 1, "ACTIVE", 504, "Hector Salgado", "East River Mobility", "accounts@eastriver.example", "11-20 46th Rd", "Long Island City", "NY", "11101", 12, Decimal("850.00"), "Rosa Delgado", 1012, 90, 42, "American Transit Ins", "AT-889112", "NYSIF", "WC-770112", "New 2024 Sienna WAV"),
+        (113, "4N68", "Y213468C", "4T1B11HK8PU100113", "2022", "TOYOTA", "CAMRY", False, "00812340113", 1, "ACTIVE", 508, "Imran Qureshi", "Bronx River Cab Co", "support@bronxriver.example", "890 Hunts Point Ave", "Bronx", "NY", "10474", 10, Decimal("730.00"), "Kofi Boateng", 1013, 27, 11, "Hereford Insurance", "HF-442113", "NYSIF", "WC-770113", ""),
+        (114, "5P04", "Y214504C", "2T3RWRFV7PW100114", "2021", "TOYOTA", "RAV4", False, "00812340114", 2, "STORAGE", 509, "Natalie Cho", "Gramercy Fleet Asc", "team@gramercyfleet.example", "215 E 23rd St", "New York", "NY", "10010", 0, Decimal("0.00"), "", 0, 12, 6, "American Transit Ins", "AT-889114", "NYSIF", "WC-770114", "Scheduled for TLC re-inspection"),
+        (115, "6R81", "Y215681C", "5TDKRKEC9PS100115", "2023", "TOYOTA", "SIENNA", True, "00812340115", 1, "ACTIVE", 510, "Josephine Bell", "Flatiron Med Trust", "trust@flatironmed.example", "38-18 33rd St", "Long Island City", "NY", "11101", 11, Decimal("815.00"), "Lukas Novak", 1015, 65, 28, "Hereford Insurance", "HF-442115", "NYSIF", "WC-770115", ""),
     ]
 
     prepared = []
@@ -107,9 +155,6 @@ def _build_mock_medallions() -> list[tuple]:
 
 def _build_mock_drivers() -> list[tuple]:
     rows = [
-        # (driver_id, first, last, mi, nick, cell, home, email, hack, status_id,
-        #  balance, medallion_no, plate, lease_type_id, lease_type_txt, rate, deposit,
-        #  compliance, pause, alert, alert_msg, note)
         (1001, "Marcus", "Alvarez", "J", "Marc", "917-555-0201", "718-555-0301", "marcus.alvarez@drivers.example", "5410001", 1, Decimal("0.00"), "1A32", "Y201432C", 1, "Weekly DOV", 765, "1000", Decimal("100.00"), 0, False, "", "Reliable morning shift"),
         (1002, "Priya", "Patel", "R", "Priya", "917-555-0202", "", "priya.patel@drivers.example", "5410002", 1, Decimal("185.00"), "2B14", "Y202214C", 2, "Weekly WAV", 820, "1000", Decimal("100.00"), 0, False, "", ""),
         (1003, "David", "Mensah", "K", "Dave", "917-555-0203", "", "david.mensah@drivers.example", "5410003", 1, Decimal("0.00"), "3C47", "Y203347C", 1, "Weekly DOV", 750, "1000", Decimal("95.00"), 0, False, "", ""),
@@ -172,7 +217,6 @@ def _build_mock_drivers() -> list[tuple]:
 
 
 def _build_mock_presets() -> list[tuple]:
-    # 25 active presets (deleted = False) across active drivers
     specs = [
         (5001, 1001, 10, "Weekly Lease", Decimal("765.00"), None, 7, 1, "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, "Standard weekly DOV lease"),
         (5002, 1001, 20, "EZ-Pass Replenish", Decimal("50.00"), None, 7, 1, "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, "Auto toll replenishment"),
@@ -221,7 +265,7 @@ def _build_mock_presets() -> list[tuple]:
             total_amount,
             amount_left,
             pause,
-            False,  # deleted
+            False,
             note,
         ))
     return prepared
@@ -237,13 +281,49 @@ def get_sync_writer_connection(dbname: str | None = None) -> psycopg.Connection:
     )
 
 
-def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int]:
-    """Upsert mock medallions, drivers, presets, and a fresh heartbeat as sync_writer."""
+def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
+    """Upsert mock owners, medallions, drivers, presets, and a fresh heartbeat as sync_writer."""
+    owners = _build_mock_owners()
     medallions = _build_mock_medallions()
     drivers = _build_mock_drivers()
     presets = _build_mock_presets()
 
     with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_owners (
+                owner_id, owner_name, officer_name, status_id, status, tco,
+                corp_email, cell_phone, phone, address, city, state, zip,
+                a_num, sms_enabled, date_hire, pos_exp_date, pos_note, synced_at
+            )
+            VALUES (
+                %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, NOW()
+            )
+            ON CONFLICT (owner_id) DO UPDATE SET
+                owner_name = EXCLUDED.owner_name,
+                officer_name = EXCLUDED.officer_name,
+                status_id = EXCLUDED.status_id,
+                status = EXCLUDED.status,
+                tco = EXCLUDED.tco,
+                corp_email = EXCLUDED.corp_email,
+                cell_phone = EXCLUDED.cell_phone,
+                phone = EXCLUDED.phone,
+                address = EXCLUDED.address,
+                city = EXCLUDED.city,
+                state = EXCLUDED.state,
+                zip = EXCLUDED.zip,
+                a_num = EXCLUDED.a_num,
+                sms_enabled = EXCLUDED.sms_enabled,
+                date_hire = EXCLUDED.date_hire,
+                pos_exp_date = EXCLUDED.pos_exp_date,
+                pos_note = EXCLUDED.pos_note,
+                synced_at = NOW();
+            """,
+            owners,
+        )
+
         cur.executemany(
             """
             INSERT INTO pos_mirror.pos_medallions (
@@ -395,7 +475,7 @@ def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int]:
             presets,
         )
 
-        total_rows = len(medallions) + len(drivers) + len(presets)
+        total_rows = len(owners) + len(medallions) + len(drivers) + len(presets)
         cur.execute(
             """
             INSERT INTO pos_mirror.pos_sync_heartbeat (
@@ -416,7 +496,7 @@ def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int]:
         )
 
     conn.commit()
-    return len(medallions), len(drivers), len(presets)
+    return len(owners), len(medallions), len(drivers), len(presets)
 
 
 def main() -> None:
@@ -429,12 +509,14 @@ def main() -> None:
     args = parser.parse_args()
 
     with get_sync_writer_connection(dbname=args.database) as conn:
-        medallion_count, driver_count, preset_count = seed_mock_pos(conn)
+        owner_count, medallion_count, driver_count, preset_count = seed_mock_pos(conn)
 
+    total = owner_count + medallion_count + driver_count + preset_count
     print(
         f"POS mirror seed complete as sync_writer: "
-        f"{medallion_count} medallions, {driver_count} drivers, "
-        f"{preset_count} presets, heartbeat updated (rows_synced={medallion_count + driver_count + preset_count})."
+        f"{owner_count} owners, {medallion_count} medallions, "
+        f"{driver_count} drivers, {preset_count} presets, "
+        f"heartbeat updated (rows_synced={total})."
     )
 
 

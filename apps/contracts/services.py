@@ -2,16 +2,16 @@ from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from apps.contracts.models import ContractDocument, MedallionContract
+from apps.contracts.models import ContractDocument, OwnerContract
 from apps.core.models import AuditLog
 
 
-def _snapshot_contract(contract: MedallionContract) -> dict:
+def _snapshot_contract(contract: OwnerContract) -> dict:
     return {
-        "medallion_no": contract.medallion_no,
         "pos_owner_id": contract.pos_owner_id,
         "status": contract.status,
         "counterparty_name": contract.counterparty_name,
+        "officer_name": contract.officer_name,
         "counterparty_email": contract.counterparty_email,
         "counterparty_phone": contract.counterparty_phone,
         "effective_date": contract.effective_date.isoformat() if contract.effective_date else None,
@@ -22,7 +22,6 @@ def _snapshot_contract(contract: MedallionContract) -> dict:
         "notice_cutoff_date": (
             contract.notice_cutoff_date.isoformat() if contract.notice_cutoff_date else None
         ),
-        "monthly_fee": str(contract.monthly_fee),
         "auto_email_enabled": contract.auto_email_enabled,
         "current_doc_id": contract.current_doc_id,
         "notes": contract.notes,
@@ -40,12 +39,12 @@ def _compute_diff(before: dict | None, after: dict) -> dict:
     return changes
 
 
-def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract, ContractDocument]:
+def save_contract_upload(*, user, cleaned_data: dict) -> tuple[OwnerContract, ContractDocument]:
     """
-    Atomically create or update MedallionContract, create versioned ContractDocument,
+    Atomically create or update OwnerContract, create versioned ContractDocument,
     and write a core.AuditLog entry.
     """
-    medallion_no = cleaned_data["medallion_no"]
+    pos_owner_id = cleaned_data["pos_owner_id"]
     doc_type = cleaned_data["doc_type"]
     pdf_file = cleaned_data["pdf_file"]
     file_sha256 = cleaned_data["file_sha256"]
@@ -53,22 +52,23 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
 
     with transaction.atomic():
         existing = (
-            MedallionContract.objects.select_for_update()
-            .filter(medallion_no=medallion_no)
+            OwnerContract.objects.select_for_update()
+            .filter(pos_owner_id=pos_owner_id)
             .first()
         )
         before_snapshot = _snapshot_contract(existing) if existing else None
 
         if doc_type == ContractDocument.DocType.ADDENDUM:
             if existing is None:
-                raise ValueError("Addendum requires an existing MedallionContract.")
+                raise ValueError("Addendum requires an existing OwnerContract.")
             contract = existing
             next_version = (
                 contract.documents.aggregate(max_v=Max("version_number"))["max_v"] or 0
             ) + 1
 
-            # Patch ONLY permitted addendum fields; preserve master dates & current_doc
-            contract.monthly_fee = cleaned_data["monthly_fee"]
+            # Patch ONLY permitted addendum fields; preserve master dates, status, & current_doc
+            if cleaned_data.get("officer_name") is not None:
+                contract.officer_name = cleaned_data["officer_name"]
             if cleaned_data.get("counterparty_email"):
                 contract.counterparty_email = cleaned_data["counterparty_email"]
             if cleaned_data.get("counterparty_phone") is not None:
@@ -96,7 +96,6 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                 file_sha256=file_sha256,
                 effective_date=cleaned_data["doc_effective_date"],
                 expiration_date=cleaned_data["doc_expiration_date"],
-                monthly_fee=cleaned_data["monthly_fee"],
                 notes=note_input,
                 uploaded_by=user,
             )
@@ -104,17 +103,16 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
 
         elif doc_type == ContractDocument.DocType.TERMINATION:
             if existing is None:
-                raise ValueError("Termination requires an existing MedallionContract.")
+                raise ValueError("Termination requires an existing OwnerContract.")
             contract = existing
             next_version = (
                 contract.documents.aggregate(max_v=Max("version_number"))["max_v"] or 0
             ) + 1
 
-            contract.status = MedallionContract.Status.TERMINATED
+            contract.status = OwnerContract.Status.TERMINATED
             contract.auto_email_enabled = False
             contract.effective_date = cleaned_data["effective_date"]
             contract.expiration_date = cleaned_data["expiration_date"]
-            contract.monthly_fee = cleaned_data["monthly_fee"]
             if note_input:
                 timestamp_str = timezone.now().strftime("%Y-%m-%d %H:%M UTC")
                 appended = f"[{timestamp_str}] Termination v{next_version}: {note_input}"
@@ -135,7 +133,6 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                 file_sha256=file_sha256,
                 effective_date=cleaned_data["doc_effective_date"],
                 expiration_date=cleaned_data["doc_expiration_date"],
-                monthly_fee=cleaned_data["monthly_fee"],
                 notes=note_input,
                 uploaded_by=user,
             )
@@ -146,11 +143,11 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
         else:
             # NEW or RENEWAL
             if existing is None:
-                contract = MedallionContract(
-                    medallion_no=medallion_no,
-                    pos_owner_id=cleaned_data.get("pos_owner_id"),
+                contract = OwnerContract(
+                    pos_owner_id=pos_owner_id,
                     status=cleaned_data["status"],
                     counterparty_name=cleaned_data["counterparty_name"],
+                    officer_name=cleaned_data.get("officer_name") or "",
                     counterparty_email=cleaned_data["counterparty_email"],
                     counterparty_phone=cleaned_data.get("counterparty_phone") or "",
                     effective_date=cleaned_data["effective_date"],
@@ -158,7 +155,6 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                     auto_renew=bool(cleaned_data.get("auto_renew")),
                     renewal_term_months=cleaned_data["renewal_term_months"],
                     notice_days=cleaned_data["notice_days"],
-                    monthly_fee=cleaned_data["monthly_fee"],
                     auto_email_enabled=bool(cleaned_data.get("auto_email_enabled")),
                     notes=note_input,
                     updated_by=user,
@@ -171,10 +167,9 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                 next_version = (
                     contract.documents.aggregate(max_v=Max("version_number"))["max_v"] or 0
                 ) + 1
-                if cleaned_data.get("pos_owner_id") is not None:
-                    contract.pos_owner_id = cleaned_data["pos_owner_id"]
                 contract.status = cleaned_data["status"]
                 contract.counterparty_name = cleaned_data["counterparty_name"]
+                contract.officer_name = cleaned_data.get("officer_name") or ""
                 contract.counterparty_email = cleaned_data["counterparty_email"]
                 contract.counterparty_phone = cleaned_data.get("counterparty_phone") or ""
                 contract.effective_date = cleaned_data["effective_date"]
@@ -182,7 +177,6 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                 contract.auto_renew = bool(cleaned_data.get("auto_renew"))
                 contract.renewal_term_months = cleaned_data["renewal_term_months"]
                 contract.notice_days = cleaned_data["notice_days"]
-                contract.monthly_fee = cleaned_data["monthly_fee"]
                 contract.auto_email_enabled = bool(cleaned_data.get("auto_email_enabled"))
                 if note_input:
                     contract.notes = note_input
@@ -199,7 +193,6 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
                 file_sha256=file_sha256,
                 effective_date=cleaned_data["doc_effective_date"],
                 expiration_date=cleaned_data["doc_expiration_date"],
-                monthly_fee=cleaned_data["monthly_fee"],
                 notes=note_input,
                 uploaded_by=user,
             )
@@ -218,7 +211,7 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
         AuditLog.objects.create(
             actor=user,
             module="contracts",
-            record_id=contract.medallion_no,
+            record_id=str(contract.pos_owner_id),
             action=action,
             diff_json=diff,
         )
@@ -226,10 +219,10 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[MedallionContract
     return contract, document
 
 
-def toggle_contract_auto_email(*, user, contract: MedallionContract) -> MedallionContract:
+def toggle_contract_auto_email(*, user, contract: OwnerContract) -> OwnerContract:
     """Atomically toggle auto_email_enabled and record an AuditLog entry."""
     with transaction.atomic():
-        locked = MedallionContract.objects.select_for_update().get(pk=contract.pk)
+        locked = OwnerContract.objects.select_for_update().get(pk=contract.pk)
         old_value = locked.auto_email_enabled
         locked.auto_email_enabled = not old_value
         locked.updated_by = user
@@ -238,7 +231,7 @@ def toggle_contract_auto_email(*, user, contract: MedallionContract) -> Medallio
         AuditLog.objects.create(
             actor=user,
             module="contracts",
-            record_id=locked.medallion_no,
+            record_id=str(locked.pos_owner_id),
             action="TOGGLE_AUTO_EMAIL",
             diff_json={
                 "auto_email_enabled": {

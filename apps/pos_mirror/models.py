@@ -1,6 +1,38 @@
 from django.db import models
 
 
+class PosOwner(models.Model):
+    owner_id = models.IntegerField(primary_key=True)
+    owner_name = models.CharField(max_length=50)
+    officer_name = models.CharField(max_length=30, null=True, blank=True)
+    status_id = models.IntegerField(null=True, blank=True)
+    status = models.CharField(max_length=15)
+    tco = models.IntegerField(default=0, null=True, blank=True)
+    corp_email = models.CharField(max_length=150, null=True, blank=True)
+    cell_phone = models.CharField(max_length=15, null=True, blank=True)
+    phone = models.CharField(max_length=15, null=True, blank=True)
+    address = models.CharField(max_length=50, null=True, blank=True)
+    city = models.CharField(max_length=25, null=True, blank=True)
+    state = models.CharField(max_length=2, null=True, blank=True)
+    zip = models.CharField(max_length=5, null=True, blank=True)
+    a_num = models.CharField(max_length=8, null=True, blank=True)
+    sms_enabled = models.BooleanField(default=False, null=True, blank=True)
+    date_hire = models.DateTimeField(null=True, blank=True)
+    pos_exp_date = models.DateTimeField(null=True, blank=True)
+    pos_note = models.TextField(null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_owners"
+        ordering = ["owner_name", "owner_id"]
+        verbose_name = "POS Owner"
+        verbose_name_plural = "POS Owners"
+
+    def __str__(self) -> str:
+        return f"{self.owner_id} - {self.owner_name}"
+
+
 class PosMedallion(models.Model):
     taxi_id = models.IntegerField(primary_key=True)
     medallion_no = models.CharField(max_length=20, unique=True)

@@ -3,20 +3,22 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from datetime import date, timedelta
 
 from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 from django.utils import timezone
 
-from apps.contracts.models import ContractAlertLog, MedallionContract
-from apps.pos_mirror.models import PosMedallion
+from apps.contracts.models import ContractAlertLog, OwnerContract
+from apps.pos_mirror.models import PosMedallion, PosOwner
 
 ACTIVE_ALERT_STATUSES = (
-    MedallionContract.Status.EXECUTED,
-    MedallionContract.Status.SENT,
-    MedallionContract.Status.DRAFT,
+    OwnerContract.Status.EXECUTED,
+    OwnerContract.Status.SENT,
+    OwnerContract.Status.DRAFT,
 )
 
 SMTP_MAX_ATTEMPTS = 3
@@ -40,7 +42,7 @@ def determine_milestone(days_to_cutoff: int) -> str | None:
 
 
 class Command(BaseCommand):
-    help = "Evaluate medallion contract notice cutoffs and send scheduled email/SMS alerts."
+    help = "Evaluate owner contract notice cutoffs and send scheduled email/SMS alerts."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -71,10 +73,18 @@ class Command(BaseCommand):
         mgmt_emails = list(getattr(settings, "CONTRACTS_MGMT_EMAILS", []) or [])
         mgmt_sms_numbers = list(getattr(settings, "CONTRACTS_MGMT_SMS_NUMBERS", []) or [])
 
+        # Roll up live medallions per owner_id in Python (no cross-schema FK)
+        medallions_by_owner: dict[int, list[str]] = defaultdict(list)
+        active_medallion_owner_ids: set[int] = set()
+        for row in PosMedallion.objects.values("owner_id", "medallion_no", "status").order_by("medallion_no"):
+            medallions_by_owner[row["owner_id"]].append(row["medallion_no"])
+            if (row["status"] or "").upper() == "ACTIVE":
+                active_medallion_owner_ids.add(row["owner_id"])
+
         contracts = (
-            MedallionContract.objects.filter(status__in=ACTIVE_ALERT_STATUSES)
+            OwnerContract.objects.filter(status__in=ACTIVE_ALERT_STATUSES)
             .select_related("current_doc")
-            .order_by("notice_cutoff_date", "medallion_no")
+            .order_by("notice_cutoff_date", "counterparty_name")
         )
 
         planned_count = 0
@@ -88,8 +98,10 @@ class Command(BaseCommand):
                 continue
 
             doc_id = contract.current_doc_id or 0
+            medallion_list = medallions_by_owner.get(contract.pos_owner_id, [])
             actions = self._build_actions_for_contract(
                 contract=contract,
+                medallion_list=medallion_list,
                 milestone=milestone,
                 days_left=days_left,
                 ops_emails=ops_emails,
@@ -113,8 +125,10 @@ class Command(BaseCommand):
 
                 if dry_run:
                     cc_info = f" (cc={','.join(action['cc'])})" if action.get("cc") else ""
+                    meds_label = ",".join(medallion_list) or "none"
                     self.stdout.write(
-                        f"[DRY-RUN] {contract.medallion_no} | {milestone} | "
+                        f"[DRY-RUN] Owner #{contract.pos_owner_id} ({contract.counterparty_name}; "
+                        f"medallions={meds_label}) | {milestone} | "
                         f"{action['channel'].upper()} -> {action['recipient']}{cc_info} | "
                         f"{action['subject']}"
                     )
@@ -149,14 +163,14 @@ class Command(BaseCommand):
                 if ok:
                     sent_count += 1
                     self.stdout.write(
-                        f"[SENT] {contract.medallion_no} | {milestone} | "
-                        f"{action['channel'].upper()} -> {action['recipient']}"
+                        f"[SENT] Owner #{contract.pos_owner_id} ({contract.counterparty_name}) | "
+                        f"{milestone} | {action['channel'].upper()} -> {action['recipient']}"
                     )
                 else:
                     failed_count += 1
                     self.stderr.write(
-                        f"[FAILED] {contract.medallion_no} | {milestone} | "
-                        f"{action['channel'].upper()} -> {action['recipient']}: {err}"
+                        f"[FAILED] Owner #{contract.pos_owner_id} ({contract.counterparty_name}) | "
+                        f"{milestone} | {action['channel'].upper()} -> {action['recipient']}: {err}"
                     )
 
         # Monday heartbeat summary email to management
@@ -164,6 +178,7 @@ class Command(BaseCommand):
             self._handle_monday_heartbeat(
                 today=today,
                 mgmt_emails=mgmt_emails,
+                active_medallion_owner_ids=active_medallion_owner_ids,
                 dry_run=dry_run,
                 planned_count=planned_count,
             )
@@ -179,7 +194,8 @@ class Command(BaseCommand):
     def _build_actions_for_contract(
         self,
         *,
-        contract: MedallionContract,
+        contract: OwnerContract,
+        medallion_list: list[str],
         milestone: str,
         days_left: int,
         ops_emails: list[str],
@@ -187,20 +203,21 @@ class Command(BaseCommand):
         mgmt_sms_numbers: list[str],
     ) -> list[dict]:
         actions: list[dict] = []
+        meds_display = ", ".join(medallion_list) if medallion_list else "None synced"
 
         if milestone == ContractAlertLog.Milestone.M90:
             subject = (
-                f"[Fleet Ops Review - 90D] Medallion {contract.medallion_no} "
-                f"notice cutoff {contract.notice_cutoff_date.isoformat()}"
+                f"[Fleet Ops Review - 90D] {contract.counterparty_name} "
+                f"(Owner #{contract.pos_owner_id}) cutoff {contract.notice_cutoff_date.isoformat()}"
             )
             body = (
-                f"Internal 90-day contract review notice:\n"
-                f"Medallion: {contract.medallion_no}\n"
-                f"Counterparty: {contract.counterparty_name} ({contract.counterparty_email})\n"
+                f"Internal 90-day owner contract review notice:\n"
+                f"Owner: {contract.counterparty_name} (POS Owner #{contract.pos_owner_id})\n"
+                f"Officer: {contract.officer_name or 'N/A'}\n"
+                f"Medallions ({len(medallion_list)}): {meds_display}\n"
                 f"Status: {contract.status}\n"
                 f"Expiration Date: {contract.expiration_date.isoformat()}\n"
                 f"Notice Cutoff Date: {contract.notice_cutoff_date.isoformat()} ({days_left}d remaining)\n"
-                f"Monthly Fee: ${contract.monthly_fee}\n"
             )
             for recipient in ops_emails:
                 actions.append(
@@ -220,20 +237,21 @@ class Command(BaseCommand):
         ):
             # External counterparty email ONLY when status == EXECUTED and auto_email_enabled == True
             if (
-                contract.status == MedallionContract.Status.EXECUTED
+                contract.status == OwnerContract.Status.EXECUTED
                 and contract.auto_email_enabled
                 and contract.counterparty_email
             ):
                 subject = (
-                    f"[{milestone} Notice] Medallion {contract.medallion_no} "
-                    f"Management Agreement Renewal Notice"
+                    f"[{milestone} Notice] {contract.counterparty_name} "
+                    f"(Owner #{contract.pos_owner_id}) Management Agreement Renewal Notice"
                 )
                 body = (
-                    f"Hello {contract.counterparty_name},\n\n"
-                    f"This is an automated renewal notice for medallion {contract.medallion_no}.\n"
+                    f"Hello {contract.officer_name or contract.counterparty_name},\n\n"
+                    f"This is an automated renewal notice for {contract.counterparty_name} "
+                    f"(Owner #{contract.pos_owner_id}).\n"
+                    f"Covered Medallions ({len(medallion_list)}): {meds_display}\n"
                     f"Current expiration date: {contract.expiration_date.isoformat()}\n"
-                    f"Notice cutoff date: {contract.notice_cutoff_date.isoformat()} ({days_left} days remaining)\n"
-                    f"Current monthly management fee: ${contract.monthly_fee}\n\n"
+                    f"Notice cutoff date: {contract.notice_cutoff_date.isoformat()} ({days_left} days remaining)\n\n"
                     f"Please reply to our operations team if you have any questions or renewal changes.\n"
                 )
                 actions.append(
@@ -249,13 +267,14 @@ class Command(BaseCommand):
 
         # 14D, 7D, OVERDUE -> Management escalation email + optional JustCall SMS
         subject = (
-            f"[ESCALATION - {milestone}] Medallion {contract.medallion_no} "
-            f"cutoff {contract.notice_cutoff_date.isoformat()}"
+            f"[ESCALATION - {milestone}] {contract.counterparty_name} "
+            f"(Owner #{contract.pos_owner_id}) cutoff {contract.notice_cutoff_date.isoformat()}"
         )
         body = (
-            f"URGENT CONTRACT ESCALATION ({milestone}):\n"
-            f"Medallion: {contract.medallion_no}\n"
-            f"Counterparty: {contract.counterparty_name} ({contract.counterparty_email})\n"
+            f"URGENT OWNER CONTRACT ESCALATION ({milestone}):\n"
+            f"Owner: {contract.counterparty_name} (POS Owner #{contract.pos_owner_id})\n"
+            f"Officer: {contract.officer_name or 'N/A'}\n"
+            f"Medallions ({len(medallion_list)}): {meds_display}\n"
             f"Status: {contract.status}\n"
             f"Notice Cutoff Date: {contract.notice_cutoff_date.isoformat()} ({days_left}d)\n"
             f"Expiration Date: {contract.expiration_date.isoformat()}\n"
@@ -273,9 +292,9 @@ class Command(BaseCommand):
 
         if self._justcall_configured():
             sms_text = (
-                f"Fleet 2.0 {milestone} Alert: Medallion {contract.medallion_no} "
-                f"({contract.counterparty_name}) cutoff {contract.notice_cutoff_date.isoformat()} "
-                f"({days_left}d)."
+                f"Fleet 2.0 {milestone} Alert: {contract.counterparty_name} "
+                f"(Owner #{contract.pos_owner_id}, meds: {meds_display}) "
+                f"cutoff {contract.notice_cutoff_date.isoformat()} ({days_left}d)."
             )
             for number in mgmt_sms_numbers:
                 actions.append(
@@ -363,13 +382,14 @@ class Command(BaseCommand):
         *,
         today: date,
         mgmt_emails: list[str],
+        active_medallion_owner_ids: set[int],
         dry_run: bool,
         planned_count: int,
     ) -> None:
         urgent_limit = today + timedelta(days=14)
         review_limit = today + timedelta(days=60)
-        all_contracts = MedallionContract.objects.all()
-        tracked_nos = set(all_contracts.values_list("medallion_no", flat=True))
+        all_contracts = OwnerContract.objects.all()
+        tracked_owner_ids = set(all_contracts.values_list("pos_owner_id", flat=True))
         active_contracts = all_contracts.filter(status__in=ACTIVE_ALERT_STATUSES)
 
         total_tracked = all_contracts.count()
@@ -379,16 +399,18 @@ class Command(BaseCommand):
             notice_cutoff_date__lte=review_limit,
         ).count()
         missing_count = (
-            PosMedallion.objects.filter(status__iexact="ACTIVE")
-            .exclude(medallion_no__in=tracked_nos)
+            PosOwner.objects.filter(
+                Q(status__iexact="ACTIVE") | Q(owner_id__in=active_medallion_owner_ids)
+            )
+            .exclude(owner_id__in=tracked_owner_ids)
             .count()
         )
 
-        subject = f"[Monday Heartbeat] Fleet 2.0 Contracts Summary ({today.isoformat()})"
+        subject = f"[Monday Heartbeat] Fleet 2.0 Owner Contracts Summary ({today.isoformat()})"
         body = (
-            f"Weekly Contracts Heartbeat Summary ({today.isoformat()}):\n"
-            f"- Total Tracked Contracts: {total_tracked}\n"
-            f"- Missing Active POS Contracts: {missing_count}\n"
+            f"Weekly Owner Contracts Heartbeat Summary ({today.isoformat()}):\n"
+            f"- Total Tracked Owners: {total_tracked}\n"
+            f"- Missing Active POS Owners: {missing_count}\n"
             f"- Urgent (<=14d / Overdue): {urgent_count}\n"
             f"- Review Window (15-60d): {review_count}\n"
             f"- Alerts Evaluated Today: {planned_count}\n"

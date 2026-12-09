@@ -1,4 +1,5 @@
 import os
+from collections import defaultdict
 from datetime import timedelta
 
 from django.contrib import messages
@@ -11,7 +12,7 @@ from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.contracts.forms import ContractUploadForm
-from apps.contracts.models import ContractDocument, MedallionContract
+from apps.contracts.models import ContractDocument, OwnerContract
 from apps.contracts.permissions import (
     contracts_write_required,
     user_can_write_contracts,
@@ -19,37 +20,71 @@ from apps.contracts.permissions import (
 )
 from apps.contracts.services import save_contract_upload, toggle_contract_auto_email
 from apps.core.permissions import staff_required
-from apps.pos_mirror.models import PosMedallion
+from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
-def _build_prefill_initial(medallion_no: str) -> tuple[dict, MedallionContract | None, PosMedallion | None]:
-    """Build initial form data from MedallionContract if present, else PosMedallion."""
-    normalized = (medallion_no or "").strip().upper()
-    if not normalized:
+def _load_medallions_by_owner() -> tuple[dict[int, list[dict]], set[int]]:
+    """Roll up live POS medallions by owner_id in Python without cross-schema FKs."""
+    medallions_by_owner: dict[int, list[dict]] = defaultdict(list)
+    active_medallion_owner_ids: set[int] = set()
+
+    rows = (
+        PosMedallion.objects.values("owner_id", "medallion_no", "status", "plate")
+        .order_by("medallion_no")
+    )
+    for row in rows:
+        owner_id = row["owner_id"]
+        medallions_by_owner[owner_id].append(row)
+        if (row["status"] or "").upper() == "ACTIVE":
+            active_medallion_owner_ids.add(owner_id)
+
+    return medallions_by_owner, active_medallion_owner_ids
+
+
+def _parse_owner_id(raw_value) -> int | None:
+    if raw_value in (None, ""):
+        return None
+    try:
+        parsed = int(raw_value)
+        return parsed if parsed > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_prefill_initial(
+    owner_id: int | None,
+) -> tuple[dict, OwnerContract | None, PosOwner | None, list[dict]]:
+    """Build initial form data from OwnerContract if present, else PosOwner."""
+    if owner_id is None:
         return {
             "doc_type": ContractDocument.DocType.NEW,
-            "status": MedallionContract.Status.DRAFT,
+            "status": OwnerContract.Status.DRAFT,
             "auto_renew": True,
             "renewal_term_months": 12,
             "notice_days": 60,
             "auto_email_enabled": False,
-        }, None, None
+        }, None, None, []
 
     existing = (
-        MedallionContract.objects.select_related("current_doc")
+        OwnerContract.objects.select_related("current_doc")
         .prefetch_related("documents__uploaded_by")
-        .filter(medallion_no=normalized)
+        .filter(pos_owner_id=owner_id)
         .first()
     )
-    pos_medallion = PosMedallion.objects.filter(medallion_no__iexact=normalized).first()
+    pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
+    owner_medallions = list(
+        PosMedallion.objects.filter(owner_id=owner_id)
+        .values("medallion_no", "plate", "status")
+        .order_by("medallion_no")
+    )
 
     if existing:
         initial = {
-            "medallion_no": existing.medallion_no,
             "pos_owner_id": existing.pos_owner_id,
             "doc_type": ContractDocument.DocType.RENEWAL,
             "status": existing.status,
             "counterparty_name": existing.counterparty_name,
+            "officer_name": existing.officer_name,
             "counterparty_email": existing.counterparty_email,
             "counterparty_phone": existing.counterparty_phone,
             "effective_date": existing.effective_date,
@@ -57,29 +92,27 @@ def _build_prefill_initial(medallion_no: str) -> tuple[dict, MedallionContract |
             "auto_renew": existing.auto_renew,
             "renewal_term_months": existing.renewal_term_months,
             "notice_days": existing.notice_days,
-            "monthly_fee": existing.monthly_fee,
             "auto_email_enabled": existing.auto_email_enabled,
             "notes": "",
         }
-        return initial, existing, pos_medallion
+        return initial, existing, pos_owner, owner_medallions
 
     initial = {
-        "medallion_no": normalized,
+        "pos_owner_id": owner_id,
         "doc_type": ContractDocument.DocType.NEW,
-        "status": MedallionContract.Status.DRAFT,
+        "status": OwnerContract.Status.DRAFT,
         "auto_renew": True,
         "renewal_term_months": 12,
         "notice_days": 60,
         "auto_email_enabled": False,
     }
-    if pos_medallion:
-        initial["pos_owner_id"] = pos_medallion.owner_id
-        initial["counterparty_name"] = pos_medallion.company_name or pos_medallion.owner_name
-        initial["counterparty_email"] = pos_medallion.owner_email or ""
-        if pos_medallion.dr_manager_lease and pos_medallion.dr_manager_lease > 0:
-            initial["monthly_fee"] = pos_medallion.dr_manager_lease
+    if pos_owner:
+        initial["counterparty_name"] = pos_owner.owner_name
+        initial["officer_name"] = pos_owner.officer_name or ""
+        initial["counterparty_email"] = pos_owner.corp_email or ""
+        initial["counterparty_phone"] = pos_owner.cell_phone or pos_owner.phone or ""
 
-    return initial, None, pos_medallion
+    return initial, None, pos_owner, owner_medallions
 
 
 @staff_required
@@ -96,26 +129,26 @@ def contracts_dashboard(request):
     query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip().upper()
 
-    all_contracts = MedallionContract.objects.all()
-    tracked_medallion_nos = set(
-        all_contracts.values_list("medallion_no", flat=True)
-    )
+    medallions_by_owner, active_medallion_owner_ids = _load_medallions_by_owner()
 
-    active_pos_medallions = PosMedallion.objects.filter(status__iexact="ACTIVE")
-    missing_pos_qs = active_pos_medallions.exclude(
-        medallion_no__in=tracked_medallion_nos
+    all_contracts = OwnerContract.objects.all()
+    tracked_owner_ids = set(all_contracts.values_list("pos_owner_id", flat=True))
+
+    active_owners_qs = PosOwner.objects.filter(
+        Q(status__iexact="ACTIVE") | Q(owner_id__in=active_medallion_owner_ids)
     )
+    missing_owners_qs = active_owners_qs.exclude(owner_id__in=tracked_owner_ids)
 
     active_contract_statuses = [
-        MedallionContract.Status.DRAFT,
-        MedallionContract.Status.SENT,
-        MedallionContract.Status.EXECUTED,
+        OwnerContract.Status.DRAFT,
+        OwnerContract.Status.SENT,
+        OwnerContract.Status.EXECUTED,
     ]
     active_contracts = all_contracts.filter(status__in=active_contract_statuses)
 
     kpis = {
         "total_tracked": all_contracts.count(),
-        "uncontracted_active": missing_pos_qs.count(),
+        "uncontracted_active": missing_owners_qs.count(),
         "urgent_count": active_contracts.filter(
             notice_cutoff_date__lte=urgent_limit
         ).count(),
@@ -126,33 +159,76 @@ def contracts_dashboard(request):
         "auto_email_enabled": all_contracts.filter(auto_email_enabled=True).count(),
     }
 
-    contracts = all_contracts.select_related("current_doc").order_by(
-        "notice_cutoff_date", "medallion_no"
+    # Find owner_ids whose live medallions match the search query
+    matching_medallion_owner_ids: set[int] = set()
+    if query:
+        q_lower = query.lower()
+        for owner_id, meds in medallions_by_owner.items():
+            if any(q_lower in (m["medallion_no"] or "").lower() for m in meds):
+                matching_medallion_owner_ids.add(owner_id)
+
+    contracts_qs = all_contracts.select_related("current_doc").order_by(
+        "notice_cutoff_date", "counterparty_name"
     )
     if query:
-        contracts = contracts.filter(
-            Q(medallion_no__icontains=query) | Q(counterparty_name__icontains=query)
+        contract_q = (
+            Q(counterparty_name__icontains=query)
+            | Q(officer_name__icontains=query)
+            | Q(counterparty_email__icontains=query)
+            | Q(pos_owner_id__in=matching_medallion_owner_ids)
         )
-    if status_filter and status_filter in MedallionContract.Status.values:
-        contracts = contracts.filter(status=status_filter)
+        parsed_q_int = _parse_owner_id(query)
+        if parsed_q_int is not None:
+            contract_q |= Q(pos_owner_id=parsed_q_int)
+        contracts_qs = contracts_qs.filter(contract_q)
+    if status_filter and status_filter in OwnerContract.Status.values:
+        contracts_qs = contracts_qs.filter(status=status_filter)
 
-    missing_medallions = missing_pos_qs.order_by("medallion_no")
+    contract_rows = []
+    for contract in contracts_qs:
+        meds = medallions_by_owner.get(contract.pos_owner_id, [])
+        contract_rows.append(
+            {
+                "contract": contract,
+                "medallions": meds,
+                "medallion_count": len(meds),
+                "medallion_numbers": [m["medallion_no"] for m in meds],
+            }
+        )
+
+    missing_qs = missing_owners_qs.order_by("owner_name", "owner_id")
     if query:
-        missing_medallions = missing_medallions.filter(
-            Q(medallion_no__icontains=query)
-            | Q(owner_name__icontains=query)
-            | Q(company_name__icontains=query)
-            | Q(owner_email__icontains=query)
+        missing_q = (
+            Q(owner_name__icontains=query)
+            | Q(officer_name__icontains=query)
+            | Q(corp_email__icontains=query)
+            | Q(owner_id__in=matching_medallion_owner_ids)
+        )
+        parsed_q_int = _parse_owner_id(query)
+        if parsed_q_int is not None:
+            missing_q |= Q(owner_id=parsed_q_int)
+        missing_qs = missing_qs.filter(missing_q)
+
+    missing_owner_rows = []
+    for owner in missing_qs:
+        meds = medallions_by_owner.get(owner.owner_id, [])
+        missing_owner_rows.append(
+            {
+                "owner": owner,
+                "medallions": meds,
+                "medallion_count": len(meds),
+                "medallion_numbers": [m["medallion_no"] for m in meds],
+            }
         )
 
     context = {
         "tab": tab,
         "query": query,
         "status_filter": status_filter,
-        "status_choices": MedallionContract.Status.choices,
+        "status_choices": OwnerContract.Status.choices,
         "kpis": kpis,
-        "contracts": contracts,
-        "missing_medallions": missing_medallions,
+        "contract_rows": contract_rows,
+        "missing_owner_rows": missing_owner_rows,
         "can_write": user_can_write_contracts(request.user),
     }
 
@@ -164,28 +240,42 @@ def contracts_dashboard(request):
 
 @staff_required
 @contracts_write_required
-def upload_contract(request, medallion_no: str = ""):
+def upload_contract(request, owner_id: int | None = None):
     is_admin = user_is_contract_admin(request.user)
-    normalized_medallion = (medallion_no or request.POST.get("medallion_no") or "").strip().upper()
+    selected_owner_id = (
+        owner_id
+        if owner_id is not None
+        else _parse_owner_id(request.POST.get("pos_owner_id") or request.GET.get("owner_id"))
+    )
 
-    pos_medallions = list(
-        PosMedallion.objects.values_list("medallion_no", "company_name", "owner_name").order_by("medallion_no")
+    pos_owners = list(
+        PosOwner.objects.values("owner_id", "owner_name", "officer_name", "status")
+        .order_by("owner_name", "owner_id")
     )
 
     if request.method == "POST":
         form = ContractUploadForm(request.POST, request.FILES, user=request.user)
         existing_contract = (
-            MedallionContract.objects.select_related("current_doc")
+            OwnerContract.objects.select_related("current_doc")
             .prefetch_related("documents__uploaded_by")
-            .filter(medallion_no=normalized_medallion)
+            .filter(pos_owner_id=selected_owner_id)
             .first()
-            if normalized_medallion
+            if selected_owner_id is not None
             else None
         )
-        pos_medallion = (
-            PosMedallion.objects.filter(medallion_no__iexact=normalized_medallion).first()
-            if normalized_medallion
+        pos_owner = (
+            PosOwner.objects.filter(owner_id=selected_owner_id).first()
+            if selected_owner_id is not None
             else None
+        )
+        owner_medallions = (
+            list(
+                PosMedallion.objects.filter(owner_id=selected_owner_id)
+                .values("medallion_no", "plate", "status")
+                .order_by("medallion_no")
+            )
+            if selected_owner_id is not None
+            else []
         )
 
         if form.is_valid():
@@ -195,11 +285,14 @@ def upload_contract(request, medallion_no: str = ""):
             )
             messages.success(
                 request,
-                f"Saved {contract.medallion_no} ({document.doc_type} v{document.version_number}).",
+                f"Saved contract for {contract.counterparty_name} (Owner #{contract.pos_owner_id}, "
+                f"{document.doc_type} v{document.version_number}).",
             )
-            return redirect("contracts_detail", medallion_no=contract.medallion_no)
+            return redirect("contracts_detail", owner_id=contract.pos_owner_id)
     else:
-        initial, existing_contract, pos_medallion = _build_prefill_initial(normalized_medallion)
+        initial, existing_contract, pos_owner, owner_medallions = _build_prefill_initial(
+            selected_owner_id
+        )
         form = ContractUploadForm(initial=initial, user=request.user)
 
     current_doc_url = (
@@ -211,10 +304,11 @@ def upload_contract(request, medallion_no: str = ""):
 
     context = {
         "form": form,
-        "selected_medallion_no": normalized_medallion,
+        "selected_owner_id": selected_owner_id,
         "existing_contract": existing_contract,
-        "pos_medallion": pos_medallion,
-        "pos_medallions": pos_medallions,
+        "pos_owner": pos_owner,
+        "pos_owners": pos_owners,
+        "owner_medallions": owner_medallions,
         "documents": documents,
         "current_doc_url": current_doc_url,
         "is_contract_admin": is_admin,
@@ -226,8 +320,10 @@ def upload_contract(request, medallion_no: str = ""):
 @contracts_write_required
 @require_GET
 def htmx_prefill(request):
-    medallion_no = request.GET.get("medallion_no", "").strip().upper()
-    initial, existing_contract, pos_medallion = _build_prefill_initial(medallion_no)
+    owner_id = _parse_owner_id(
+        request.GET.get("owner_id") or request.GET.get("pos_owner_id")
+    )
+    initial, existing_contract, pos_owner, owner_medallions = _build_prefill_initial(owner_id)
     form = ContractUploadForm(initial=initial, user=request.user)
 
     current_doc_url = (
@@ -239,9 +335,10 @@ def htmx_prefill(request):
 
     context = {
         "form": form,
-        "selected_medallion_no": medallion_no,
+        "selected_owner_id": owner_id,
         "existing_contract": existing_contract,
-        "pos_medallion": pos_medallion,
+        "pos_owner": pos_owner,
+        "owner_medallions": owner_medallions,
         "documents": documents,
         "current_doc_url": current_doc_url,
         "is_contract_admin": user_is_contract_admin(request.user),
@@ -251,20 +348,25 @@ def htmx_prefill(request):
 
 @staff_required
 @require_GET
-def contract_detail(request, medallion_no: str):
-    normalized = medallion_no.strip().upper()
+def contract_detail(request, owner_id: int):
     contract = get_object_or_404(
-        MedallionContract.objects.select_related("current_doc", "updated_by").prefetch_related(
+        OwnerContract.objects.select_related("current_doc", "updated_by").prefetch_related(
             "documents__uploaded_by",
             "alert_logs",
         ),
-        medallion_no=normalized,
+        pos_owner_id=owner_id,
     )
-    pos_medallion = PosMedallion.objects.filter(medallion_no__iexact=normalized).first()
+    pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
+    owner_medallions = list(
+        PosMedallion.objects.filter(owner_id=owner_id)
+        .values("medallion_no", "plate", "status", "tlc_inspection_due")
+        .order_by("medallion_no")
+    )
 
     context = {
         "contract": contract,
-        "pos_medallion": pos_medallion,
+        "pos_owner": pos_owner,
+        "owner_medallions": owner_medallions,
         "documents": contract.documents.all(),
         "alert_logs": contract.alert_logs.all()[:50],
         "can_write": user_can_write_contracts(request.user),
@@ -275,11 +377,8 @@ def contract_detail(request, medallion_no: str):
 @staff_required
 @contracts_write_required
 @require_POST
-def toggle_auto_email(request, medallion_no: str):
-    contract = get_object_or_404(
-        MedallionContract,
-        medallion_no=medallion_no.strip().upper(),
-    )
+def toggle_auto_email(request, owner_id: int):
+    contract = get_object_or_404(OwnerContract, pos_owner_id=owner_id)
     contract = toggle_contract_auto_email(user=request.user, contract=contract)
 
     if request.headers.get("HX-Request") == "true":
@@ -291,7 +390,8 @@ def toggle_auto_email(request, medallion_no: str):
 
     messages.success(
         request,
-        f"Auto-email {'enabled' if contract.auto_email_enabled else 'disabled'} for {contract.medallion_no}.",
+        f"Auto-email {'enabled' if contract.auto_email_enabled else 'disabled'} "
+        f"for {contract.counterparty_name} (Owner #{contract.pos_owner_id}).",
     )
     next_url = request.POST.get("next") or reverse("contracts_dashboard")
     return redirect(next_url)

@@ -1,23 +1,24 @@
 from django.contrib import admin
 
-from apps.contracts.models import ContractAlertLog, ContractDocument, MedallionContract
+from apps.contracts.models import ContractAlertLog, ContractDocument, OwnerContract
 
 
-@admin.register(MedallionContract)
-class MedallionContractAdmin(admin.ModelAdmin):
+@admin.register(OwnerContract)
+class OwnerContractAdmin(admin.ModelAdmin):
     list_display = (
-        "medallion_no",
+        "pos_owner_id",
         "counterparty_name",
+        "officer_name",
         "status",
-        "monthly_fee",
         "effective_date",
         "expiration_date",
         "notice_cutoff_date",
+        "auto_renew",
         "auto_email_enabled",
         "updated_at",
     )
     list_filter = ("status", "auto_renew", "auto_email_enabled")
-    search_fields = ("medallion_no", "counterparty_name", "counterparty_email")
+    search_fields = ("pos_owner_id", "counterparty_name", "officer_name", "counterparty_email")
     readonly_fields = ("notice_cutoff_date", "updated_at")
 
 
@@ -31,12 +32,11 @@ class ContractDocumentAdmin(admin.ModelAdmin):
         "doc_type",
         "effective_date",
         "expiration_date",
-        "monthly_fee",
         "uploaded_by",
         "uploaded_at",
     )
     list_filter = ("doc_type",)
-    search_fields = ("contract__medallion_no", "file_sha256")
+    search_fields = ("contract__pos_owner_id", "contract__counterparty_name", "file_sha256")
     readonly_fields = ("file_sha256", "uploaded_by", "uploaded_at")
 
     def has_delete_permission(self, request, obj=None):
@@ -57,7 +57,7 @@ class ContractAlertLogAdmin(admin.ModelAdmin):
         "delivery_status",
     )
     list_filter = ("milestone", "channel", "delivery_status")
-    search_fields = ("contract__medallion_no", "recipient", "error_message")
+    search_fields = ("contract__pos_owner_id", "contract__counterparty_name", "recipient", "error_message")
     readonly_fields = (
         "contract",
         "document_id",

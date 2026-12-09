@@ -8,7 +8,7 @@ from django.db import ProgrammingError, connection, transaction
 from django.utils import timezone
 
 from apps.core.models import User
-from apps.pos_mirror.models import PosDriver, PosDriverPreset, PosMedallion
+from apps.pos_mirror.models import PosDriver, PosDriverPreset, PosMedallion, PosOwner
 
 
 @pytest.mark.django_db
@@ -56,6 +56,11 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     assert 'data-sync-status="fresh"' in body
     assert "POS Synced:" in body
 
+    # Verify owners synced and multi-medallion owner present
+    assert PosOwner.objects.count() == 10
+    harbor_owner = PosOwner.objects.get(owner_id=501)
+    assert harbor_owner.tco == 3
+
     # Verify active drivers count uses status_id=1 and PosDriver.full_name works
     assert response.context["active_drivers_count"] == 16
     assert response.context["total_drivers_count"] == 20
@@ -75,6 +80,27 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
 
 @pytest.mark.django_db
 def test_web_app_cannot_insert_or_update_pos_mirror(seeded_pos_mirror):
+    # Attempting INSERT on pos_owners via Django ORM (connected as web_app) must fail at PostgreSQL
+    with pytest.raises(ProgrammingError) as owner_insert_exc:
+        with transaction.atomic():
+            PosOwner.objects.create(
+                owner_id=99999,
+                owner_name="Unauthorized Owner",
+                status="ACTIVE",
+                synced_at=timezone.now(),
+            )
+    assert isinstance(owner_insert_exc.value.__cause__, psycopg.errors.InsufficientPrivilege)
+
+    # Attempting UPDATE on pos_owners via Django's web_app DB connection must fail at PostgreSQL
+    with pytest.raises(ProgrammingError) as owner_update_exc:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE pos_mirror.pos_owners SET status = %s WHERE owner_id = %s;",
+                    ["INACTIVE", 501],
+                )
+    assert isinstance(owner_update_exc.value.__cause__, psycopg.errors.InsufficientPrivilege)
+
     # Attempting INSERT on pos_medallions via Django ORM (connected as web_app) must fail at PostgreSQL
     with pytest.raises(ProgrammingError) as med_insert_exc:
         with transaction.atomic():
