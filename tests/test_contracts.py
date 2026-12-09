@@ -1,6 +1,7 @@
 import os
 from datetime import date, timedelta
 from io import StringIO
+from pathlib import Path
 
 import pytest
 from django.contrib.admin.sites import AdminSite
@@ -95,7 +96,7 @@ def test_owner_contract_has_no_money_fields_and_computes_notice_cutoff():
 
 
 @pytest.mark.django_db
-def test_pdf_magic_bytes_sha256_dedup_and_non_zero_file_on_disk(client):
+def test_pdf_magic_bytes_sha256_dedup_and_non_zero_file_on_disk(client, tmp_path):
     ops_user = _create_staff_user("ops_pdf", "Operations")
     assert client.login(username=ops_user.username, password="testpassword123!")
     upload_url = reverse("contracts_upload")
@@ -121,6 +122,7 @@ def test_pdf_magic_bytes_sha256_dedup_and_non_zero_file_on_disk(client):
     doc = ContractDocument.objects.get(contract__pos_owner_id=501, version_number=1)
     assert doc.pdf_file.name.startswith("contracts/owner_501/")
     assert doc.pdf_file.name.endswith("_NEW_v1.pdf")
+    assert Path(doc.pdf_file.path).resolve().is_relative_to(tmp_path.resolve())
     assert os.path.exists(doc.pdf_file.path)
     assert os.path.getsize(doc.pdf_file.path) > 0
     with open(doc.pdf_file.path, "rb") as fh:

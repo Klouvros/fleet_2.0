@@ -1,16 +1,11 @@
 import os
 
+from django.conf import settings
 from django.contrib.auth.models import Group
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
+from apps.core.management.commands.init_roles import ROLE_GROUPS
 from apps.core.models import User
-
-ROLE_GROUPS = (
-    "Admin",
-    "Operations",
-    "Customer Service",
-    "Executive",
-)
 
 DEV_USERS = (
     {
@@ -74,7 +69,20 @@ DEV_USERS = (
 class Command(BaseCommand):
     help = "Idempotently seed Phase 0 staff role groups and local development test users."
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--allow-prod",
+            action="store_true",
+            help="Explicitly allow running dev user seeding when DEBUG=False.",
+        )
+
     def handle(self, *args, **options):
+        if not settings.DEBUG and not options["allow_prod"]:
+            raise CommandError(
+                "Refusing to run seed_phase0 when DEBUG=False to prevent dev passwords in production. "
+                "Run `python manage.py init_roles` in production, or pass --allow-prod to override."
+            )
+
         dev_password = os.getenv("DEV_SEED_PASSWORD", "devpass123!")
 
         groups_by_name = {}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet 2.0 Daily Contract Renewal & Escalation Alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=fleet2
+Group=fleet2
+WorkingDirectory=/opt/fleet_2_0
+EnvironmentFile=/opt/fleet_2_0/.env
+# SAFETY DEFAULT: --dry-run is enabled until initial contract backfill and alert
+# recipients are verified. Remove `--dry-run` and run `sudo systemctl daemon-reload`
+# when ready to enable live email/SMS notifications.
+ExecStart=/opt/fleet_2_0/.venv/bin/python manage.py run_contract_alerts --dry-run
+StandardOutput=journal
+StandardError=journal

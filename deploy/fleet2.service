@@ -1,0 +1,25 @@
+[Unit]
+Description=Fleet 2.0 Gunicorn Application Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=fleet2
+Group=fleet2
+WorkingDirectory=/opt/fleet_2_0
+EnvironmentFile=/opt/fleet_2_0/.env
+ExecStart=/opt/fleet_2_0/.venv/bin/gunicorn config.wsgi:application \
+    --bind 127.0.0.1:8000 \
+    --workers 3 \
+    --timeout 60 \
+    --access-logfile - \
+    --error-logfile -
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

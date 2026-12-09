@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Fleet 2.0 Contract Alerts daily at 08:00 America/New_York
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 America/New_York
+Persistent=true
+Unit=fleet2-alerts.service
+
+[Install]
+WantedBy=timers.target

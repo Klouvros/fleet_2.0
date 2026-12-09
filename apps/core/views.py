@@ -1,8 +1,23 @@
+from django.db import DatabaseError, connection
 from django.db.models import Q
+from django.http import JsonResponse
 from django.shortcuts import render
+from django.views.decorators.http import require_GET
 
 from apps.core.permissions import staff_required
 from apps.pos_mirror.models import PosDriver, PosMedallion
+
+
+@require_GET
+def healthz(request):
+    """Unauthenticated liveness/readiness check verifying PostgreSQL connectivity."""
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1;")
+            cursor.fetchone()
+    except DatabaseError:
+        return JsonResponse({"status": "error"}, status=503)
+    return JsonResponse({"status": "ok"}, status=200)
 
 
 @staff_required

@@ -192,7 +192,8 @@ def test_sync_badge_turns_stale_when_heartbeat_is_20_minutes_old(client, seeded_
 
 
 @pytest.mark.django_db
-def test_seed_phase0_is_idempotent_and_enforces_admin_flags():
+def test_seed_phase0_is_idempotent_and_enforces_admin_flags(settings):
+    settings.DEBUG = True
     call_command("seed_phase0")
     call_command("seed_phase0")
 
