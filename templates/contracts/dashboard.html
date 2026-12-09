@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 
-{% block title %}Contracts &middot; Fleet 2.0 Ops{% endblock %}
+{% block title %}Owner Contracts &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
 <div class="space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-            <h1 class="text-2xl font-bold text-slate-900">Medallion Management Contracts</h1>
-            <p class="text-sm text-slate-500 mt-1">Track renewal notice cutoffs, versioned PDFs, and automated notifications.</p>
+            <h1 class="text-2xl font-bold text-slate-900">Owner Management Contracts</h1>
+            <p class="text-sm text-slate-500 mt-1">Track owner-level renewal cutoffs, live POS medallion roll-ups, versioned PDFs, and automated notifications.</p>
         </div>
 
         {% if can_write %}
@@ -21,12 +21,12 @@
     <!-- Summary KPI Cards -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Tracked</div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Tracked Owners</div>
             <div class="mt-2 text-2xl font-bold text-slate-900">{{ kpis.total_tracked }}</div>
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Uncontracted Active POS</div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Uncontracted Active Owners</div>
             <div class="mt-2 text-2xl font-bold text-amber-600">{{ kpis.uncontracted_active }}</div>
         </div>
 
@@ -67,13 +67,13 @@
                 <input type="search"
                        name="q"
                        value="{{ query }}"
-                       placeholder="Search medallion or counterparty..."
+                       placeholder="Search owner, officer, ID, or medallion..."
                        hx-get="{% url 'contracts_dashboard' %}"
                        hx-trigger="keyup changed delay:250ms, search"
                        hx-target="#contracts-table-container"
                        hx-include="closest form"
                        hx-push-url="true"
-                       class="w-full sm:w-64 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       class="w-full sm:w-72 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
 
                 {% if tab == 'tracked' %}
                     <select name="status"

@@ -1,0 +1,785 @@
+"""
+Read-Only SQL Server -> PostgreSQL `pos_mirror` 5-Minute Sync Worker.
+
+Standalone CLI (no Django imports). Reads strictly allowlisted columns from legacy
+SQL Server POS views using WITH (NOLOCK) and a 30-second query timeout, then
+batch-upserts into PostgreSQL `pos_mirror.*` as the least-privilege `sync_writer`
+role inside a single transaction.
+
+Usage:
+    python sync_worker/sync_pos.py --once
+    python sync_worker/sync_pos.py --dry-run
+"""
+
+import argparse
+import os
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Iterable
+
+import psycopg
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+QUERY_TIMEOUT_SECONDS = 30
+HEARTBEAT_JOB_NAME = "pos_full_sync"
+
+# ============================================================================
+# Explicit Allowlisted Read-Only SQL Server Queries (WITH (NOLOCK))
+# Strictly excludes: DRSSN, DEBITCARDNUM, DEBITCARDNUM2, DRDOB, FEDID, DOB,
+# NYSLogin, NYSPassword, USERID, PASS, KEY, and CUR_* GPS columns.
+# ============================================================================
+
+SQL_OWNERS = """
+SELECT
+    v.OWNERID,
+    COALESCE(o.OWNERNAME, v.OWNERNAME),
+    COALESCE(o.OFFICERNAME, v.OFFICERNAME),
+    v.STATUSID,
+    v.STATUS,
+    v.TCO,
+    o.CORPEMAIL,
+    o.CELLPHONE,
+    o.PHONE,
+    o.ADDRESS,
+    o.CITY,
+    o.STATE,
+    o.ZIP,
+    o.A_NUM,
+    COALESCE(o.SMS, 0),
+    o.DATEHIRE,
+    o.EXPDATE,
+    o.NOTE
+FROM dbo.V_OWNERS v WITH (NOLOCK)
+LEFT JOIN dbo.OWNER o WITH (NOLOCK) ON o.OWNERID = v.OWNERID
+""".strip()
+
+SQL_MEDALLIONS = """
+SELECT
+    TAXIID,
+    MEDALLION,
+    PLATE,
+    VIN,
+    MAKEYEAR,
+    MAKER,
+    MODEL,
+    WAVAccessible,
+    EZPASSNUM,
+    STATUSID,
+    STATUS,
+    OWNERID,
+    OWNERNAME,
+    COMPANYNAME,
+    EMAIL,
+    ADDRESS,
+    CITY,
+    STATE,
+    ZIP,
+    M_ADDRESS,
+    M_CITY,
+    M_STATE,
+    M_ZIP,
+    DRMANAGERID,
+    DRMANAGERLEASE,
+    MANDRIVER,
+    CURRENTDRID,
+    DateCHECKOUT,
+    TLC_INSPECTION,
+    MILERUN,
+    STATEINSPDT,
+    REGISTR_EXP,
+    INSCOMPANY,
+    INSPOLICY,
+    INSPOLICYDATETO,
+    WORKCOMPANY,
+    WCOMPPOLICY,
+    WCOMPPOLICYDATETO,
+    NOTE
+FROM dbo.V_MEDALLIONS WITH (NOLOCK)
+""".strip()
+
+SQL_DRIVERS = """
+SELECT
+    DRIVERID,
+    DRFIRSTNAME,
+    DRLASTNAME,
+    DRMI,
+    DRNICKNAME,
+    DRCELLPHONE,
+    DRHOMEPHONE,
+    DRIVER_EMAIL,
+    PROF_LIC,
+    EXPTLC,
+    DR_LIC,
+    DRSTATE_LIC,
+    EXPMVL,
+    DRDATEHIRE,
+    STATUSID,
+    BALANCE,
+    MEDALLION,
+    PLATE,
+    LEASE_TYPE,
+    LEASE_TYPE_TXT,
+    DRDRIVER_RATE,
+    DEPOSIT,
+    COMPLIANCE,
+    PAUSE,
+    ALERT,
+    ALERTMESSAGE,
+    NOTE
+FROM dbo.V_DRIVER_EXPORT WITH (NOLOCK)
+""".strip()
+
+SQL_DRIVER_PRESETS = """
+SELECT
+    DRIVER_PRESETID,
+    DRIVERID,
+    ExpenseTypeID,
+    ExpenseType,
+    AMOUNT,
+    SU_AMOUNT,
+    DATEFROM,
+    DATETO,
+    PERIOD,
+    DAY,
+    PER_TYPE,
+    TOTAL_AMOUNT,
+    AMOUNT_LEFT,
+    PAUSE,
+    DEL,
+    NOTE
+FROM dbo.V_DRIVER_PRESET WITH (NOLOCK)
+WHERE DEL = 0
+""".strip()
+
+ALL_SYNC_QUERIES = {
+    "pos_owners": SQL_OWNERS,
+    "pos_medallions": SQL_MEDALLIONS,
+    "pos_drivers": SQL_DRIVERS,
+    "pos_driver_presets": SQL_DRIVER_PRESETS,
+}
+
+
+# ============================================================================
+# Type & Whitespace Normalization Helpers
+# ============================================================================
+
+def _clean_str(value: Any, max_len: int | None = None, *, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    cleaned = str(value).strip()
+    if not cleaned:
+        return default
+    if max_len is not None and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def _clean_int(value: Any, *, default: int | None = None) -> int | None:
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_decimal(value: Any, *, default: Decimal | None = None) -> Decimal | None:
+    if value is None or value == "":
+        return default
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def _clean_bool(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "t", "yes", "y"):
+        return True
+    if text in ("0", "false", "f", "no", "n", ""):
+        return False
+    return default
+
+
+def normalize_owner_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),                                   # owner_id
+        _clean_str(vals[1], 50, default="UNKNOWN") or "UNKNOWN",  # owner_name (NOT NULL)
+        _clean_str(vals[2], 30),                               # officer_name
+        _clean_int(vals[3]),                                   # status_id
+        _clean_str(vals[4], 15, default="UNKNOWN") or "UNKNOWN",  # status (NOT NULL)
+        _clean_int(vals[5], default=0),                        # tco
+        _clean_str(vals[6], 150),                              # corp_email
+        _clean_str(vals[7], 15),                               # cell_phone
+        _clean_str(vals[8], 15),                               # phone
+        _clean_str(vals[9], 50),                               # address
+        _clean_str(vals[10], 25),                              # city
+        _clean_str(vals[11], 2),                               # state
+        _clean_str(vals[12], 5),                               # zip
+        _clean_str(vals[13], 8),                               # a_num
+        _clean_bool(vals[14], default=False),                  # sms_enabled
+        vals[15],                                              # date_hire
+        vals[16],                                              # pos_exp_date
+        _clean_str(vals[17]),                                  # pos_note
+    )
+
+
+def normalize_medallion_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),                                   # taxi_id
+        _clean_str(vals[1], 20, default="") or "",             # medallion_no
+        _clean_str(vals[2], 20),                               # plate
+        _clean_str(vals[3], 50),                               # vin
+        _clean_str(vals[4], 4),                                # make_year
+        _clean_str(vals[5], 10),                               # maker
+        _clean_str(vals[6], 15),                               # model
+        _clean_bool(vals[7], default=False),                   # wav_accessible
+        _clean_str(vals[8], 20),                               # ezpass_num
+        _clean_int(vals[9], default=0),                        # status_id
+        _clean_str(vals[10], 15, default="UNKNOWN") or "UNKNOWN",  # status
+        _clean_int(vals[11], default=0),                       # owner_id
+        _clean_str(vals[12], 50, default="UNKNOWN") or "UNKNOWN",  # owner_name
+        _clean_str(vals[13], 30),                              # company_name
+        _clean_str(vals[14], 50),                              # owner_email
+        _clean_str(vals[15], 50),                              # address
+        _clean_str(vals[16], 25),                              # city
+        _clean_str(vals[17], 2),                               # state
+        _clean_str(vals[18], 5),                               # zip
+        _clean_str(vals[19], 50),                              # mail_address
+        _clean_str(vals[20], 20),                              # mail_city
+        _clean_str(vals[21], 2),                               # mail_state
+        _clean_str(vals[22], 5),                               # mail_zip
+        _clean_int(vals[23], default=0),                       # dr_manager_id
+        _clean_decimal(vals[24], default=Decimal("0.00")),     # dr_manager_lease
+        _clean_str(vals[25], 61, default="") or "",            # man_driver
+        _clean_int(vals[26], default=0),                       # current_driver_id
+        vals[27],                                              # date_checkout
+        vals[28],                                              # tlc_inspection_due
+        vals[29],                                              # milerun_due
+        vals[30],                                              # state_insp_due
+        vals[31],                                              # registr_exp
+        _clean_str(vals[32], 50),                              # ins_company
+        _clean_str(vals[33], 30),                              # ins_policy
+        vals[34],                                              # ins_policy_to
+        _clean_str(vals[35], 50),                              # wcomp_company
+        _clean_str(vals[36], 30),                              # wcomp_policy
+        vals[37],                                              # wcomp_policy_to
+        _clean_str(vals[38], 2000),                            # pos_note
+    )
+
+
+def normalize_driver_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),                                   # driver_id
+        _clean_str(vals[1], 20),                               # first_name
+        _clean_str(vals[2], 25),                               # last_name
+        _clean_str(vals[3], 1),                                # middle_initial
+        _clean_str(vals[4], 20),                               # nickname
+        _clean_str(vals[5], 15),                               # cell_phone
+        _clean_str(vals[6], 15),                               # home_phone
+        _clean_str(vals[7], 500),                              # email
+        _clean_str(vals[8], 12),                               # hack_license
+        vals[9],                                               # tlc_exp
+        _clean_str(vals[10], 25),                              # dmv_license
+        _clean_str(vals[11], 2),                               # dmv_state
+        vals[12],                                              # dmv_exp
+        vals[13],                                              # date_hire
+        _clean_int(vals[14], default=0),                       # status_id
+        _clean_decimal(vals[15], default=Decimal("0.00")),     # balance
+        _clean_str(vals[16], 20),                              # medallion_no
+        _clean_str(vals[17], 20),                              # plate
+        _clean_int(vals[18], default=0),                       # lease_type_id
+        _clean_str(vals[19], 50),                              # lease_type_txt
+        _clean_int(vals[20], default=0),                       # driver_rate
+        _clean_str(vals[21], 50),                              # deposit
+        _clean_decimal(vals[22]),                              # compliance
+        _clean_int(vals[23]),                                  # pause
+        _clean_bool(vals[24], default=False),                  # alert
+        _clean_str(vals[25]),                                  # alert_message
+        _clean_str(vals[26]),                                  # pos_note
+    )
+
+
+def normalize_preset_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),                                   # driver_preset_id
+        _clean_int(vals[1], default=0),                        # driver_id
+        _clean_int(vals[2], default=0),                        # expense_type_id
+        _clean_str(vals[3], 50, default="UNKNOWN") or "UNKNOWN",  # expense_type
+        _clean_decimal(vals[4], default=Decimal("0.00")),      # amount
+        _clean_decimal(vals[5]),                               # su_amount
+        vals[6],                                               # date_from
+        vals[7],                                               # date_to
+        _clean_int(vals[8], default=0),                        # period
+        _clean_int(vals[9], default=0),                        # day_of_period
+        _clean_str(vals[10], 50, default="UNKNOWN") or "UNKNOWN",  # per_type
+        _clean_decimal(vals[11], default=Decimal("0.00")),     # total_amount
+        _clean_decimal(vals[12], default=Decimal("0.00")),     # amount_left
+        _clean_bool(vals[13], default=False),                  # pause
+        _clean_bool(vals[14], default=False),                  # deleted
+        _clean_str(vals[15], 50),                              # note
+    )
+
+
+# ============================================================================
+# Database Connections
+# ============================================================================
+
+def get_sqlserver_connection():
+    """Open a read-only pyodbc connection to legacy SQL Server with 30s timeout."""
+    import pyodbc  # Lazy import so Django/pytest venv doesn't require pyodbc
+
+    driver = os.getenv("POS_SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server")
+    host = os.getenv("POS_SQLSERVER_HOST", "").strip()
+    port = os.getenv("POS_SQLSERVER_PORT", "1433").strip()
+    database = os.getenv("POS_SQLSERVER_DB", "").strip()
+    user = os.getenv("POS_SQLSERVER_USER", "").strip()
+    password = os.getenv("POS_SQLSERVER_PASSWORD", "")
+    encrypt = os.getenv("POS_SQLSERVER_ENCRYPT", "yes").strip()
+    trust_cert = os.getenv("POS_SQLSERVER_TRUST_CERT", "yes").strip()
+
+    if not all([host, database, user]):
+        raise RuntimeError(
+            "Missing POS SQL Server configuration. Set POS_SQLSERVER_HOST, "
+            "POS_SQLSERVER_DB, POS_SQLSERVER_USER, and POS_SQLSERVER_PASSWORD in .env."
+        )
+
+    conn_str = (
+        f"DRIVER={{{driver}}};"
+        f"SERVER={host},{port};"
+        f"DATABASE={database};"
+        f"UID={user};"
+        f"PWD={password};"
+        f"Encrypt={encrypt};"
+        f"TrustServerCertificate={trust_cert};"
+        f"ApplicationIntent=ReadOnly;"
+    )
+    conn = pyodbc.connect(conn_str, timeout=QUERY_TIMEOUT_SECONDS, readonly=True)
+    conn.timeout = QUERY_TIMEOUT_SECONDS
+    return conn
+
+
+def get_postgres_sync_connection(dbname: str | None = None) -> psycopg.Connection:
+    """Connect strictly as the least-privilege `sync_writer` Postgres role."""
+    return psycopg.connect(
+        host=os.getenv("POSTGRES_HOST", "localhost"),
+        port=int(os.getenv("POSTGRES_PORT", "5433")),
+        dbname=dbname or os.getenv("POSTGRES_DB", "fleet_2_0"),
+        user=os.getenv("DB_SYNC_WRITER_USER", "sync_writer"),
+        password=os.getenv("DB_SYNC_WRITER_PASSWORD", "fleet_local_syncwriter_pass"),
+        sslmode=os.getenv("POSTGRES_SSLMODE", "prefer"),
+        connect_timeout=QUERY_TIMEOUT_SECONDS,
+    )
+
+
+def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
+    """Fetch and normalize all 4 allowlisted datasets from SQL Server."""
+    cur = sql_conn.cursor()
+    cur.execute(SQL_OWNERS)
+    owners = [normalize_owner_row(r) for r in cur.fetchall()]
+
+    cur.execute(SQL_MEDALLIONS)
+    medallions = [normalize_medallion_row(r) for r in cur.fetchall()]
+
+    cur.execute(SQL_DRIVERS)
+    drivers = [normalize_driver_row(r) for r in cur.fetchall()]
+
+    cur.execute(SQL_DRIVER_PRESETS)
+    presets = [normalize_preset_row(r) for r in cur.fetchall()]
+
+    cur.close()
+    return {
+        "owners": owners,
+        "medallions": medallions,
+        "drivers": drivers,
+        "presets": presets,
+    }
+
+
+# ============================================================================
+# PostgreSQL Transactional Upsert & Error Heartbeat Recording
+# ============================================================================
+
+def upsert_pos_mirror(
+    pg_conn: psycopg.Connection,
+    *,
+    owners: list[tuple],
+    medallions: list[tuple],
+    drivers: list[tuple],
+    presets: list[tuple],
+) -> dict[str, int]:
+    """
+    Batch-upsert all 4 pos_mirror tables, soft-delete stale presets missing from
+    the active POS list, and update pos_sync_heartbeat in a single transaction.
+    """
+    with pg_conn.cursor() as cur:
+        if owners:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_owners (
+                    owner_id, owner_name, officer_name, status_id, status, tco,
+                    corp_email, cell_phone, phone, address, city, state, zip,
+                    a_num, sms_enabled, date_hire, pos_exp_date, pos_note, synced_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, NOW()
+                )
+                ON CONFLICT (owner_id) DO UPDATE SET
+                    owner_name = EXCLUDED.owner_name,
+                    officer_name = EXCLUDED.officer_name,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    tco = EXCLUDED.tco,
+                    corp_email = EXCLUDED.corp_email,
+                    cell_phone = EXCLUDED.cell_phone,
+                    phone = EXCLUDED.phone,
+                    address = EXCLUDED.address,
+                    city = EXCLUDED.city,
+                    state = EXCLUDED.state,
+                    zip = EXCLUDED.zip,
+                    a_num = EXCLUDED.a_num,
+                    sms_enabled = EXCLUDED.sms_enabled,
+                    date_hire = EXCLUDED.date_hire,
+                    pos_exp_date = EXCLUDED.pos_exp_date,
+                    pos_note = EXCLUDED.pos_note,
+                    synced_at = NOW();
+                """,
+                owners,
+            )
+
+        if medallions:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, plate, vin, make_year, maker, model,
+                    wav_accessible, ezpass_num, status_id, status, owner_id,
+                    owner_name, company_name, owner_email, address, city, state, zip,
+                    mail_address, mail_city, mail_state, mail_zip, dr_manager_id,
+                    dr_manager_lease, man_driver, current_driver_id, date_checkout,
+                    tlc_inspection_due, milerun_due, state_insp_due, registr_exp,
+                    ins_company, ins_policy, ins_policy_to, wcomp_company,
+                    wcomp_policy, wcomp_policy_to, pos_note, synced_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, NOW()
+                )
+                ON CONFLICT (taxi_id) DO UPDATE SET
+                    medallion_no = EXCLUDED.medallion_no,
+                    plate = EXCLUDED.plate,
+                    vin = EXCLUDED.vin,
+                    make_year = EXCLUDED.make_year,
+                    maker = EXCLUDED.maker,
+                    model = EXCLUDED.model,
+                    wav_accessible = EXCLUDED.wav_accessible,
+                    ezpass_num = EXCLUDED.ezpass_num,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    owner_id = EXCLUDED.owner_id,
+                    owner_name = EXCLUDED.owner_name,
+                    company_name = EXCLUDED.company_name,
+                    owner_email = EXCLUDED.owner_email,
+                    address = EXCLUDED.address,
+                    city = EXCLUDED.city,
+                    state = EXCLUDED.state,
+                    zip = EXCLUDED.zip,
+                    mail_address = EXCLUDED.mail_address,
+                    mail_city = EXCLUDED.mail_city,
+                    mail_state = EXCLUDED.mail_state,
+                    mail_zip = EXCLUDED.mail_zip,
+                    dr_manager_id = EXCLUDED.dr_manager_id,
+                    dr_manager_lease = EXCLUDED.dr_manager_lease,
+                    man_driver = EXCLUDED.man_driver,
+                    current_driver_id = EXCLUDED.current_driver_id,
+                    date_checkout = EXCLUDED.date_checkout,
+                    tlc_inspection_due = EXCLUDED.tlc_inspection_due,
+                    milerun_due = EXCLUDED.milerun_due,
+                    state_insp_due = EXCLUDED.state_insp_due,
+                    registr_exp = EXCLUDED.registr_exp,
+                    ins_company = EXCLUDED.ins_company,
+                    ins_policy = EXCLUDED.ins_policy,
+                    ins_policy_to = EXCLUDED.ins_policy_to,
+                    wcomp_company = EXCLUDED.wcomp_company,
+                    wcomp_policy = EXCLUDED.wcomp_policy,
+                    wcomp_policy_to = EXCLUDED.wcomp_policy_to,
+                    pos_note = EXCLUDED.pos_note,
+                    synced_at = NOW();
+                """,
+                medallions,
+            )
+
+        if drivers:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_drivers (
+                    driver_id, first_name, last_name, middle_initial, nickname,
+                    cell_phone, home_phone, email, hack_license, tlc_exp,
+                    dmv_license, dmv_state, dmv_exp, date_hire, status_id,
+                    balance, medallion_no, plate, lease_type_id, lease_type_txt,
+                    driver_rate, deposit, compliance, pause, alert, alert_message,
+                    pos_note, synced_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
+                    %s, NOW()
+                )
+                ON CONFLICT (driver_id) DO UPDATE SET
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name,
+                    middle_initial = EXCLUDED.middle_initial,
+                    nickname = EXCLUDED.nickname,
+                    cell_phone = EXCLUDED.cell_phone,
+                    home_phone = EXCLUDED.home_phone,
+                    email = EXCLUDED.email,
+                    hack_license = EXCLUDED.hack_license,
+                    tlc_exp = EXCLUDED.tlc_exp,
+                    dmv_license = EXCLUDED.dmv_license,
+                    dmv_state = EXCLUDED.dmv_state,
+                    dmv_exp = EXCLUDED.dmv_exp,
+                    date_hire = EXCLUDED.date_hire,
+                    status_id = EXCLUDED.status_id,
+                    balance = EXCLUDED.balance,
+                    medallion_no = EXCLUDED.medallion_no,
+                    plate = EXCLUDED.plate,
+                    lease_type_id = EXCLUDED.lease_type_id,
+                    lease_type_txt = EXCLUDED.lease_type_txt,
+                    driver_rate = EXCLUDED.driver_rate,
+                    deposit = EXCLUDED.deposit,
+                    compliance = EXCLUDED.compliance,
+                    pause = EXCLUDED.pause,
+                    alert = EXCLUDED.alert,
+                    alert_message = EXCLUDED.alert_message,
+                    pos_note = EXCLUDED.pos_note,
+                    synced_at = NOW();
+                """,
+                drivers,
+            )
+
+        soft_deleted_presets = 0
+        if presets:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_driver_presets (
+                    driver_preset_id, driver_id, expense_type_id, expense_type,
+                    amount, su_amount, date_from, date_to, period, day_of_period,
+                    per_type, total_amount, amount_left, pause, deleted, note,
+                    synced_at
+                )
+                VALUES (
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
+                    NOW()
+                )
+                ON CONFLICT (driver_preset_id) DO UPDATE SET
+                    driver_id = EXCLUDED.driver_id,
+                    expense_type_id = EXCLUDED.expense_type_id,
+                    expense_type = EXCLUDED.expense_type,
+                    amount = EXCLUDED.amount,
+                    su_amount = EXCLUDED.su_amount,
+                    date_from = EXCLUDED.date_from,
+                    date_to = EXCLUDED.date_to,
+                    period = EXCLUDED.period,
+                    day_of_period = EXCLUDED.day_of_period,
+                    per_type = EXCLUDED.per_type,
+                    total_amount = EXCLUDED.total_amount,
+                    amount_left = EXCLUDED.amount_left,
+                    pause = EXCLUDED.pause,
+                    deleted = EXCLUDED.deleted,
+                    note = EXCLUDED.note,
+                    synced_at = NOW();
+                """,
+                presets,
+            )
+
+            # Mark any previously synced active presets absent from the POS active list as deleted
+            active_preset_ids = [row[0] for row in presets if row[0] is not None]
+            if active_preset_ids:
+                cur.execute(
+                    """
+                    UPDATE pos_mirror.pos_driver_presets
+                    SET deleted = TRUE,
+                        synced_at = NOW()
+                    WHERE deleted = FALSE
+                      AND driver_preset_id <> ALL(%s);
+                    """,
+                    (active_preset_ids,),
+                )
+                soft_deleted_presets = cur.rowcount
+
+        total_rows = len(owners) + len(medallions) + len(drivers) + len(presets)
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_sync_heartbeat (
+                job_name,
+                last_success_at,
+                rows_synced,
+                status,
+                error_message
+            )
+            VALUES (%s, NOW(), %s, 'OK', NULL)
+            ON CONFLICT (job_name) DO UPDATE SET
+                last_success_at = NOW(),
+                rows_synced = EXCLUDED.rows_synced,
+                status = 'OK',
+                error_message = NULL;
+            """,
+            (HEARTBEAT_JOB_NAME, total_rows),
+        )
+
+    pg_conn.commit()
+    return {
+        "owners": len(owners),
+        "medallions": len(medallions),
+        "drivers": len(drivers),
+        "presets": len(presets),
+        "soft_deleted_presets": soft_deleted_presets,
+        "total_rows": total_rows,
+    }
+
+
+def record_sync_error(pg_conn: psycopg.Connection, error_message: str) -> None:
+    """
+    Record an ERROR state in pos_sync_heartbeat WITHOUT overwriting last_success_at
+    so the UI 15-minute stale-sync warning banner still triggers.
+    """
+    pg_conn.rollback()
+    truncated = (error_message or "Unknown sync error")[:2000]
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_sync_heartbeat (
+                job_name,
+                last_success_at,
+                rows_synced,
+                status,
+                error_message
+            )
+            VALUES (%s, NULL, 0, 'ERROR', %s)
+            ON CONFLICT (job_name) DO UPDATE SET
+                status = 'ERROR',
+                error_message = EXCLUDED.error_message;
+            """,
+            (HEARTBEAT_JOB_NAME, truncated),
+        )
+    pg_conn.commit()
+
+
+def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
+    pg_conn = None
+    sql_conn = None
+    try:
+        sql_conn = get_sqlserver_connection()
+        data = fetch_pos_data(sql_conn)
+
+        if dry_run:
+            total = (
+                len(data["owners"])
+                + len(data["medallions"])
+                + len(data["drivers"])
+                + len(data["presets"])
+            )
+            print(
+                f"[DRY-RUN] Fetched from SQL Server: "
+                f"owners={len(data['owners'])}, "
+                f"medallions={len(data['medallions'])}, "
+                f"drivers={len(data['drivers'])}, "
+                f"presets={len(data['presets'])} (total={total}). "
+                f"No PostgreSQL writes performed."
+            )
+            return 0
+
+        pg_conn = get_postgres_sync_connection(dbname=dbname)
+        counts = upsert_pos_mirror(
+            pg_conn,
+            owners=data["owners"],
+            medallions=data["medallions"],
+            drivers=data["drivers"],
+            presets=data["presets"],
+        )
+        print(
+            f"[OK] POS sync complete: "
+            f"owners={counts['owners']}, medallions={counts['medallions']}, "
+            f"drivers={counts['drivers']}, presets={counts['presets']}, "
+            f"soft_deleted_presets={counts['soft_deleted_presets']}, "
+            f"rows_synced={counts['total_rows']}."
+        )
+        return 0
+
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ERROR] POS sync failed: {exc}", file=sys.stderr)
+        if not dry_run:
+            try:
+                if pg_conn is None or pg_conn.closed:
+                    pg_conn = get_postgres_sync_connection(dbname=dbname)
+                record_sync_error(pg_conn, str(exc))
+            except Exception as hb_exc:  # noqa: BLE001
+                print(
+                    f"[ERROR] Failed to record error heartbeat in Postgres: {hb_exc}",
+                    file=sys.stderr,
+                )
+        return 1
+    finally:
+        if sql_conn is not None:
+            try:
+                sql_conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if pg_conn is not None and not pg_conn.closed:
+            pg_conn.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Read-only SQL Server -> Postgres pos_mirror sync worker."
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        default=True,
+        help="Run a single sync cycle and exit (default behavior for scheduled tasks).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read and normalize SQL Server views without writing to Postgres.",
+    )
+    parser.add_argument(
+        "--database",
+        default=None,
+        help="Optional target Postgres database override (defaults to POSTGRES_DB).",
+    )
+    args = parser.parse_args()
+    sys.exit(run_sync(dry_run=args.dry_run, dbname=args.database))
+
+
+if __name__ == "__main__":
+    main()

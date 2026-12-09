@@ -4,6 +4,7 @@ from apps.pos_mirror.models import (
     PosDriver,
     PosDriverPreset,
     PosMedallion,
+    PosOwner,
     PosSyncHeartbeat,
 )
 
@@ -19,6 +20,23 @@ class ReadOnlyPosAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(PosOwner)
+class PosOwnerAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "owner_id",
+        "owner_name",
+        "officer_name",
+        "status",
+        "tco",
+        "corp_email",
+        "cell_phone",
+        "pos_exp_date",
+        "synced_at",
+    )
+    list_filter = ("status", "sms_enabled")
+    search_fields = ("owner_name", "officer_name", "corp_email", "cell_phone", "phone", "a_num")
 
 
 @admin.register(PosMedallion)

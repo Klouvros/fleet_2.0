@@ -2,17 +2,39 @@
      data-current-doc-url="{{ current_doc_url }}"
      class="space-y-4">
 
-    <input type="hidden" name="pos_owner_id" value="{{ form.pos_owner_id.value|default:'' }}">
-
     {% if existing_contract %}
         <div class="rounded-lg bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-xs text-blue-800">
-            Existing contract found for <strong class="font-mono">{{ existing_contract.medallion_no }}</strong>
-            (Status: <strong>{{ existing_contract.status }}</strong>, Expires: <strong>{{ existing_contract.expiration_date|date:"Y-m-d" }}</strong>).
+            Existing contract found for <strong>{{ existing_contract.counterparty_name }}</strong>
+            (Owner <span class="font-mono">#{{ existing_contract.pos_owner_id }}</span>,
+            Status: <strong>{{ existing_contract.status }}</strong>,
+            Expires: <strong>{{ existing_contract.expiration_date|date:"Y-m-d" }}</strong>).
         </div>
-    {% elif pos_medallion %}
+    {% elif pos_owner %}
         <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-800">
-            Pre-filled from POS mirror for <strong class="font-mono">{{ pos_medallion.medallion_no }}</strong>
-            ({{ pos_medallion.company_name|default:pos_medallion.owner_name }}).
+            Pre-filled from POS mirror for <strong>{{ pos_owner.owner_name }}</strong>
+            (Owner <span class="font-mono">#{{ pos_owner.owner_id }}</span>).
+        </div>
+    {% endif %}
+
+    {% if pos_owner or owner_medallions %}
+        <div class="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 space-y-1">
+            <div class="font-semibold text-slate-800">Synced POS Reference (Read-Only)</div>
+            <div>
+                <span class="text-slate-500">Live Medallions ({{ owner_medallions|length }}):</span>
+                {% if owner_medallions %}
+                    <span class="font-mono text-slate-900">
+                        {% for m in owner_medallions %}{{ m.medallion_no }} ({{ m.status }}){% if not forloop.last %}, {% endif %}{% endfor %}
+                    </span>
+                {% else %}
+                    <span class="text-slate-400">None synced</span>
+                {% endif %}
+            </div>
+            {% if pos_owner and pos_owner.pos_exp_date %}
+                <div>
+                    <span class="text-slate-500">POS Exp Date:</span>
+                    <span class="font-mono font-medium text-slate-900">{{ pos_owner.pos_exp_date|date:"Y-m-d" }}</span>
+                </div>
+            {% endif %}
         </div>
     {% endif %}
 
@@ -65,9 +87,9 @@
     </div>
 
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div class="sm:col-span-2">
+        <div>
             <label for="id_counterparty_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                Counterparty Name *
+                Owner / Counterparty Name *
             </label>
             <input type="text"
                    name="counterparty_name"
@@ -77,6 +99,17 @@
             {% for err in form.counterparty_name.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
             {% endfor %}
+        </div>
+
+        <div>
+            <label for="id_officer_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                Officer Name
+            </label>
+            <input type="text"
+                   name="officer_name"
+                   id="id_officer_name"
+                   value="{{ form.officer_name.value|default:'' }}"
+                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
         </div>
 
         <div>
@@ -156,26 +189,10 @@
         <span id="notice-cutoff-preview" class="font-mono font-semibold text-emerald-300">—</span>
     </div>
 
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div>
-            <label for="id_monthly_fee" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                Monthly Fee ($) *
-            </label>
-            <input type="number"
-                   step="0.01"
-                   min="0"
-                   name="monthly_fee"
-                   id="id_monthly_fee"
-                   value="{{ form.monthly_fee.value|default:'' }}"
-                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
-            {% for err in form.monthly_fee.errors %}
-                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-            {% endfor %}
-        </div>
-
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
             <label for="id_renewal_term_months" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                Renewal Term (Mos)
+                Renewal Term (Months)
             </label>
             <input type="number"
                    name="renewal_term_months"
@@ -259,7 +276,6 @@
                             <th class="px-3 py-2">Type</th>
                             <th class="px-3 py-2">Effective</th>
                             <th class="px-3 py-2">Expiration</th>
-                            <th class="px-3 py-2 text-right">Fee</th>
                             <th class="px-3 py-2 text-right">PDF</th>
                         </tr>
                     </thead>
@@ -270,7 +286,6 @@
                                 <td class="px-3 py-2 text-slate-700">{{ doc.doc_type }}</td>
                                 <td class="px-3 py-2 text-slate-600">{{ doc.effective_date|date:"Y-m-d" }}</td>
                                 <td class="px-3 py-2 text-slate-600">{{ doc.expiration_date|date:"Y-m-d" }}</td>
-                                <td class="px-3 py-2 text-right font-mono">${{ doc.monthly_fee|floatformat:2 }}</td>
                                 <td class="px-3 py-2 text-right">
                                     <a href="{% url 'contracts_document_pdf' doc.id %}"
                                        target="_blank"

@@ -1,0 +1,238 @@
+import re
+from datetime import datetime
+from decimal import Decimal
+
+import pytest
+
+from sync_worker.sync_pos import (
+    ALL_SYNC_QUERIES,
+    HEARTBEAT_JOB_NAME,
+    normalize_driver_row,
+    normalize_medallion_row,
+    normalize_owner_row,
+    normalize_preset_row,
+    record_sync_error,
+    upsert_pos_mirror,
+)
+
+FORBIDDEN_COLUMNS = (
+    "DRSSN",
+    "DEBITCARDNUM",
+    "DEBITCARDNUM2",
+    "DRDOB",
+    "FEDID",
+    "DOB",
+    "NYSLogin",
+    "NYSPassword",
+    "USERID",
+    "PASS",
+    "KEY",
+)
+
+
+def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
+    assert set(ALL_SYNC_QUERIES.keys()) == {
+        "pos_owners",
+        "pos_medallions",
+        "pos_drivers",
+        "pos_driver_presets",
+    }
+
+    for table_name, query in ALL_SYNC_QUERIES.items():
+        assert "WITH (NOLOCK)" in query, f"{table_name} query must use WITH (NOLOCK)"
+        assert not re.search(r"SELECT\s+\*", query, re.IGNORECASE), (
+            f"{table_name} query must never use SELECT *"
+        )
+
+        # Ensure forbidden PII / credential identifiers never appear as SQL tokens
+        for forbidden in FORBIDDEN_COLUMNS:
+            assert not re.search(rf"\b{re.escape(forbidden)}\b", query, re.IGNORECASE), (
+                f"Forbidden column '{forbidden}' found in {table_name} query"
+            )
+
+        # Ensure no CUR_* GPS columns appear in any query
+        assert not re.search(r"\bCUR_[A-Z0-9_]+\b", query, re.IGNORECASE), (
+            f"Forbidden CUR_* GPS column found in {table_name} query"
+        )
+
+    assert "WHERE DEL = 0" in ALL_SYNC_QUERIES["pos_driver_presets"]
+
+
+def test_row_normalization_trims_whitespace_and_coerces_types():
+    owner = normalize_owner_row(
+        (
+            "701",
+            "  Harbor Cab Holdings LLC   ",
+            "  Arthur Pendelton  ",
+            "1",
+            " ACTIVE ",
+            "3",
+            "  billing@harborcab.example  ",
+            " 917-555-1101 ",
+            "   ",
+            " 41-12 24th St ",
+            " Long Island City ",
+            " NY ",
+            " 11101 ",
+            " A100701 ",
+            1,
+            datetime(2022, 1, 15, 0, 0),
+            datetime(2027, 1, 15, 0, 0),
+            "  VIP fleet owner  ",
+        )
+    )
+    assert owner[0] == 701
+    assert owner[1] == "Harbor Cab Holdings LLC"
+    assert owner[2] == "Arthur Pendelton"
+    assert owner[4] == "ACTIVE"
+    assert owner[5] == 3
+    assert owner[6] == "billing@harborcab.example"
+    assert owner[8] is None  # whitespace-only phone becomes None
+    assert owner[14] is True  # SMS=1 coerced to True
+
+    medallion = normalize_medallion_row(
+        (
+            7011, " 7X99 ", " Y701999C ", " 4T1B11HK7PU701999 ", "2024", " TOYOTA ", " SIENNA ",
+            1, " 008999 ", 1, " ACTIVE ", 701, " Arthur Pendelton ", " Harbor Cab ",
+            " billing@harborcab.example ", " 41-12 24th St ", " LIC ", " NY ", " 11101 ",
+            " 41-12 24th St ", " LIC ", " NY ", " 11101 ", 10, "825.50", " Marcus Alvarez ",
+            7001, datetime(2026, 1, 1), datetime(2026, 9, 1), datetime(2026, 8, 1),
+            datetime(2026, 10, 1), datetime(2027, 1, 1), " Hereford ", " HF-1 ",
+            datetime(2027, 1, 1), " NYSIF ", " WC-1 ", datetime(2027, 1, 1), "  Clean  ",
+        )
+    )
+    assert medallion[0] == 7011
+    assert medallion[1] == "7X99"
+    assert medallion[7] is True
+    assert medallion[24] == Decimal("825.50")
+
+    driver = normalize_driver_row(
+        (
+            7001, " Marcus ", " Alvarez ", " J ", " Marc ", " 917-555-7001 ", None,
+            " marcus@example.com ", " 5499999 ", datetime(2027, 5, 1), " NY9999999 ",
+            " NY ", datetime(2028, 5, 1), datetime(2023, 2, 1), 1, "125.75",
+            " 7X99 ", " Y701999C ", 1, " Weekly WAV ", 825, " 1000 ", "99.50",
+            0, 0, "", "  Active driver  ",
+        )
+    )
+    assert driver[0] == 7001
+    assert driver[1] == "Marcus"
+    assert driver[15] == Decimal("125.75")
+    assert driver[24] is False
+
+    preset = normalize_preset_row(
+        (
+            9001, 7001, 10, " Weekly Lease ", "825.00", None, datetime(2026, 1, 1),
+            datetime(2027, 1, 1), 7, 1, " WEEKLY ", "0.00", "0.00", 0, 0, "  Standard  ",
+        )
+    )
+    assert preset[0] == 9001
+    assert preset[3] == "Weekly Lease"
+    assert preset[4] == Decimal("825.00")
+    assert preset[13] is False
+    assert preset[14] is False
+
+
+@pytest.mark.django_db
+def test_upsert_pos_mirror_and_soft_delete_missing_presets(sync_writer_conn):
+    owner_row = normalize_owner_row(
+        (
+            801, " Sync Test Owner LLC ", " Jane Officer ", 1, " ACTIVE ", 1,
+            " syncowner@example.com ", " 917-555-8001 ", " 212-555-8001 ",
+            " 100 Main St ", " New York ", " NY ", " 10001 ", " A801 ", 1,
+            datetime(2024, 1, 1), datetime(2027, 1, 1), " Sync test ",
+        )
+    )
+    medallion_row = normalize_medallion_row(
+        (
+            8011, "8S01", "Y801001C", "VIN801", "2024", "TOYOTA", "CAMRY",
+            0, "EZ801", 1, "ACTIVE", 801, "Sync Test Owner LLC", "Sync Test Co",
+            "syncowner@example.com", "100 Main St", "New York", "NY", "10001",
+            "100 Main St", "New York", "NY", "10001", 0, Decimal("0.00"), "",
+            8001, None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+    )
+    driver_row = normalize_driver_row(
+        (
+            8001, "Test", "Driver", "A", "TD", "917-555-8002", None,
+            "td@example.com", "5480001", None, "NY8001", "NY", None, None,
+            1, Decimal("0.00"), "8S01", "Y801001C", 1, "Weekly", 750, "500",
+            Decimal("100.00"), 0, 0, None, None,
+        )
+    )
+    preset_keep = normalize_preset_row(
+        (
+            9801, 8001, 10, "Weekly Lease", Decimal("750.00"), None,
+            datetime(2026, 1, 1), datetime(2027, 1, 1), 7, 1, "WEEKLY",
+            Decimal("0.00"), Decimal("0.00"), False, False, "Keep active",
+        )
+    )
+    preset_to_delete = normalize_preset_row(
+        (
+            9802, 8001, 20, "EZ-Pass Replenish", Decimal("50.00"), None,
+            datetime(2026, 1, 1), datetime(2027, 1, 1), 7, 1, "WEEKLY",
+            Decimal("0.00"), Decimal("0.00"), False, False, "Will be soft-deleted",
+        )
+    )
+
+    try:
+        # First sync inserts both active presets
+        counts1 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[owner_row],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_keep, preset_to_delete],
+        )
+        assert counts1["owners"] == 1
+        assert counts1["presets"] == 2
+
+        # Second sync omits preset 9802 (simulating DEL = 1 in POS) -> must mark 9802 deleted=TRUE
+        counts2 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[owner_row],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_keep],
+        )
+        assert counts2["soft_deleted_presets"] >= 1
+
+        with sync_writer_conn.cursor() as cur:
+            cur.execute(
+                "SELECT driver_preset_id, deleted FROM pos_mirror.pos_driver_presets "
+                "WHERE driver_preset_id IN (9801, 9802) ORDER BY driver_preset_id;"
+            )
+            statuses = dict(cur.fetchall())
+        assert statuses[9801] is False
+        assert statuses[9802] is True
+
+        # Verify record_sync_error sets status='ERROR' WITHOUT overwriting last_success_at
+        with sync_writer_conn.cursor() as cur:
+            cur.execute(
+                "SELECT last_success_at FROM pos_mirror.pos_sync_heartbeat WHERE job_name = %s;",
+                (HEARTBEAT_JOB_NAME,),
+            )
+            previous_success_at = cur.fetchone()[0]
+        assert previous_success_at is not None
+
+        record_sync_error(sync_writer_conn, "Simulated SQL Server query timeout")
+
+        with sync_writer_conn.cursor() as cur:
+            cur.execute(
+                "SELECT last_success_at, status, error_message "
+                "FROM pos_mirror.pos_sync_heartbeat WHERE job_name = %s;",
+                (HEARTBEAT_JOB_NAME,),
+            )
+            after_success_at, status, error_message = cur.fetchone()
+
+        assert status == "ERROR"
+        assert error_message == "Simulated SQL Server query timeout"
+        assert after_success_at == previous_success_at
+    finally:
+        # Clean up synthetic test rows from test_fleet_2_0
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id IN (9801, 9802);")
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 8001;")
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 8011;")
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id = 801;")
+        sync_writer_conn.commit()

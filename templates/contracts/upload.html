@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Upload Contract &middot; Fleet 2.0 Ops{% endblock %}
+{% block title %}Upload Owner Contract &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
 <div class="space-y-4">
@@ -9,7 +9,7 @@
             <div class="text-xs text-slate-500">
                 <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Upload &amp; Entry
             </div>
-            <h1 class="text-2xl font-bold text-slate-900 mt-1">Split-Screen Contract Entry</h1>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Split-Screen Owner Contract Entry</h1>
         </div>
         <a href="{% url 'contracts_dashboard' %}"
            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
@@ -35,7 +35,7 @@
                 <div id="pdf-preview-empty"
                      class="text-center p-8 text-slate-500 {% if current_doc_url %}hidden{% endif %}">
                     <p class="text-sm font-medium text-slate-700">No PDF loaded</p>
-                    <p class="text-xs mt-1">Choose a local PDF file or select an existing contract medallion to preview its current document.</p>
+                    <p class="text-xs mt-1">Choose a local PDF file or select an existing contract owner to preview their current document.</p>
                 </div>
             </div>
         </section>
@@ -53,30 +53,29 @@
                     </div>
                 {% endif %}
 
-                <!-- Kept OUTSIDE the HTMX prefill swap target so selected PDF & medallion input persist cleanly -->
+                <!-- Kept OUTSIDE the HTMX prefill target so selected PDF & owner selector persist cleanly -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-4 border-b border-slate-200">
                     <div>
-                        <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            Medallion # *
+                        <label for="id_pos_owner_id" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            POS Owner *
                         </label>
-                        <input type="text"
-                               name="medallion_no"
-                               id="id_medallion_no"
-                               list="pos-medallions-datalist"
-                               value="{{ form.medallion_no.value|default:selected_medallion_no }}"
-                               placeholder="e.g. 1A32"
-                               required
-                               hx-get="{% url 'contracts_htmx_prefill' %}"
-                               hx-trigger="change"
-                               hx-target="#prefill-fields-container"
-                               hx-include="[name='medallion_no']"
-                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        <datalist id="pos-medallions-datalist">
-                            {% for med_no, company, owner in pos_medallions %}
-                                <option value="{{ med_no }}">{{ company|default:owner }}</option>
+                        <select name="pos_owner_id"
+                                id="id_pos_owner_id"
+                                required
+                                hx-get="{% url 'contracts_htmx_prefill' %}"
+                                hx-trigger="change"
+                                hx-target="#prefill-fields-container"
+                                hx-include="[name='pos_owner_id']"
+                                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            <option value="">-- Select Owner --</option>
+                            {% for owner in pos_owners %}
+                                <option value="{{ owner.owner_id }}"
+                                        {% if selected_owner_id == owner.owner_id %}selected{% endif %}>
+                                    #{{ owner.owner_id }} &mdash; {{ owner.owner_name }}{% if owner.officer_name %} ({{ owner.officer_name }}){% endif %}
+                                </option>
                             {% endfor %}
-                        </datalist>
-                        {% for err in form.medallion_no.errors %}
+                        </select>
+                        {% for err in form.pos_owner_id.errors %}
                             <p class="text-xs text-red-600 mt-1">{{ err }}</p>
                         {% endfor %}
                     </div>
@@ -188,7 +187,6 @@
     document.body.addEventListener("htmx:afterSwap", function (evt) {
         if (evt.detail.target && evt.detail.target.id === "prefill-fields-container") {
             bindCutoffListeners();
-            // Only switch iframe to existing contract PDF if staff has not already selected a local file
             const hasLocalFile = fileInput && fileInput.files && fileInput.files.length > 0;
             if (!hasLocalFile) {
                 const panel = document.getElementById("upload-prefill-panel");
