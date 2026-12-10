@@ -1,11 +1,18 @@
 from django.contrib import admin
 
-from apps.contracts.models import ContractAlertLog, ContractDocument, OwnerContract
+from apps.contracts.models import (
+    ContractAlertLog,
+    ContractDocument,
+    OwnerContract,
+    OwnerContractExemption,
+)
+from apps.contracts.permissions import user_is_contract_admin
 
 
 @admin.register(OwnerContract)
 class OwnerContractAdmin(admin.ModelAdmin):
     list_display = (
+        "id",
         "pos_owner_id",
         "counterparty_name",
         "officer_name",
@@ -21,10 +28,13 @@ class OwnerContractAdmin(admin.ModelAdmin):
     search_fields = ("pos_owner_id", "counterparty_name", "officer_name", "counterparty_email")
     readonly_fields = ("notice_cutoff_date", "updated_at")
 
+    def has_delete_permission(self, request, obj=None):
+        return user_is_contract_admin(request.user)
+
 
 @admin.register(ContractDocument)
 class ContractDocumentAdmin(admin.ModelAdmin):
-    """Append-only legal document trail: deletion is disabled in Admin."""
+    """Append-only legal document trail: standalone document deletion is disabled in Admin."""
 
     list_display = (
         "contract",
@@ -50,7 +60,7 @@ class ContractAlertLogAdmin(admin.ModelAdmin):
     list_display = (
         "sent_at",
         "contract",
-        "document_id",
+        "cycle_expiration_date",
         "milestone",
         "channel",
         "recipient",
@@ -61,6 +71,7 @@ class ContractAlertLogAdmin(admin.ModelAdmin):
     readonly_fields = (
         "contract",
         "document_id",
+        "cycle_expiration_date",
         "milestone",
         "channel",
         "recipient",
@@ -77,3 +88,10 @@ class ContractAlertLogAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(OwnerContractExemption)
+class OwnerContractExemptionAdmin(admin.ModelAdmin):
+    list_display = ("pos_owner_id", "reason", "exempted_by", "exempted_at")
+    search_fields = ("pos_owner_id", "reason", "exempted_by__username")
+    readonly_fields = ("exempted_at",)

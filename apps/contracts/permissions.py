@@ -46,3 +46,20 @@ def contracts_write_required(view_func):
         return view_func(request, *args, **kwargs)
 
     return _wrapped
+
+
+def contracts_admin_required(view_func):
+    """Enforce strictly Admin group (or superuser) access on destructive contract actions."""
+
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(
+                request.get_full_path(),
+                login_url=settings.LOGIN_URL,
+            )
+        if not user_is_contract_admin(request.user):
+            return render(request, "403.html", status=403)
+        return view_func(request, *args, **kwargs)
+
+    return _wrapped

@@ -3,11 +3,11 @@
 {% block title %}Owner Contracts &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+<div class="w-full space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
             <h1 class="text-2xl font-bold text-slate-900">Owner Management Contracts</h1>
-            <p class="text-sm text-slate-500 mt-1">Track owner-level renewal cutoffs, live POS medallion roll-ups, versioned PDFs, and automated notifications.</p>
+            <p class="text-sm text-slate-500 mt-1">Track owner-level renewal cutoffs, live active POS medallions, versioned PDFs, and automated notifications.</p>
         </div>
 
         {% if can_write %}
@@ -21,7 +21,7 @@
     <!-- Summary KPI Cards -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Tracked Owners</div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Tracked</div>
             <div class="mt-2 text-2xl font-bold text-slate-900">{{ kpis.total_tracked }}</div>
         </div>
 
@@ -47,9 +47,9 @@
     </div>
 
     <!-- Tabs + Search/Filter -->
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 pt-4 pb-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
                 <a href="{% url 'contracts_dashboard' %}?tab=tracked{% if query %}&q={{ query|urlencode }}{% endif %}"
                    class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'tracked' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                     Tracked Contracts ({{ kpis.total_tracked }})
@@ -57,6 +57,10 @@
                 <a href="{% url 'contracts_dashboard' %}?tab=missing{% if query %}&q={{ query|urlencode }}{% endif %}"
                    class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'missing' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                     Missing Contracts ({{ kpis.uncontracted_active }})
+                </a>
+                <a href="{% url 'contracts_dashboard' %}?tab=exempt{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'exempt' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    Exempt Owners ({{ kpis.exempt_count }})
                 </a>
             </div>
 
@@ -92,7 +96,7 @@
             </form>
         </div>
 
-        <div id="contracts-table-container">
+        <div id="contracts-table-container" class="w-full">
             {% include "contracts/_contracts_table.html" %}
         </div>
     </section>

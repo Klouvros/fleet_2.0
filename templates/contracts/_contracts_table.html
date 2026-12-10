@@ -1,14 +1,14 @@
-<div class="overflow-x-auto">
+<div class="w-full overflow-x-auto">
     {% if tab == 'missing' %}
-        <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
                     <th class="px-5 py-3">Owner</th>
                     <th class="px-5 py-3">Officer</th>
-                    <th class="px-5 py-3">Live Medallions</th>
+                    <th class="px-5 py-3">Live Active Medallions</th>
                     <th class="px-5 py-3">POS Email / Phone</th>
                     <th class="px-5 py-3">POS Exp Date</th>
-                    <th class="px-5 py-3 text-right">Action</th>
+                    <th class="px-5 py-3 text-right">Actions</th>
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 bg-white">
@@ -34,12 +34,23 @@
                         <td class="px-5 py-3.5 text-slate-600">
                             {% if row.owner.pos_exp_date %}{{ row.owner.pos_exp_date|date:"Y-m-d" }}{% else %}-{% endif %}
                         </td>
-                        <td class="px-5 py-3.5 text-right">
+                        <td class="px-5 py-3.5 text-right whitespace-nowrap">
                             {% if can_write %}
-                                <a href="{% url 'contracts_upload_owner' row.owner.owner_id %}"
-                                   class="inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition">
-                                    Add Contract
-                                </a>
+                                <div class="inline-flex items-center gap-2">
+                                    <a href="{% url 'contracts_upload_owner' row.owner.owner_id %}"
+                                       class="inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition">
+                                        Add Contract
+                                    </a>
+                                    <form method="post"
+                                          action="{% url 'contracts_exempt_owner' row.owner.owner_id %}"
+                                          class="inline">
+                                        {% csrf_token %}
+                                        <button type="submit"
+                                                class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition">
+                                            Exempt
+                                        </button>
+                                    </form>
+                                </div>
                             {% else %}
                                 <span class="text-xs text-slate-400">Read-Only</span>
                             {% endif %}
@@ -48,14 +59,71 @@
                 {% empty %}
                     <tr>
                         <td colspan="6" class="px-5 py-8 text-center text-slate-500">
-                            All active POS owners have tracked contracts{% if query %} matching "{{ query }}"{% endif %}.
+                            All active non-exempt POS owners have tracked contracts{% if query %} matching "{{ query }}"{% endif %}.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% elif tab == 'exempt' %}
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-5 py-3">Owner</th>
+                    <th class="px-5 py-3">Officer</th>
+                    <th class="px-5 py-3">Active Medallions</th>
+                    <th class="px-5 py-3">Reason</th>
+                    <th class="px-5 py-3">Exempted By / Date</th>
+                    <th class="px-5 py-3 text-right">Action</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in exempt_owner_rows %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-3.5">
+                            <div class="font-medium text-slate-900">{{ row.owner.owner_name }}</div>
+                            <div class="text-xs font-mono text-slate-500">Owner #{{ row.owner.owner_id }}</div>
+                        </td>
+                        <td class="px-5 py-3.5 text-slate-700">{{ row.owner.officer_name|default:"-" }}</td>
+                        <td class="px-5 py-3.5">
+                            <span class="font-semibold text-slate-900">{{ row.medallion_count }}</span>
+                            {% if row.medallion_numbers %}
+                                <span class="text-xs font-mono text-slate-600 ml-1">{{ row.medallion_numbers|join:", " }}</span>
+                            {% else %}
+                                <span class="text-xs text-slate-400 ml-1">None</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-5 py-3.5 text-slate-700">{{ row.exemption.reason }}</td>
+                        <td class="px-5 py-3.5 text-xs text-slate-600">
+                            {{ row.exemption.exempted_by.username }} &middot; {{ row.exemption.exempted_at|date:"Y-m-d H:i" }} UTC
+                        </td>
+                        <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                            {% if can_write %}
+                                <form method="post"
+                                      action="{% url 'contracts_remove_exemption' row.owner.owner_id %}"
+                                      class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition">
+                                        Remove Exemption
+                                    </button>
+                                </form>
+                            {% else %}
+                                <span class="text-xs text-slate-400">Read-Only</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-5 py-8 text-center text-slate-500">
+                            No exempt active owners found{% if query %} matching "{{ query }}"{% endif %}.
                         </td>
                     </tr>
                 {% endfor %}
             </tbody>
         </table>
     {% else %}
-        <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
                     <th class="px-5 py-3">Owner</th>
@@ -75,7 +143,7 @@
                     <tr class="hover:bg-slate-50">
                         <td class="px-5 py-3.5">
                             <div class="flex items-center gap-2 flex-wrap">
-                                <a href="{% url 'contracts_detail' contract.pos_owner_id %}" class="font-medium text-slate-900 hover:underline">
+                                <a href="{% url 'contracts_detail' contract.id %}" class="font-medium text-slate-900 hover:underline">
                                     {{ contract.counterparty_name }}
                                 </a>
                                 {% if row.pos_owner_inactive %}
@@ -100,13 +168,17 @@
                             {% endif %}
                         </td>
                         <td class="px-5 py-3.5">
-                            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium border {% if contract.status == 'EXECUTED' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif contract.status == 'SENT' %}bg-blue-50 text-blue-700 border-blue-200{% elif contract.status == 'DRAFT' %}bg-slate-100 text-slate-700 border-slate-200{% elif contract.status == 'TERMINATED' %}bg-red-50 text-red-700 border-red-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium border {% if contract.status == 'EXECUTED' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif contract.status == 'TERMINATED' %}bg-red-50 text-red-700 border-red-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
                                 {{ contract.status }}
                             </span>
                         </td>
                         <td class="px-5 py-3.5">
                             <div class="text-slate-900 font-medium">{{ contract.notice_cutoff_date|date:"Y-m-d" }}</div>
-                            {% if contract.urgency_level == 'urgent' %}
+                            {% if contract.urgency_level == 'auto_renewing' %}
+                                <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
+                                    Auto-Renewing on {{ contract.expiration_date|date:"Y-m-d" }}
+                                </span>
+                            {% elif contract.urgency_level == 'urgent' %}
                                 <span class="inline-flex mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
                                     {% if contract.days_to_cutoff < 0 %}Overdue ({{ contract.days_to_cutoff }}d){% else %}{{ contract.days_to_cutoff }}d left{% endif %}
                                 </span>
@@ -133,24 +205,38 @@
                         <td class="px-5 py-3.5">
                             {% include "contracts/_auto_email_toggle.html" %}
                         </td>
-                        <td class="px-5 py-3.5 text-right whitespace-nowrap space-x-2">
-                            <a href="{% url 'contracts_detail' contract.pos_owner_id %}"
-                               class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline">
-                                History
-                            </a>
-                            {% if contract.current_doc_id %}
-                                <a href="{% url 'contracts_document_pdf' contract.current_doc_id %}"
-                                   target="_blank"
-                                   class="text-xs font-medium text-blue-700 hover:underline">
-                                    PDF
+                        <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                            <div class="inline-flex items-center gap-2">
+                                <a href="{% url 'contracts_detail' contract.id %}"
+                                   class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline">
+                                    History
                                 </a>
-                            {% endif %}
-                            {% if can_write %}
-                                <a href="{% url 'contracts_upload_owner' contract.pos_owner_id %}"
-                                   class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
-                                    Update
-                                </a>
-                            {% endif %}
+                                {% if contract.current_doc_id %}
+                                    <a href="{% url 'contracts_document_pdf' contract.current_doc_id %}#navpanes=0&view=FitH"
+                                       target="_blank"
+                                       class="text-xs font-medium text-blue-700 hover:underline">
+                                        PDF
+                                    </a>
+                                {% endif %}
+                                {% if can_write %}
+                                    <a href="{% url 'contracts_upload_owner' contract.pos_owner_id %}"
+                                       class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                        Update
+                                    </a>
+                                {% endif %}
+                                {% if is_contract_admin %}
+                                    <form method="post"
+                                          action="{% url 'contracts_delete' contract.id %}"
+                                          onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} (Owner #{{ contract.pos_owner_id }}) and all stored PDFs?');"
+                                          class="inline">
+                                        {% csrf_token %}
+                                        <button type="submit"
+                                                class="inline-flex items-center px-2.5 py-1 rounded-md border border-red-300 bg-red-50 text-xs font-medium text-red-700 hover:bg-red-100">
+                                            Delete Contract
+                                        </button>
+                                    </form>
+                                {% endif %}
+                            </div>
                         </td>
                     </tr>
                     {% endwith %}

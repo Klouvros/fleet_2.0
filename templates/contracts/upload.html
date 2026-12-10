@@ -3,7 +3,7 @@
 {% block title %}Upload Owner Contract &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="space-y-4">
+<div class="w-full space-y-4">
     <div class="flex items-center justify-between">
         <div>
             <div class="text-xs text-slate-500">
@@ -17,9 +17,9 @@
         </a>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <!-- Left Pane: Live Embedded PDF Preview -->
-        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden sticky top-4">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <!-- Left Pane: Live Embedded PDF Preview (Wider & Taller) -->
+        <section class="lg:col-span-7 xl:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden sticky top-4">
             <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
                 <span class="text-sm font-semibold text-slate-800">PDF Preview</span>
                 <span id="pdf-preview-label" class="text-xs text-slate-500">
@@ -27,11 +27,11 @@
                 </span>
             </div>
 
-            <div class="relative bg-slate-100 min-h-[680px] flex items-center justify-center">
+            <div class="relative bg-slate-100 h-[calc(100vh-10.5rem)] min-h-[680px] flex items-center justify-center">
                 <iframe id="pdf-preview-frame"
-                        src="{{ current_doc_url }}"
+                        src="{% if current_doc_url %}{{ current_doc_url }}#navpanes=0&view=FitH{% endif %}"
                         title="Contract PDF Preview"
-                        class="w-full h-[680px] border-0 {% if not current_doc_url %}hidden{% endif %}"></iframe>
+                        class="w-full h-full border-0 {% if not current_doc_url %}hidden{% endif %}"></iframe>
                 <div id="pdf-preview-empty"
                      class="text-center p-8 text-slate-500 {% if current_doc_url %}hidden{% endif %}">
                     <p class="text-sm font-medium text-slate-700">No PDF loaded</p>
@@ -41,8 +41,8 @@
         </section>
 
         <!-- Right Pane: Structured Entry Form -->
-        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
-            <form method="post" enctype="multipart/form-data" class="space-y-5" id="contract-upload-form">
+        <section class="lg:col-span-5 xl:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+            <form method="post" enctype="multipart/form-data" class="space-y-4" id="contract-upload-form">
                 {% csrf_token %}
 
                 {% if form.non_field_errors %}
@@ -54,7 +54,7 @@
                 {% endif %}
 
                 <!-- Kept OUTSIDE the HTMX prefill target so selected PDF & owner selector persist cleanly -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-4 border-b border-slate-200">
+                <div class="space-y-3 pb-4 border-b border-slate-200">
                     <div>
                         <label for="id_pos_owner_id" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                             POS Owner *
@@ -107,15 +107,21 @@
 
 <script>
 (function () {
+    const PDF_VIEW_FRAGMENT = "#navpanes=0&view=FitH";
     const fileInput = document.getElementById("id_pdf_file");
     const iframe = document.getElementById("pdf-preview-frame");
     const emptyState = document.getElementById("pdf-preview-empty");
     const previewLabel = document.getElementById("pdf-preview-label");
     let currentBlobUrl = null;
 
+    function withPdfFragment(url) {
+        if (!url) return "";
+        return url.includes("#") ? url : url + PDF_VIEW_FRAGMENT;
+    }
+
     function showPreview(url, labelText) {
         if (url) {
-            iframe.src = url;
+            iframe.src = withPdfFragment(url);
             iframe.classList.remove("hidden");
             emptyState.classList.add("hidden");
             previewLabel.textContent = labelText;

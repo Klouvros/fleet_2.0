@@ -11,14 +11,25 @@ from django.utils import timezone
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.views.decorators.http import require_GET, require_POST
 
-from apps.contracts.forms import ContractUploadForm
-from apps.contracts.models import ContractDocument, OwnerContract
+from apps.contracts.forms import ContractUploadForm, get_active_owner_contract
+from apps.contracts.models import (
+    ContractDocument,
+    OwnerContract,
+    OwnerContractExemption,
+)
 from apps.contracts.permissions import (
+    contracts_admin_required,
     contracts_write_required,
     user_can_write_contracts,
     user_is_contract_admin,
 )
-from apps.contracts.services import save_contract_upload, toggle_contract_auto_email
+from apps.contracts.services import (
+    delete_owner_contract,
+    exempt_owner_from_contract,
+    remove_owner_contract_exemption,
+    save_contract_upload,
+    toggle_contract_auto_email,
+)
 from apps.core.permissions import staff_required
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
@@ -51,11 +62,11 @@ def _parse_owner_id(raw_value) -> int | None:
 def _build_prefill_initial(
     owner_id: int | None,
 ) -> tuple[dict, OwnerContract | None, PosOwner | None, list[dict]]:
-    """Build initial form data from OwnerContract if present, else PosOwner."""
+    """Build initial form data from latest non-terminated OwnerContract if present, else PosOwner."""
     if owner_id is None:
         return {
             "doc_type": ContractDocument.DocType.NEW,
-            "status": OwnerContract.Status.DRAFT,
+            "status": OwnerContract.Status.EXECUTED,
             "auto_renew": True,
             "renewal_term_months": 12,
             "notice_days": 60,
@@ -66,6 +77,8 @@ def _build_prefill_initial(
         OwnerContract.objects.select_related("current_doc")
         .prefetch_related("documents__uploaded_by")
         .filter(pos_owner_id=owner_id)
+        .exclude(status=OwnerContract.Status.TERMINATED)
+        .order_by("status", "-updated_at", "-id")
         .first()
     )
     pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
@@ -98,7 +111,7 @@ def _build_prefill_initial(
     initial = {
         "pos_owner_id": owner_id,
         "doc_type": ContractDocument.DocType.NEW,
-        "status": OwnerContract.Status.DRAFT,
+        "status": OwnerContract.Status.EXECUTED,
         "auto_renew": True,
         "renewal_term_months": 12,
         "notice_days": 60,
@@ -121,7 +134,7 @@ def contracts_dashboard(request):
     review_limit = today + timedelta(days=60)
 
     tab = request.GET.get("tab", "tracked").strip().lower()
-    if tab not in ("tracked", "missing"):
+    if tab not in ("tracked", "missing", "exempt"):
         tab = "tracked"
 
     query = request.GET.get("q", "").strip()
@@ -131,36 +144,53 @@ def contracts_dashboard(request):
 
     all_contracts = OwnerContract.objects.all()
     tracked_owner_ids = set(all_contracts.values_list("pos_owner_id", flat=True))
+    covered_owner_ids = set(
+        all_contracts.filter(
+            status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED]
+        ).values_list("pos_owner_id", flat=True)
+    )
+
+    exemptions_by_owner = {
+        ex.pos_owner_id: ex
+        for ex in OwnerContractExemption.objects.select_related("exempted_by")
+    }
+    exempt_owner_ids = set(exemptions_by_owner.keys())
 
     active_owners_qs = PosOwner.objects.active()
-    missing_owners_qs = active_owners_qs.exclude(owner_id__in=tracked_owner_ids)
+    missing_owners_qs = active_owners_qs.exclude(owner_id__in=covered_owner_ids).exclude(
+        owner_id__in=exempt_owner_ids
+    )
+    exempt_owners_qs = active_owners_qs.filter(owner_id__in=exempt_owner_ids)
 
     pos_owners_by_id = {
         owner.owner_id: owner
         for owner in PosOwner.objects.filter(owner_id__in=tracked_owner_ids)
     }
 
-    active_contract_statuses = [
-        OwnerContract.Status.DRAFT,
-        OwnerContract.Status.SENT,
-        OwnerContract.Status.EXECUTED,
-    ]
-    active_contracts = all_contracts.filter(status__in=active_contract_statuses)
+    executed_contracts = all_contracts.filter(status=OwnerContract.Status.EXECUTED)
+    auto_renewing_q = Q(
+        auto_renew=True,
+        notice_cutoff_date__lt=today,
+        expiration_date__gte=today,
+    )
 
     kpis = {
         "total_tracked": all_contracts.count(),
         "uncontracted_active": missing_owners_qs.count(),
-        "urgent_count": active_contracts.filter(
+        "exempt_count": exempt_owners_qs.count(),
+        "urgent_count": executed_contracts.filter(
             notice_cutoff_date__lte=urgent_limit
-        ).count(),
-        "review_window_count": active_contracts.filter(
+        )
+        .exclude(auto_renewing_q)
+        .count(),
+        "review_window_count": executed_contracts.filter(
             notice_cutoff_date__gt=urgent_limit,
             notice_cutoff_date__lte=review_limit,
         ).count(),
         "auto_email_enabled": all_contracts.filter(auto_email_enabled=True).count(),
     }
 
-    # Find owner_ids whose live medallions match the search query
+    # Find owner_ids whose live active medallions match the search query
     matching_medallion_owner_ids: set[int] = set()
     if query:
         q_lower = query.lower()
@@ -199,9 +229,10 @@ def contracts_dashboard(request):
             }
         )
 
-    missing_qs = missing_owners_qs.order_by("owner_name", "owner_id")
-    if query:
-        missing_q = (
+    def _filter_pos_owner_qs(qs):
+        if not query:
+            return qs.order_by("owner_name", "owner_id")
+        owner_q = (
             Q(owner_name__icontains=query)
             | Q(officer_name__icontains=query)
             | Q(corp_email__icontains=query)
@@ -209,15 +240,28 @@ def contracts_dashboard(request):
         )
         parsed_q_int = _parse_owner_id(query)
         if parsed_q_int is not None:
-            missing_q |= Q(owner_id=parsed_q_int)
-        missing_qs = missing_qs.filter(missing_q)
+            owner_q |= Q(owner_id=parsed_q_int)
+        return qs.filter(owner_q).order_by("owner_name", "owner_id")
 
     missing_owner_rows = []
-    for owner in missing_qs:
+    for owner in _filter_pos_owner_qs(missing_owners_qs):
         meds = medallions_by_owner.get(owner.owner_id, [])
         missing_owner_rows.append(
             {
                 "owner": owner,
+                "medallions": meds,
+                "medallion_count": len(meds),
+                "medallion_numbers": [m["medallion_no"] for m in meds],
+            }
+        )
+
+    exempt_owner_rows = []
+    for owner in _filter_pos_owner_qs(exempt_owners_qs):
+        meds = medallions_by_owner.get(owner.owner_id, [])
+        exempt_owner_rows.append(
+            {
+                "owner": owner,
+                "exemption": exemptions_by_owner[owner.owner_id],
                 "medallions": meds,
                 "medallion_count": len(meds),
                 "medallion_numbers": [m["medallion_no"] for m in meds],
@@ -232,7 +276,9 @@ def contracts_dashboard(request):
         "kpis": kpis,
         "contract_rows": contract_rows,
         "missing_owner_rows": missing_owner_rows,
+        "exempt_owner_rows": exempt_owner_rows,
         "can_write": user_can_write_contracts(request.user),
+        "is_contract_admin": user_is_contract_admin(request.user),
     }
 
     if request.headers.get("HX-Request") == "true":
@@ -254,10 +300,7 @@ def upload_contract(request, owner_id: int | None = None):
     if request.method == "POST":
         form = ContractUploadForm(request.POST, request.FILES, user=request.user)
         existing_contract = (
-            OwnerContract.objects.select_related("current_doc")
-            .prefetch_related("documents__uploaded_by")
-            .filter(pos_owner_id=selected_owner_id)
-            .first()
+            get_active_owner_contract(selected_owner_id)
             if selected_owner_id is not None
             else None
         )
@@ -287,17 +330,23 @@ def upload_contract(request, owner_id: int | None = None):
                 f"Saved contract for {contract.counterparty_name} (Owner #{contract.pos_owner_id}, "
                 f"{document.doc_type} v{document.version_number}).",
             )
-            return redirect("contracts_detail", owner_id=contract.pos_owner_id)
+            return redirect("contracts_detail", contract_id=contract.id)
     else:
         initial, existing_contract, pos_owner, owner_medallions = _build_prefill_initial(
             selected_owner_id
         )
         form = ContractUploadForm(initial=initial, user=request.user)
 
-    # Dropdown shows active POS owners, plus the existing tracked contract's owner if inactive
-    dropdown_q = PosOwner.active_q()
+    # Dropdown shows active, non-exempt POS owners, plus the selected/existing contract's owner if inactive or exempt
+    exempt_owner_ids = set(
+        OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
+    )
+    active_non_exempt_q = PosOwner.active_q() & ~Q(owner_id__in=exempt_owner_ids)
+    dropdown_q = active_non_exempt_q
     if existing_contract is not None:
         dropdown_q = dropdown_q | Q(owner_id=existing_contract.pos_owner_id)
+    elif selected_owner_id is not None:
+        dropdown_q = dropdown_q | Q(owner_id=selected_owner_id)
 
     pos_owners = [
         {
@@ -363,20 +412,25 @@ def htmx_prefill(request):
 
 @staff_required
 @require_GET
-def contract_detail(request, owner_id: int):
+def contract_detail(request, contract_id: int):
     contract = get_object_or_404(
         OwnerContract.objects.select_related("current_doc", "updated_by").prefetch_related(
             "documents__uploaded_by",
             "alert_logs",
         ),
-        pos_owner_id=owner_id,
+        pk=contract_id,
     )
-    pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
+    pos_owner = PosOwner.objects.filter(owner_id=contract.pos_owner_id).first()
     owner_medallions = list(
         PosMedallion.objects.active()
-        .filter(owner_id=owner_id)
+        .filter(owner_id=contract.pos_owner_id)
         .values("medallion_no", "plate", "status", "tlc_inspection_due")
         .order_by("medallion_no", "taxi_id")
+    )
+    current_doc_url = (
+        reverse("contracts_document_pdf", kwargs={"doc_id": contract.current_doc_id})
+        if contract.current_doc_id
+        else ""
     )
 
     context = {
@@ -386,7 +440,9 @@ def contract_detail(request, owner_id: int):
         "owner_medallions": owner_medallions,
         "documents": contract.documents.all(),
         "alert_logs": contract.alert_logs.all()[:50],
+        "current_doc_url": current_doc_url,
         "can_write": user_can_write_contracts(request.user),
+        "is_contract_admin": user_is_contract_admin(request.user),
     }
     return render(request, "contracts/detail.html", context)
 
@@ -394,8 +450,8 @@ def contract_detail(request, owner_id: int):
 @staff_required
 @contracts_write_required
 @require_POST
-def toggle_auto_email(request, owner_id: int):
-    contract = get_object_or_404(OwnerContract, pos_owner_id=owner_id)
+def toggle_auto_email(request, contract_id: int):
+    contract = get_object_or_404(OwnerContract, pk=contract_id)
     contract = toggle_contract_auto_email(user=request.user, contract=contract)
 
     if request.headers.get("HX-Request") == "true":
@@ -411,6 +467,60 @@ def toggle_auto_email(request, owner_id: int):
         f"for {contract.counterparty_name} (Owner #{contract.pos_owner_id}).",
     )
     next_url = request.POST.get("next") or reverse("contracts_dashboard")
+    return redirect(next_url)
+
+
+@staff_required
+@contracts_admin_required
+@require_POST
+def delete_contract(request, contract_id: int):
+    contract = get_object_or_404(OwnerContract, pk=contract_id)
+    owner_name = contract.counterparty_name
+    owner_id = contract.pos_owner_id
+    delete_owner_contract(user=request.user, contract=contract)
+    messages.success(
+        request,
+        f"Deleted contract #{contract_id} for {owner_name} (Owner #{owner_id}) and removed stored PDFs.",
+    )
+    return redirect("contracts_dashboard")
+
+
+@staff_required
+@contracts_write_required
+@require_POST
+def exempt_owner(request, pos_owner_id: int):
+    reason = request.POST.get("reason", "Executive / No Contract Required")
+    exemption, created = exempt_owner_from_contract(
+        user=request.user,
+        pos_owner_id=pos_owner_id,
+        reason=reason,
+    )
+    if created:
+        messages.success(
+            request,
+            f"Owner #{pos_owner_id} marked exempt ({exemption.reason}).",
+        )
+    else:
+        messages.info(request, f"Owner #{pos_owner_id} is already exempt.")
+
+    next_url = request.POST.get("next") or (reverse("contracts_dashboard") + "?tab=missing")
+    return redirect(next_url)
+
+
+@staff_required
+@contracts_write_required
+@require_POST
+def remove_exemption(request, pos_owner_id: int):
+    removed = remove_owner_contract_exemption(
+        user=request.user,
+        pos_owner_id=pos_owner_id,
+    )
+    if removed:
+        messages.success(request, f"Removed contract exemption for Owner #{pos_owner_id}.")
+    else:
+        messages.info(request, f"No active exemption found for Owner #{pos_owner_id}.")
+
+    next_url = request.POST.get("next") or (reverse("contracts_dashboard") + "?tab=exempt")
     return redirect(next_url)
 
 
