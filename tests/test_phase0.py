@@ -1,3 +1,4 @@
+import html
 from decimal import Decimal
 
 import psycopg
@@ -48,13 +49,17 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     response = client.get("/ops/")
     assert response.status_code == 200
     body = response.content.decode()
+    unescaped_body = html.unescape(body)
 
     assert "1A32" in body
     assert "Y201432C" in body
     assert "Harbor Cab Holdings" in body
     assert "6R81" in body
     assert 'data-sync-status="fresh"' in body
-    assert "POS Synced:" in body
+    assert "Bekman's Synced:" in unescaped_body
+    assert "Bekman's Medallions" in unescaped_body
+    assert "Medallion Owner Contracts" in unescaped_body
+    assert "POS Synced:" not in unescaped_body
 
     # Inactive medallions and historical duplicate 1A32 (Y199432C) must be excluded from /ops/
     assert "7G61" not in body
@@ -194,9 +199,12 @@ def test_sync_badge_turns_stale_when_heartbeat_is_20_minutes_old(client, seeded_
     stale_response = client.get("/ops/")
     assert stale_response.status_code == 200
     stale_body = stale_response.content.decode()
+    unescaped_stale = html.unescape(stale_body)
     assert 'data-sync-status="stale"' in stale_body
     assert "bg-red-50" in stale_body
     assert "pos-sync-warning-banner" in stale_body
+    assert "Bekman's Sync Stale:" in unescaped_stale
+    assert "Bekman's mirror data is stale" in unescaped_stale
     assert "20m ago" in stale_body
 
 

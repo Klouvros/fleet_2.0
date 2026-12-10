@@ -12,14 +12,14 @@
         </div>
     {% elif pos_owner %}
         <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-800">
-            Pre-filled from POS mirror for <strong>{{ pos_owner.owner_name }}</strong>
+            Pre-filled from Bekman's for <strong>{{ pos_owner.owner_name }}</strong>
             (Owner <span class="font-mono">#{{ pos_owner.owner_id }}</span>).
         </div>
     {% endif %}
 
     {% if pos_owner or owner_medallions %}
         <div class="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 space-y-1">
-            <div class="font-semibold text-slate-800">Synced POS Reference (Read-Only)</div>
+            <div class="font-semibold text-slate-800">Synced Bekman's Reference (Read-Only)</div>
             <div>
                 <span class="text-slate-500">Live Active Medallions ({{ owner_medallions|length }}):</span>
                 {% if owner_medallions %}
@@ -30,12 +30,6 @@
                     <span class="text-slate-400">None synced</span>
                 {% endif %}
             </div>
-            {% if pos_owner and pos_owner.pos_exp_date %}
-                <div>
-                    <span class="text-slate-500">POS Exp Date:</span>
-                    <span class="font-mono font-medium text-slate-900">{{ pos_owner.pos_exp_date|date:"Y-m-d" }}</span>
-                </div>
-            {% endif %}
         </div>
     {% endif %}
 

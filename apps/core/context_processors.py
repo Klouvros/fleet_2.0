@@ -13,7 +13,7 @@ def pos_sync_status(request):
             "is_fresh": False,
             "status": "stale",
             "age_minutes": None,
-            "label": "POS Sync Missing",
+            "label": "Bekman's Sync Offline",
             "last_success_at": None,
         }
     }
@@ -34,10 +34,10 @@ def pos_sync_status(request):
     )
 
     if is_fresh:
-        label = f"POS Synced: {age_minutes}m ago"
+        label = f"Bekman's Synced: {age_minutes}m ago"
         status = "fresh"
     else:
-        label = f"POS Sync Stale: {age_minutes}m ago"
+        label = f"Bekman's Sync Stale: {age_minutes}m ago"
         status = "stale"
 
     return {

@@ -243,7 +243,7 @@ class Command(BaseCommand):
             )
             body = (
                 f"Internal 90-day owner contract review notice:\n"
-                f"Owner: {contract.counterparty_name} (POS Owner #{contract.pos_owner_id})\n"
+                f"Owner: {contract.counterparty_name} (Bekman's Owner #{contract.pos_owner_id})\n"
                 f"Officer: {contract.officer_name or 'N/A'}\n"
                 f"Medallions ({len(medallion_list)}): {meds_display}\n"
                 f"Status: {contract.status}\n"
@@ -303,7 +303,7 @@ class Command(BaseCommand):
         )
         body = (
             f"URGENT OWNER CONTRACT ESCALATION ({milestone}):\n"
-            f"Owner: {contract.counterparty_name} (POS Owner #{contract.pos_owner_id})\n"
+            f"Owner: {contract.counterparty_name} (Bekman's Owner #{contract.pos_owner_id})\n"
             f"Officer: {contract.officer_name or 'N/A'}\n"
             f"Medallions ({len(medallion_list)}): {meds_display}\n"
             f"Status: {contract.status}\n"
@@ -451,12 +451,12 @@ class Command(BaseCommand):
             .count()
         )
 
-        subject = f"[Monday Heartbeat] Fleet 2.0 Owner Contracts Summary ({today.isoformat()})"
+        subject = f"[Monday Heartbeat] Fleet 2.0 Medallion Owner Contracts Summary ({today.isoformat()})"
         body = (
-            f"Weekly Owner Contracts Heartbeat Summary ({today.isoformat()}):\n"
+            f"Weekly Medallion Owner Contracts Heartbeat Summary ({today.isoformat()}):\n"
             f"- Total Tracked Contracts: {total_tracked}\n"
-            f"- Missing Active POS Owners: {missing_count}\n"
-            f"- Exempt Active POS Owners: {len(exempt_owner_ids)}\n"
+            f"- Missing Active Bekman's Owners: {missing_count}\n"
+            f"- Exempt Active Bekman's Owners: {len(exempt_owner_ids)}\n"
             f"- Urgent (<=14d / Overdue): {urgent_count}\n"
             f"- Review Window (15-60d): {review_count}\n"
             f"- Alerts Evaluated Today: {planned_count}\n"

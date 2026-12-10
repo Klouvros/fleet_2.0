@@ -1,20 +1,20 @@
 {% extends "base.html" %}
 
-{% block title %}{{ contract.counterparty_name }} Contract &middot; Fleet 2.0 Ops{% endblock %}
+{% block title %}{{ contract.counterparty_name }} &middot; Medallion Owner Contracts &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
 <div class="w-full space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
             <div class="text-xs text-slate-500">
-                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Owner #{{ contract.pos_owner_id }} (Contract #{{ contract.id }})
+                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Medallion Owner Contracts</a> / Owner #{{ contract.pos_owner_id }} (Contract #{{ contract.id }})
             </div>
             <h1 class="text-2xl font-bold text-slate-900 mt-1 flex items-center gap-2 flex-wrap">
                 <span>{{ contract.counterparty_name }}</span>
                 <span class="text-base font-mono font-normal text-slate-500">#{{ contract.pos_owner_id }}</span>
                 {% if pos_owner_inactive %}
                     <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
-                        POS Inactive
+                        Bekman's Inactive
                     </span>
                 {% endif %}
                 {% if contract.urgency_level == 'auto_renewing' %}
@@ -108,11 +108,11 @@
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">POS Owner Reference</h2>
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">Bekman's Owner Reference</h2>
             {% if pos_owner %}
                 <dl class="space-y-2.5 text-sm">
                     <div class="flex justify-between">
-                        <dt class="text-slate-500">POS Status</dt>
+                        <dt class="text-slate-500">Bekman's Status</dt>
                         <dd class="font-medium text-slate-900">{{ pos_owner.status }}</dd>
                     </div>
                     <div class="flex justify-between">
@@ -124,16 +124,12 @@
                         <dd class="text-slate-900">{{ pos_owner.officer_name|default:"-" }}</dd>
                     </div>
                     <div class="flex justify-between">
-                        <dt class="text-slate-500">POS Exp Date</dt>
-                        <dd class="text-slate-900">{% if pos_owner.pos_exp_date %}{{ pos_owner.pos_exp_date|date:"Y-m-d" }}{% else %}-{% endif %}</dd>
-                    </div>
-                    <div class="flex justify-between">
                         <dt class="text-slate-500">Cell / Phone</dt>
                         <dd class="text-slate-900">{{ pos_owner.cell_phone|default:pos_owner.phone|default:"-" }}</dd>
                     </div>
                 </dl>
             {% else %}
-                <p class="text-sm text-slate-500">No matching row found in <code>pos_mirror.pos_owners</code>.</p>
+                <p class="text-sm text-slate-500">No matching owner record found in Bekman's.</p>
             {% endif %}
         </div>
     </div>
@@ -158,7 +154,7 @@
     <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
             <h2 class="text-base font-semibold text-slate-900">Live Active Medallions ({{ owner_medallions|length }})</h2>
-            <span class="text-xs text-slate-500">Read-only active rows from <code>pos_mirror.pos_medallions</code></span>
+            <span class="text-xs text-slate-500">Read-only active rows synced from Bekman's</span>
         </div>
         <div class="w-full overflow-x-auto">
             <table class="w-full divide-y divide-slate-200 text-sm">

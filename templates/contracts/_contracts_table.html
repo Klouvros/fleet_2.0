@@ -6,8 +6,7 @@
                     <th class="px-5 py-3">Owner</th>
                     <th class="px-5 py-3">Officer</th>
                     <th class="px-5 py-3">Live Active Medallions</th>
-                    <th class="px-5 py-3">POS Email / Phone</th>
-                    <th class="px-5 py-3">POS Exp Date</th>
+                    <th class="px-5 py-3">Bekman's Email / Phone</th>
                     <th class="px-5 py-3 text-right">Actions</th>
                 </tr>
             </thead>
@@ -30,9 +29,6 @@
                         <td class="px-5 py-3.5 text-slate-600">
                             <div>{{ row.owner.corp_email|default:"-" }}</div>
                             <div class="text-xs text-slate-400">{{ row.owner.cell_phone|default:row.owner.phone|default:"" }}</div>
-                        </td>
-                        <td class="px-5 py-3.5 text-slate-600">
-                            {% if row.owner.pos_exp_date %}{{ row.owner.pos_exp_date|date:"Y-m-d" }}{% else %}-{% endif %}
                         </td>
                         <td class="px-5 py-3.5 text-right whitespace-nowrap">
                             {% if can_write %}
@@ -58,8 +54,8 @@
                     </tr>
                 {% empty %}
                     <tr>
-                        <td colspan="6" class="px-5 py-8 text-center text-slate-500">
-                            All active non-exempt POS owners have tracked contracts{% if query %} matching "{{ query }}"{% endif %}.
+                        <td colspan="5" class="px-5 py-8 text-center text-slate-500">
+                            All active non-exempt Bekman's owners have tracked contracts{% if query %} matching "{{ query }}"{% endif %}.
                         </td>
                     </tr>
                 {% endfor %}
@@ -131,7 +127,7 @@
                     <th class="px-5 py-3">Live Medallions</th>
                     <th class="px-5 py-3">Status</th>
                     <th class="px-5 py-3">Notice Cutoff</th>
-                    <th class="px-5 py-3">Expiration</th>
+                    <th class="px-5 py-3">Expiration Date</th>
                     <th class="px-5 py-3">Auto-Renew</th>
                     <th class="px-5 py-3">Auto-Email</th>
                     <th class="px-5 py-3 text-right">Actions</th>
@@ -148,7 +144,7 @@
                                 </a>
                                 {% if row.pos_owner_inactive %}
                                     <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-300">
-                                        POS Inactive
+                                        Bekman's Inactive
                                     </span>
                                 {% endif %}
                             </div>
