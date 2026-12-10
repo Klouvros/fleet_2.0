@@ -236,3 +236,128 @@ def test_upsert_pos_mirror_and_soft_delete_missing_presets(sync_writer_conn):
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 8011;")
             cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id = 801;")
         sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn):
+    owner_row = normalize_owner_row(
+        (
+            811, "Idempotent Owner LLC", "Initial Officer", 1, "ACTIVE", 1,
+            "idem@example.com", "917-555-8111", "212-555-8111",
+            "10 Broadway", "New York", "NY", "10004", "A811", 1,
+            datetime(2024, 1, 1), datetime(2027, 1, 1), "Unchanged note",
+        )
+    )
+    medallion_row = normalize_medallion_row(
+        (
+            8111, "8I11", "Y811001C", "VIN811", "2024", "TOYOTA", "CAMRY",
+            0, "EZ811", 1, "ACTIVE", 811, "Idempotent Owner LLC", "Idem Co",
+            "idem@example.com", "10 Broadway", "New York", "NY", "10004",
+            "10 Broadway", "New York", "NY", "10004", 0, Decimal("0.00"), "",
+            8101, None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+    )
+    driver_row = normalize_driver_row(
+        (
+            8101, "Idem", "Driver", "I", "ID", "917-555-8112", None,
+            "idemdriver@example.com", "5481001", None, "NY8101", "NY", None, None,
+            1, Decimal("0.00"), "8I11", "Y811001C", 1, "Weekly", 750, "500",
+            Decimal("100.00"), 0, 0, None, None,
+        )
+    )
+    preset_row = normalize_preset_row(
+        (
+            9811, 8101, 10, "Weekly Lease", Decimal("750.00"), None,
+            datetime(2026, 1, 1), datetime(2027, 1, 1), 7, 1, "WEEKLY",
+            Decimal("0.00"), Decimal("0.00"), False, False, "Unchanged preset",
+        )
+    )
+
+    try:
+        # Pass 1: inserts all 4 rows
+        pass1 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[owner_row],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_row],
+        )
+        assert pass1["owners_modified"] == 1
+        assert pass1["medallions_modified"] == 1
+        assert pass1["drivers_modified"] == 1
+        assert pass1["presets_modified"] == 1
+
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_owners WHERE owner_id = 811;")
+            owner_synced_1 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_medallions WHERE taxi_id = 8111;")
+            med_synced_1 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_drivers WHERE driver_id = 8101;")
+            drv_synced_1 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_driver_presets WHERE driver_preset_id = 9811;")
+            preset_synced_1 = cur.fetchone()[0]
+            cur.execute(
+                "SELECT last_success_at FROM pos_mirror.pos_sync_heartbeat WHERE job_name = %s;",
+                (HEARTBEAT_JOB_NAME,),
+            )
+            hb_1 = cur.fetchone()[0]
+
+        # Pass 2: identical data -> 0 rows modified, synced_at untouched, heartbeat refreshed
+        pass2 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[owner_row],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_row],
+        )
+        assert pass2["owners_modified"] == 0
+        assert pass2["medallions_modified"] == 0
+        assert pass2["drivers_modified"] == 0
+        assert pass2["presets_modified"] == 0
+        assert pass2["soft_deleted_presets"] == 0
+        assert pass2["total_modified"] == 0
+
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_owners WHERE owner_id = 811;")
+            owner_synced_2 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_medallions WHERE taxi_id = 8111;")
+            med_synced_2 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_drivers WHERE driver_id = 8101;")
+            drv_synced_2 = cur.fetchone()[0]
+            cur.execute("SELECT synced_at FROM pos_mirror.pos_driver_presets WHERE driver_preset_id = 9811;")
+            preset_synced_2 = cur.fetchone()[0]
+            cur.execute(
+                "SELECT last_success_at, status FROM pos_mirror.pos_sync_heartbeat WHERE job_name = %s;",
+                (HEARTBEAT_JOB_NAME,),
+            )
+            hb_2, hb_status = cur.fetchone()
+
+        assert owner_synced_2 == owner_synced_1
+        assert med_synced_2 == med_synced_1
+        assert drv_synced_2 == drv_synced_1
+        assert preset_synced_2 == preset_synced_1
+        assert hb_status == "OK"
+        assert hb_2 > hb_1
+
+        # Pass 3: mutating one business field updates ONLY that table
+        updated_owner_row = list(owner_row)
+        updated_owner_row[2] = "Updated Officer"
+        pass3 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[tuple(updated_owner_row)],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_row],
+        )
+        assert pass3["owners_modified"] == 1
+        assert pass3["medallions_modified"] == 0
+        assert pass3["drivers_modified"] == 0
+        assert pass3["presets_modified"] == 0
+        assert pass3["total_modified"] == 1
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id = 9811;")
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 8101;")
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 8111;")
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id = 811;")
+        sync_writer_conn.commit()

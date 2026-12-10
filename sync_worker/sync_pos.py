@@ -14,6 +14,7 @@ Usage:
 import argparse
 import os
 import sys
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
@@ -425,9 +426,16 @@ def upsert_pos_mirror(
     presets: list[tuple],
 ) -> dict[str, int]:
     """
-    Batch-upsert all 4 pos_mirror tables, soft-delete stale presets missing from
-    the active POS list, and update pos_sync_heartbeat in a single transaction.
+    Batch-upsert all 4 pos_mirror tables (skipping unchanged tuples via
+    IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
+    missing from the active POS list, and update pos_sync_heartbeat in one transaction.
     """
+    owners_modified = 0
+    medallions_modified = 0
+    drivers_modified = 0
+    presets_modified = 0
+    soft_deleted_presets = 0
+
     with pg_conn.cursor() as cur:
         if owners:
             cur.executemany(
@@ -460,10 +468,48 @@ def upsert_pos_mirror(
                     date_hire = EXCLUDED.date_hire,
                     pos_exp_date = EXCLUDED.pos_exp_date,
                     pos_note = EXCLUDED.pos_note,
-                    synced_at = NOW();
+                    synced_at = NOW()
+                WHERE (
+                    pos_owners.owner_name,
+                    pos_owners.officer_name,
+                    pos_owners.status_id,
+                    pos_owners.status,
+                    pos_owners.tco,
+                    pos_owners.corp_email,
+                    pos_owners.cell_phone,
+                    pos_owners.phone,
+                    pos_owners.address,
+                    pos_owners.city,
+                    pos_owners.state,
+                    pos_owners.zip,
+                    pos_owners.a_num,
+                    pos_owners.sms_enabled,
+                    pos_owners.date_hire,
+                    pos_owners.pos_exp_date,
+                    pos_owners.pos_note
+                ) IS DISTINCT FROM (
+                    EXCLUDED.owner_name,
+                    EXCLUDED.officer_name,
+                    EXCLUDED.status_id,
+                    EXCLUDED.status,
+                    EXCLUDED.tco,
+                    EXCLUDED.corp_email,
+                    EXCLUDED.cell_phone,
+                    EXCLUDED.phone,
+                    EXCLUDED.address,
+                    EXCLUDED.city,
+                    EXCLUDED.state,
+                    EXCLUDED.zip,
+                    EXCLUDED.a_num,
+                    EXCLUDED.sms_enabled,
+                    EXCLUDED.date_hire,
+                    EXCLUDED.pos_exp_date,
+                    EXCLUDED.pos_note
+                );
                 """,
                 owners,
             )
+            owners_modified = max(0, cur.rowcount)
 
         if medallions:
             cur.executemany(
@@ -527,10 +573,90 @@ def upsert_pos_mirror(
                     wcomp_policy = EXCLUDED.wcomp_policy,
                     wcomp_policy_to = EXCLUDED.wcomp_policy_to,
                     pos_note = EXCLUDED.pos_note,
-                    synced_at = NOW();
+                    synced_at = NOW()
+                WHERE (
+                    pos_medallions.medallion_no,
+                    pos_medallions.plate,
+                    pos_medallions.vin,
+                    pos_medallions.make_year,
+                    pos_medallions.maker,
+                    pos_medallions.model,
+                    pos_medallions.wav_accessible,
+                    pos_medallions.ezpass_num,
+                    pos_medallions.status_id,
+                    pos_medallions.status,
+                    pos_medallions.owner_id,
+                    pos_medallions.owner_name,
+                    pos_medallions.company_name,
+                    pos_medallions.owner_email,
+                    pos_medallions.address,
+                    pos_medallions.city,
+                    pos_medallions.state,
+                    pos_medallions.zip,
+                    pos_medallions.mail_address,
+                    pos_medallions.mail_city,
+                    pos_medallions.mail_state,
+                    pos_medallions.mail_zip,
+                    pos_medallions.dr_manager_id,
+                    pos_medallions.dr_manager_lease,
+                    pos_medallions.man_driver,
+                    pos_medallions.current_driver_id,
+                    pos_medallions.date_checkout,
+                    pos_medallions.tlc_inspection_due,
+                    pos_medallions.milerun_due,
+                    pos_medallions.state_insp_due,
+                    pos_medallions.registr_exp,
+                    pos_medallions.ins_company,
+                    pos_medallions.ins_policy,
+                    pos_medallions.ins_policy_to,
+                    pos_medallions.wcomp_company,
+                    pos_medallions.wcomp_policy,
+                    pos_medallions.wcomp_policy_to,
+                    pos_medallions.pos_note
+                ) IS DISTINCT FROM (
+                    EXCLUDED.medallion_no,
+                    EXCLUDED.plate,
+                    EXCLUDED.vin,
+                    EXCLUDED.make_year,
+                    EXCLUDED.maker,
+                    EXCLUDED.model,
+                    EXCLUDED.wav_accessible,
+                    EXCLUDED.ezpass_num,
+                    EXCLUDED.status_id,
+                    EXCLUDED.status,
+                    EXCLUDED.owner_id,
+                    EXCLUDED.owner_name,
+                    EXCLUDED.company_name,
+                    EXCLUDED.owner_email,
+                    EXCLUDED.address,
+                    EXCLUDED.city,
+                    EXCLUDED.state,
+                    EXCLUDED.zip,
+                    EXCLUDED.mail_address,
+                    EXCLUDED.mail_city,
+                    EXCLUDED.mail_state,
+                    EXCLUDED.mail_zip,
+                    EXCLUDED.dr_manager_id,
+                    EXCLUDED.dr_manager_lease,
+                    EXCLUDED.man_driver,
+                    EXCLUDED.current_driver_id,
+                    EXCLUDED.date_checkout,
+                    EXCLUDED.tlc_inspection_due,
+                    EXCLUDED.milerun_due,
+                    EXCLUDED.state_insp_due,
+                    EXCLUDED.registr_exp,
+                    EXCLUDED.ins_company,
+                    EXCLUDED.ins_policy,
+                    EXCLUDED.ins_policy_to,
+                    EXCLUDED.wcomp_company,
+                    EXCLUDED.wcomp_policy,
+                    EXCLUDED.wcomp_policy_to,
+                    EXCLUDED.pos_note
+                );
                 """,
                 medallions,
             )
+            medallions_modified = max(0, cur.rowcount)
 
         if drivers:
             cur.executemany(
@@ -578,12 +704,67 @@ def upsert_pos_mirror(
                     alert = EXCLUDED.alert,
                     alert_message = EXCLUDED.alert_message,
                     pos_note = EXCLUDED.pos_note,
-                    synced_at = NOW();
+                    synced_at = NOW()
+                WHERE (
+                    pos_drivers.first_name,
+                    pos_drivers.last_name,
+                    pos_drivers.middle_initial,
+                    pos_drivers.nickname,
+                    pos_drivers.cell_phone,
+                    pos_drivers.home_phone,
+                    pos_drivers.email,
+                    pos_drivers.hack_license,
+                    pos_drivers.tlc_exp,
+                    pos_drivers.dmv_license,
+                    pos_drivers.dmv_state,
+                    pos_drivers.dmv_exp,
+                    pos_drivers.date_hire,
+                    pos_drivers.status_id,
+                    pos_drivers.balance,
+                    pos_drivers.medallion_no,
+                    pos_drivers.plate,
+                    pos_drivers.lease_type_id,
+                    pos_drivers.lease_type_txt,
+                    pos_drivers.driver_rate,
+                    pos_drivers.deposit,
+                    pos_drivers.compliance,
+                    pos_drivers.pause,
+                    pos_drivers.alert,
+                    pos_drivers.alert_message,
+                    pos_drivers.pos_note
+                ) IS DISTINCT FROM (
+                    EXCLUDED.first_name,
+                    EXCLUDED.last_name,
+                    EXCLUDED.middle_initial,
+                    EXCLUDED.nickname,
+                    EXCLUDED.cell_phone,
+                    EXCLUDED.home_phone,
+                    EXCLUDED.email,
+                    EXCLUDED.hack_license,
+                    EXCLUDED.tlc_exp,
+                    EXCLUDED.dmv_license,
+                    EXCLUDED.dmv_state,
+                    EXCLUDED.dmv_exp,
+                    EXCLUDED.date_hire,
+                    EXCLUDED.status_id,
+                    EXCLUDED.balance,
+                    EXCLUDED.medallion_no,
+                    EXCLUDED.plate,
+                    EXCLUDED.lease_type_id,
+                    EXCLUDED.lease_type_txt,
+                    EXCLUDED.driver_rate,
+                    EXCLUDED.deposit,
+                    EXCLUDED.compliance,
+                    EXCLUDED.pause,
+                    EXCLUDED.alert,
+                    EXCLUDED.alert_message,
+                    EXCLUDED.pos_note
+                );
                 """,
                 drivers,
             )
+            drivers_modified = max(0, cur.rowcount)
 
-        soft_deleted_presets = 0
         if presets:
             cur.executemany(
                 """
@@ -615,10 +796,44 @@ def upsert_pos_mirror(
                     pause = EXCLUDED.pause,
                     deleted = EXCLUDED.deleted,
                     note = EXCLUDED.note,
-                    synced_at = NOW();
+                    synced_at = NOW()
+                WHERE (
+                    pos_driver_presets.driver_id,
+                    pos_driver_presets.expense_type_id,
+                    pos_driver_presets.expense_type,
+                    pos_driver_presets.amount,
+                    pos_driver_presets.su_amount,
+                    pos_driver_presets.date_from,
+                    pos_driver_presets.date_to,
+                    pos_driver_presets.period,
+                    pos_driver_presets.day_of_period,
+                    pos_driver_presets.per_type,
+                    pos_driver_presets.total_amount,
+                    pos_driver_presets.amount_left,
+                    pos_driver_presets.pause,
+                    pos_driver_presets.deleted,
+                    pos_driver_presets.note
+                ) IS DISTINCT FROM (
+                    EXCLUDED.driver_id,
+                    EXCLUDED.expense_type_id,
+                    EXCLUDED.expense_type,
+                    EXCLUDED.amount,
+                    EXCLUDED.su_amount,
+                    EXCLUDED.date_from,
+                    EXCLUDED.date_to,
+                    EXCLUDED.period,
+                    EXCLUDED.day_of_period,
+                    EXCLUDED.per_type,
+                    EXCLUDED.total_amount,
+                    EXCLUDED.amount_left,
+                    EXCLUDED.pause,
+                    EXCLUDED.deleted,
+                    EXCLUDED.note
+                );
                 """,
                 presets,
             )
+            presets_modified = max(0, cur.rowcount)
 
             # Mark any previously synced active presets absent from the POS active list as deleted
             active_preset_ids = [row[0] for row in presets if row[0] is not None]
@@ -633,9 +848,16 @@ def upsert_pos_mirror(
                     """,
                     (active_preset_ids,),
                 )
-                soft_deleted_presets = cur.rowcount
+                soft_deleted_presets = max(0, cur.rowcount)
 
         total_rows = len(owners) + len(medallions) + len(drivers) + len(presets)
+        total_modified = (
+            owners_modified
+            + medallions_modified
+            + drivers_modified
+            + presets_modified
+            + soft_deleted_presets
+        )
         cur.execute(
             """
             INSERT INTO pos_mirror.pos_sync_heartbeat (
@@ -661,8 +883,13 @@ def upsert_pos_mirror(
         "medallions": len(medallions),
         "drivers": len(drivers),
         "presets": len(presets),
+        "owners_modified": owners_modified,
+        "medallions_modified": medallions_modified,
+        "drivers_modified": drivers_modified,
+        "presets_modified": presets_modified,
         "soft_deleted_presets": soft_deleted_presets,
         "total_rows": total_rows,
+        "total_modified": total_modified,
     }
 
 
@@ -694,11 +921,13 @@ def record_sync_error(pg_conn: psycopg.Connection, error_message: str) -> None:
 
 
 def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
+    started_at = time.monotonic()
     pg_conn = None
     sql_conn = None
     try:
         sql_conn = get_sqlserver_connection()
         data = fetch_pos_data(sql_conn)
+        fetch_elapsed = time.monotonic() - started_at
 
         if dry_run:
             total = (
@@ -708,7 +937,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 + len(data["presets"])
             )
             print(
-                f"[DRY-RUN] Fetched from SQL Server: "
+                f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
                 f"owners={len(data['owners'])}, "
                 f"medallions={len(data['medallions'])}, "
                 f"drivers={len(data['drivers'])}, "
@@ -717,6 +946,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             )
             return 0
 
+        upsert_started_at = time.monotonic()
         pg_conn = get_postgres_sync_connection(dbname=dbname)
         counts = upsert_pos_mirror(
             pg_conn,
@@ -725,17 +955,25 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             drivers=data["drivers"],
             presets=data["presets"],
         )
+        upsert_elapsed = time.monotonic() - upsert_started_at
+        total_elapsed = time.monotonic() - started_at
+
         print(
-            f"[OK] POS sync complete: "
-            f"owners={counts['owners']}, medallions={counts['medallions']}, "
-            f"drivers={counts['drivers']}, presets={counts['presets']}, "
-            f"soft_deleted_presets={counts['soft_deleted_presets']}, "
-            f"rows_synced={counts['total_rows']}."
+            f"[OK] POS sync complete in {total_elapsed:.2f}s "
+            f"(fetch={fetch_elapsed:.2f}s, upsert={upsert_elapsed:.2f}s): "
+            f"fetched={counts['total_rows']} "
+            f"[owners={counts['owners']}, medallions={counts['medallions']}, "
+            f"drivers={counts['drivers']}, presets={counts['presets']}], "
+            f"modified={counts['total_modified']} "
+            f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
+            f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
+            f"soft_deleted_presets={counts['soft_deleted_presets']}]."
         )
         return 0
 
     except Exception as exc:  # noqa: BLE001
-        print(f"[ERROR] POS sync failed: {exc}", file=sys.stderr)
+        total_elapsed = time.monotonic() - started_at
+        print(f"[ERROR] POS sync failed after {total_elapsed:.2f}s: {exc}", file=sys.stderr)
         if not dry_run:
             try:
                 if pg_conn is None or pg_conn.closed:

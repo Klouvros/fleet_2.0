@@ -56,8 +56,17 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     assert 'data-sync-status="fresh"' in body
     assert "POS Synced:" in body
 
+    # Inactive medallions and historical duplicate 1A32 (Y199432C) must be excluded from /ops/
+    assert "7G61" not in body
+    assert "2L90" not in body
+    assert "5P04" not in body
+    assert "Y199432C" not in body
+    assert response.context["active_medallions_count"] == 12
+    assert response.context["total_medallions_count"] == 16
+
     # Verify owners synced and multi-medallion owner present
     assert PosOwner.objects.count() == 10
+    assert PosOwner.objects.active().count() == 8
     harbor_owner = PosOwner.objects.get(owner_id=501)
     assert harbor_owner.tco == 3
 

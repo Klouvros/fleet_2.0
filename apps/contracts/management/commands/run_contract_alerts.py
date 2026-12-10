@@ -9,7 +9,6 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Q
 from django.utils import timezone
 
 from apps.contracts.models import ContractAlertLog, OwnerContract
@@ -73,13 +72,14 @@ class Command(BaseCommand):
         mgmt_emails = list(getattr(settings, "CONTRACTS_MGMT_EMAILS", []) or [])
         mgmt_sms_numbers = list(getattr(settings, "CONTRACTS_MGMT_SMS_NUMBERS", []) or [])
 
-        # Roll up live medallions per owner_id in Python (no cross-schema FK)
+        # Roll up live active medallions per owner_id in Python (no cross-schema FK)
         medallions_by_owner: dict[int, list[str]] = defaultdict(list)
-        active_medallion_owner_ids: set[int] = set()
-        for row in PosMedallion.objects.values("owner_id", "medallion_no", "status").order_by("medallion_no"):
+        for row in (
+            PosMedallion.objects.active()
+            .values("owner_id", "medallion_no")
+            .order_by("medallion_no", "taxi_id")
+        ):
             medallions_by_owner[row["owner_id"]].append(row["medallion_no"])
-            if (row["status"] or "").upper() == "ACTIVE":
-                active_medallion_owner_ids.add(row["owner_id"])
 
         contracts = (
             OwnerContract.objects.filter(status__in=ACTIVE_ALERT_STATUSES)
@@ -178,7 +178,6 @@ class Command(BaseCommand):
             self._handle_monday_heartbeat(
                 today=today,
                 mgmt_emails=mgmt_emails,
-                active_medallion_owner_ids=active_medallion_owner_ids,
                 dry_run=dry_run,
                 planned_count=planned_count,
             )
@@ -382,7 +381,6 @@ class Command(BaseCommand):
         *,
         today: date,
         mgmt_emails: list[str],
-        active_medallion_owner_ids: set[int],
         dry_run: bool,
         planned_count: int,
     ) -> None:
@@ -399,9 +397,7 @@ class Command(BaseCommand):
             notice_cutoff_date__lte=review_limit,
         ).count()
         missing_count = (
-            PosOwner.objects.filter(
-                Q(status__iexact="ACTIVE") | Q(owner_id__in=active_medallion_owner_ids)
-            )
+            PosOwner.objects.active()
             .exclude(owner_id__in=tracked_owner_ids)
             .count()
         )

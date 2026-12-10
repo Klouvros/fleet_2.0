@@ -1,4 +1,10 @@
 from django.db import models
+from django.db.models import Q
+
+
+class PosActiveQuerySet(models.QuerySet):
+    def active(self):
+        return self.filter(Q(status_id=0) | Q(status__iexact="ACTIVE"))
 
 
 class PosOwner(models.Model):
@@ -22,6 +28,8 @@ class PosOwner(models.Model):
     pos_note = models.TextField(null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
 
+    objects = PosActiveQuerySet.as_manager()
+
     class Meta:
         managed = False
         db_table = "pos_owners"
@@ -29,13 +37,21 @@ class PosOwner(models.Model):
         verbose_name = "POS Owner"
         verbose_name_plural = "POS Owners"
 
+    @classmethod
+    def active_q(cls) -> Q:
+        return Q(status_id=0) | Q(status__iexact="ACTIVE")
+
+    @property
+    def is_active(self) -> bool:
+        return self.status_id == 0 or (self.status or "").strip().upper() == "ACTIVE"
+
     def __str__(self) -> str:
         return f"{self.owner_id} - {self.owner_name}"
 
 
 class PosMedallion(models.Model):
     taxi_id = models.IntegerField(primary_key=True)
-    medallion_no = models.CharField(max_length=20, unique=True)
+    medallion_no = models.CharField(max_length=20, db_index=True)
     plate = models.CharField(max_length=20, null=True, blank=True)
     vin = models.CharField(max_length=50, null=True, blank=True)
     make_year = models.CharField(max_length=4, null=True, blank=True)
@@ -77,12 +93,22 @@ class PosMedallion(models.Model):
     pos_note = models.CharField(max_length=2000, null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
 
+    objects = PosActiveQuerySet.as_manager()
+
     class Meta:
         managed = False
         db_table = "pos_medallions"
         ordering = ["medallion_no"]
         verbose_name = "POS Medallion"
         verbose_name_plural = "POS Medallions"
+
+    @classmethod
+    def active_q(cls) -> Q:
+        return Q(status_id=0) | Q(status__iexact="ACTIVE")
+
+    @property
+    def is_active(self) -> bool:
+        return self.status_id == 0 or (self.status or "").strip().upper() == "ACTIVE"
 
     def __str__(self) -> str:
         return f"{self.medallion_no} - {self.owner_name}"

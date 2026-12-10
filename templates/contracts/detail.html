@@ -9,9 +9,14 @@
             <div class="text-xs text-slate-500">
                 <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Owner #{{ contract.pos_owner_id }}
             </div>
-            <h1 class="text-2xl font-bold text-slate-900 mt-1">
-                {{ contract.counterparty_name }}
+            <h1 class="text-2xl font-bold text-slate-900 mt-1 flex items-center gap-2 flex-wrap">
+                <span>{{ contract.counterparty_name }}</span>
                 <span class="text-base font-mono font-normal text-slate-500">#{{ contract.pos_owner_id }}</span>
+                {% if pos_owner_inactive %}
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
+                        POS Inactive
+                    </span>
+                {% endif %}
             </h1>
             <p class="text-sm text-slate-500">
                 {% if contract.officer_name %}Officer: {{ contract.officer_name }} &middot; {% endif %}{{ contract.counterparty_email }}
@@ -120,8 +125,8 @@
     <!-- Live Synced Medallions Under This Owner -->
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-            <h2 class="text-base font-semibold text-slate-900">Live Synced Medallions ({{ owner_medallions|length }})</h2>
-            <span class="text-xs text-slate-500">Read-only from <code>pos_mirror.pos_medallions</code></span>
+            <h2 class="text-base font-semibold text-slate-900">Live Active Medallions ({{ owner_medallions|length }})</h2>
+            <span class="text-xs text-slate-500">Read-only active rows from <code>pos_mirror.pos_medallions</code></span>
         </div>
         <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-slate-200 text-sm">

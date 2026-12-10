@@ -23,22 +23,19 @@ from apps.core.permissions import staff_required
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
-def _load_medallions_by_owner() -> tuple[dict[int, list[dict]], set[int]]:
-    """Roll up live POS medallions by owner_id in Python without cross-schema FKs."""
+def _load_active_medallions_by_owner() -> dict[int, list[dict]]:
+    """Roll up live active POS medallions by owner_id in Python without cross-schema FKs."""
     medallions_by_owner: dict[int, list[dict]] = defaultdict(list)
-    active_medallion_owner_ids: set[int] = set()
 
     rows = (
-        PosMedallion.objects.values("owner_id", "medallion_no", "status", "plate")
-        .order_by("medallion_no")
+        PosMedallion.objects.active()
+        .values("owner_id", "medallion_no", "status", "plate")
+        .order_by("medallion_no", "taxi_id")
     )
     for row in rows:
-        owner_id = row["owner_id"]
-        medallions_by_owner[owner_id].append(row)
-        if (row["status"] or "").upper() == "ACTIVE":
-            active_medallion_owner_ids.add(owner_id)
+        medallions_by_owner[row["owner_id"]].append(row)
 
-    return medallions_by_owner, active_medallion_owner_ids
+    return medallions_by_owner
 
 
 def _parse_owner_id(raw_value) -> int | None:
@@ -73,9 +70,10 @@ def _build_prefill_initial(
     )
     pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
     owner_medallions = list(
-        PosMedallion.objects.filter(owner_id=owner_id)
+        PosMedallion.objects.active()
+        .filter(owner_id=owner_id)
         .values("medallion_no", "plate", "status")
-        .order_by("medallion_no")
+        .order_by("medallion_no", "taxi_id")
     )
 
     if existing:
@@ -129,15 +127,18 @@ def contracts_dashboard(request):
     query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip().upper()
 
-    medallions_by_owner, active_medallion_owner_ids = _load_medallions_by_owner()
+    medallions_by_owner = _load_active_medallions_by_owner()
 
     all_contracts = OwnerContract.objects.all()
     tracked_owner_ids = set(all_contracts.values_list("pos_owner_id", flat=True))
 
-    active_owners_qs = PosOwner.objects.filter(
-        Q(status__iexact="ACTIVE") | Q(owner_id__in=active_medallion_owner_ids)
-    )
+    active_owners_qs = PosOwner.objects.active()
     missing_owners_qs = active_owners_qs.exclude(owner_id__in=tracked_owner_ids)
+
+    pos_owners_by_id = {
+        owner.owner_id: owner
+        for owner in PosOwner.objects.filter(owner_id__in=tracked_owner_ids)
+    }
 
     active_contract_statuses = [
         OwnerContract.Status.DRAFT,
@@ -187,12 +188,14 @@ def contracts_dashboard(request):
     contract_rows = []
     for contract in contracts_qs:
         meds = medallions_by_owner.get(contract.pos_owner_id, [])
+        pos_owner = pos_owners_by_id.get(contract.pos_owner_id)
         contract_rows.append(
             {
                 "contract": contract,
                 "medallions": meds,
                 "medallion_count": len(meds),
                 "medallion_numbers": [m["medallion_no"] for m in meds],
+                "pos_owner_inactive": bool(pos_owner and not pos_owner.is_active),
             }
         )
 
@@ -248,11 +251,6 @@ def upload_contract(request, owner_id: int | None = None):
         else _parse_owner_id(request.POST.get("pos_owner_id") or request.GET.get("owner_id"))
     )
 
-    pos_owners = list(
-        PosOwner.objects.values("owner_id", "owner_name", "officer_name", "status")
-        .order_by("owner_name", "owner_id")
-    )
-
     if request.method == "POST":
         form = ContractUploadForm(request.POST, request.FILES, user=request.user)
         existing_contract = (
@@ -270,9 +268,10 @@ def upload_contract(request, owner_id: int | None = None):
         )
         owner_medallions = (
             list(
-                PosMedallion.objects.filter(owner_id=selected_owner_id)
+                PosMedallion.objects.active()
+                .filter(owner_id=selected_owner_id)
                 .values("medallion_no", "plate", "status")
-                .order_by("medallion_no")
+                .order_by("medallion_no", "taxi_id")
             )
             if selected_owner_id is not None
             else []
@@ -294,6 +293,22 @@ def upload_contract(request, owner_id: int | None = None):
             selected_owner_id
         )
         form = ContractUploadForm(initial=initial, user=request.user)
+
+    # Dropdown shows active POS owners, plus the existing tracked contract's owner if inactive
+    dropdown_q = PosOwner.active_q()
+    if existing_contract is not None:
+        dropdown_q = dropdown_q | Q(owner_id=existing_contract.pos_owner_id)
+
+    pos_owners = [
+        {
+            "owner_id": o.owner_id,
+            "owner_name": o.owner_name,
+            "officer_name": o.officer_name,
+            "status": o.status,
+            "is_active": o.is_active,
+        }
+        for o in PosOwner.objects.filter(dropdown_q).order_by("owner_name", "owner_id")
+    ]
 
     current_doc_url = (
         reverse("contracts_document_pdf", kwargs={"doc_id": existing_contract.current_doc_id})
@@ -358,14 +373,16 @@ def contract_detail(request, owner_id: int):
     )
     pos_owner = PosOwner.objects.filter(owner_id=owner_id).first()
     owner_medallions = list(
-        PosMedallion.objects.filter(owner_id=owner_id)
+        PosMedallion.objects.active()
+        .filter(owner_id=owner_id)
         .values("medallion_no", "plate", "status", "tlc_inspection_due")
-        .order_by("medallion_no")
+        .order_by("medallion_no", "taxi_id")
     )
 
     context = {
         "contract": contract,
         "pos_owner": pos_owner,
+        "pos_owner_inactive": bool(pos_owner and not pos_owner.is_active),
         "owner_medallions": owner_medallions,
         "documents": contract.documents.all(),
         "alert_logs": contract.alert_logs.all()[:50],

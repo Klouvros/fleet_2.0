@@ -242,7 +242,7 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     # Create contract for multi-medallion owner #501 (owns 1A32, 6F05, 1K55)
     assert client.post(reverse("contracts_upload"), _valid_upload_payload(501)).status_code == 302
 
-    # Tracked tab shows owner #501 with its 3 live synced medallions
+    # Tracked tab shows owner #501 with its 3 active synced medallions (excluding inactive duplicate Y199432C)
     dash_resp = client.get(reverse("contracts_dashboard"))
     assert dash_resp.status_code == 200
     body = dash_resp.content.decode()
@@ -250,15 +250,30 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "1A32" in body
     assert "6F05" in body
     assert "1K55" in body
+    contract_row = next(r for r in dash_resp.context["contract_rows"] if r["contract"].pos_owner_id == 501)
+    assert contract_row["medallion_count"] == 3
+    assert contract_row["medallion_numbers"] == ["1A32", "1K55", "6F05"]
+    assert contract_row["pos_owner_inactive"] is False
 
-    # Missing tab lists uncontracted active POS owners (e.g., #502 Midtown Transit Group)
+    # Missing tab lists uncontracted active POS owners and EXCLUDES inactive owners (#506, #507)
     missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
     assert missing_resp.status_code == 200
     missing_body = missing_resp.content.decode()
     assert "Midtown Transit Group" in missing_body
     assert "Harbor Cab Holdings LLC" not in missing_body
+    assert "Hudson Metro Leasing" not in missing_body
+    assert "Sunnyside Transit LLC" not in missing_body
+    assert missing_resp.context["kpis"]["uncontracted_active"] == 7
 
-    # HTMX prefill pulls from PosOwner for uncontracted owner #502 (with live medallions & pos_exp_date)
+    # Upload dropdown excludes inactive owners (#506, #507)
+    upload_get = client.get(reverse("contracts_upload"))
+    assert upload_get.status_code == 200
+    dropdown_ids = {o["owner_id"] for o in upload_get.context["pos_owners"]}
+    assert 502 in dropdown_ids
+    assert 506 not in dropdown_ids
+    assert 507 not in dropdown_ids
+
+    # HTMX prefill pulls from PosOwner for uncontracted owner #502 (with live active medallions & pos_exp_date)
     prefill_resp = client.get(reverse("contracts_htmx_prefill") + "?owner_id=502")
     assert prefill_resp.status_code == 200
     prefill_body = prefill_resp.content.decode()
@@ -267,6 +282,91 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "ops@midtowntransit.example" in prefill_body
     assert "2B14" in prefill_body
     assert "8H23" in prefill_body
+
+
+@pytest.mark.django_db
+def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirror):
+    ops_user = _create_staff_user("ops_active_edge", "Operations")
+    assert client.login(username=ops_user.username, password="testpassword123!")
+
+    try:
+        # Insert 2 edge-case active owners via sync_writer:
+        #   951: status_id=0 with non-"ACTIVE" text label -> MUST be included as active
+        #   952: status_id=9 with status="ACTIVE" -> MUST be included as active
+        #   953: status_id=3 with status="CLOSED" -> MUST be excluded as inactive
+        with seeded_pos_mirror.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_owners (
+                    owner_id, owner_name, officer_name, status_id, status, tco,
+                    corp_email, synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 1, %s, NOW())
+                ON CONFLICT (owner_id) DO UPDATE SET
+                    owner_name = EXCLUDED.owner_name,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    synced_at = NOW();
+                """,
+                [
+                    (951, "Zero StatusId Owner LLC", "Zed Zero", 0, "OPEN", "zero@example.com"),
+                    (952, "Active Text Owner LLC", "Amy Active", 9, "ACTIVE", "active@example.com"),
+                    (953, "Closed Inactive Owner LLC", "Carl Closed", 3, "CLOSED", "closed@example.com"),
+                ],
+            )
+        seeded_pos_mirror.commit()
+
+        # Verify Missing Contracts & upload dropdown include 951 and 952, but exclude 953 (and 506, 507)
+        missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
+        missing_ids = {row["owner"].owner_id for row in missing_resp.context["missing_owner_rows"]}
+        assert 951 in missing_ids
+        assert 952 in missing_ids
+        assert 953 not in missing_ids
+        assert 506 not in missing_ids
+        assert missing_resp.context["kpis"]["uncontracted_active"] == len(missing_ids)
+
+        upload_resp = client.get(reverse("contracts_upload"))
+        dropdown_ids = {o["owner_id"] for o in upload_resp.context["pos_owners"]}
+        assert 951 in dropdown_ids
+        assert 952 in dropdown_ids
+        assert 953 not in dropdown_ids
+
+        # Existing contract for an inactive owner (#506) remains visible with POS Inactive badge
+        OwnerContract.objects.create(
+            pos_owner_id=506,
+            status=OwnerContract.Status.EXECUTED,
+            counterparty_name="Hudson Metro Leasing",
+            officer_name="Bernard Kline",
+            counterparty_email="lease@hudsonmetro.example",
+            effective_date=date(2026, 1, 1),
+            expiration_date=date(2027, 1, 1),
+            updated_by=ops_user,
+        )
+
+        tracked_resp = client.get(reverse("contracts_dashboard"))
+        assert tracked_resp.status_code == 200
+        tracked_body = tracked_resp.content.decode()
+        assert "Hudson Metro Leasing" in tracked_body
+        assert "POS Inactive" in tracked_body
+        row_506 = next(r for r in tracked_resp.context["contract_rows"] if r["contract"].pos_owner_id == 506)
+        assert row_506["pos_owner_inactive"] is True
+        assert row_506["medallion_count"] == 0  # 7G61 is inactive, so 0 active medallions
+
+        detail_resp = client.get(reverse("contracts_detail", kwargs={"owner_id": 506}))
+        assert detail_resp.status_code == 200
+        assert "POS Inactive" in detail_resp.content.decode()
+        assert detail_resp.context["pos_owner_inactive"] is True
+        assert detail_resp.context["owner_medallions"] == []
+
+        # Editing an existing contract whose owner became inactive still includes #506 in dropdown
+        edit_upload_resp = client.get(reverse("contracts_upload_owner", kwargs={"owner_id": 506}))
+        assert edit_upload_resp.status_code == 200
+        edit_dropdown_ids = {o["owner_id"] for o in edit_upload_resp.context["pos_owners"]}
+        assert 506 in edit_dropdown_ids
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (951, 952, 953);")
+        seeded_pos_mirror.commit()
 
 
 @pytest.mark.django_db
