@@ -469,16 +469,27 @@ def test_owner_contract_exemption_workflow_and_rbac(client, seeded_pos_mirror):
     # Removed from Missing Contracts, KPI count decremented, excluded from default upload dropdown
     after_missing = client.get(reverse("contracts_dashboard") + "?tab=missing")
     assert after_missing.context["kpis"]["uncontracted_active"] == before_count - 1
-    assert "Midtown Transit Group" not in after_missing.content.decode()
+    assert 502 not in {r["owner"].owner_id for r in after_missing.context["missing_owner_rows"]}
+    after_missing_body = html.unescape(after_missing.content.decode())
+    assert "Midtown Transit Group marked exempt" in after_missing_body
+    assert "Owner #" not in after_missing_body
+    after_missing_table = client.get(
+        reverse("contracts_dashboard") + "?tab=missing",
+        HTTP_HX_REQUEST="true",
+    )
+    assert "Midtown Transit Group" not in after_missing_table.content.decode()
 
     upload_resp = client.get(reverse("contracts_upload"))
     dropdown_ids = {o["owner_id"] for o in upload_resp.context["pos_owners"]}
     assert 502 not in dropdown_ids
 
-    # Appears on Exempt Owners tab
+    # Appears on Exempt Owners tab without numeric owner ID
     exempt_tab = client.get(reverse("contracts_dashboard") + "?tab=exempt")
     assert exempt_tab.status_code == 200
-    assert "Midtown Transit Group" in exempt_tab.content.decode()
+    exempt_body = html.unescape(exempt_tab.content.decode())
+    assert "Midtown Transit Group" in exempt_body
+    assert "Owner #" not in exempt_body
+    assert "#502" not in exempt_body
     assert exempt_tab.context["kpis"]["exempt_count"] == 1
 
     # 1-click Remove Exemption restores Owner #502 back to Missing Contracts
@@ -531,6 +542,8 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "2027-01-01" in body
     assert legacy_exp_501 not in body
     assert "POS Exp Date" not in body
+    assert "Owner #" not in body
+    assert "#501" not in body
     contract_row = next(r for r in dash_resp.context["contract_rows"] if r["contract"].pos_owner_id == 501)
     assert contract_row["medallion_count"] == 3
     assert contract_row["medallion_numbers"] == ["1A32", "1K55", "6F05"]
@@ -545,6 +558,8 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "Sunnyside Transit LLC" not in missing_body
     assert legacy_exp_502 not in missing_body
     assert "POS Exp Date" not in missing_body
+    assert "Owner #" not in missing_body
+    assert "#502" not in missing_body
     assert missing_resp.context["kpis"]["uncontracted_active"] == 7
 
     upload_get = client.get(reverse("contracts_upload"))
@@ -552,15 +567,18 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     upload_body = html.unescape(upload_get.content.decode())
     assert "Medallion Owner Contracts" in upload_body
     assert "Bekman's Owner" in upload_body
-    dropdown_ids = {o["owner_id"] for o in upload_get.context["pos_owners"]}
-    assert 502 in dropdown_ids
-    assert 506 not in dropdown_ids
-    assert 507 not in dropdown_ids
+    assert "#502" not in upload_body
+    assert "Owner #" not in upload_body
+    dropdown_by_id = {o["owner_id"]: o for o in upload_get.context["pos_owners"]}
+    assert 502 in dropdown_by_id
+    assert dropdown_by_id[502]["display_label"] == "Midtown Transit Group"
+    assert 506 not in dropdown_by_id
+    assert 507 not in dropdown_by_id
 
     prefill_resp = client.get(reverse("contracts_htmx_prefill") + "?owner_id=502")
     assert prefill_resp.status_code == 200
     prefill_body = html.unescape(prefill_resp.content.decode())
-    assert "Pre-filled from Bekman's" in prefill_body
+    assert "Pre-filled from Bekman's for" in prefill_body
     assert "Synced Bekman's Reference (Read-Only)" in prefill_body
     assert "Midtown Transit Group" in prefill_body
     assert "Miriam Goldstein" in prefill_body
@@ -569,6 +587,8 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "8H23" in prefill_body
     assert legacy_exp_502 not in prefill_body
     assert "POS Exp Date" not in prefill_body
+    assert "Owner #" not in prefill_body
+    assert "#502" not in prefill_body
 
     detail_resp = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_501.id}))
     assert detail_resp.status_code == 200
@@ -577,6 +597,8 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "2027-01-01" in detail_body
     assert legacy_exp_501 not in detail_body
     assert "POS Exp Date" not in detail_body
+    assert "Owner #" not in detail_body
+    assert "#501" not in detail_body
 
 
 @pytest.mark.django_db
@@ -603,6 +625,8 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
                     (951, "Zero StatusId Owner LLC", "Zed Zero", 0, "OPEN", "zero@example.com"),
                     (952, "Active Text Owner LLC", "Amy Active", 9, "ACTIVE", "active@example.com"),
                     (953, "Closed Inactive Owner LLC", "Carl Closed", 3, "CLOSED", "closed@example.com"),
+                    (954, "Duplicate Fleet LLC", "Alice One", 0, "ACTIVE", "dup1@example.com"),
+                    (955, "duplicate fleet llc", "Bob Two", 0, "ACTIVE", "dup2@example.com"),
                 ],
             )
         seeded_pos_mirror.commit()
@@ -616,10 +640,17 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
         assert missing_resp.context["kpis"]["uncontracted_active"] == len(missing_ids)
 
         upload_resp = client.get(reverse("contracts_upload"))
-        dropdown_ids = {o["owner_id"] for o in upload_resp.context["pos_owners"]}
-        assert 951 in dropdown_ids
-        assert 952 in dropdown_ids
-        assert 953 not in dropdown_ids
+        dropdown_by_id = {o["owner_id"]: o for o in upload_resp.context["pos_owners"]}
+        assert 951 in dropdown_by_id
+        assert 952 in dropdown_by_id
+        assert 953 not in dropdown_by_id
+        # Unique names show only owner_name; duplicate names (case-insensitive) append (officer_name), never numeric ID
+        assert dropdown_by_id[951]["display_label"] == "Zero StatusId Owner LLC"
+        assert dropdown_by_id[954]["display_label"] == "Duplicate Fleet LLC (Alice One)"
+        assert dropdown_by_id[955]["display_label"] == "duplicate fleet llc (Bob Two)"
+        upload_html = html.unescape(upload_resp.content.decode())
+        assert "#954" not in upload_html
+        assert "#955" not in upload_html
 
         contract_506 = OwnerContract.objects.create(
             pos_owner_id=506,
@@ -653,7 +684,7 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
         assert 506 in edit_dropdown_ids
     finally:
         with seeded_pos_mirror.cursor() as cur:
-            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (951, 952, 953);")
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (951, 952, 953, 954, 955);")
         seeded_pos_mirror.commit()
 
 

@@ -71,7 +71,7 @@
                 <input type="search"
                        name="q"
                        value="{{ query }}"
-                       placeholder="Search owner, officer, ID, or medallion..."
+                       placeholder="Search owner, officer, or medallion..."
                        hx-get="{% url 'contracts_dashboard' %}"
                        hx-trigger="keyup changed delay:250ms, search"
                        hx-target="#contracts-table-container"
