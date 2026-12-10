@@ -74,9 +74,16 @@
                     {% with contract=row.contract %}
                     <tr class="hover:bg-slate-50">
                         <td class="px-5 py-3.5">
-                            <a href="{% url 'contracts_detail' contract.pos_owner_id %}" class="font-medium text-slate-900 hover:underline">
-                                {{ contract.counterparty_name }}
-                            </a>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <a href="{% url 'contracts_detail' contract.pos_owner_id %}" class="font-medium text-slate-900 hover:underline">
+                                    {{ contract.counterparty_name }}
+                                </a>
+                                {% if row.pos_owner_inactive %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-300">
+                                        POS Inactive
+                                    </span>
+                                {% endif %}
+                            </div>
                             <div class="text-xs text-slate-500">
                                 <span class="font-mono">#{{ contract.pos_owner_id }}</span> &middot; {{ contract.counterparty_email }}
                             </div>

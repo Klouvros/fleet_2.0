@@ -24,7 +24,8 @@ def healthz(request):
 def ops_dashboard(request):
     query = request.GET.get("q", "").strip()
 
-    medallions = PosMedallion.objects.all()
+    active_medallions = PosMedallion.objects.active()
+    medallions = active_medallions
     if query:
         medallions = medallions.filter(
             Q(medallion_no__icontains=query)
@@ -38,9 +39,7 @@ def ops_dashboard(request):
     context = {
         "query": query,
         "medallions": medallions,
-        "active_medallions_count": PosMedallion.objects.filter(
-            status__iexact="ACTIVE"
-        ).count(),
+        "active_medallions_count": active_medallions.count(),
         "total_medallions_count": PosMedallion.objects.count(),
         "active_drivers_count": PosDriver.objects.filter(status_id=1).count(),
         "total_drivers_count": PosDriver.objects.count(),

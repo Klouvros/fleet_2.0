@@ -61,7 +61,7 @@ CREATE TABLE pos_mirror.pos_owners (
 
 CREATE TABLE pos_mirror.pos_medallions (
     taxi_id INTEGER PRIMARY KEY,
-    medallion_no VARCHAR(20) NOT NULL UNIQUE,
+    medallion_no VARCHAR(20) NOT NULL,
     plate VARCHAR(20),
     vin VARCHAR(50),
     make_year VARCHAR(4),
@@ -101,6 +101,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     pos_note VARCHAR(2000),
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_pos_medallions_medallion_no
+    ON pos_mirror.pos_medallions (medallion_no);
 
 CREATE TABLE pos_mirror.pos_drivers (
     driver_id INTEGER PRIMARY KEY,
@@ -214,7 +217,7 @@ CREATE TABLE pos_mirror.pos_owners (
 
 CREATE TABLE pos_mirror.pos_medallions (
     taxi_id INTEGER PRIMARY KEY,
-    medallion_no VARCHAR(20) NOT NULL UNIQUE,
+    medallion_no VARCHAR(20) NOT NULL,
     plate VARCHAR(20),
     vin VARCHAR(50),
     make_year VARCHAR(4),
@@ -254,6 +257,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     pos_note VARCHAR(2000),
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_pos_medallions_medallion_no
+    ON pos_mirror.pos_medallions (medallion_no);
 
 CREATE TABLE pos_mirror.pos_drivers (
     driver_id INTEGER PRIMARY KEY,
