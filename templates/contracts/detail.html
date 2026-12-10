@@ -3,11 +3,11 @@
 {% block title %}{{ contract.counterparty_name }} Contract &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+<div class="w-full space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
             <div class="text-xs text-slate-500">
-                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Owner #{{ contract.pos_owner_id }}
+                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Contracts</a> / Owner #{{ contract.pos_owner_id }} (Contract #{{ contract.id }})
             </div>
             <h1 class="text-2xl font-bold text-slate-900 mt-1 flex items-center gap-2 flex-wrap">
                 <span>{{ contract.counterparty_name }}</span>
@@ -17,15 +17,20 @@
                         POS Inactive
                     </span>
                 {% endif %}
+                {% if contract.urgency_level == 'auto_renewing' %}
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">
+                        Auto-Renewing on {{ contract.expiration_date|date:"Y-m-d" }}
+                    </span>
+                {% endif %}
             </h1>
             <p class="text-sm text-slate-500">
                 {% if contract.officer_name %}Officer: {{ contract.officer_name }} &middot; {% endif %}{{ contract.counterparty_email }}
             </p>
         </div>
 
-        <div class="flex items-center gap-3">
-            {% if contract.current_doc_id %}
-                <a href="{% url 'contracts_document_pdf' contract.current_doc_id %}"
+        <div class="flex flex-wrap items-center gap-3">
+            {% if current_doc_url %}
+                <a href="{{ current_doc_url }}#navpanes=0&view=FitH"
                    target="_blank"
                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50">
                     Open Current PDF
@@ -37,11 +42,22 @@
                     Upload Renewal / Addendum
                 </a>
             {% endif %}
+            {% if is_contract_admin %}
+                <form method="post"
+                      action="{% url 'contracts_delete' contract.id %}"
+                      onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} (Owner #{{ contract.pos_owner_id }}) and all stored PDFs?');">
+                    {% csrf_token %}
+                    <button type="submit"
+                            class="px-4 py-2 rounded-lg border border-red-300 bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition">
+                        Delete Contract
+                    </button>
+                </form>
+            {% endif %}
         </div>
     </div>
 
     <!-- Contract Terms + POS Owner Reference -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm lg:col-span-2">
             <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">Master Owner Contract Terms</h2>
             <dl class="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm">
@@ -122,14 +138,30 @@
         </div>
     </div>
 
-    <!-- Live Synced Medallions Under This Owner -->
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    {% if current_doc_url %}
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+                <h2 class="text-sm font-semibold text-slate-800">Current Contract PDF</h2>
+                <a href="{{ current_doc_url }}#navpanes=0&view=FitH"
+                   target="_blank"
+                   class="text-xs font-medium text-blue-700 hover:underline">
+                    Open in new tab
+                </a>
+            </div>
+            <iframe src="{{ current_doc_url }}#navpanes=0&view=FitH"
+                    title="Current Contract PDF"
+                    class="w-full h-[640px] border-0"></iframe>
+        </section>
+    {% endif %}
+
+    <!-- Live Active Medallions Under This Owner -->
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
             <h2 class="text-base font-semibold text-slate-900">Live Active Medallions ({{ owner_medallions|length }})</h2>
             <span class="text-xs text-slate-500">Read-only active rows from <code>pos_mirror.pos_medallions</code></span>
         </div>
-        <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-3">Medallion #</th>
@@ -150,7 +182,7 @@
                         </tr>
                     {% empty %}
                         <tr>
-                            <td colspan="4" class="px-5 py-6 text-center text-slate-500">No synced medallions found for this owner.</td>
+                            <td colspan="4" class="px-5 py-6 text-center text-slate-500">No active synced medallions found for this owner.</td>
                         </tr>
                     {% endfor %}
                 </tbody>
@@ -159,12 +191,12 @@
     </section>
 
     <!-- Document Version History -->
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200">
             <h2 class="text-base font-semibold text-slate-900">Document Version History</h2>
         </div>
-        <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-3">Version</th>
@@ -189,7 +221,7 @@
                             <td class="px-5 py-3 text-slate-600">{{ doc.expiration_date|date:"Y-m-d" }}</td>
                             <td class="px-5 py-3 text-slate-600">{{ doc.uploaded_by.username }} &middot; {{ doc.uploaded_at|date:"Y-m-d H:i" }}</td>
                             <td class="px-5 py-3 text-right">
-                                <a href="{% url 'contracts_document_pdf' doc.id %}"
+                                <a href="{% url 'contracts_document_pdf' doc.id %}#navpanes=0&view=FitH"
                                    target="_blank"
                                    class="text-xs font-medium text-blue-700 hover:underline">
                                     View PDF
@@ -207,15 +239,16 @@
     </section>
 
     <!-- Alert Delivery History -->
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200">
             <h2 class="text-base font-semibold text-slate-900">Alert Log</h2>
         </div>
-        <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-3">Sent At</th>
+                        <th class="px-5 py-3">Cycle Expiration</th>
                         <th class="px-5 py-3">Milestone</th>
                         <th class="px-5 py-3">Channel</th>
                         <th class="px-5 py-3">Recipient</th>
@@ -226,6 +259,7 @@
                     {% for log in alert_logs %}
                         <tr>
                             <td class="px-5 py-3 text-slate-600">{{ log.sent_at|date:"Y-m-d H:i" }} UTC</td>
+                            <td class="px-5 py-3 font-mono text-slate-600">{{ log.cycle_expiration_date|date:"Y-m-d" }}</td>
                             <td class="px-5 py-3 font-medium text-slate-900">{{ log.milestone }}</td>
                             <td class="px-5 py-3 uppercase text-xs text-slate-600">{{ log.channel }}</td>
                             <td class="px-5 py-3 text-slate-700">{{ log.recipient }}</td>
@@ -233,7 +267,7 @@
                         </tr>
                     {% empty %}
                         <tr>
-                            <td colspan="5" class="px-5 py-6 text-center text-slate-500">No alerts sent for this contract yet.</td>
+                            <td colspan="6" class="px-5 py-6 text-center text-slate-500">No alerts sent for this contract yet.</td>
                         </tr>
                     {% endfor %}
                 </tbody>

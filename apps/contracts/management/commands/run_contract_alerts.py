@@ -9,16 +9,15 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 from django.utils import timezone
 
-from apps.contracts.models import ContractAlertLog, OwnerContract
-from apps.pos_mirror.models import PosMedallion, PosOwner
-
-ACTIVE_ALERT_STATUSES = (
-    OwnerContract.Status.EXECUTED,
-    OwnerContract.Status.SENT,
-    OwnerContract.Status.DRAFT,
+from apps.contracts.models import (
+    ContractAlertLog,
+    OwnerContract,
+    OwnerContractExemption,
 )
+from apps.pos_mirror.models import PosMedallion, PosOwner
 
 SMTP_MAX_ATTEMPTS = 3
 SMTP_RETRY_DELAY_SECONDS = 1.0
@@ -41,7 +40,7 @@ def determine_milestone(days_to_cutoff: int) -> str | None:
 
 
 class Command(BaseCommand):
-    help = "Evaluate owner contract notice cutoffs and send scheduled email/SMS alerts."
+    help = "Roll forward expired auto-renewing contracts and send scheduled email/SMS alerts."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -72,6 +71,28 @@ class Command(BaseCommand):
         mgmt_emails = list(getattr(settings, "CONTRACTS_MGMT_EMAILS", []) or [])
         mgmt_sms_numbers = list(getattr(settings, "CONTRACTS_MGMT_SMS_NUMBERS", []) or [])
 
+        # Step 1: Roll forward expired auto-renewing contracts or expire non-auto-renewing ones
+        rolled_over_count = 0
+        expired_count = 0
+        for contract in OwnerContract.objects.filter(
+            status=OwnerContract.Status.EXECUTED,
+            expiration_date__lt=today,
+        ):
+            outcome = contract.advance_auto_renewal_if_due(as_of=today)
+            if outcome == "CONTRACT_AUTO_RENEWED":
+                rolled_over_count += 1
+                self.stdout.write(
+                    f"[AUTO-RENEWED] Owner #{contract.pos_owner_id} ({contract.counterparty_name}) "
+                    f"-> new expiration {contract.expiration_date.isoformat()}, "
+                    f"cutoff {contract.notice_cutoff_date.isoformat()}"
+                )
+            elif outcome == "CONTRACT_EXPIRED":
+                expired_count += 1
+                self.stdout.write(
+                    f"[EXPIRED] Owner #{contract.pos_owner_id} ({contract.counterparty_name}) "
+                    f"expired on {contract.expiration_date.isoformat()}"
+                )
+
         # Roll up live active medallions per owner_id in Python (no cross-schema FK)
         medallions_by_owner: dict[int, list[str]] = defaultdict(list)
         for row in (
@@ -82,7 +103,7 @@ class Command(BaseCommand):
             medallions_by_owner[row["owner_id"]].append(row["medallion_no"])
 
         contracts = (
-            OwnerContract.objects.filter(status__in=ACTIVE_ALERT_STATUSES)
+            OwnerContract.objects.filter(status=OwnerContract.Status.EXECUTED)
             .select_related("current_doc")
             .order_by("notice_cutoff_date", "counterparty_name")
         )
@@ -92,12 +113,21 @@ class Command(BaseCommand):
         failed_count = 0
 
         for contract in contracts:
+            # Informational window: auto-renewing contracts past notice cutoff but not yet expired
+            if contract.auto_renew and contract.notice_cutoff_date < today <= contract.expiration_date:
+                self.stdout.write(
+                    f"[INFO] Owner #{contract.pos_owner_id} ({contract.counterparty_name}) "
+                    f"Auto-Renewing on {contract.expiration_date.isoformat()}."
+                )
+                continue
+
             days_left = (contract.notice_cutoff_date - today).days
             milestone = determine_milestone(days_left)
             if not milestone:
                 continue
 
             doc_id = contract.current_doc_id or 0
+            cycle_exp = contract.expiration_date
             medallion_list = medallions_by_owner.get(contract.pos_owner_id, [])
             actions = self._build_actions_for_contract(
                 contract=contract,
@@ -112,7 +142,7 @@ class Command(BaseCommand):
             for action in actions:
                 already_sent = ContractAlertLog.objects.filter(
                     contract=contract,
-                    document_id=doc_id,
+                    cycle_expiration_date=cycle_exp,
                     milestone=milestone,
                     channel=action["channel"],
                     recipient=action["recipient"],
@@ -128,7 +158,7 @@ class Command(BaseCommand):
                     meds_label = ",".join(medallion_list) or "none"
                     self.stdout.write(
                         f"[DRY-RUN] Owner #{contract.pos_owner_id} ({contract.counterparty_name}; "
-                        f"medallions={meds_label}) | {milestone} | "
+                        f"medallions={meds_label}; cycle={cycle_exp.isoformat()}) | {milestone} | "
                         f"{action['channel'].upper()} -> {action['recipient']}{cc_info} | "
                         f"{action['subject']}"
                     )
@@ -150,6 +180,7 @@ class Command(BaseCommand):
                 ContractAlertLog.objects.create(
                     contract=contract,
                     document_id=doc_id,
+                    cycle_expiration_date=cycle_exp,
                     milestone=milestone,
                     channel=action["channel"],
                     recipient=action["recipient"],
@@ -186,6 +217,7 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"Contract alerts ({mode}, as_of={today.isoformat()}): "
+                f"auto_renewed={rolled_over_count}, expired={expired_count}, "
                 f"planned={planned_count}, sent={sent_count}, failed={failed_count}."
             )
         )
@@ -387,26 +419,44 @@ class Command(BaseCommand):
         urgent_limit = today + timedelta(days=14)
         review_limit = today + timedelta(days=60)
         all_contracts = OwnerContract.objects.all()
-        tracked_owner_ids = set(all_contracts.values_list("pos_owner_id", flat=True))
-        active_contracts = all_contracts.filter(status__in=ACTIVE_ALERT_STATUSES)
+        covered_owner_ids = set(
+            all_contracts.filter(
+                status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED]
+            ).values_list("pos_owner_id", flat=True)
+        )
+        exempt_owner_ids = set(
+            OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
+        )
+        executed_contracts = all_contracts.filter(status=OwnerContract.Status.EXECUTED)
+        auto_renewing_q = Q(
+            auto_renew=True,
+            notice_cutoff_date__lt=today,
+            expiration_date__gte=today,
+        )
 
         total_tracked = all_contracts.count()
-        urgent_count = active_contracts.filter(notice_cutoff_date__lte=urgent_limit).count()
-        review_count = active_contracts.filter(
+        urgent_count = (
+            executed_contracts.filter(notice_cutoff_date__lte=urgent_limit)
+            .exclude(auto_renewing_q)
+            .count()
+        )
+        review_count = executed_contracts.filter(
             notice_cutoff_date__gt=urgent_limit,
             notice_cutoff_date__lte=review_limit,
         ).count()
         missing_count = (
             PosOwner.objects.active()
-            .exclude(owner_id__in=tracked_owner_ids)
+            .exclude(owner_id__in=covered_owner_ids)
+            .exclude(owner_id__in=exempt_owner_ids)
             .count()
         )
 
         subject = f"[Monday Heartbeat] Fleet 2.0 Owner Contracts Summary ({today.isoformat()})"
         body = (
             f"Weekly Owner Contracts Heartbeat Summary ({today.isoformat()}):\n"
-            f"- Total Tracked Owners: {total_tracked}\n"
+            f"- Total Tracked Contracts: {total_tracked}\n"
             f"- Missing Active POS Owners: {missing_count}\n"
+            f"- Exempt Active POS Owners: {len(exempt_owner_ids)}\n"
             f"- Urgent (<=14d / Overdue): {urgent_count}\n"
             f"- Review Window (15-60d): {review_count}\n"
             f"- Alerts Evaluated Today: {planned_count}\n"

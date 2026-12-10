@@ -11,8 +11,18 @@ from django.core.management import call_command
 from django.test import RequestFactory
 from django.urls import reverse
 
-from apps.contracts.admin import ContractAlertLogAdmin, ContractDocumentAdmin
-from apps.contracts.models import ContractAlertLog, ContractDocument, OwnerContract
+from apps.contracts.admin import (
+    ContractAlertLogAdmin,
+    ContractDocumentAdmin,
+    OwnerContractAdmin,
+)
+from apps.contracts.models import (
+    ContractAlertLog,
+    ContractDocument,
+    OwnerContract,
+    OwnerContractExemption,
+    add_months,
+)
 from apps.core.models import AuditLog, User
 
 
@@ -49,7 +59,6 @@ def _valid_upload_payload(pos_owner_id: int = 501, **overrides) -> dict:
         "pos_owner_id": str(pos_owner_id),
         "doc_type": ContractDocument.DocType.NEW,
         "status": OwnerContract.Status.EXECUTED,
-        "signed_confirmed": "on",
         "counterparty_name": "Harbor Cab Holdings LLC",
         "officer_name": "Arthur Pendelton",
         "counterparty_email": "billing@harborcab.example",
@@ -68,7 +77,8 @@ def _valid_upload_payload(pos_owner_id: int = 501, **overrides) -> dict:
 
 
 @pytest.mark.django_db
-def test_owner_contract_has_no_money_fields_and_computes_notice_cutoff():
+def test_owner_contract_statuses_no_money_fields_and_notice_cutoff():
+    assert OwnerContract.Status.values == ["EXECUTED", "EXPIRED", "TERMINATED"]
     assert not hasattr(OwnerContract, "monthly_fee")
     assert not hasattr(ContractDocument, "monthly_fee")
     assert not hasattr(OwnerContract, "medallion_no")
@@ -77,7 +87,6 @@ def test_owner_contract_has_no_money_fields_and_computes_notice_cutoff():
 
     contract = OwnerContract.objects.create(
         pos_owner_id=501,
-        status=OwnerContract.Status.DRAFT,
         counterparty_name="Harbor Cab Holdings LLC",
         officer_name="Arthur Pendelton",
         counterparty_email="billing@harborcab.example",
@@ -86,9 +95,9 @@ def test_owner_contract_has_no_money_fields_and_computes_notice_cutoff():
         notice_days=60,
         updated_by=ops_user,
     )
+    assert contract.status == OwnerContract.Status.EXECUTED
     assert contract.notice_cutoff_date == date(2027, 1, 1) - timedelta(days=60)
 
-    # Updating notice_days recomputes notice_cutoff_date automatically
     contract.notice_days = 90
     contract.save(update_fields=["notice_days"])
     contract.refresh_from_db()
@@ -113,7 +122,7 @@ def test_pdf_magic_bytes_sha256_dedup_and_non_zero_file_on_disk(client, tmp_path
     assert resp.status_code == 200
     assert OwnerContract.objects.count() == 0
 
-    # Valid upload succeeds and saves non-empty PDF beginning with %PDF on disk (seek(0) guard)
+    # Valid upload saves EXECUTED directly without signed_confirmed checkbox, non-zero %PDF inside tmp_path
     pdf_bytes = b"%PDF-1.4\n% Unique valid owner contract payload 501\n%%EOF\n"
     good_pdf = SimpleUploadedFile("signed_501.pdf", pdf_bytes, content_type="application/pdf")
     resp = client.post(upload_url, _valid_upload_payload(501, pdf_file=good_pdf))
@@ -139,21 +148,110 @@ def test_pdf_magic_bytes_sha256_dedup_and_non_zero_file_on_disk(client, tmp_path
 
 
 @pytest.mark.django_db
-def test_executed_status_requires_signed_confirmed(client):
-    ops_user = _create_staff_user("ops_signed", "Operations")
+def test_upload_new_auto_terminates_existing_executed_contract(client):
+    ops_user = _create_staff_user("ops_auto_term", "Operations")
     assert client.login(username=ops_user.username, password="testpassword123!")
     upload_url = reverse("contracts_upload")
 
-    payload = _valid_upload_payload(502)
-    payload.pop("signed_confirmed")
-    resp = client.post(upload_url, payload)
-    assert resp.status_code == 200
-    assert "signed" in resp.content.decode().lower()
-    assert not OwnerContract.objects.filter(pos_owner_id=502).exists()
+    # Upload initial EXECUTED contract #1 with auto_email_enabled=True
+    resp1 = client.post(
+        upload_url,
+        _valid_upload_payload(
+            501,
+            auto_email_enabled="on",
+            effective_date="2026-01-01",
+            expiration_date="2027-01-01",
+            pdf_file=_make_pdf("owner_501_first.pdf", unique_tag="501-first-new"),
+        ),
+    )
+    assert resp1.status_code == 302
+    first_contract = OwnerContract.objects.get(pos_owner_id=501)
+    assert first_contract.status == OwnerContract.Status.EXECUTED
+    assert first_contract.auto_email_enabled is True
 
-    ok_resp = client.post(upload_url, _valid_upload_payload(502, signed_confirmed="on"))
-    assert ok_resp.status_code == 302
-    assert OwnerContract.objects.get(pos_owner_id=502).status == OwnerContract.Status.EXECUTED
+    # Upload a second NEW contract for the same owner -> auto-terminates #1 and creates #2
+    resp2 = client.post(
+        upload_url,
+        _valid_upload_payload(
+            501,
+            doc_type=ContractDocument.DocType.NEW,
+            effective_date="2026-06-01",
+            expiration_date="2027-06-01",
+            pdf_file=_make_pdf("owner_501_second.pdf", unique_tag="501-second-new"),
+        ),
+    )
+    assert resp2.status_code == 302
+
+    first_contract.refresh_from_db()
+    assert first_contract.status == OwnerContract.Status.TERMINATED
+    assert first_contract.auto_email_enabled is False
+
+    second_contract = OwnerContract.objects.get(
+        pos_owner_id=501,
+        status=OwnerContract.Status.EXECUTED,
+    )
+    assert second_contract.id != first_contract.id
+    assert second_contract.current_doc.version_number == 1
+
+    # Both contracts have distinct detail views
+    assert client.get(reverse("contracts_detail", kwargs={"contract_id": first_contract.id})).status_code == 200
+    assert client.get(reverse("contracts_detail", kwargs={"contract_id": second_contract.id})).status_code == 200
+
+    # AuditLog captured CONTRACT_AUTO_TERMINATED and CONTRACT_CREATED
+    actions = list(
+        AuditLog.objects.filter(module="contracts", record_id="501")
+        .order_by("timestamp", "id")
+        .values_list("action", flat=True)
+    )
+    assert "CONTRACT_AUTO_TERMINATED" in actions
+    assert actions.count("CONTRACT_CREATED") == 2
+
+
+@pytest.mark.django_db
+def test_admin_can_delete_contract_and_non_admins_get_403(
+    client, django_capture_on_commit_callbacks
+):
+    ops_user = _create_staff_user("ops_del_seed", "Operations")
+    admin_user = _create_staff_user("admin_del", "Admin")
+    cs_user = _create_staff_user("cs_del", "Customer Service")
+    exec_user = _create_staff_user("exec_del", "Executive")
+
+    assert client.login(username=ops_user.username, password="testpassword123!")
+    assert client.post(reverse("contracts_upload"), _valid_upload_payload(502)).status_code == 302
+    contract = OwnerContract.objects.get(pos_owner_id=502)
+    doc = contract.current_doc
+    pdf_path = Path(doc.pdf_file.path)
+    assert pdf_path.exists()
+
+    delete_url = reverse("contracts_delete", kwargs={"contract_id": contract.id})
+
+    # Operations, Customer Service, and Executive must all receive HTTP 403
+    for non_admin in (ops_user, cs_user, exec_user):
+        client.logout()
+        assert client.login(username=non_admin.username, password="testpassword123!")
+        assert client.post(delete_url).status_code == 403
+        assert OwnerContract.objects.filter(pk=contract.id).exists()
+
+    # Admin can delete; AuditLog captures full snapshot and on_commit deletes stored PDF via storage API
+    client.logout()
+    assert client.login(username=admin_user.username, password="testpassword123!")
+    with django_capture_on_commit_callbacks(execute=True) as callbacks:
+        del_resp = client.post(delete_url)
+    assert del_resp.status_code == 302
+    assert len(callbacks) == 1
+
+    assert not OwnerContract.objects.filter(pk=contract.id).exists()
+    assert not ContractDocument.objects.filter(pk=doc.id).exists()
+    assert not pdf_path.exists()
+
+    audit = AuditLog.objects.get(
+        module="contracts",
+        record_id="502",
+        action="CONTRACT_DELETED",
+    )
+    assert audit.actor_id == admin_user.id
+    assert audit.diff_json["deleted"]["contract_id"] == contract.id
+    assert len(audit.diff_json["deleted"]["documents"]) == 1
 
 
 @pytest.mark.django_db
@@ -172,7 +270,6 @@ def test_addendum_updates_allowed_fields_and_preserves_master_dates_and_current_
     original_status = master.status
     original_current_doc_id = master.current_doc_id
 
-    # Upload ADDENDUM omitting expiration_date (not required on addendums)
     addendum_payload = {
         "pos_owner_id": "503",
         "doc_type": ContractDocument.DocType.ADDENDUM,
@@ -193,7 +290,6 @@ def test_addendum_updates_allowed_fields_and_preserves_master_dates_and_current_
     assert master.auto_email_enabled is True
     assert "Addendum v2: Updated officer contact and email notice preference" in master.notes
 
-    # Master dates, status, and current_doc MUST remain preserved
     assert master.effective_date == original_effective
     assert master.expiration_date == original_expiration
     assert master.notice_days == original_notice_days
@@ -235,14 +331,182 @@ def test_termination_sets_terminated_and_disables_auto_email(client):
 
 
 @pytest.mark.django_db
+def test_infinite_auto_renewal_expiration_and_cycle_alerts(settings, seeded_pos_mirror):
+    # Pure stdlib add_months edge cases (leap year + end-of-month clamping)
+    assert add_months(date(2024, 1, 31), 1) == date(2024, 2, 29)
+    assert add_months(date(2025, 1, 31), 1) == date(2025, 2, 28)
+    assert add_months(date(2024, 2, 29), 12) == date(2025, 2, 28)
+
+    settings.CONTRACTS_OPS_EMAILS = ["ops@fleet.local"]
+    settings.CONTRACTS_MGMT_EMAILS = ["mgmt@fleet.local"]
+    ops_user = _create_staff_user("ops_rollover", "Operations")
+
+    # 1. Auto-renewing contract expired across 3 cycles
+    auto_contract = OwnerContract.objects.create(
+        pos_owner_id=501,
+        status=OwnerContract.Status.EXECUTED,
+        counterparty_name="Harbor Cab Holdings LLC",
+        counterparty_email="billing@harborcab.example",
+        effective_date=date(2023, 6, 15),
+        expiration_date=date(2024, 6, 15),
+        auto_renew=True,
+        renewal_term_months=12,
+        notice_days=60,
+        auto_email_enabled=True,
+        updated_by=ops_user,
+    )
+    # Record a prior-cycle SENT alert for 2026-06-15 to verify next cycle gets fresh alerts
+    ContractAlertLog.objects.create(
+        contract=auto_contract,
+        document_id=0,
+        cycle_expiration_date=date(2026, 6, 15),
+        milestone=ContractAlertLog.Milestone.M60,
+        channel=ContractAlertLog.Channel.EMAIL,
+        recipient="billing@harborcab.example",
+        delivery_status=ContractAlertLog.DeliveryStatus.SENT,
+    )
+
+    outcome = auto_contract.advance_auto_renewal_if_due(as_of=date(2026, 7, 1))
+    assert outcome == "CONTRACT_AUTO_RENEWED"
+    auto_contract.refresh_from_db()
+    assert auto_contract.effective_date == date(2023, 6, 15)  # preserved
+    assert auto_contract.expiration_date == date(2027, 6, 15)
+    assert auto_contract.notice_cutoff_date == date(2027, 6, 15) - timedelta(days=60)
+
+    renew_log = AuditLog.objects.get(
+        module="contracts",
+        record_id="501",
+        action="CONTRACT_AUTO_RENEWED",
+    )
+    assert renew_log.diff_json["cycles_advanced"] == 3
+
+    # Next cycle (45 days before 2027-04-16 cutoff) triggers a fresh 60D alert without colliding with 2026 log
+    out_next = StringIO()
+    next_cycle_check_date = auto_contract.notice_cutoff_date - timedelta(days=45)
+    call_command(
+        "run_contract_alerts",
+        "--dry-run",
+        "--as-of",
+        next_cycle_check_date.isoformat(),
+        stdout=out_next,
+    )
+    assert "cycle=2027-06-15) | 60D | EMAIL -> billing@harborcab.example" in out_next.getvalue()
+
+    # 2. Auto-renewing contract inside [notice_cutoff_date < today <= expiration_date] -> informational, NO OVERDUE
+    out_info = StringIO()
+    in_window_date = auto_contract.notice_cutoff_date + timedelta(days=10)
+    call_command(
+        "run_contract_alerts",
+        "--dry-run",
+        "--as-of",
+        in_window_date.isoformat(),
+        stdout=out_info,
+    )
+    info_output = out_info.getvalue()
+    assert "Auto-Renewing on 2027-06-15" in info_output
+    assert "OVERDUE" not in info_output
+    assert "planned=0" in info_output
+
+    # 3. Non-auto-renewing expired contract transitions to EXPIRED and disables auto_email
+    non_auto_contract = OwnerContract.objects.create(
+        pos_owner_id=502,
+        status=OwnerContract.Status.EXECUTED,
+        counterparty_name="Midtown Transit Group",
+        counterparty_email="ops@midtowntransit.example",
+        effective_date=date(2025, 5, 1),
+        expiration_date=date(2026, 5, 1),
+        auto_renew=False,
+        notice_days=60,
+        auto_email_enabled=True,
+        updated_by=ops_user,
+    )
+    exp_outcome = non_auto_contract.advance_auto_renewal_if_due(as_of=date(2026, 6, 1))
+    assert exp_outcome == "CONTRACT_EXPIRED"
+    non_auto_contract.refresh_from_db()
+    assert non_auto_contract.status == OwnerContract.Status.EXPIRED
+    assert non_auto_contract.auto_email_enabled is False
+    assert AuditLog.objects.filter(
+        module="contracts",
+        record_id="502",
+        action="CONTRACT_EXPIRED",
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_owner_contract_exemption_workflow_and_rbac(client, seeded_pos_mirror):
+    ops_user = _create_staff_user("ops_exempt", "Operations")
+    cs_user = _create_staff_user("cs_exempt", "Customer Service")
+    exec_user = _create_staff_user("exec_exempt", "Executive")
+
+    exempt_url = reverse("contracts_exempt_owner", kwargs={"pos_owner_id": 502})
+    remove_url = reverse("contracts_remove_exemption", kwargs={"pos_owner_id": 502})
+
+    # Customer Service and Executive get 403 on both exempt and remove endpoints
+    for ro_user in (cs_user, exec_user):
+        client.logout()
+        assert client.login(username=ro_user.username, password="testpassword123!")
+        assert client.post(exempt_url).status_code == 403
+        assert client.post(remove_url).status_code == 403
+
+    # Operations can exempt Owner #502 in 1 click
+    client.logout()
+    assert client.login(username=ops_user.username, password="testpassword123!")
+    before_missing = client.get(reverse("contracts_dashboard") + "?tab=missing")
+    before_count = before_missing.context["kpis"]["uncontracted_active"]
+    assert before_count == 8
+
+    resp_exempt = client.post(exempt_url)
+    assert resp_exempt.status_code == 302
+    assert OwnerContractExemption.objects.filter(pos_owner_id=502).exists()
+    assert AuditLog.objects.filter(
+        module="contracts",
+        record_id="502",
+        action="OWNER_CONTRACT_EXEMPTED",
+    ).exists()
+
+    # Removed from Missing Contracts, KPI count decremented, excluded from default upload dropdown
+    after_missing = client.get(reverse("contracts_dashboard") + "?tab=missing")
+    assert after_missing.context["kpis"]["uncontracted_active"] == before_count - 1
+    assert "Midtown Transit Group" not in after_missing.content.decode()
+
+    upload_resp = client.get(reverse("contracts_upload"))
+    dropdown_ids = {o["owner_id"] for o in upload_resp.context["pos_owners"]}
+    assert 502 not in dropdown_ids
+
+    # Appears on Exempt Owners tab
+    exempt_tab = client.get(reverse("contracts_dashboard") + "?tab=exempt")
+    assert exempt_tab.status_code == 200
+    assert "Midtown Transit Group" in exempt_tab.content.decode()
+    assert exempt_tab.context["kpis"]["exempt_count"] == 1
+
+    # 1-click Remove Exemption restores Owner #502 back to Missing Contracts
+    resp_remove = client.post(remove_url)
+    assert resp_remove.status_code == 302
+    assert not OwnerContractExemption.objects.filter(pos_owner_id=502).exists()
+    assert AuditLog.objects.filter(
+        module="contracts",
+        record_id="502",
+        action="OWNER_EXEMPTION_REMOVED",
+    ).exists()
+
+    restored_missing = client.get(reverse("contracts_dashboard") + "?tab=missing")
+    assert restored_missing.context["kpis"]["uncontracted_active"] == before_count
+    assert "Midtown Transit Group" in restored_missing.content.decode()
+
+    # Uploading a contract for a previously exempted owner automatically clears the exemption
+    assert client.post(exempt_url).status_code == 302
+    assert OwnerContractExemption.objects.filter(pos_owner_id=502).exists()
+    assert client.post(reverse("contracts_upload"), _valid_upload_payload(502)).status_code == 302
+    assert not OwnerContractExemption.objects.filter(pos_owner_id=502).exists()
+
+
+@pytest.mark.django_db
 def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client, seeded_pos_mirror):
     ops_user = _create_staff_user("ops_rollup", "Operations")
     assert client.login(username=ops_user.username, password="testpassword123!")
 
-    # Create contract for multi-medallion owner #501 (owns 1A32, 6F05, 1K55)
     assert client.post(reverse("contracts_upload"), _valid_upload_payload(501)).status_code == 302
 
-    # Tracked tab shows owner #501 with its 3 active synced medallions (excluding inactive duplicate Y199432C)
     dash_resp = client.get(reverse("contracts_dashboard"))
     assert dash_resp.status_code == 200
     body = dash_resp.content.decode()
@@ -255,7 +519,6 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert contract_row["medallion_numbers"] == ["1A32", "1K55", "6F05"]
     assert contract_row["pos_owner_inactive"] is False
 
-    # Missing tab lists uncontracted active POS owners and EXCLUDES inactive owners (#506, #507)
     missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
     assert missing_resp.status_code == 200
     missing_body = missing_resp.content.decode()
@@ -265,7 +528,6 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "Sunnyside Transit LLC" not in missing_body
     assert missing_resp.context["kpis"]["uncontracted_active"] == 7
 
-    # Upload dropdown excludes inactive owners (#506, #507)
     upload_get = client.get(reverse("contracts_upload"))
     assert upload_get.status_code == 200
     dropdown_ids = {o["owner_id"] for o in upload_get.context["pos_owners"]}
@@ -273,7 +535,6 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert 506 not in dropdown_ids
     assert 507 not in dropdown_ids
 
-    # HTMX prefill pulls from PosOwner for uncontracted owner #502 (with live active medallions & pos_exp_date)
     prefill_resp = client.get(reverse("contracts_htmx_prefill") + "?owner_id=502")
     assert prefill_resp.status_code == 200
     prefill_body = prefill_resp.content.decode()
@@ -290,10 +551,6 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
     assert client.login(username=ops_user.username, password="testpassword123!")
 
     try:
-        # Insert 2 edge-case active owners via sync_writer:
-        #   951: status_id=0 with non-"ACTIVE" text label -> MUST be included as active
-        #   952: status_id=9 with status="ACTIVE" -> MUST be included as active
-        #   953: status_id=3 with status="CLOSED" -> MUST be excluded as inactive
         with seeded_pos_mirror.cursor() as cur:
             cur.executemany(
                 """
@@ -316,7 +573,6 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
             )
         seeded_pos_mirror.commit()
 
-        # Verify Missing Contracts & upload dropdown include 951 and 952, but exclude 953 (and 506, 507)
         missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
         missing_ids = {row["owner"].owner_id for row in missing_resp.context["missing_owner_rows"]}
         assert 951 in missing_ids
@@ -331,8 +587,7 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
         assert 952 in dropdown_ids
         assert 953 not in dropdown_ids
 
-        # Existing contract for an inactive owner (#506) remains visible with POS Inactive badge
-        OwnerContract.objects.create(
+        contract_506 = OwnerContract.objects.create(
             pos_owner_id=506,
             status=OwnerContract.Status.EXECUTED,
             counterparty_name="Hudson Metro Leasing",
@@ -350,15 +605,14 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
         assert "POS Inactive" in tracked_body
         row_506 = next(r for r in tracked_resp.context["contract_rows"] if r["contract"].pos_owner_id == 506)
         assert row_506["pos_owner_inactive"] is True
-        assert row_506["medallion_count"] == 0  # 7G61 is inactive, so 0 active medallions
+        assert row_506["medallion_count"] == 0
 
-        detail_resp = client.get(reverse("contracts_detail", kwargs={"owner_id": 506}))
+        detail_resp = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_506.id}))
         assert detail_resp.status_code == 200
         assert "POS Inactive" in detail_resp.content.decode()
         assert detail_resp.context["pos_owner_inactive"] is True
         assert detail_resp.context["owner_medallions"] == []
 
-        # Editing an existing contract whose owner became inactive still includes #506 in dropdown
         edit_upload_resp = client.get(reverse("contracts_upload_owner", kwargs={"owner_id": 506}))
         assert edit_upload_resp.status_code == 200
         edit_dropdown_ids = {o["owner_id"] for o in edit_upload_resp.context["pos_owners"]}
@@ -376,15 +630,15 @@ def test_read_only_roles_can_view_dashboard_and_pdf_but_get_403_on_upload(client
     assert client.login(username=ops_user.username, password="testpassword123!")
     resp = client.post(reverse("contracts_upload"), _valid_upload_payload(505))
     assert resp.status_code == 302
-    doc = ContractDocument.objects.get(contract__pos_owner_id=505, version_number=1)
+    contract = OwnerContract.objects.get(pos_owner_id=505)
+    doc = ContractDocument.objects.get(contract=contract, version_number=1)
     client.logout()
 
     readonly_user = _create_staff_user(f"ro_{group_name.lower().replace(' ', '_')}", group_name)
     assert client.login(username=readonly_user.username, password="testpassword123!")
 
-    # Allowed read-only endpoints
     assert client.get(reverse("contracts_dashboard")).status_code == 200
-    assert client.get(reverse("contracts_detail", kwargs={"owner_id": 505})).status_code == 200
+    assert client.get(reverse("contracts_detail", kwargs={"contract_id": contract.id})).status_code == 200
 
     pdf_resp = client.get(reverse("contracts_document_pdf", kwargs={"doc_id": doc.id}))
     assert pdf_resp.status_code == 200
@@ -392,7 +646,6 @@ def test_read_only_roles_can_view_dashboard_and_pdf_but_get_403_on_upload(client
     streamed_bytes = b"".join(pdf_resp.streaming_content)
     assert streamed_bytes.startswith(b"%PDF")
 
-    # Blocked write endpoints
     assert client.get(reverse("contracts_upload")).status_code == 403
     assert client.post(reverse("contracts_upload"), _valid_upload_payload(508)).status_code == 403
     assert client.get(reverse("contracts_upload_owner", kwargs={"owner_id": 505})).status_code == 403
@@ -401,7 +654,8 @@ def test_read_only_roles_can_view_dashboard_and_pdf_but_get_403_on_upload(client
         _valid_upload_payload(505),
     ).status_code == 403
     assert client.get(reverse("contracts_htmx_prefill") + "?owner_id=505").status_code == 403
-    assert client.post(reverse("contracts_toggle_auto_email", kwargs={"owner_id": 505})).status_code == 403
+    assert client.post(reverse("contracts_toggle_auto_email", kwargs={"contract_id": contract.id})).status_code == 403
+    assert client.post(reverse("contracts_delete", kwargs={"contract_id": contract.id})).status_code == 403
 
 
 @pytest.mark.django_db
@@ -421,7 +675,6 @@ def test_operations_cannot_bypass_allow_older_date_while_admin_can(client):
     )
     assert resp1.status_code == 302
 
-    # Operations attempts backfill with older effective_date and forged allow_older_date=on -> rejected
     older_payload_ops = _valid_upload_payload(
         508,
         doc_type=ContractDocument.DocType.RENEWAL,
@@ -435,7 +688,6 @@ def test_operations_cannot_bypass_allow_older_date_while_admin_can(client):
     assert "Only Admin users" in resp_ops.content.decode()
     assert ContractDocument.objects.filter(contract__pos_owner_id=508).count() == 1
 
-    # Admin submits same older effective_date with allow_older_date=on -> succeeds
     client.logout()
     assert client.login(username=admin_user.username, password="testpassword123!")
     older_payload_admin = _valid_upload_payload(
@@ -458,10 +710,8 @@ def test_audit_log_written_on_create_renewal_and_addendum(client):
     assert client.login(username=ops_user.username, password="testpassword123!")
     upload_url = reverse("contracts_upload")
 
-    # 1. CREATE
     assert client.post(upload_url, _valid_upload_payload(509)).status_code == 302
 
-    # 2. RENEWAL
     renewal_payload = _valid_upload_payload(
         509,
         doc_type=ContractDocument.DocType.RENEWAL,
@@ -471,7 +721,6 @@ def test_audit_log_written_on_create_renewal_and_addendum(client):
     )
     assert client.post(upload_url, renewal_payload).status_code == 302
 
-    # 3. ADDENDUM
     addendum_payload = {
         "pos_owner_id": "509",
         "doc_type": ContractDocument.DocType.ADDENDUM,
@@ -485,7 +734,7 @@ def test_audit_log_written_on_create_renewal_and_addendum(client):
     logs = list(
         AuditLog.objects.filter(module="contracts", record_id="509").order_by("timestamp", "id")
     )
-    assert [log.action for log in logs] == ["CREATE", "RENEWAL", "ADDENDUM"]
+    assert [log.action for log in logs] == ["CONTRACT_CREATED", "RENEWAL", "ADDENDUM"]
     assert all(log.actor_id == ops_user.id for log in logs)
     assert logs[2].diff_json["officer_name"]["new"] == "Natalie Cho-Smith"
 
@@ -527,14 +776,14 @@ def test_run_contract_alerts_dry_run_external_email_gating(settings, seeded_pos_
         updated_by=ops_user,
     )
 
-    # 3. SENT + auto_email_enabled=True, 20d to cutoff (30D) -> external email BLOCKED (not EXECUTED)
+    # 3. EXPIRED + auto_email_enabled=True -> external email BLOCKED (not EXECUTED)
     OwnerContract.objects.create(
         pos_owner_id=503,
-        status=OwnerContract.Status.SENT,
+        status=OwnerContract.Status.EXPIRED,
         counterparty_name="Queensboro Medallion Corp",
-        counterparty_email="pending@example.com",
-        effective_date=as_of - timedelta(days=200),
-        expiration_date=as_of + timedelta(days=20 + 60),
+        counterparty_email="expired@example.com",
+        effective_date=as_of - timedelta(days=400),
+        expiration_date=as_of - timedelta(days=10),
         notice_days=60,
         auto_email_enabled=True,
         updated_by=ops_user,
@@ -558,9 +807,11 @@ def test_run_contract_alerts_dry_run_external_email_gating(settings, seeded_pos_
     output = out.getvalue()
 
     assert "blocked@example.com" not in output
-    assert "pending@example.com" not in output
-    assert "Owner #502 (Midtown Transit Group; medallions=2B14,8H23) | 60D | EMAIL -> enabled@example.com" in output
-    assert "Owner #504 (East River Mobility LLC; medallions=3M12,4D88) | 7D | EMAIL -> mgmt@fleet.local" in output
+    assert "expired@example.com" not in output
+    assert "Owner #502 (Midtown Transit Group; medallions=2B14,8H23;" in output
+    assert "| 60D | EMAIL -> enabled@example.com" in output
+    assert "Owner #504 (East River Mobility LLC; medallions=3M12,4D88;" in output
+    assert "| 7D | EMAIL -> mgmt@fleet.local" in output
     assert "MONDAY HEARTBEAT" in output
     assert "$" not in output
 
@@ -570,16 +821,24 @@ def test_run_contract_alerts_dry_run_external_email_gating(settings, seeded_pos_
 
 
 @pytest.mark.django_db
-def test_admin_append_only_permissions():
+def test_admin_permissions_for_contracts_documents_and_alerts():
     admin_user = _create_staff_user("super_admin_test", "Admin", is_superuser=True)
-    request = RequestFactory().get("/admin/")
-    request.user = admin_user
+    ops_user = _create_staff_user("ops_admin_perm_test", "Operations")
     site = AdminSite()
 
+    admin_req = RequestFactory().get("/admin/")
+    admin_req.user = admin_user
+    ops_req = RequestFactory().get("/admin/")
+    ops_req.user = ops_user
+
+    contract_admin = OwnerContractAdmin(OwnerContract, site)
+    assert contract_admin.has_delete_permission(admin_req) is True
+    assert contract_admin.has_delete_permission(ops_req) is False
+
     doc_admin = ContractDocumentAdmin(ContractDocument, site)
-    assert doc_admin.has_delete_permission(request) is False
+    assert doc_admin.has_delete_permission(admin_req) is False
 
     alert_admin = ContractAlertLogAdmin(ContractAlertLog, site)
-    assert alert_admin.has_add_permission(request) is False
-    assert alert_admin.has_change_permission(request) is False
-    assert alert_admin.has_delete_permission(request) is False
+    assert alert_admin.has_add_permission(admin_req) is False
+    assert alert_admin.has_change_permission(admin_req) is False
+    assert alert_admin.has_delete_permission(admin_req) is False

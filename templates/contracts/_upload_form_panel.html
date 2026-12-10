@@ -4,10 +4,11 @@
 
     {% if existing_contract %}
         <div class="rounded-lg bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-xs text-blue-800">
-            Existing contract found for <strong>{{ existing_contract.counterparty_name }}</strong>
+            Active contract found for <strong>{{ existing_contract.counterparty_name }}</strong>
             (Owner <span class="font-mono">#{{ existing_contract.pos_owner_id }}</span>,
             Status: <strong>{{ existing_contract.status }}</strong>,
             Expires: <strong>{{ existing_contract.expiration_date|date:"Y-m-d" }}</strong>).
+            Uploading <strong>NEW</strong> will automatically mark it <strong>TERMINATED</strong>.
         </div>
     {% elif pos_owner %}
         <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-800">
@@ -20,7 +21,7 @@
         <div class="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 space-y-1">
             <div class="font-semibold text-slate-800">Synced POS Reference (Read-Only)</div>
             <div>
-                <span class="text-slate-500">Live Medallions ({{ owner_medallions|length }}):</span>
+                <span class="text-slate-500">Live Active Medallions ({{ owner_medallions|length }}):</span>
                 {% if owner_medallions %}
                     <span class="font-mono text-slate-900">
                         {% for m in owner_medallions %}{{ m.medallion_no }} ({{ m.status }}){% if not forloop.last %}, {% endif %}{% endfor %}
@@ -38,7 +39,7 @@
         </div>
     {% endif %}
 
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
             <label for="id_doc_type" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                 Document Type *
@@ -72,21 +73,7 @@
         </div>
     </div>
 
-    <div class="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5">
-        <label class="inline-flex items-center gap-2 text-sm text-slate-800">
-            <input type="checkbox"
-                   name="signed_confirmed"
-                   id="id_signed_confirmed"
-                   {% if form.signed_confirmed.value %}checked{% endif %}
-                   class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
-            <span>I confirm this PDF is fully signed (required when Status = EXECUTED)</span>
-        </label>
-        {% for err in form.signed_confirmed.errors %}
-            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-        {% endfor %}
-    </div>
-
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
             <label for="id_counterparty_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                 Owner / Counterparty Name *
@@ -138,7 +125,7 @@
         </div>
     </div>
 
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
             <label for="id_effective_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                 Effective Date
@@ -189,7 +176,7 @@
         <span id="notice-cutoff-preview" class="font-mono font-semibold text-emerald-300">—</span>
     </div>
 
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
             <label for="id_renewal_term_months" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                 Renewal Term (Months)
@@ -269,7 +256,7 @@
                 Prior Document Versions
             </h3>
             <div class="overflow-x-auto border border-slate-200 rounded-lg">
-                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <table class="w-full divide-y divide-slate-200 text-xs">
                     <thead class="bg-slate-50 text-left text-slate-500">
                         <tr>
                             <th class="px-3 py-2">Ver</th>
@@ -287,7 +274,7 @@
                                 <td class="px-3 py-2 text-slate-600">{{ doc.effective_date|date:"Y-m-d" }}</td>
                                 <td class="px-3 py-2 text-slate-600">{{ doc.expiration_date|date:"Y-m-d" }}</td>
                                 <td class="px-3 py-2 text-right">
-                                    <a href="{% url 'contracts_document_pdf' doc.id %}"
+                                    <a href="{% url 'contracts_document_pdf' doc.id %}#navpanes=0&view=FitH"
                                        target="_blank"
                                        class="text-blue-700 font-medium hover:underline">
                                         View

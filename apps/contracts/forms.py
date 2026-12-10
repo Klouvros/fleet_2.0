@@ -7,6 +7,16 @@ from apps.contracts.models import ContractDocument, OwnerContract
 from apps.contracts.permissions import user_is_contract_admin
 
 
+def get_active_owner_contract(pos_owner_id: int) -> OwnerContract | None:
+    """Return the owner's latest non-terminated contract (preferring EXECUTED over EXPIRED)."""
+    return (
+        OwnerContract.objects.filter(pos_owner_id=pos_owner_id)
+        .exclude(status=OwnerContract.Status.TERMINATED)
+        .order_by("status", "-updated_at", "-id")
+        .first()
+    )
+
+
 class ContractUploadForm(forms.Form):
     pos_owner_id = forms.IntegerField(min_value=1)
     doc_type = forms.ChoiceField(
@@ -16,10 +26,9 @@ class ContractUploadForm(forms.Form):
     pdf_file = forms.FileField()
     status = forms.ChoiceField(
         choices=OwnerContract.Status.choices,
-        initial=OwnerContract.Status.DRAFT,
+        initial=OwnerContract.Status.EXECUTED,
         required=False,
     )
-    signed_confirmed = forms.BooleanField(required=False)
     counterparty_name = forms.CharField(max_length=150, required=False)
     officer_name = forms.CharField(max_length=100, required=False)
     counterparty_email = forms.EmailField(required=False)
@@ -85,14 +94,13 @@ class ContractUploadForm(forms.Form):
 
         pos_owner_id = cleaned.get("pos_owner_id")
         doc_type = cleaned.get("doc_type")
-        status = cleaned.get("status") or OwnerContract.Status.DRAFT
-        signed_confirmed = bool(cleaned.get("signed_confirmed"))
+        status = cleaned.get("status") or OwnerContract.Status.EXECUTED
         effective_date = cleaned.get("effective_date")
         expiration_date = cleaned.get("expiration_date")
         allow_older_date = bool(cleaned.get("allow_older_date"))
 
         existing = (
-            OwnerContract.objects.filter(pos_owner_id=pos_owner_id).first()
+            get_active_owner_contract(pos_owner_id)
             if pos_owner_id is not None
             else None
         )
@@ -102,11 +110,10 @@ class ContractUploadForm(forms.Form):
             if not existing:
                 self.add_error(
                     "doc_type",
-                    "An Addendum requires an existing OwnerContract for this owner.",
+                    "An Addendum requires an existing active OwnerContract for this owner.",
                 )
                 return cleaned
 
-            # Addendum inherits master dates on ContractDocument; master contract dates stay untouched
             cleaned["doc_effective_date"] = effective_date or timezone.localdate()
             cleaned["doc_expiration_date"] = existing.expiration_date
             cleaned["status"] = existing.status
@@ -120,7 +127,7 @@ class ContractUploadForm(forms.Form):
             if not existing:
                 self.add_error(
                     "doc_type",
-                    "A Termination requires an existing OwnerContract for this owner.",
+                    "A Termination requires an existing active OwnerContract for this owner.",
                 )
                 return cleaned
 
@@ -150,6 +157,13 @@ class ContractUploadForm(forms.Form):
 
         # NEW or RENEWAL validation
         cleaned["status"] = status
+        if doc_type == ContractDocument.DocType.RENEWAL and not existing:
+            self.add_error(
+                "doc_type",
+                "A Renewal requires an existing active OwnerContract. Use NEW to create one.",
+            )
+            return cleaned
+
         if not cleaned.get("counterparty_name"):
             self.add_error("counterparty_name", "Counterparty / Owner name is required.")
         if not cleaned.get("counterparty_email"):
@@ -169,13 +183,7 @@ class ContractUploadForm(forms.Form):
                 "Expiration date must be strictly after effective date.",
             )
 
-        if status == OwnerContract.Status.EXECUTED and not signed_confirmed:
-            self.add_error(
-                "signed_confirmed",
-                "You must confirm the contract is signed before marking status as EXECUTED.",
-            )
-
-        # Backfill date guard when updating an existing contract with an older effective_date
+        # Backfill date guard when submitting an older effective_date against an existing contract
         if existing and effective_date and effective_date < existing.effective_date:
             if not allow_older_date:
                 self.add_error(
