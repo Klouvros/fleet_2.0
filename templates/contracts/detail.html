@@ -7,11 +7,10 @@
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
             <div class="text-xs text-slate-500">
-                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Medallion Owner Contracts</a> / Owner #{{ contract.pos_owner_id }} (Contract #{{ contract.id }})
+                <a href="{% url 'contracts_dashboard' %}" class="hover:underline">Medallion Owner Contracts</a> / {{ contract.counterparty_name }}
             </div>
             <h1 class="text-2xl font-bold text-slate-900 mt-1 flex items-center gap-2 flex-wrap">
                 <span>{{ contract.counterparty_name }}</span>
-                <span class="text-base font-mono font-normal text-slate-500">#{{ contract.pos_owner_id }}</span>
                 {% if pos_owner_inactive %}
                     <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
                         Bekman's Inactive
@@ -45,7 +44,7 @@
             {% if is_contract_admin %}
                 <form method="post"
                       action="{% url 'contracts_delete' contract.id %}"
-                      onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} (Owner #{{ contract.pos_owner_id }}) and all stored PDFs?');">
+                      onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} and all stored PDFs?');">
                     {% csrf_token %}
                     <button type="submit"
                             class="px-4 py-2 rounded-lg border border-red-300 bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition">
@@ -56,7 +55,7 @@
         </div>
     </div>
 
-    <!-- Contract Terms + POS Owner Reference -->
+    <!-- Contract Terms + Bekman's Owner Reference -->
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm lg:col-span-2">
             <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-500 mb-4">Master Owner Contract Terms</h2>

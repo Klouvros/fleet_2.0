@@ -15,7 +15,7 @@
                     <tr class="hover:bg-slate-50">
                         <td class="px-5 py-3.5">
                             <div class="font-medium text-slate-900">{{ row.owner.owner_name }}</div>
-                            <div class="text-xs font-mono text-slate-500">Owner #{{ row.owner.owner_id }} &middot; {{ row.owner.status }}</div>
+                            <div class="text-xs text-slate-500">{{ row.owner.status }}</div>
                         </td>
                         <td class="px-5 py-3.5 text-slate-700">{{ row.owner.officer_name|default:"-" }}</td>
                         <td class="px-5 py-3.5">
@@ -78,7 +78,6 @@
                     <tr class="hover:bg-slate-50">
                         <td class="px-5 py-3.5">
                             <div class="font-medium text-slate-900">{{ row.owner.owner_name }}</div>
-                            <div class="text-xs font-mono text-slate-500">Owner #{{ row.owner.owner_id }}</div>
                         </td>
                         <td class="px-5 py-3.5 text-slate-700">{{ row.owner.officer_name|default:"-" }}</td>
                         <td class="px-5 py-3.5">
@@ -149,7 +148,7 @@
                                 {% endif %}
                             </div>
                             <div class="text-xs text-slate-500">
-                                <span class="font-mono">#{{ contract.pos_owner_id }}</span> &middot; {{ contract.counterparty_email }}
+                                {{ contract.counterparty_email }}
                             </div>
                         </td>
                         <td class="px-5 py-3.5 text-slate-700">
@@ -223,7 +222,7 @@
                                 {% if is_contract_admin %}
                                     <form method="post"
                                           action="{% url 'contracts_delete' contract.id %}"
-                                          onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} (Owner #{{ contract.pos_owner_id }}) and all stored PDFs?');"
+                                          onsubmit="return confirm('Permanently delete contract for {{ contract.counterparty_name|escapejs }} and all stored PDFs?');"
                                           class="inline">
                                         {% csrf_token %}
                                         <button type="submit"

@@ -1,5 +1,5 @@
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import timedelta
 
 from django.contrib import messages
@@ -327,8 +327,8 @@ def upload_contract(request, owner_id: int | None = None):
             )
             messages.success(
                 request,
-                f"Saved contract for {contract.counterparty_name} (Owner #{contract.pos_owner_id}, "
-                f"{document.doc_type} v{document.version_number}).",
+                f"Saved contract for {contract.counterparty_name} "
+                f"({document.doc_type} v{document.version_number}).",
             )
             return redirect("contracts_detail", contract_id=contract.id)
     else:
@@ -348,16 +348,30 @@ def upload_contract(request, owner_id: int | None = None):
     elif selected_owner_id is not None:
         dropdown_q = dropdown_q | Q(owner_id=selected_owner_id)
 
-    pos_owners = [
-        {
-            "owner_id": o.owner_id,
-            "owner_name": o.owner_name,
-            "officer_name": o.officer_name,
-            "status": o.status,
-            "is_active": o.is_active,
-        }
-        for o in PosOwner.objects.filter(dropdown_q).order_by("owner_name", "owner_id")
-    ]
+    dropdown_owners = list(
+        PosOwner.objects.filter(dropdown_q).order_by("owner_name", "officer_name", "owner_id")
+    )
+    owner_name_counts = Counter(
+        (o.owner_name or "").strip().lower() for o in dropdown_owners
+    )
+    pos_owners = []
+    for o in dropdown_owners:
+        norm_name = (o.owner_name or "").strip().lower()
+        label = o.owner_name
+        if owner_name_counts[norm_name] > 1 and o.officer_name:
+            label = f"{label} ({o.officer_name})"
+        if not o.is_active:
+            label = f"{label} [Bekman's Inactive]"
+        pos_owners.append(
+            {
+                "owner_id": o.owner_id,
+                "owner_name": o.owner_name,
+                "officer_name": o.officer_name,
+                "status": o.status,
+                "is_active": o.is_active,
+                "display_label": label,
+            }
+        )
 
     current_doc_url = (
         reverse("contracts_document_pdf", kwargs={"doc_id": existing_contract.current_doc_id})
@@ -464,7 +478,7 @@ def toggle_auto_email(request, contract_id: int):
     messages.success(
         request,
         f"Auto-email {'enabled' if contract.auto_email_enabled else 'disabled'} "
-        f"for {contract.counterparty_name} (Owner #{contract.pos_owner_id}).",
+        f"for {contract.counterparty_name}.",
     )
     next_url = request.POST.get("next") or reverse("contracts_dashboard")
     return redirect(next_url)
@@ -476,11 +490,10 @@ def toggle_auto_email(request, contract_id: int):
 def delete_contract(request, contract_id: int):
     contract = get_object_or_404(OwnerContract, pk=contract_id)
     owner_name = contract.counterparty_name
-    owner_id = contract.pos_owner_id
     delete_owner_contract(user=request.user, contract=contract)
     messages.success(
         request,
-        f"Deleted contract #{contract_id} for {owner_name} (Owner #{owner_id}) and removed stored PDFs.",
+        f"Deleted contract for {owner_name} and removed stored PDFs.",
     )
     return redirect("contracts_dashboard")
 
@@ -490,6 +503,8 @@ def delete_contract(request, contract_id: int):
 @require_POST
 def exempt_owner(request, pos_owner_id: int):
     reason = request.POST.get("reason", "Executive / No Contract Required")
+    pos_owner = PosOwner.objects.filter(owner_id=pos_owner_id).first()
+    owner_label = pos_owner.owner_name if pos_owner else "Owner"
     exemption, created = exempt_owner_from_contract(
         user=request.user,
         pos_owner_id=pos_owner_id,
@@ -498,10 +513,10 @@ def exempt_owner(request, pos_owner_id: int):
     if created:
         messages.success(
             request,
-            f"Owner #{pos_owner_id} marked exempt ({exemption.reason}).",
+            f"{owner_label} marked exempt ({exemption.reason}).",
         )
     else:
-        messages.info(request, f"Owner #{pos_owner_id} is already exempt.")
+        messages.info(request, f"{owner_label} is already exempt.")
 
     next_url = request.POST.get("next") or (reverse("contracts_dashboard") + "?tab=missing")
     return redirect(next_url)
@@ -511,14 +526,16 @@ def exempt_owner(request, pos_owner_id: int):
 @contracts_write_required
 @require_POST
 def remove_exemption(request, pos_owner_id: int):
+    pos_owner = PosOwner.objects.filter(owner_id=pos_owner_id).first()
+    owner_label = pos_owner.owner_name if pos_owner else "Owner"
     removed = remove_owner_contract_exemption(
         user=request.user,
         pos_owner_id=pos_owner_id,
     )
     if removed:
-        messages.success(request, f"Removed contract exemption for Owner #{pos_owner_id}.")
+        messages.success(request, f"Removed contract exemption for {owner_label}.")
     else:
-        messages.info(request, f"No active exemption found for Owner #{pos_owner_id}.")
+        messages.info(request, f"No active exemption found for {owner_label}.")
 
     next_url = request.POST.get("next") or (reverse("contracts_dashboard") + "?tab=exempt")
     return redirect(next_url)

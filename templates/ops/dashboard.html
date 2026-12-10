@@ -1,57 +1,286 @@
 {% extends "base.html" %}
 
-{% block title %}Dashboard &middot; Fleet 2.0 Ops{% endblock %}
+{% block title %}Operations Scorecard &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
-    <div>
-        <h1 class="text-2xl font-bold text-slate-900">Operations Dashboard</h1>
-        <p class="text-sm text-slate-500 mt-1">Read-only overview mirrored from Bekman's.</p>
+<div class="w-full space-y-6">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Operations Scorecard</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Executive view of Medallion Owner Contract coverage, upcoming deadlines, and immediate action items from Bekman's.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+            <a href="{% url 'contracts_dashboard' %}"
+               class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                Medallion Owner Contracts
+            </a>
+            {% if can_write %}
+                <a href="{% url 'contracts_upload' %}"
+                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
+                    + Upload Contract
+                </a>
+            {% endif %}
+        </div>
     </div>
 
-    <!-- Summary Counts -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Medallions</div>
-            <div class="mt-2 flex items-baseline gap-2">
-                <span class="text-3xl font-bold text-slate-900">{{ active_medallions_count }}</span>
-                <span class="text-sm text-slate-500">of {{ total_medallions_count }} total</span>
+    <!-- Top Scorecard Row (5 Clickable KPI Cards) -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <!-- 1. Contract Coverage -->
+        <a href="{% url 'contracts_dashboard' %}"
+           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-400 p-4 shadow-sm transition flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">Contract Coverage</span>
+                <span class="text-xs font-semibold {% if scorecard.coverage_pct >= 90 %}text-emerald-700{% elif scorecard.coverage_pct >= 60 %}text-amber-700{% else %}text-red-700{% endif %}">
+                    {{ scorecard.coverage_pct }}%
+                </span>
             </div>
-        </div>
+            <div class="mt-2 flex items-baseline gap-1.5">
+                <span class="text-2xl font-bold text-slate-900">{{ scorecard.coverage_covered }}</span>
+                <span class="text-sm text-slate-500">/ {{ scorecard.coverage_total }} owners</span>
+            </div>
+            <div class="mt-3 w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+                <div class="h-full rounded-full {% if scorecard.coverage_pct >= 90 %}bg-emerald-500{% elif scorecard.coverage_pct >= 60 %}bg-amber-500{% else %}bg-red-500{% endif %}"
+                     style="width: {{ scorecard.coverage_pct }}%;"></div>
+            </div>
+        </a>
 
-        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Drivers</div>
-            <div class="mt-2 flex items-baseline gap-2">
-                <span class="text-3xl font-bold text-slate-900">{{ active_drivers_count }}</span>
-                <span class="text-sm text-slate-500">of {{ total_drivers_count }} total</span>
+        <!-- 2. Missing Contracts -->
+        <a href="{% url 'contracts_dashboard' %}?tab=missing"
+           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if scorecard.missing_contracts_count > 0 %}bg-amber-50/40 border-amber-300 hover:border-amber-400{% else %}bg-white border-slate-200 hover:border-slate-400{% endif %}">
+            <div class="text-xs font-semibold uppercase tracking-wider {% if scorecard.missing_contracts_count > 0 %}text-amber-800{% else %}text-slate-500{% endif %}">
+                Missing Contracts
             </div>
-        </div>
+            <div class="mt-2 text-2xl font-bold {% if scorecard.missing_contracts_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+                {{ scorecard.missing_contracts_count }}
+            </div>
+            <div class="mt-2 text-xs {% if scorecard.missing_contracts_count > 0 %}text-amber-700{% else %}text-slate-500{% endif %} group-hover:underline">
+                Active non-exempt owners &rarr;
+            </div>
+        </a>
+
+        <!-- 3. Expired / Past Notice Cutoff -->
+        <a href="{% url 'contracts_dashboard' %}"
+           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if scorecard.expired_or_past_cutoff_count > 0 %}bg-red-50/50 border-red-300 hover:border-red-400{% else %}bg-white border-slate-200 hover:border-slate-400{% endif %}">
+            <div class="text-xs font-semibold uppercase tracking-wider {% if scorecard.expired_or_past_cutoff_count > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
+                Expired / Past Cutoff
+            </div>
+            <div class="mt-2 text-2xl font-bold {% if scorecard.expired_or_past_cutoff_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                {{ scorecard.expired_or_past_cutoff_count }}
+            </div>
+            <div class="mt-2 text-xs {% if scorecard.expired_or_past_cutoff_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} group-hover:underline">
+                Immediate review needed &rarr;
+            </div>
+        </a>
+
+        <!-- 4. Coming Due (Next 60 Days) -->
+        <a href="{% url 'contracts_dashboard' %}"
+           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if scorecard.coming_due_60d_count > 0 %}bg-amber-50/40 border-amber-300 hover:border-amber-400{% else %}bg-white border-slate-200 hover:border-slate-400{% endif %}">
+            <div class="text-xs font-semibold uppercase tracking-wider {% if scorecard.coming_due_60d_count > 0 %}text-amber-800{% else %}text-slate-500{% endif %}">
+                Coming Due (Next 60 Days)
+            </div>
+            <div class="mt-2 text-2xl font-bold {% if scorecard.coming_due_60d_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+                {{ scorecard.coming_due_60d_count }}
+            </div>
+            <div class="mt-2 text-xs {% if scorecard.coming_due_60d_count > 0 %}text-amber-700{% else %}text-slate-500{% endif %} group-hover:underline">
+                Cutoff or expiration &le;60d &rarr;
+            </div>
+        </a>
+
+        <!-- 5. Active Fleet (Bekman's) -->
+        <a href="{% url 'contracts_dashboard' %}"
+           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-400 p-4 shadow-sm transition flex flex-col justify-between">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Active Fleet (Bekman's)
+            </div>
+            <div class="mt-2 flex items-baseline gap-3">
+                <div>
+                    <span class="text-2xl font-bold text-slate-900">{{ scorecard.active_medallions_count }}</span>
+                    <span class="text-xs text-slate-500 ml-0.5">meds</span>
+                </div>
+                <div class="text-slate-300">|</div>
+                <div>
+                    <span class="text-2xl font-bold text-slate-900">{{ scorecard.active_owners_count }}</span>
+                    <span class="text-xs text-slate-500 ml-0.5">owners</span>
+                </div>
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>{{ scorecard.exempt_active_owners_count }} exempt</span>
+                <span class="font-medium {% if pos_sync.is_fresh %}text-emerald-700{% else %}text-red-700{% endif %}">
+                    {{ pos_sync.label }}
+                </span>
+            </div>
+        </a>
     </div>
 
-    <!-- Medallions Search + Table -->
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div class="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div>
-                <h2 class="text-base font-semibold text-slate-900">Bekman's Medallions</h2>
-                <p class="text-xs text-slate-500">Live read-only view synced from Bekman's</p>
+    <!-- Two Side-by-Side "Needs Attention" Action Cards (Compact, Max 8 Rows Each) -->
+    <div class="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+        <!-- Left Card: Contracts Coming Due & Expired -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2.5">
+                    <h2 class="text-base font-semibold text-slate-900">Contracts Coming Due &amp; Expired</h2>
+                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold {% if attention_contracts_total > 0 %}bg-red-50 text-red-700 border border-red-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                        {{ attention_contracts_total }}
+                    </span>
+                </div>
+                <a href="{% url 'contracts_dashboard' %}"
+                   class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline whitespace-nowrap">
+                    View All &rarr;
+                </a>
             </div>
 
-            <form method="get" action="{% url 'ops_dashboard' %}" class="w-full sm:w-80">
-                <input type="search"
-                       name="q"
-                       value="{{ query }}"
-                       placeholder="Search medallion, plate, owner, company, status..."
-                       hx-get="{% url 'ops_dashboard' %}"
-                       hx-trigger="keyup changed delay:250ms, search"
-                       hx-target="#medallions-table-container"
-                       hx-push-url="true"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
-            </form>
-        </div>
+            {% if attention_contracts_top %}
+                <div class="w-full overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-4 py-3">Owner Name</th>
+                                <th class="px-3 py-3 text-center">Active Meds</th>
+                                <th class="px-3 py-3">Notice Cutoff</th>
+                                <th class="px-3 py-3">Expiration Date</th>
+                                <th class="px-3 py-3">Status</th>
+                                <th class="px-4 py-3 text-right">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            {% for row in attention_contracts_top %}
+                                {% with contract=row.contract %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-4 py-3">
+                                        <div class="flex items-center gap-1.5 flex-wrap">
+                                            <a href="{% url 'contracts_detail' contract.id %}"
+                                               class="font-medium text-slate-900 hover:underline">
+                                                {{ contract.counterparty_name }}
+                                            </a>
+                                            {% if row.pos_owner_inactive %}
+                                                <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-300">
+                                                    Bekman's Inactive
+                                                </span>
+                                            {% endif %}
+                                        </div>
+                                    </td>
+                                    <td class="px-3 py-3 text-center">
+                                        <span class="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-xs font-semibold">
+                                            {{ row.active_medallion_count }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-3 text-xs font-medium text-slate-800 whitespace-nowrap">
+                                        {{ contract.notice_cutoff_date|date:"Y-m-d" }}
+                                    </td>
+                                    <td class="px-3 py-3 text-xs text-slate-600 whitespace-nowrap">
+                                        {{ contract.expiration_date|date:"Y-m-d" }}
+                                    </td>
+                                    <td class="px-3 py-3 whitespace-nowrap">
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border {% if row.badge_tone == 'red' %}bg-red-50 text-red-700 border-red-200{% elif row.badge_tone == 'blue' %}bg-blue-50 text-blue-700 border-blue-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
+                                            {{ row.badge_label }}
+                                        </span>
+                                    </td>
+                                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                                        <a href="{% url 'contracts_detail' contract.id %}"
+                                           class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100 transition">
+                                            Open
+                                        </a>
+                                    </td>
+                                </tr>
+                                {% endwith %}
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-6 py-10 text-center">
+                    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-semibold">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        All Clear
+                    </div>
+                    <p class="mt-2 text-sm font-medium text-slate-800">No contracts are expired or coming due within the next 60 days.</p>
+                    <p class="mt-1 text-xs text-slate-500">Tracked contracts are safely outside their renewal notice window.</p>
+                </div>
+            {% endif %}
+        </section>
 
-        <div id="medallions-table-container">
-            {% include "ops/_medallions_table.html" %}
-        </div>
-    </section>
+        <!-- Right Card: Missing Contracts (Highest Priority First) -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2.5">
+                    <h2 class="text-base font-semibold text-slate-900">Missing Contracts (Highest Priority)</h2>
+                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold {% if missing_contracts_count > 0 %}bg-amber-50 text-amber-700 border border-amber-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                        {{ missing_contracts_count }}
+                    </span>
+                </div>
+                <a href="{% url 'contracts_dashboard' %}?tab=missing"
+                   class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline whitespace-nowrap">
+                    View All Missing &rarr;
+                </a>
+            </div>
+
+            {% if missing_owners_top %}
+                <div class="w-full overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-4 py-3">Owner Name</th>
+                                <th class="px-3 py-3">Officer</th>
+                                <th class="px-3 py-3 text-center">Active Meds</th>
+                                <th class="px-4 py-3 text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            {% for row in missing_owners_top %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-4 py-3 font-medium text-slate-900">
+                                        {{ row.owner.owner_name }}
+                                    </td>
+                                    <td class="px-3 py-3 text-slate-600 text-xs">
+                                        {{ row.owner.officer_name|default:"-" }}
+                                    </td>
+                                    <td class="px-3 py-3 text-center">
+                                        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold {% if row.active_medallion_count > 1 %}bg-amber-100 text-amber-900{% else %}bg-slate-100 text-slate-800{% endif %}">
+                                            {{ row.active_medallion_count }}
+                                        </span>
+                                    </td>
+                                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                                        {% if can_write %}
+                                            <div class="inline-flex items-center gap-1.5">
+                                                <a href="{% url 'contracts_upload_owner' row.owner.owner_id %}"
+                                                   class="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition">
+                                                    Add Contract
+                                                </a>
+                                                <form method="post"
+                                                      action="{% url 'contracts_exempt_owner' row.owner.owner_id %}"
+                                                      class="inline">
+                                                    {% csrf_token %}
+                                                    <input type="hidden" name="next" value="{% url 'ops_dashboard' %}">
+                                                    <button type="submit"
+                                                            class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition">
+                                                        Exempt
+                                                    </button>
+                                                </form>
+                                            </div>
+                                        {% else %}
+                                            <span class="text-xs text-slate-400">Read-Only</span>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-6 py-10 text-center">
+                    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-semibold">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        100% Covered
+                    </div>
+                    <p class="mt-2 text-sm font-medium text-slate-800">All active non-exempt Bekman's owners have tracked contracts.</p>
+                    <p class="mt-1 text-xs text-slate-500">No missing owner agreements require immediate action.</p>
+                </div>
+            {% endif %}
+        </section>
+    </div>
 </div>
 {% endblock %}

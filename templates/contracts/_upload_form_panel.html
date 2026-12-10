@@ -5,15 +5,13 @@
     {% if existing_contract %}
         <div class="rounded-lg bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-xs text-blue-800">
             Active contract found for <strong>{{ existing_contract.counterparty_name }}</strong>
-            (Owner <span class="font-mono">#{{ existing_contract.pos_owner_id }}</span>,
-            Status: <strong>{{ existing_contract.status }}</strong>,
+            (Status: <strong>{{ existing_contract.status }}</strong>,
             Expires: <strong>{{ existing_contract.expiration_date|date:"Y-m-d" }}</strong>).
             Uploading <strong>NEW</strong> will automatically mark it <strong>TERMINATED</strong>.
         </div>
     {% elif pos_owner %}
         <div class="rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-800">
-            Pre-filled from Bekman's for <strong>{{ pos_owner.owner_name }}</strong>
-            (Owner <span class="font-mono">#{{ pos_owner.owner_id }}</span>).
+            Pre-filled from Bekman's for <strong>{{ pos_owner.owner_name }}</strong>.
         </div>
     {% endif %}
 

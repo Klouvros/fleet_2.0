@@ -1,4 +1,5 @@
 import html
+from datetime import timedelta
 from decimal import Decimal
 
 import psycopg
@@ -8,6 +9,7 @@ from django.core.management import call_command
 from django.db import ProgrammingError, connection, transaction
 from django.utils import timezone
 
+from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.core.models import User
 from apps.pos_mirror.models import PosDriver, PosDriverPreset, PosMedallion, PosOwner
 
@@ -51,45 +53,176 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     body = response.content.decode()
     unescaped_body = html.unescape(body)
 
-    assert "1A32" in body
-    assert "Y201432C" in body
-    assert "Harbor Cab Holdings" in body
-    assert "6R81" in body
+    # Scorecard layout & Bekman's branding
+    assert "Operations Scorecard" in unescaped_body
+    assert "Contract Coverage" in unescaped_body
+    assert "Missing Contracts" in unescaped_body
+    assert "Expired / Past Cutoff" in unescaped_body
+    assert "Coming Due (Next 60 Days)" in unescaped_body
+    assert "Active Fleet (Bekman's)" in unescaped_body
+    assert "Medallion Owner Contracts" in unescaped_body
     assert 'data-sync-status="fresh"' in body
     assert "Bekman's Synced:" in unescaped_body
-    assert "Bekman's Medallions" in unescaped_body
-    assert "Medallion Owner Contracts" in unescaped_body
     assert "POS Synced:" not in unescaped_body
 
-    # Inactive medallions and historical duplicate 1A32 (Y199432C) must be excluded from /ops/
-    assert "7G61" not in body
-    assert "2L90" not in body
-    assert "5P04" not in body
+    # Long synced medallion list must NOT be rendered on /ops/
+    assert "Y201432C" not in body
     assert "Y199432C" not in body
-    assert response.context["active_medallions_count"] == 12
-    assert response.context["total_medallions_count"] == 16
 
-    # Verify owners synced and multi-medallion owner present
+    # Active fleet counts on scorecard exclude inactive medallions/owners and duplicate historical 1A32
+    scorecard = response.context["scorecard"]
+    assert scorecard["active_medallions_count"] == 12
+    assert scorecard["active_owners_count"] == 8
+    assert scorecard["coverage_covered"] == 0
+    assert scorecard["coverage_total"] == 8
+    assert scorecard["missing_contracts_count"] == 8
+    assert scorecard["expired_or_past_cutoff_count"] == 0
+    assert scorecard["coming_due_60d_count"] == 0
+
+    # Missing Contracts action queue prioritizes highest active medallion count first, capped at 8
+    missing_top = response.context["missing_owners_top"]
+    assert len(missing_top) == 8
+    assert missing_top[0]["owner"].owner_name == "Harbor Cab Holdings LLC"
+    assert missing_top[0]["active_medallion_count"] == 3
+    assert [row["active_medallion_count"] for row in missing_top] == sorted(
+        [row["active_medallion_count"] for row in missing_top], reverse=True
+    )
+
+    # Numeric pos_owner_id labels must not appear on the dashboard
+    assert "Owner #" not in unescaped_body
+    assert "#501" not in unescaped_body
+    assert "#502" not in unescaped_body
+
+    # Verify mirror tables remain readable via web_app
     assert PosOwner.objects.count() == 10
     assert PosOwner.objects.active().count() == 8
     harbor_owner = PosOwner.objects.get(owner_id=501)
     assert harbor_owner.tco == 3
-
-    # Verify active drivers count uses status_id=1 and PosDriver.full_name works
-    assert response.context["active_drivers_count"] == 16
-    assert response.context["total_drivers_count"] == 20
+    assert PosDriver.objects.filter(status_id=1).count() == 16
+    assert PosDriver.objects.count() == 20
     sample_driver = PosDriver.objects.get(driver_id=1001)
     assert sample_driver.full_name == "Marcus J Alvarez"
-
-    # Verify active presets were synced and are readable via web_app
     assert PosDriverPreset.objects.filter(deleted=False).count() == 25
 
-    # Verify search filters the medallions table (including HTMX partial response)
-    filtered = client.get("/ops/?q=Harbor", HTTP_HX_REQUEST="true")
-    assert filtered.status_code == 200
-    filtered_body = filtered.content.decode()
-    assert "1A32" in filtered_body
-    assert "2B14" not in filtered_body
+
+@pytest.mark.django_db
+def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client, seeded_pos_mirror):
+    ops_group, _ = Group.objects.get_or_create(name="Operations")
+    ops_user = User.objects.create_user(
+        username="test_scorecard_ops",
+        password="testpassword123!",
+        user_type=User.UserType.STAFF,
+    )
+    ops_user.groups.add(ops_group)
+
+    cs_group, _ = Group.objects.get_or_create(name="Customer Service")
+    cs_user = User.objects.create_user(
+        username="test_scorecard_cs",
+        password="testpassword123!",
+        user_type=User.UserType.STAFF,
+    )
+    cs_user.groups.add(cs_group)
+
+    today = timezone.localdate()
+
+    # 501: EXPIRED contract (must appear FIRST in Left Card)
+    OwnerContract.objects.create(
+        pos_owner_id=501,
+        status=OwnerContract.Status.EXPIRED,
+        counterparty_name="Harbor Cab Holdings LLC",
+        counterparty_email="billing@harborcab.example",
+        effective_date=today - timedelta(days=400),
+        expiration_date=today - timedelta(days=10),
+        auto_renew=False,
+        notice_days=60,
+        updated_by=ops_user,
+    )
+    # 502: EXECUTED coming due in 10 days to cutoff
+    OwnerContract.objects.create(
+        pos_owner_id=502,
+        status=OwnerContract.Status.EXECUTED,
+        counterparty_name="Midtown Transit Group",
+        counterparty_email="ops@midtowntransit.example",
+        effective_date=today - timedelta(days=300),
+        expiration_date=today + timedelta(days=70),
+        auto_renew=False,
+        notice_days=60,
+        updated_by=ops_user,
+    )
+    # 503: EXECUTED in auto-renewing window (cutoff passed, expires in 20 days -> Coming Due, NOT Past Cutoff)
+    OwnerContract.objects.create(
+        pos_owner_id=503,
+        status=OwnerContract.Status.EXECUTED,
+        counterparty_name="Queensboro Medallion Corp",
+        counterparty_email="admin@queensboro.example",
+        effective_date=today - timedelta(days=345),
+        expiration_date=today + timedelta(days=20),
+        auto_renew=True,
+        notice_days=60,
+        updated_by=ops_user,
+    )
+    # 505: EXECUTED safely far out (200 days -> NOT in Coming Due card)
+    OwnerContract.objects.create(
+        pos_owner_id=505,
+        status=OwnerContract.Status.EXECUTED,
+        counterparty_name="Gotham Yellow Partners",
+        counterparty_email="info@gotham.example",
+        effective_date=today - timedelta(days=30),
+        expiration_date=today + timedelta(days=260),
+        auto_renew=True,
+        notice_days=60,
+        updated_by=ops_user,
+    )
+    # 508: Exempt active owner
+    OwnerContractExemption.objects.create(
+        pos_owner_id=508,
+        exempted_by=ops_user,
+    )
+
+    assert client.login(username=ops_user.username, password="testpassword123!")
+    resp = client.get("/ops/")
+    assert resp.status_code == 200
+    body = html.unescape(resp.content.decode())
+
+    scorecard = resp.context["scorecard"]
+    # 8 active owners - 1 exempt = 7 non-exempt; 3 of them have EXECUTED contracts (502, 503, 505)
+    assert scorecard["coverage_covered"] == 3
+    assert scorecard["coverage_total"] == 7
+    # Missing: 7 non-exempt - 4 covered (501 EXPIRED + 502,503,505 EXECUTED) = 3 (504, 509, 510)
+    assert scorecard["missing_contracts_count"] == 3
+    assert scorecard["expired_or_past_cutoff_count"] == 1
+    assert scorecard["coming_due_60d_count"] == 2
+    assert scorecard["exempt_active_owners_count"] == 1
+
+    # Left Card: EXPIRED (501) first, then Auto-Renewing (503) & Due in 10d (502); 505 excluded
+    attention = resp.context["attention_contracts_top"]
+    assert len(attention) == 3
+    assert attention[0]["contract"].pos_owner_id == 501
+    assert attention[0]["badge_label"] == "Expired"
+    attention_ids = {r["contract"].pos_owner_id for r in attention}
+    assert attention_ids == {501, 502, 503}
+    assert "Auto-Renewing" in body
+    assert "Due in 10d" in body
+    assert "Gotham Yellow Partners" not in body
+
+    # Right Card: 504 (2 active meds) must rank ahead of 509 & 510 (1 active med each)
+    missing = resp.context["missing_owners_top"]
+    assert len(missing) == 3
+    assert missing[0]["owner"].owner_id == 504
+    assert missing[0]["active_medallion_count"] == 2
+    assert "Add Contract" in body
+    assert "Exempt" in body
+    assert "Owner #" not in body
+    assert "#504" not in body
+
+    # Read-only role cannot see Add Contract / Exempt buttons on scorecard
+    client.logout()
+    assert client.login(username=cs_user.username, password="testpassword123!")
+    cs_resp = client.get("/ops/")
+    assert cs_resp.status_code == 200
+    cs_body = html.unescape(cs_resp.content.decode())
+    assert "Add Contract" not in cs_body
+    assert "Read-Only" in cs_body
 
 
 @pytest.mark.django_db

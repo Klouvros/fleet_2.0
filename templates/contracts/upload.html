@@ -71,7 +71,7 @@
                             {% for owner in pos_owners %}
                                 <option value="{{ owner.owner_id }}"
                                         {% if selected_owner_id == owner.owner_id %}selected{% endif %}>
-                                    #{{ owner.owner_id }} &mdash; {{ owner.owner_name }}{% if owner.officer_name %} ({{ owner.officer_name }}){% endif %}{% if not owner.is_active %} [Bekman's Inactive]{% endif %}
+                                    {{ owner.display_label }}
                                 </option>
                             {% endfor %}
                         </select>
