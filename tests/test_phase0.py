@@ -69,21 +69,22 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     assert "Y201432C" not in body
     assert "Y199432C" not in body
 
-    # Active fleet counts on scorecard exclude inactive medallions/owners and duplicate historical 1A32
+    # Active fleet counts on scorecard exclude inactive medallions/owners and 0-active-medallion owners (509)
     scorecard = response.context["scorecard"]
     assert scorecard["active_medallions_count"] == 12
-    assert scorecard["active_owners_count"] == 8
+    assert scorecard["active_owners_count"] == 7
     assert scorecard["coverage_covered"] == 0
-    assert scorecard["coverage_total"] == 8
-    assert scorecard["missing_contracts_count"] == 8
+    assert scorecard["coverage_total"] == 7
+    assert scorecard["missing_contracts_count"] == 7
     assert scorecard["expired_or_past_cutoff_count"] == 0
     assert scorecard["coming_due_60d_count"] == 0
 
-    # Missing Contracts action queue prioritizes highest active medallion count first, capped at 8
+    # Missing Contracts action queue prioritizes highest active medallion count first (excludes 509 with 0 active meds)
     missing_top = response.context["missing_owners_top"]
-    assert len(missing_top) == 8
+    assert len(missing_top) == 7
     assert missing_top[0]["owner"].owner_name == "Harbor Cab Holdings LLC"
     assert missing_top[0]["active_medallion_count"] == 3
+    assert "Gramercy Fleet Associates" not in unescaped_body
     assert [row["active_medallion_count"] for row in missing_top] == sorted(
         [row["active_medallion_count"] for row in missing_top], reverse=True
     )
@@ -96,6 +97,7 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     # Verify mirror tables remain readable via web_app
     assert PosOwner.objects.count() == 10
     assert PosOwner.objects.active().count() == 8
+    assert PosOwner.objects.with_active_medallions().count() == 7
     harbor_owner = PosOwner.objects.get(owner_id=501)
     assert harbor_owner.tco == 3
     assert PosDriver.objects.filter(status_id=1).count() == 16
@@ -185,11 +187,11 @@ def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client
     body = html.unescape(resp.content.decode())
 
     scorecard = resp.context["scorecard"]
-    # 8 active owners - 1 exempt = 7 non-exempt; 3 of them have EXECUTED contracts (502, 503, 505)
+    # 7 active-medallion owners - 1 exempt (508) = 6 non-exempt; 3 of them have EXECUTED contracts (502, 503, 505)
     assert scorecard["coverage_covered"] == 3
-    assert scorecard["coverage_total"] == 7
-    # Missing: 7 non-exempt - 4 covered (501 EXPIRED + 502,503,505 EXECUTED) = 3 (504, 509, 510)
-    assert scorecard["missing_contracts_count"] == 3
+    assert scorecard["coverage_total"] == 6
+    # Missing: 6 non-exempt - 4 covered (501 EXPIRED + 502,503,505 EXECUTED) = 2 (504, 510; 509 has 0 active meds)
+    assert scorecard["missing_contracts_count"] == 2
     assert scorecard["expired_or_past_cutoff_count"] == 1
     assert scorecard["coming_due_60d_count"] == 2
     assert scorecard["exempt_active_owners_count"] == 1
@@ -205,10 +207,10 @@ def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client
     assert "Due in 10d" in body
     assert "Gotham Yellow Partners" not in body
 
-    # Right Card: 504 (2 active meds) must rank ahead of 509 & 510 (1 active med each)
+    # Right Card: 504 (2 active meds) must rank ahead of 510 (1 active med); 509 (0 active meds) excluded
     missing = resp.context["missing_owners_top"]
-    assert len(missing) == 3
-    assert missing[0]["owner"].owner_id == 504
+    assert len(missing) == 2
+    assert [row["owner"].owner_id for row in missing] == [504, 510]
     assert missing[0]["active_medallion_count"] == 2
     assert "Add Contract" in body
     assert "Exempt" in body

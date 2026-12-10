@@ -455,7 +455,7 @@ def test_owner_contract_exemption_workflow_and_rbac(client, seeded_pos_mirror):
     assert client.login(username=ops_user.username, password="testpassword123!")
     before_missing = client.get(reverse("contracts_dashboard") + "?tab=missing")
     before_count = before_missing.context["kpis"]["uncontracted_active"]
-    assert before_count == 8
+    assert before_count == 7
 
     resp_exempt = client.post(exempt_url)
     assert resp_exempt.status_code == 302
@@ -556,11 +556,12 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert "Harbor Cab Holdings LLC" not in missing_body
     assert "Hudson Metro Leasing" not in missing_body
     assert "Sunnyside Transit LLC" not in missing_body
+    assert "Gramercy Fleet Associates" not in missing_body
     assert legacy_exp_502 not in missing_body
     assert "POS Exp Date" not in missing_body
     assert "Owner #" not in missing_body
     assert "#502" not in missing_body
-    assert missing_resp.context["kpis"]["uncontracted_active"] == 7
+    assert missing_resp.context["kpis"]["uncontracted_active"] == 6
 
     upload_get = client.get(reverse("contracts_upload"))
     assert upload_get.status_code == 200
@@ -574,6 +575,7 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert dropdown_by_id[502]["display_label"] == "Midtown Transit Group"
     assert 506 not in dropdown_by_id
     assert 507 not in dropdown_by_id
+    assert 509 not in dropdown_by_id
 
     prefill_resp = client.get(reverse("contracts_htmx_prefill") + "?owner_id=502")
     assert prefill_resp.status_code == 200
@@ -627,6 +629,27 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
                     (953, "Closed Inactive Owner LLC", "Carl Closed", 3, "CLOSED", "closed@example.com"),
                     (954, "Duplicate Fleet LLC", "Alice One", 0, "ACTIVE", "dup1@example.com"),
                     (955, "duplicate fleet llc", "Bob Two", 0, "ACTIVE", "dup2@example.com"),
+                ],
+            )
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, plate, status_id, status,
+                    owner_id, owner_name, synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (taxi_id) DO UPDATE SET
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    owner_id = EXCLUDED.owner_id,
+                    synced_at = NOW();
+                """,
+                [
+                    (9951, "9Z51", "Y9951C", 0, "ACTIVE", 951, "Zero StatusId Owner LLC"),
+                    (9952, "9Z52", "Y9952C", 0, "ACTIVE", 952, "Active Text Owner LLC"),
+                    (9953, "9Z53", "Y9953C", 0, "ACTIVE", 953, "Closed Inactive Owner LLC"),
+                    (9954, "9Z54", "Y9954C", 0, "ACTIVE", 954, "Duplicate Fleet LLC"),
+                    (9955, "9Z55", "Y9955C", 0, "ACTIVE", 955, "duplicate fleet llc"),
                 ],
             )
         seeded_pos_mirror.commit()
@@ -684,7 +707,109 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
         assert 506 in edit_dropdown_ids
     finally:
         with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (9951, 9952, 9953, 9954, 9955);"
+            )
             cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (951, 952, 953, 954, 955);")
+        seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_zero_active_medallion_owners_hidden_from_missing_upload_and_scorecard(client, seeded_pos_mirror):
+    ops_user = _create_staff_user("ops_zero_meds", "Operations")
+    assert client.login(username=ops_user.username, password="testpassword123!")
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_owners (
+                    owner_id, owner_name, officer_name, status_id, status, tco,
+                    corp_email, synced_at
+                )
+                VALUES (960, 'Zero Meds Active LLC', 'Zara Zero', 0, 'ACTIVE', 0, 'zero@meds.example', NOW())
+                ON CONFLICT (owner_id) DO UPDATE SET
+                    owner_name = EXCLUDED.owner_name,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    synced_at = NOW();
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        # Both 960 (0 medallions) and 509 (only inactive medallion 5P04) must be excluded from with_active_medallions()
+        eligible_ids = set(
+            PosOwner.objects.with_active_medallions().values_list("owner_id", flat=True)
+        )
+        assert 960 not in eligible_ids
+        assert 509 not in eligible_ids
+        assert len(eligible_ids) == 7
+
+        # Excluded from /ops/contracts/?tab=missing
+        missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
+        assert missing_resp.status_code == 200
+        missing_ids = {r["owner"].owner_id for r in missing_resp.context["missing_owner_rows"]}
+        assert 960 not in missing_ids
+        assert 509 not in missing_ids
+        assert missing_resp.context["kpis"]["uncontracted_active"] == 7
+        missing_body = html.unescape(missing_resp.content.decode())
+        assert "Zero Meds Active LLC" not in missing_body
+        assert "Gramercy Fleet Associates" not in missing_body
+
+        # Excluded from /ops/contracts/upload/ dropdown
+        upload_resp = client.get(reverse("contracts_upload"))
+        assert upload_resp.status_code == 200
+        dropdown_ids = {o["owner_id"] for o in upload_resp.context["pos_owners"]}
+        assert 960 not in dropdown_ids
+        assert 509 not in dropdown_ids
+
+        # Excluded from /ops/ scorecard Missing Contracts, Contract Coverage denominator, and Active Owners count
+        ops_resp = client.get("/ops/")
+        assert ops_resp.status_code == 200
+        scorecard = ops_resp.context["scorecard"]
+        assert scorecard["active_owners_count"] == 7
+        assert scorecard["coverage_total"] == 7
+        assert scorecard["missing_contracts_count"] == 7
+        ops_missing_ids = {r["owner"].owner_id for r in ops_resp.context["missing_owners_top"]}
+        assert 960 not in ops_missing_ids
+        assert 509 not in ops_missing_ids
+
+        # Existing OwnerContract for a 0-active-medallion owner STILL appears on Tracked Contracts with "0 Active Meds" badge
+        contract_960 = OwnerContract.objects.create(
+            pos_owner_id=960,
+            status=OwnerContract.Status.EXECUTED,
+            counterparty_name="Zero Meds Active LLC",
+            officer_name="Zara Zero",
+            counterparty_email="zero@meds.example",
+            effective_date=date(2026, 1, 1),
+            expiration_date=date(2027, 1, 1),
+            updated_by=ops_user,
+        )
+        tracked_resp = client.get(reverse("contracts_dashboard") + "?tab=tracked")
+        assert tracked_resp.status_code == 200
+        tracked_body = html.unescape(tracked_resp.content.decode())
+        assert "Zero Meds Active LLC" in tracked_body
+        assert "0 Active Meds" in tracked_body
+
+        # Detail view also shows "0 Active Meds" badge
+        detail_resp = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_960.id}))
+        assert detail_resp.status_code == 200
+        assert "0 Active Meds" in html.unescape(detail_resp.content.decode())
+
+        # Direct upload/renewal URL for an existing 0-medallion contract still includes that owner in dropdown
+        edit_960_resp = client.get(reverse("contracts_upload_owner", kwargs={"owner_id": 960}))
+        assert edit_960_resp.status_code == 200
+        edit_960_ids = {o["owner_id"] for o in edit_960_resp.context["pos_owners"]}
+        assert 960 in edit_960_ids
+
+        # Existing exemption for a 0-active-medallion owner (509) remains visible on Exempt Owners tab
+        OwnerContractExemption.objects.create(pos_owner_id=509, exempted_by=ops_user)
+        exempt_resp = client.get(reverse("contracts_dashboard") + "?tab=exempt")
+        assert exempt_resp.status_code == 200
+        assert "Gramercy Fleet Associates" in html.unescape(exempt_resp.content.decode())
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id = 960;")
         seeded_pos_mirror.commit()
 
 
