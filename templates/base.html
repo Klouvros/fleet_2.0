@@ -26,10 +26,10 @@
             </a>
 
             <a href="{% url 'contracts_dashboard' %}"
-               class="flex items-center justify-between px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/contracts/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span>Contracts</span>
+               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/contracts/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="leading-snug">Medallion Owner Contracts</span>
                 {% if '/ops/contracts/' in path %}
-                    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endwith %}
@@ -107,7 +107,7 @@
             <div id="pos-sync-warning-banner"
                  data-sync-warning="true"
                  class="bg-red-600 text-white px-6 py-2.5 text-sm font-medium flex items-center justify-between">
-                <span>Warning: POS mirror data is stale or unavailable ({{ pos_sync.label }}). Verify the sync worker before making operational decisions.</span>
+                <span>Warning: Bekman's mirror data is stale or unavailable ({{ pos_sync.label }}). Verify the sync worker before making operational decisions.</span>
             </div>
         {% endif %}
 

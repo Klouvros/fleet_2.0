@@ -1,3 +1,4 @@
+import html
 import os
 from datetime import date, timedelta
 from io import StringIO
@@ -24,6 +25,7 @@ from apps.contracts.models import (
     add_months,
 )
 from apps.core.models import AuditLog, User
+from apps.pos_mirror.models import PosOwner
 
 
 def _make_pdf(name: str = "contract.pdf", unique_tag: str = "v1") -> SimpleUploadedFile:
@@ -506,14 +508,29 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
     assert client.login(username=ops_user.username, password="testpassword123!")
 
     assert client.post(reverse("contracts_upload"), _valid_upload_payload(501)).status_code == 302
+    contract_501 = OwnerContract.objects.get(pos_owner_id=501)
+
+    owner_501 = PosOwner.objects.get(owner_id=501)
+    owner_502 = PosOwner.objects.get(owner_id=502)
+    assert owner_501.pos_exp_date is not None
+    assert owner_502.pos_exp_date is not None
+    legacy_exp_501 = owner_501.pos_exp_date.strftime("%Y-%m-%d")
+    legacy_exp_502 = owner_502.pos_exp_date.strftime("%Y-%m-%d")
+    assert legacy_exp_501 != "2027-01-01"
+    assert legacy_exp_502 != "2027-01-01"
 
     dash_resp = client.get(reverse("contracts_dashboard"))
     assert dash_resp.status_code == 200
-    body = dash_resp.content.decode()
+    body = html.unescape(dash_resp.content.decode())
+    assert "Medallion Owner Contracts" in body
     assert "Harbor Cab Holdings LLC" in body
     assert "1A32" in body
     assert "6F05" in body
     assert "1K55" in body
+    assert "Expiration Date" in body
+    assert "2027-01-01" in body
+    assert legacy_exp_501 not in body
+    assert "POS Exp Date" not in body
     contract_row = next(r for r in dash_resp.context["contract_rows"] if r["contract"].pos_owner_id == 501)
     assert contract_row["medallion_count"] == 3
     assert contract_row["medallion_numbers"] == ["1A32", "1K55", "6F05"]
@@ -521,15 +538,20 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
 
     missing_resp = client.get(reverse("contracts_dashboard") + "?tab=missing")
     assert missing_resp.status_code == 200
-    missing_body = missing_resp.content.decode()
+    missing_body = html.unescape(missing_resp.content.decode())
     assert "Midtown Transit Group" in missing_body
     assert "Harbor Cab Holdings LLC" not in missing_body
     assert "Hudson Metro Leasing" not in missing_body
     assert "Sunnyside Transit LLC" not in missing_body
+    assert legacy_exp_502 not in missing_body
+    assert "POS Exp Date" not in missing_body
     assert missing_resp.context["kpis"]["uncontracted_active"] == 7
 
     upload_get = client.get(reverse("contracts_upload"))
     assert upload_get.status_code == 200
+    upload_body = html.unescape(upload_get.content.decode())
+    assert "Medallion Owner Contracts" in upload_body
+    assert "Bekman's Owner" in upload_body
     dropdown_ids = {o["owner_id"] for o in upload_get.context["pos_owners"]}
     assert 502 in dropdown_ids
     assert 506 not in dropdown_ids
@@ -537,12 +559,24 @@ def test_dashboard_live_medallion_rollup_missing_owners_and_htmx_prefill(client,
 
     prefill_resp = client.get(reverse("contracts_htmx_prefill") + "?owner_id=502")
     assert prefill_resp.status_code == 200
-    prefill_body = prefill_resp.content.decode()
+    prefill_body = html.unescape(prefill_resp.content.decode())
+    assert "Pre-filled from Bekman's" in prefill_body
+    assert "Synced Bekman's Reference (Read-Only)" in prefill_body
     assert "Midtown Transit Group" in prefill_body
     assert "Miriam Goldstein" in prefill_body
     assert "ops@midtowntransit.example" in prefill_body
     assert "2B14" in prefill_body
     assert "8H23" in prefill_body
+    assert legacy_exp_502 not in prefill_body
+    assert "POS Exp Date" not in prefill_body
+
+    detail_resp = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_501.id}))
+    assert detail_resp.status_code == 200
+    detail_body = html.unescape(detail_resp.content.decode())
+    assert "Medallion Owner Contracts" in detail_body
+    assert "2027-01-01" in detail_body
+    assert legacy_exp_501 not in detail_body
+    assert "POS Exp Date" not in detail_body
 
 
 @pytest.mark.django_db
@@ -600,16 +634,16 @@ def test_active_filter_edge_cases_and_pos_inactive_badge(client, seeded_pos_mirr
 
         tracked_resp = client.get(reverse("contracts_dashboard"))
         assert tracked_resp.status_code == 200
-        tracked_body = tracked_resp.content.decode()
+        tracked_body = html.unescape(tracked_resp.content.decode())
         assert "Hudson Metro Leasing" in tracked_body
-        assert "POS Inactive" in tracked_body
+        assert "Bekman's Inactive" in tracked_body
         row_506 = next(r for r in tracked_resp.context["contract_rows"] if r["contract"].pos_owner_id == 506)
         assert row_506["pos_owner_inactive"] is True
         assert row_506["medallion_count"] == 0
 
         detail_resp = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_506.id}))
         assert detail_resp.status_code == 200
-        assert "POS Inactive" in detail_resp.content.decode()
+        assert "Bekman's Inactive" in html.unescape(detail_resp.content.decode())
         assert detail_resp.context["pos_owner_inactive"] is True
         assert detail_resp.context["owner_medallions"] == []
 
