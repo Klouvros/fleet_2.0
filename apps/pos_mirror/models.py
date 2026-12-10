@@ -7,6 +7,17 @@ class PosActiveQuerySet(models.QuerySet):
         return self.filter(Q(status_id=0) | Q(status__iexact="ACTIVE"))
 
 
+class PosOwnerQuerySet(PosActiveQuerySet):
+    def with_active_medallions(self):
+        """Return active POS owners who hold at least one active POS medallion."""
+        active_medallion_owner_ids = (
+            PosMedallion.objects.active()
+            .values_list("owner_id", flat=True)
+            .distinct()
+        )
+        return self.active().filter(owner_id__in=active_medallion_owner_ids)
+
+
 class PosOwner(models.Model):
     owner_id = models.IntegerField(primary_key=True)
     owner_name = models.CharField(max_length=50)
@@ -28,7 +39,7 @@ class PosOwner(models.Model):
     pos_note = models.TextField(null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
 
-    objects = PosActiveQuerySet.as_manager()
+    objects = PosOwnerQuerySet.as_manager()
 
     class Meta:
         managed = False

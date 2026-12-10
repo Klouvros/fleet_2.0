@@ -445,7 +445,7 @@ class Command(BaseCommand):
             notice_cutoff_date__lte=review_limit,
         ).count()
         missing_count = (
-            PosOwner.objects.active()
+            PosOwner.objects.with_active_medallions()
             .exclude(owner_id__in=covered_owner_ids)
             .exclude(owner_id__in=exempt_owner_ids)
             .count()

@@ -37,7 +37,7 @@ def ops_dashboard(request):
     )
     active_medallions_count = sum(medallion_counts_by_owner.values())
 
-    active_owners = list(PosOwner.objects.active())
+    active_owners = list(PosOwner.objects.with_active_medallions())
     active_owners_count = len(active_owners)
 
     exempt_owner_ids = set(

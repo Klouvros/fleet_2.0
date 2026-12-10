@@ -16,6 +16,11 @@
                         Bekman's Inactive
                     </span>
                 {% endif %}
+                {% if owner_medallions|length == 0 %}
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                        0 Active Meds
+                    </span>
+                {% endif %}
                 {% if contract.urgency_level == 'auto_renewing' %}
                     <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">
                         Auto-Renewing on {{ contract.expiration_date|date:"Y-m-d" }}

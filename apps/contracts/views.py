@@ -156,11 +156,12 @@ def contracts_dashboard(request):
     }
     exempt_owner_ids = set(exemptions_by_owner.keys())
 
-    active_owners_qs = PosOwner.objects.active()
+    active_owners_qs = PosOwner.objects.with_active_medallions()
     missing_owners_qs = active_owners_qs.exclude(owner_id__in=covered_owner_ids).exclude(
         owner_id__in=exempt_owner_ids
     )
-    exempt_owners_qs = active_owners_qs.filter(owner_id__in=exempt_owner_ids)
+    # Keep all existing OwnerContractExemption records visible for Admin/Ops review or removal
+    exempt_owners_qs = PosOwner.objects.filter(owner_id__in=exempt_owner_ids)
 
     pos_owners_by_id = {
         owner.owner_id: owner
@@ -337,19 +338,28 @@ def upload_contract(request, owner_id: int | None = None):
         )
         form = ContractUploadForm(initial=initial, user=request.user)
 
-    # Dropdown shows active, non-exempt POS owners, plus the selected/existing contract's owner if inactive or exempt
+    # Dropdown shows active, non-exempt Bekman's owners with >=1 active medallion,
+    # plus the existing contract's owner if editing/renewing a contract whose owner went inactive or now has 0 active medallions.
     exempt_owner_ids = set(
         OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
     )
-    active_non_exempt_q = PosOwner.active_q() & ~Q(owner_id__in=exempt_owner_ids)
-    dropdown_q = active_non_exempt_q
+    eligible_owner_ids = set(
+        PosOwner.objects.with_active_medallions()
+        .exclude(owner_id__in=exempt_owner_ids)
+        .values_list("owner_id", flat=True)
+    )
     if existing_contract is not None:
-        dropdown_q = dropdown_q | Q(owner_id=existing_contract.pos_owner_id)
-    elif selected_owner_id is not None:
-        dropdown_q = dropdown_q | Q(owner_id=selected_owner_id)
+        eligible_owner_ids.add(existing_contract.pos_owner_id)
+    elif (
+        selected_owner_id is not None
+        and OwnerContract.objects.filter(pos_owner_id=selected_owner_id).exists()
+    ):
+        eligible_owner_ids.add(selected_owner_id)
 
     dropdown_owners = list(
-        PosOwner.objects.filter(dropdown_q).order_by("owner_name", "officer_name", "owner_id")
+        PosOwner.objects.filter(owner_id__in=eligible_owner_ids).order_by(
+            "owner_name", "officer_name", "owner_id"
+        )
     )
     owner_name_counts = Counter(
         (o.owner_name or "").strip().lower() for o in dropdown_owners

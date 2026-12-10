@@ -146,6 +146,11 @@
                                         Bekman's Inactive
                                     </span>
                                 {% endif %}
+                                {% if row.medallion_count == 0 %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                                        0 Active Meds
+                                    </span>
+                                {% endif %}
                             </div>
                             <div class="text-xs text-slate-500">
                                 {{ contract.counterparty_email }}
