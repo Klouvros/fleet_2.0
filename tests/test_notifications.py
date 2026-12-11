@@ -1,9 +1,12 @@
+import base64
 import json
+from email import message_from_bytes
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from django.contrib.auth.models import Group
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
 
@@ -15,8 +18,36 @@ from apps.notifications.models import (
     NotificationRule,
     SmtpSettings,
 )
-from apps.notifications.services import run_medallion_roster_check
+from apps.notifications.services import (
+    GMAIL_SEND_SCOPE,
+    GMAIL_SEND_URL,
+    run_medallion_roster_check,
+    send_configured_email,
+)
 from sync_worker.seed_mock_pos import seed_mock_pos
+
+
+SAMPLE_PRIVATE_KEY = (
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCfakekeymaterial\n"
+    "-----END PRIVATE KEY-----\n"
+)
+
+
+def _sample_service_account_json(
+    client_email: str = "fleet-mailer@qml-prod.iam.gserviceaccount.com",
+) -> str:
+    return json.dumps(
+        {
+            "type": "service_account",
+            "project_id": "qml-prod",
+            "private_key_id": "key-123456",
+            "private_key": SAMPLE_PRIVATE_KEY,
+            "client_email": client_email,
+            "client_id": "109876543210987654321",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    )
 
 
 def _make_user(username: str, role: str) -> User:
@@ -120,11 +151,12 @@ def test_admin_updates_smtp_preserves_blank_password_sends_test_email_and_manage
 
     app_password = "my-super-secret-app-pw"
 
-    # 1. Save SMTP settings with password
+    # 1. Save SMTP settings with password (explicitly selecting SMTP fallback transport)
     save_resp = client.post(
         reverse("notifications:email_settings"),
         {
             "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.SMTP,
             "host": "smtp.gmail.com",
             "port": "587",
             "use_tls": "on",
@@ -136,6 +168,7 @@ def test_admin_updates_smtp_preserves_blank_password_sends_test_email_and_manage
     )
     assert save_resp.status_code == 302
     smtp = SmtpSettings.get_solo()
+    assert smtp.transport_mode == SmtpSettings.TransportMode.SMTP
     assert smtp.get_password() == app_password
 
     # 2. Save again with blank password -> preserves existing encrypted password
@@ -143,6 +176,7 @@ def test_admin_updates_smtp_preserves_blank_password_sends_test_email_and_manage
         reverse("notifications:email_settings"),
         {
             "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.SMTP,
             "host": "smtp.gmail.com",
             "port": "587",
             "use_tls": "on",
@@ -206,9 +240,10 @@ def test_admin_updates_smtp_preserves_blank_password_sends_test_email_and_manage
 
 @pytest.mark.django_db
 def test_medallion_roster_diff_engine_baseline_diff_guards_and_error_handling(seeded_pos_mirror):
-    # Configure encrypted SMTP password & enabled rule
+    # Configure encrypted SMTP password & enabled rule (SMTP fallback path)
     smtp = SmtpSettings.get_solo()
     smtp.master_enabled = True
+    smtp.transport_mode = SmtpSettings.TransportMode.SMTP
     smtp.set_password("test-google-app-pw")
     smtp.save()
 
@@ -400,5 +435,332 @@ def test_medallion_roster_diff_engine_baseline_diff_guards_and_error_handling(se
     finally:
         with seeded_pos_mirror.cursor() as cur:
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (9999, 9998, 9997);")
+        seeded_pos_mirror.commit()
+        seed_mock_pos(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_gmail_api_service_account_encryption_validation_preservation_and_upload(client):
+    admin = _make_user("admin_gmail_sa", "Admin")
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    sa_json = _sample_service_account_json("mailer@qml-prod.iam.gserviceaccount.com")
+
+    # 1. Invalid JSON is rejected with inline error
+    bad_resp = client.post(
+        reverse("notifications:email_settings"),
+        {
+            "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.GMAIL_API,
+            "from_email": "kosta@qmltaxi.com",
+            "from_name": "Fleet 2.0 Alerts",
+            "service_account_json": "{not-valid-json",
+        },
+    )
+    assert bad_resp.status_code == 200
+    assert "Invalid JSON format" in bad_resp.content.decode()
+
+    # 2. Missing private_key is rejected
+    missing_key_json = json.dumps(
+        {
+            "type": "service_account",
+            "client_email": "mailer@qml-prod.iam.gserviceaccount.com",
+        }
+    )
+    missing_resp = client.post(
+        reverse("notifications:email_settings"),
+        {
+            "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.GMAIL_API,
+            "from_email": "kosta@qmltaxi.com",
+            "from_name": "Fleet 2.0 Alerts",
+            "service_account_json": missing_key_json,
+        },
+    )
+    assert missing_resp.status_code == 200
+    assert "private_key" in missing_resp.content.decode()
+
+    # 3. Valid Service Account JSON saves encrypted at rest and extracts client_email
+    save_resp = client.post(
+        reverse("notifications:email_settings"),
+        {
+            "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.GMAIL_API,
+            "from_email": "kosta@qmltaxi.com",
+            "from_name": "Fleet 2.0 Alerts",
+            "service_account_json": sa_json,
+        },
+    )
+    assert save_resp.status_code == 302
+    smtp = SmtpSettings.get_solo()
+    assert smtp.transport_mode == SmtpSettings.TransportMode.GMAIL_API
+    assert smtp.has_service_account_json is True
+    assert smtp.is_configured is True
+    assert smtp.service_account_client_email == "mailer@qml-prod.iam.gserviceaccount.com"
+    assert SAMPLE_PRIVATE_KEY not in smtp.encrypted_service_account_json
+    assert "fakekeymaterial" not in smtp.encrypted_service_account_json
+    assert smtp.get_service_account_info()["private_key"] == SAMPLE_PRIVATE_KEY
+
+    # Rendered HTML shows client_email badge and NEVER exposes private key or ciphertext
+    page_body = client.get(reverse("notifications:email_settings")).content.decode()
+    assert "Service Account Loaded (mailer@qml-prod.iam.gserviceaccount.com)" in page_body
+    assert "fakekeymaterial" not in page_body
+    assert smtp.encrypted_service_account_json not in page_body
+
+    # 4. Subsequent edit with blank service_account_json preserves saved credentials
+    update_resp = client.post(
+        reverse("notifications:email_settings"),
+        {
+            "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.GMAIL_API,
+            "from_email": "alerts@qmltaxi.com",
+            "from_name": "QML Alerts",
+            "service_account_json": "",
+        },
+    )
+    assert update_resp.status_code == 302
+    smtp.refresh_from_db()
+    assert smtp.from_email == "alerts@qmltaxi.com"
+    assert smtp.service_account_client_email == "mailer@qml-prod.iam.gserviceaccount.com"
+    assert smtp.get_service_account_info()["private_key"] == SAMPLE_PRIVATE_KEY
+
+    # 5. Direct .json file upload replaces key cleanly
+    uploaded_sa = _sample_service_account_json("uploader@qml-prod.iam.gserviceaccount.com")
+    upload_file = SimpleUploadedFile(
+        "service-account.json",
+        uploaded_sa.encode("utf-8"),
+        content_type="application/json",
+    )
+    upload_resp = client.post(
+        reverse("notifications:email_settings"),
+        {
+            "master_enabled": "on",
+            "transport_mode": SmtpSettings.TransportMode.GMAIL_API,
+            "from_email": "alerts@qmltaxi.com",
+            "from_name": "QML Alerts",
+            "service_account_json": "",
+            "service_account_file": upload_file,
+        },
+    )
+    assert upload_resp.status_code == 302
+    smtp.refresh_from_db()
+    assert smtp.service_account_client_email == "uploader@qml-prod.iam.gserviceaccount.com"
+
+    # Private key must NEVER appear in any AuditLog entry
+    _assert_secret_not_in_audit_logs("fakekeymaterial")
+    _assert_secret_not_in_audit_logs("BEGIN PRIVATE KEY")
+
+
+@pytest.mark.django_db
+def test_gmail_api_transport_payload_headers_test_email_and_error_handling(client):
+    admin = _make_user("admin_gmail_send", "Admin")
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    smtp = SmtpSettings.get_solo()
+    smtp.transport_mode = SmtpSettings.TransportMode.GMAIL_API
+    smtp.from_email = "kosta@qmltaxi.com"
+    smtp.from_name = "Fleet 2.0 Alerts"
+    smtp.set_service_account_json(_sample_service_account_json())
+    smtp.save()
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"id": "msg-abc-123"}
+
+    mock_session = MagicMock()
+    mock_session.post.return_value = mock_resp
+
+    with (
+        patch(
+            "apps.notifications.services.service_account.Credentials.from_service_account_info",
+            return_value=MagicMock(name="mock_creds"),
+        ) as mock_from_info,
+        patch(
+            "apps.notifications.services.AuthorizedSession",
+            return_value=mock_session,
+        ) as mock_session_cls,
+    ):
+        sent = send_configured_email(
+            subject="Test Gmail API Subject",
+            text_body="Plain body text",
+            html_body="<p>HTML body text</p>",
+            recipients=["ops@qmltaxi.com"],
+            smtp_config=smtp,
+        )
+
+    assert sent == 1
+    mock_from_info.assert_called_once()
+    _, cred_kwargs = mock_from_info.call_args
+    assert cred_kwargs["scopes"] == [GMAIL_SEND_SCOPE]
+    assert cred_kwargs["subject"] == "kosta@qmltaxi.com"
+    mock_session_cls.assert_called_once()
+
+    mock_session.post.assert_called_once()
+    post_args, post_kwargs = mock_session.post.call_args
+    assert post_args[0] == GMAIL_SEND_URL
+    assert post_kwargs["timeout"] == 15
+    raw_b64 = post_kwargs["json"]["raw"]
+    decoded_mime = base64.urlsafe_b64decode(raw_b64.encode("ascii"))
+    parsed = message_from_bytes(decoded_mime)
+    assert parsed["Subject"] == "Test Gmail API Subject"
+    assert "kosta@qmltaxi.com" in parsed["From"]
+    assert parsed["To"] == "ops@qmltaxi.com"
+    assert b"Plain body text" in decoded_mime
+    assert b"<p>HTML body text</p>" in decoded_mime
+
+    # Manual Send Test Email view dispatches via Gmail API and logs SENT
+    mock_session.post.reset_mock()
+    with (
+        patch(
+            "apps.notifications.services.service_account.Credentials.from_service_account_info",
+            return_value=MagicMock(name="mock_creds"),
+        ),
+        patch(
+            "apps.notifications.services.AuthorizedSession",
+            return_value=mock_session,
+        ),
+    ):
+        test_resp = client.post(
+            reverse("notifications:send_test_email"),
+            {"recipient": "kosta@qmltaxi.com"},
+        )
+    assert test_resp.status_code == 302
+    assert mock_session.post.call_count == 1
+    assert NotificationDeliveryLog.objects.filter(
+        rule_key="smtp_test_email",
+        status=NotificationDeliveryLog.Status.SENT,
+        summary__contains="GMAIL_API",
+    ).exists()
+
+    # Non-2xx response from Gmail API raises actionable RuntimeError without leaking secrets
+    err_resp = MagicMock()
+    err_resp.status_code = 403
+    err_resp.json.return_value = {
+        "error": {
+            "code": 403,
+            "message": "Delegation denied for kosta@qmltaxi.com",
+            "status": "PERMISSION_DENIED",
+        }
+    }
+    mock_session.post.return_value = err_resp
+
+    with (
+        patch(
+            "apps.notifications.services.service_account.Credentials.from_service_account_info",
+            return_value=MagicMock(name="mock_creds"),
+        ),
+        patch(
+            "apps.notifications.services.AuthorizedSession",
+            return_value=mock_session,
+        ),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        send_configured_email(
+            subject="Will Fail",
+            text_body="Fail body",
+            html_body="",
+            recipients=["ops@qmltaxi.com"],
+            smtp_config=smtp,
+        )
+
+    assert "HTTP 403" in str(exc_info.value)
+    assert "Delegation denied" in str(exc_info.value)
+    assert "fakekeymaterial" not in str(exc_info.value)
+
+
+@pytest.mark.django_db
+def test_medallion_roster_check_via_gmail_api_success_missing_config_and_failure(seeded_pos_mirror):
+    smtp = SmtpSettings.get_solo()
+    smtp.master_enabled = True
+    smtp.transport_mode = SmtpSettings.TransportMode.GMAIL_API
+    smtp.from_email = "kosta@qmltaxi.com"
+    smtp.encrypted_service_account_json = ""
+    smtp.service_account_client_email = ""
+    smtp.save()
+
+    rule = NotificationRule.objects.get(rule_key=NotificationRule.RULE_MEDALLION_ROSTER_CHANGE)
+    rule.is_enabled = True
+    rule.recipients = "kosta@qmltaxi.com"
+    rule.save()
+
+    MedallionRosterSnapshot.objects.all().delete()
+    NotificationDeliveryLog.objects.all().delete()
+
+    try:
+        # 1. Seed baseline silently
+        res_seed = run_medallion_roster_check(dry_run=False)
+        assert res_seed["status"] == NotificationDeliveryLog.Status.BASELINE_SEEDED
+
+        # Add new active medallion 8G88
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, plate, make_year, maker, model,
+                    status_id, status, owner_id, owner_name, company_name, synced_at
+                )
+                VALUES (9991, '8G88', 'Y8888C', '2025', 'TOYOTA', 'SIENNA',
+                        0, 'ACTIVE', 501, 'Arthur Pendelton', 'Harbor Cab Holdings', NOW());
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        # 2. Missing Service Account JSON -> FAILED, snapshot NOT advanced
+        res_unconfigured = run_medallion_roster_check(dry_run=False)
+        assert res_unconfigured["status"] == NotificationDeliveryLog.Status.FAILED
+        assert "Service Account JSON" in res_unconfigured["message"]
+        assert not MedallionRosterSnapshot.objects.filter(medallion_no="8G88").exists()
+
+        # 3. Configure Service Account JSON, simulate HTTP 500 -> FAILED, snapshot still NOT advanced
+        smtp.set_service_account_json(_sample_service_account_json())
+        smtp.save()
+
+        fail_resp = MagicMock()
+        fail_resp.status_code = 500
+        fail_resp.json.return_value = {"error": {"message": "Backend Error"}}
+        mock_session = MagicMock()
+        mock_session.post.return_value = fail_resp
+
+        with (
+            patch(
+                "apps.notifications.services.service_account.Credentials.from_service_account_info",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "apps.notifications.services.AuthorizedSession",
+                return_value=mock_session,
+            ),
+        ):
+            res_http_fail = run_medallion_roster_check(dry_run=False)
+        assert res_http_fail["status"] == NotificationDeliveryLog.Status.FAILED
+        assert "Backend Error" in res_http_fail["message"]
+        assert not MedallionRosterSnapshot.objects.filter(medallion_no="8G88").exists()
+
+        # 4. Retry succeeds with HTTP 200 -> SENT and snapshot advances to include 8G88
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {"id": "msg-ok-1"}
+        mock_session.post.return_value = ok_resp
+
+        with (
+            patch(
+                "apps.notifications.services.service_account.Credentials.from_service_account_info",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "apps.notifications.services.AuthorizedSession",
+                return_value=mock_session,
+            ),
+        ):
+            res_ok = run_medallion_roster_check(dry_run=False)
+        assert res_ok["status"] == NotificationDeliveryLog.Status.SENT
+        assert res_ok["added"] == ["8G88"]
+        assert MedallionRosterSnapshot.objects.filter(medallion_no="8G88").exists()
+        raw_sent = mock_session.post.call_args.kwargs["json"]["raw"]
+        decoded_email = base64.urlsafe_b64decode(raw_sent.encode("ascii"))
+        assert b"8G88" in decoded_email
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 9991;")
         seeded_pos_mirror.commit()
         seed_mock_pos(seeded_pos_mirror)

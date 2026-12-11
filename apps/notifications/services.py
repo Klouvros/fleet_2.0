@@ -1,3 +1,4 @@
+import base64
 import html
 import logging
 from email.utils import formataddr
@@ -6,6 +7,8 @@ from django.core.mail import EmailMultiAlternatives
 from django.core.mail.backends.smtp import EmailBackend
 from django.db import transaction
 from django.utils import timezone
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2 import service_account
 
 from apps.core.context_processors import SYNC_FRESHNESS_THRESHOLD_MINUTES
 from apps.notifications.models import (
@@ -19,6 +22,8 @@ from apps.pos_mirror.models import PosMedallion, PosOwner, PosSyncHeartbeat
 logger = logging.getLogger(__name__)
 
 OPS_DASHBOARD_LINK = "https://ops.qmlfleet2.com/ops/"
+GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
 
 
 def _format_vehicle_summary(medallion: PosMedallion) -> str:
@@ -32,8 +37,87 @@ def _format_vehicle_summary(medallion: PosMedallion) -> str:
     return " ".join(parts)
 
 
-def send_configured_email(
-    *,
+def _extract_google_api_error(resp) -> str:
+    """Extract a concise, safe error message from a Google API HTTP error response."""
+    detail = ""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("status") or "").strip()
+            elif isinstance(err, str):
+                desc = str(payload.get("error_description") or "").strip()
+                detail = f"{err}: {desc}" if desc else err
+    except Exception:  # noqa: BLE001
+        detail = ""
+
+    if not detail:
+        raw_text = str(getattr(resp, "text", "") or "").strip()
+        detail = raw_text[:200] if raw_text else f"HTTP {resp.status_code}"
+
+    # Strip any accidental token/key material if present
+    if "BEGIN PRIVATE KEY" in detail:
+        detail = "Invalid Service Account private key."
+    return detail[:400]
+
+
+def send_via_gmail_api(
+    subject: str,
+    text_body: str,
+    html_body: str,
+    recipients: list[str],
+    smtp_config: SmtpSettings | None = None,
+) -> int:
+    """
+    Send an email over HTTPS (port 443) via the Google Workspace Gmail REST API
+    using Service Account JSON credentials with Domain-Wide Delegation.
+    """
+    cfg = smtp_config or SmtpSettings.get_solo()
+    clean_recipients = [r.strip() for r in recipients if r and r.strip()]
+    if not clean_recipients:
+        raise ValueError("No valid recipient email addresses configured.")
+
+    sender_email = (cfg.from_email or cfg.username or "").strip()
+    if not sender_email:
+        raise ValueError("Delegated sender email (From Email) is not configured.")
+
+    info = cfg.get_service_account_info()
+    if not info or not isinstance(info, dict):
+        raise ValueError("Google Service Account JSON is not configured.")
+    if not info.get("client_email") or not info.get("private_key"):
+        raise ValueError("Google Service Account JSON is missing required credentials.")
+
+    from_name = (cfg.from_name or "").strip()
+    formatted_from = formataddr((from_name, sender_email)) if from_name else sender_email
+
+    message = EmailMultiAlternatives(
+        subject=subject,
+        body=text_body,
+        from_email=formatted_from,
+        to=clean_recipients,
+    )
+    if html_body:
+        message.attach_alternative(html_body, "text/html")
+
+    raw_mime = base64.urlsafe_b64encode(message.message().as_bytes()).decode("ascii")
+
+    creds = service_account.Credentials.from_service_account_info(
+        info,
+        scopes=[GMAIL_SEND_SCOPE],
+        subject=sender_email,
+    )
+    session = AuthorizedSession(creds)
+    resp = session.post(GMAIL_SEND_URL, json={"raw": raw_mime}, timeout=15)
+
+    if not (200 <= resp.status_code < 300):
+        detail = _extract_google_api_error(resp)
+        raise RuntimeError(f"Gmail API error (HTTP {resp.status_code}): {detail}")
+
+    return 1
+
+
+def send_via_smtp(
     subject: str,
     text_body: str,
     html_body: str,
@@ -87,6 +171,38 @@ def send_configured_email(
     if not sent_count:
         raise RuntimeError("SMTP server did not accept the message.")
     return sent_count
+
+
+def send_configured_email(
+    *,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    recipients: list[str],
+    smtp_config: SmtpSettings | None = None,
+) -> int:
+    """
+    Dispatch outbound email through the configured transport mode
+    (Google Workspace Gmail REST API over HTTPS 443 or fallback SMTP).
+    """
+    cfg = smtp_config or SmtpSettings.get_solo()
+    if cfg.transport_mode == SmtpSettings.TransportMode.GMAIL_API:
+        return send_via_gmail_api(
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            recipients=recipients,
+            smtp_config=cfg,
+        )
+    if cfg.transport_mode == SmtpSettings.TransportMode.SMTP:
+        return send_via_smtp(
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            recipients=recipients,
+            smtp_config=cfg,
+        )
+    raise ValueError(f"Unsupported email transport mode: {cfg.transport_mode}")
 
 
 def _heartbeat_is_fresh(now) -> tuple[bool, str]:
@@ -489,12 +605,16 @@ def run_medallion_roster_check(*, dry_run: bool = False) -> dict:
             "removed": removed_nos,
         }
 
-    if not recipients or not smtp_config.has_password:
-        err_msg = (
-            "No valid recipient email addresses configured for this rule."
-            if not recipients
-            else "SMTP password is not set in Settings -> Email & SMTP."
-        )
+    if not recipients or not smtp_config.is_configured:
+        if not recipients:
+            err_msg = "No valid recipient email addresses configured for this rule."
+        elif smtp_config.transport_mode == SmtpSettings.TransportMode.GMAIL_API:
+            err_msg = (
+                "Google Service Account JSON or From Email is not configured in "
+                "Settings -> Email & SMTP."
+            )
+        else:
+            err_msg = "SMTP host or password is not set in Settings -> Email & SMTP."
         rule.last_checked_at = now
         rule.save(update_fields=["last_checked_at", "updated_at"])
         NotificationDeliveryLog.objects.create(
@@ -537,7 +657,7 @@ def run_medallion_roster_check(*, dry_run: bool = False) -> dict:
         )
         return {
             "status": NotificationDeliveryLog.Status.FAILED,
-            "message": f"SMTP send failed: {err_text}",
+            "message": f"Email send failed: {err_text}",
             "added": added_nos,
             "removed": removed_nos,
         }

@@ -10,8 +10,8 @@ from apps.notifications.models import (
 
 @admin.register(SmtpSettings)
 class SmtpSettingsAdmin(admin.ModelAdmin):
-    list_display = ("host", "port", "username", "master_enabled", "updated_at")
-    exclude = ("encrypted_password",)
+    list_display = ("transport_mode", "from_email", "service_account_client_email", "host", "master_enabled", "updated_at")
+    exclude = ("encrypted_password", "encrypted_service_account_json")
 
 
 @admin.register(NotificationRule)
