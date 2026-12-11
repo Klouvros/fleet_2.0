@@ -67,7 +67,7 @@ def ops_dashboard(request):
     if can_access_driver_audit:
         driver_audit = get_driver_lease_audit()
         context["driver_audit"] = driver_audit
-        context["driver_audit_missing_top"] = driver_audit["missing_drivers"][:5]
+        context["driver_audit_flagged_top"] = driver_audit["flagged_drivers"][:5]
 
     if not can_access_contracts:
         return render(request, "ops/dashboard.html", context)
