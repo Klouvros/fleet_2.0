@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+
+{% block title %}Notifications &middot; Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Manage automated email alert rules, recipients, and delivery history.
+            </p>
+        </div>
+
+        <form method="post" action="{% url 'notifications:run_notifications_now' %}">
+            {% csrf_token %}
+            <button type="submit"
+                    class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+                Run Check Now
+            </button>
+        </form>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- Master Kill Switch Banner -->
+    {% if not smtp.master_enabled %}
+        <div class="rounded-xl bg-amber-50 border border-amber-300 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div class="flex items-center gap-2.5 text-sm font-medium text-amber-900">
+                <span class="h-2.5 w-2.5 rounded-full bg-amber-500 shrink-0"></span>
+                <span>Automated email notifications are currently paused globally (Master Switch is OFF).</span>
+            </div>
+            <a href="{% url 'notifications:email_settings' %}"
+               class="text-xs font-semibold text-amber-900 hover:underline whitespace-nowrap">
+                Enable in Email &amp; SMTP &rarr;
+            </a>
+        </div>
+    {% endif %}
+
+    <!-- Notification Rules -->
+    <div class="space-y-4">
+        {% for rule in rules %}
+            <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+                <div class="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+                    <div class="space-y-1.5">
+                        <div class="flex items-center gap-2.5 flex-wrap">
+                            <h2 class="text-base font-semibold text-slate-900">{{ rule.name }}</h2>
+                            {% if rule.is_enabled %}
+                                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                                    ON
+                                </span>
+                            {% else %}
+                                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-300">
+                                    <span class="h-1.5 w-1.5 rounded-full bg-slate-400"></span>
+                                    OFF
+                                </span>
+                            {% endif %}
+
+                            {% if rule.rule_key == 'medallion_roster_change' %}
+                                {% if baseline_count > 0 %}
+                                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">
+                                        Tracking {{ baseline_count }} active medallion{{ baseline_count|pluralize }}
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                                        Baseline pending first check
+                                    </span>
+                                {% endif %}
+                            {% endif %}
+                        </div>
+
+                        <p class="text-sm text-slate-600">{{ rule.description }}</p>
+
+                        <div class="flex flex-wrap items-center gap-4 text-xs text-slate-500 pt-1">
+                            <span>
+                                <strong>Last Checked:</strong>
+                                {% if rule.last_checked_at %}{{ rule.last_checked_at|date:"Y-m-d H:i" }} UTC{% else %}Never{% endif %}
+                            </span>
+                            <span>
+                                <strong>Last Sent:</strong>
+                                {% if rule.last_sent_at %}{{ rule.last_sent_at|date:"Y-m-d H:i" }} UTC{% else %}Never{% endif %}
+                            </span>
+                        </div>
+                    </div>
+
+                    <form method="post" action="{% url 'notifications:toggle_notification_rule' rule.rule_key %}">
+                        {% csrf_token %}
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg border text-xs font-semibold transition whitespace-nowrap {% if rule.is_enabled %}border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% else %}border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100{% endif %}">
+                            {% if rule.is_enabled %}Turn OFF{% else %}Turn ON{% endif %}
+                        </button>
+                    </form>
+                </div>
+
+                <!-- Recipients Editor -->
+                <form method="post"
+                      action="{% url 'notifications:update_notification_rule' rule.rule_key %}"
+                      class="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-end gap-3">
+                    {% csrf_token %}
+                    <div class="flex-1">
+                        <label for="id_recipients_{{ rule.rule_key }}"
+                               class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            Recipients (comma or newline separated)
+                        </label>
+                        <textarea name="recipients"
+                                  id="id_recipients_{{ rule.rule_key }}"
+                                  rows="2"
+                                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">{{ rule.recipients }}</textarea>
+                    </div>
+                    <button type="submit"
+                            class="px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition whitespace-nowrap">
+                        Save Recipients
+                    </button>
+                </form>
+            </section>
+        {% endfor %}
+    </div>
+
+    <!-- Recent Notification Log -->
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <h2 class="text-base font-semibold text-slate-900">Recent Notification Log</h2>
+            <span class="text-xs text-slate-500">Latest 25 events</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-3">Time</th>
+                        <th class="px-5 py-3">Rule</th>
+                        <th class="px-5 py-3">Status</th>
+                        <th class="px-5 py-3">Recipients</th>
+                        <th class="px-5 py-3">Summary / Error</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for log in recent_logs %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-3 text-xs text-slate-600 whitespace-nowrap">
+                                {{ log.created_at|date:"Y-m-d H:i" }} UTC
+                            </td>
+                            <td class="px-5 py-3 text-xs font-medium text-slate-800 whitespace-nowrap">
+                                {% if log.rule %}{{ log.rule.name }}{% else %}{{ log.rule_key }}{% endif %}
+                            </td>
+                            <td class="px-5 py-3 whitespace-nowrap">
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border {% if log.status == 'SENT' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif log.status == 'FAILED' %}bg-red-50 text-red-700 border-red-200{% elif log.status == 'BASELINE_SEEDED' %}bg-blue-50 text-blue-700 border-blue-200{% elif log.status == 'SKIPPED_DISABLED' %}bg-amber-50 text-amber-800 border-amber-200{% else %}bg-slate-100 text-slate-700 border-slate-300{% endif %}">
+                                    {{ log.status }}
+                                </span>
+                            </td>
+                            <td class="px-5 py-3 text-xs text-slate-600">
+                                {{ log.recipients|default:"-" }}
+                            </td>
+                            <td class="px-5 py-3 text-xs text-slate-700">
+                                <div>{{ log.summary|default:"-" }}</div>
+                                {% if log.error_message %}
+                                    <div class="text-red-600 mt-0.5">{{ log.error_message }}</div>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="5" class="px-5 py-8 text-center text-slate-500 text-sm">
+                                No notification events logged yet. Click <strong>Run Check Now</strong> to seed the initial medallion baseline.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</div>
+{% endblock %}

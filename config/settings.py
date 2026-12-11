@@ -69,6 +69,7 @@ INSTALLED_APPS = [
     "apps.pos_mirror.apps.PosMirrorConfig",
     "apps.contracts.apps.ContractsConfig",
     "apps.driver_audit.apps.DriverAuditConfig",
+    "apps.notifications.apps.NotificationsConfig",
 ]
 
 # Custom User model MUST be configured before the first migration
@@ -224,7 +225,8 @@ if not DEBUG:
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = False
 
-# Email / SMTP & Contract Alerts Configuration (local defaults use console backend unless EMAIL_HOST is set)
+# Email / SMTP & Notification Settings
+SETTINGS_ENCRYPTION_KEY = os.getenv("SETTINGS_ENCRYPTION_KEY", "")
 EMAIL_HOST = os.getenv("EMAIL_HOST", "")
 EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587") or "587")
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")

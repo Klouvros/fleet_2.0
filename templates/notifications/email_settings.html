@@ -1,0 +1,237 @@
+{% extends "base.html" %}
+
+{% block title %}Email &amp; SMTP &middot; Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="text-sm text-slate-500 mt-1">
+            Configure outbound Google SMTP delivery, automated Bekman's email alerts, and staff access.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <!-- Main SMTP Configuration Card -->
+        <section class="xl:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">Google SMTP Configuration</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">
+                        Changes take effect immediately without restarting the server. Passwords are encrypted at rest.
+                    </p>
+                </div>
+                {% if smtp.has_password %}
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                        Password Saved
+                    </span>
+                {% else %}
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+                        <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                        Not Set
+                    </span>
+                {% endif %}
+            </div>
+
+            <div class="mt-4 rounded-lg bg-blue-50 border border-blue-200 px-4 py-3 text-xs text-blue-900">
+                <strong>Google SMTP Note:</strong> Sending through <span class="font-mono">smtp.gmail.com:587</span> (STARTTLS) requires a 16-character
+                <strong>Google App Password</strong> from an account with 2-Step Verification enabled (not your regular Gmail login password).
+            </div>
+
+            <form method="post" action="{% url 'notifications:email_settings' %}" class="mt-5 space-y-5" autocomplete="off">
+                {% csrf_token %}
+
+                {% if form.non_field_errors %}
+                    <div class="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+                        {% for err in form.non_field_errors %}
+                            <div>{{ err }}</div>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+
+                <!-- Global Kill Switch -->
+                <div class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                        <label for="id_master_enabled" class="text-sm font-semibold text-slate-900 cursor-pointer">
+                            Enable Automated Email Notifications (Master Switch)
+                        </label>
+                        <p class="text-xs text-slate-500 mt-0.5">
+                            Turn OFF to pause all automated alert emails globally while keeping individual rule settings intact.
+                        </p>
+                    </div>
+                    <input type="checkbox"
+                           name="master_enabled"
+                           id="id_master_enabled"
+                           {% if form.master_enabled.value %}checked{% endif %}
+                           class="h-5 w-5 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div class="sm:col-span-2">
+                        <label for="id_host" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            SMTP Host *
+                        </label>
+                        <input type="text"
+                               name="host"
+                               id="id_host"
+                               value="{{ form.host.value|default:'' }}"
+                               required
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.host.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+
+                    <div>
+                        <label for="id_port" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            Port *
+                        </label>
+                        <input type="number"
+                               name="port"
+                               id="id_port"
+                               min="1"
+                               max="65535"
+                               value="{{ form.port.value|default:'587' }}"
+                               required
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.port.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-6">
+                    <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                        <input type="checkbox"
+                               name="use_tls"
+                               id="id_use_tls"
+                               {% if form.use_tls.value %}checked{% endif %}
+                               class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                        <span>Use STARTTLS (Port 587)</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                        <input type="checkbox"
+                               name="use_ssl"
+                               id="id_use_ssl"
+                               {% if form.use_ssl.value %}checked{% endif %}
+                               class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                        <span>Use Implicit SSL/TLS (Port 465)</span>
+                    </label>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="id_username" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            SMTP Username
+                        </label>
+                        <input type="text"
+                               name="username"
+                               id="id_username"
+                               value="{{ form.username.value|default:'' }}"
+                               autocomplete="username"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.username.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+
+                    <div>
+                        <label for="id_password" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            App Password
+                        </label>
+                        <input type="password"
+                               name="password"
+                               id="id_password"
+                               value=""
+                               autocomplete="new-password"
+                               placeholder="Leave blank to keep saved password"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.password.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+
+                    <div>
+                        <label for="id_from_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            From Email
+                        </label>
+                        <input type="email"
+                               name="from_email"
+                               id="id_from_email"
+                               value="{{ form.from_email.value|default:'' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.from_email.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+
+                    <div>
+                        <label for="id_from_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            From Display Name
+                        </label>
+                        <input type="text"
+                               name="from_name"
+                               id="id_from_name"
+                               value="{{ form.from_name.value|default:'' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for err in form.from_name.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <div class="pt-2 flex flex-wrap items-center justify-between gap-3">
+                    <button type="submit"
+                            class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
+                        Save SMTP Settings
+                    </button>
+                    {% if smtp.updated_by %}
+                        <span class="text-xs text-slate-500">
+                            Last updated {{ smtp.updated_at|date:"Y-m-d H:i" }} UTC by {{ smtp.updated_by.username }}
+                        </span>
+                    {% endif %}
+                </div>
+            </form>
+        </section>
+
+        <!-- Send Test Email Card -->
+        <section class="xl:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Send Test Email</h2>
+                <p class="text-xs text-slate-500 mt-1">
+                    Verifies your saved SMTP host, port, and App Password by delivering a live test message.
+                </p>
+            </div>
+
+            <form method="post" action="{% url 'notifications:send_test_email' %}" class="space-y-4">
+                {% csrf_token %}
+                <div>
+                    <label for="id_recipient" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Recipient Email *
+                    </label>
+                    <input type="email"
+                           name="recipient"
+                           id="id_recipient"
+                           value="{{ test_form.recipient.value|default:'kosta@qmltaxi.com' }}"
+                           required
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                </div>
+
+                <button type="submit"
+                        class="w-full py-2.5 px-4 rounded-lg border border-slate-900 bg-white text-slate-900 hover:bg-slate-900 hover:text-white text-sm font-medium transition">
+                    Send Test Email
+                </button>
+            </form>
+
+            {% if not smtp.has_password %}
+                <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    Save an App Password first before sending a test email.
+                </p>
+            {% endif %}
+        </section>
+    </div>
+</div>
+{% endblock %}
