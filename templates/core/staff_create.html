@@ -1,0 +1,199 @@
+{% extends "base.html" %}
+
+{% block title %}Add Staff Account &middot; Staff &amp; Access &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-5">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'staff_directory' %}" class="hover:underline">Staff &amp; Access</a> / Add Staff Account
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Add Staff Account</h1>
+        </div>
+        <a href="{% url 'staff_directory' %}"
+           class="inline-flex items-center justify-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 transition">
+            Back to Staff Directory
+        </a>
+    </div>
+
+    <section class="w-full max-w-2xl bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+        <form method="post" class="space-y-5" autocomplete="off">
+            {% csrf_token %}
+
+            {% if form.non_field_errors %}
+                <div class="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+                    {% for err in form.non_field_errors %}
+                        <div>{{ err }}</div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_username" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Username *
+                    </label>
+                    <input type="text"
+                           name="username"
+                           id="id_username"
+                           value="{{ form.username.value|default:'' }}"
+                           required
+                           placeholder="e.g. jsmith"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="text-[11px] text-slate-500 mt-1">Normalized to lowercase automatically.</p>
+                    {% for err in form.username.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                    {% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_role" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Role *
+                    </label>
+                    <select name="role"
+                            id="id_role"
+                            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in form.fields.role.choices %}
+                            <option value="{{ val }}" {% if form.role.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    {% for err in form.role.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                    {% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_first_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        First Name
+                    </label>
+                    <input type="text"
+                           name="first_name"
+                           id="id_first_name"
+                           value="{{ form.first_name.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.first_name.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                    {% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_last_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Last Name
+                    </label>
+                    <input type="text"
+                           name="last_name"
+                           id="id_last_name"
+                           value="{{ form.last_name.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.last_name.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div>
+                <label for="id_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Email
+                </label>
+                <input type="email"
+                       name="email"
+                       id="id_email"
+                       value="{{ form.email.value|default:'' }}"
+                       placeholder="staff@company.com"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for err in form.email.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <div>
+                <label for="id_password" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Temporary Password *
+                </label>
+                <div class="flex flex-col sm:flex-row gap-2">
+                    <input type="text"
+                           name="password"
+                           id="id_password"
+                           value="{{ form.password.value|default:'' }}"
+                           required
+                           autocomplete="new-password"
+                           placeholder="Enter or generate a strong temporary password"
+                           class="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <button type="button"
+                            id="btn-generate-password"
+                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-slate-50 text-slate-700 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
+                        Generate Password
+                    </button>
+                    <button type="button"
+                            id="btn-copy-password"
+                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
+                        Copy
+                    </button>
+                </div>
+                <p class="text-[11px] text-slate-500 mt-1">
+                    Copy this temporary password to share with the staff member; it is never stored in AuditLog.
+                </p>
+                {% for err in form.password.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <div class="pt-2 flex items-center gap-3">
+                <button type="submit"
+                        class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
+                    Create Staff Account
+                </button>
+                <a href="{% url 'staff_directory' %}"
+                   class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                    Cancel
+                </a>
+            </div>
+        </form>
+    </section>
+</div>
+
+<script>
+(function () {
+    const CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const input = document.getElementById("id_password");
+    const genBtn = document.getElementById("btn-generate-password");
+    const copyBtn = document.getElementById("btn-copy-password");
+
+    function generatePassword(length) {
+        const values = new Uint32Array(length);
+        window.crypto.getRandomValues(values);
+        let out = "";
+        for (let i = 0; i < length; i++) {
+            out += CHARSET[values[i] % CHARSET.length];
+        }
+        return out;
+    }
+
+    if (genBtn && input) {
+        genBtn.addEventListener("click", function () {
+            input.value = generatePassword(14);
+            input.focus();
+            input.select();
+        });
+    }
+
+    if (copyBtn && input) {
+        copyBtn.addEventListener("click", function () {
+            if (!input.value) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(input.value);
+            } else {
+                input.select();
+                document.execCommand("copy");
+            }
+            const original = copyBtn.textContent;
+            copyBtn.textContent = "Copied!";
+            setTimeout(function () {
+                copyBtn.textContent = original;
+            }, 1500);
+        });
+    }
+})();
+</script>
+{% endblock %}

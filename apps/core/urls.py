@@ -4,5 +4,11 @@ from apps.core import views
 
 urlpatterns = [
     path("", views.ops_dashboard, name="ops_dashboard"),
+    path("staff/", views.staff_directory, name="staff_directory"),
+    path("staff/create/", views.staff_create, name="staff_create"),
+    path("staff/<int:user_id>/edit/", views.staff_edit, name="staff_edit"),
+    path("staff/<int:user_id>/reset-password/", views.staff_reset_password, name="staff_reset_password"),
+    path("staff/<int:user_id>/toggle-active/", views.staff_toggle_active, name="staff_toggle_active"),
+    path("account/password/", views.account_password_change, name="account_password_change"),
     path("contracts/", include("apps.contracts.urls")),
 ]

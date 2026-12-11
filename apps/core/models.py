@@ -33,6 +33,14 @@ class User(AbstractUser):
         group = self.groups.first()
         return group.name if group else "Unassigned"
 
+    @property
+    def is_ops_admin(self) -> bool:
+        return bool(
+            self.is_active
+            and self.user_type == self.UserType.STAFF
+            and (self.is_superuser or self.groups.filter(name="Admin").exists())
+        )
+
 
 class AuditLog(models.Model):
     actor = models.ForeignKey(

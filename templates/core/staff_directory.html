@@ -1,0 +1,194 @@
+{% extends "base.html" %}
+
+{% block title %}Staff &amp; Access &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Staff &amp; Access</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Manage Fleet 2.0 internal staff accounts, role permissions, temporary password resets, and account status.
+            </p>
+        </div>
+
+        <a href="{% url 'staff_create' %}"
+           class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+            + Add Staff Account
+        </a>
+    </div>
+
+    <!-- Compact Top Summary Cards -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Staff</div>
+            <div class="mt-2 text-2xl font-bold text-slate-900">{{ summary.total_staff }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Staff</div>
+            <div class="mt-2 text-2xl font-bold text-emerald-700">{{ summary.active_staff }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Admins</div>
+            <div class="mt-2 text-2xl font-bold text-purple-700">{{ summary.admins }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Operations</div>
+            <div class="mt-2 text-2xl font-bold text-blue-700">{{ summary.operations }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Read-Only</div>
+            <div class="mt-2 text-2xl font-bold text-slate-700">{{ summary.read_only }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Disabled</div>
+            <div class="mt-2 text-2xl font-bold {% if summary.disabled > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
+                {{ summary.disabled }}
+            </div>
+        </div>
+    </div>
+
+    <!-- Directory Card -->
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 pt-4 pb-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <!-- Status Filter Pills -->
+            <div class="flex flex-wrap items-center gap-2">
+                <a href="{% url 'staff_directory' %}?status=active{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if status_filter == 'active' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    Active ({{ summary.active_staff }})
+                </a>
+                <a href="{% url 'staff_directory' %}?status=disabled{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if status_filter == 'disabled' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    Disabled ({{ summary.disabled }})
+                </a>
+                <a href="{% url 'staff_directory' %}?status=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if status_filter == 'all' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    All ({{ summary.total_staff }})
+                </a>
+            </div>
+
+            <!-- Search Box -->
+            <form method="get" action="{% url 'staff_directory' %}" class="flex items-center gap-2">
+                <input type="hidden" name="status" value="{{ status_filter }}">
+                <input type="search"
+                       name="q"
+                       value="{{ query }}"
+                       placeholder="Search username, name, or email..."
+                       class="w-full sm:w-72 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit"
+                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                    Search
+                </button>
+            </form>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-3">Name</th>
+                        <th class="px-5 py-3">Email</th>
+                        <th class="px-5 py-3">Role</th>
+                        <th class="px-5 py-3">Status</th>
+                        <th class="px-5 py-3">Last Login</th>
+                        <th class="px-5 py-3 text-right">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for row in staff_rows %}
+                        {% with staff=row.user %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-3.5">
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    <span class="font-medium text-slate-900">
+                                        {{ row.full_name|default:staff.username }}
+                                    </span>
+                                    {% if row.is_self %}
+                                        <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-300">
+                                            You
+                                        </span>
+                                    {% endif %}
+                                </div>
+                                <div class="text-xs font-mono text-slate-500">{{ staff.username }}</div>
+                            </td>
+                            <td class="px-5 py-3.5 text-slate-600">
+                                {{ staff.email|default:"-" }}
+                            </td>
+                            <td class="px-5 py-3.5">
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold border {% if row.role == 'Admin' %}bg-purple-50 text-purple-700 border-purple-200{% elif row.role == 'Operations' %}bg-blue-50 text-blue-700 border-blue-200{% else %}bg-slate-100 text-slate-700 border-slate-300{% endif %}">
+                                        {{ row.role }}
+                                    </span>
+                                    {% if staff.is_superuser %}
+                                        <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-900 text-white">
+                                            Superuser
+                                        </span>
+                                    {% endif %}
+                                </div>
+                            </td>
+                            <td class="px-5 py-3.5">
+                                {% if staff.is_active %}
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                                        Active
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200">
+                                        <span class="h-1.5 w-1.5 rounded-full bg-red-500"></span>
+                                        Disabled
+                                    </span>
+                                {% endif %}
+                            </td>
+                            <td class="px-5 py-3.5 text-xs text-slate-600 whitespace-nowrap">
+                                {% if staff.last_login %}
+                                    {{ staff.last_login|date:"Y-m-d H:i" }} UTC
+                                {% else %}
+                                    <span class="text-slate-400">Never</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                                <div class="inline-flex items-center gap-2">
+                                    <a href="{% url 'staff_edit' staff.id %}"
+                                       class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 transition">
+                                        Edit
+                                    </a>
+                                    <a href="{% url 'staff_reset_password' staff.id %}"
+                                       class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 transition">
+                                        Reset Password
+                                    </a>
+                                    <form method="post"
+                                          action="{% url 'staff_toggle_active' staff.id %}"
+                                          onsubmit="return confirm('{% if staff.is_active %}Disable{% else %}Reactivate{% endif %} staff account {{ staff.username|escapejs }}?');"
+                                          class="inline">
+                                        {% csrf_token %}
+                                        {% if staff.is_active %}
+                                            <button type="submit"
+                                                    {% if row.is_self %}disabled title="You cannot disable your own account"{% endif %}
+                                                    class="inline-flex items-center px-2.5 py-1 rounded-md border text-xs font-medium transition {% if row.is_self %}border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed{% else %}border-red-300 bg-red-50 text-red-700 hover:bg-red-100{% endif %}">
+                                                Disable
+                                            </button>
+                                        {% else %}
+                                            <button type="submit"
+                                                    class="inline-flex items-center px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-xs font-medium text-emerald-700 hover:bg-emerald-100 transition">
+                                                Reactivate
+                                            </button>
+                                        {% endif %}
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                        {% endwith %}
+                    {% empty %}
+                        <tr>
+                            <td colspan="6" class="px-5 py-8 text-center text-slate-500">
+                                No staff accounts found{% if query %} matching "{{ query }}"{% endif %}.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</div>
+{% endblock %}
