@@ -36,7 +36,6 @@ def email_settings(request):
     default_test_recipient = (
         (request.user.email or "").strip()
         or (smtp.from_email or "").strip()
-        or (smtp.username or "").strip()
         or "kosta@qmltaxi.com"
     )
 
@@ -44,20 +43,12 @@ def email_settings(request):
         form = SmtpSettingsForm(request.POST, request.FILES)
         if form.is_valid():
             data = form.cleaned_data
-            raw_password = data.get("password") or ""
-            password_updated = bool(raw_password)
             raw_sa_json = data.get("service_account_json") or ""
             sa_updated = bool(raw_sa_json)
 
             diff: dict = {}
             for field_name in (
                 "master_enabled",
-                "transport_mode",
-                "host",
-                "port",
-                "use_tls",
-                "use_ssl",
-                "username",
                 "from_email",
                 "from_name",
             ):
@@ -65,21 +56,11 @@ def email_settings(request):
                 new_val = data[field_name]
                 if old_val != new_val:
                     diff[field_name] = {"old": old_val, "new": new_val}
-            if password_updated:
-                diff["password_updated"] = True
 
             with transaction.atomic():
                 smtp.master_enabled = bool(data["master_enabled"])
-                smtp.transport_mode = data["transport_mode"]
-                smtp.host = data["host"]
-                smtp.port = data["port"]
-                smtp.use_tls = bool(data["use_tls"])
-                smtp.use_ssl = bool(data["use_ssl"])
-                smtp.username = data["username"]
                 smtp.from_email = data["from_email"]
                 smtp.from_name = data["from_name"]
-                if password_updated:
-                    smtp.set_password(raw_password)
                 if sa_updated:
                     smtp.set_service_account_json(raw_sa_json)
                     diff["service_account_updated"] = True
@@ -90,31 +71,21 @@ def email_settings(request):
                 AuditLog.objects.create(
                     actor=request.user,
                     module="notifications",
-                    record_id="smtp_settings",
-                    action="SMTP_SETTINGS_UPDATED",
+                    record_id="email_settings",
+                    action="EMAIL_SETTINGS_UPDATED",
                     diff_json=diff,
                 )
 
-            extras: list[str] = []
-            if sa_updated:
-                extras.append("Service Account JSON updated and encrypted.")
-            if password_updated:
-                extras.append("SMTP password updated and encrypted.")
             messages.success(
                 request,
-                " ".join(["Saved email delivery settings.", *extras]).strip(),
+                "Saved email settings."
+                + (" Service Account JSON updated and encrypted." if sa_updated else ""),
             )
             return redirect("notifications:email_settings")
     else:
         form = SmtpSettingsForm(
             initial={
                 "master_enabled": smtp.master_enabled,
-                "transport_mode": smtp.transport_mode,
-                "host": smtp.host,
-                "port": smtp.port,
-                "use_tls": smtp.use_tls,
-                "use_ssl": smtp.use_ssl,
-                "username": smtp.username,
                 "from_email": smtp.from_email,
                 "from_name": smtp.from_name,
             }
@@ -143,24 +114,21 @@ def send_test_email(request):
         return redirect("notifications:email_settings")
 
     recipient = form.cleaned_data["recipient"]
-    is_gmail_api = smtp.transport_mode == SmtpSettings.TransportMode.GMAIL_API
     transport_summary = (
         f"Gmail API (HTTPS 443 · {smtp.service_account_client_email or 'Service Account'})"
-        if is_gmail_api
-        else f"SMTP ({smtp.host}:{smtp.port})"
     )
-    subject = "[Fleet 2.0] Test Email — Email Delivery Verified"
+    subject = "[Fleet 2.0] Test Email — Gmail API Delivery Verified"
     text_body = (
-        "This is a test email from Fleet 2.0 Operations confirming your outbound "
-        "email configuration is working.\n\n"
+        "This is a test email from Fleet 2.0 Operations confirming your Google Workspace "
+        "Gmail API configuration is working.\n\n"
         f"Transport: {transport_summary}\n"
-        f"Sender: {smtp.from_email or smtp.username}\n"
+        f"Sender: {smtp.from_email}\n"
         f"Triggered by: {request.user.username}\n"
     )
     html_body = (
         "<!DOCTYPE html><html><body style='font-family:Segoe UI,Arial,sans-serif;color:#0f172a;padding:16px;'>"
         "<h2 style='margin:0 0 8px;font-size:18px;'>Fleet 2.0 &middot; Test Email</h2>"
-        "<p style='font-size:13px;color:#334155;'>Your outbound email configuration is working cleanly.</p>"
+        "<p style='font-size:13px;color:#334155;'>Your Google Workspace Gmail API email configuration is working cleanly.</p>"
         f"<p style='font-size:12px;color:#64748b;'>Transport: <strong>{html.escape(transport_summary)}</strong> &middot; "
         f"Triggered by: <strong>{html.escape(request.user.username)}</strong></p>"
         "</body></html>"
@@ -178,21 +146,20 @@ def send_test_email(request):
         err_text = str(exc)[:1000]
         NotificationDeliveryLog.objects.create(
             rule=None,
-            rule_key="smtp_test_email",
+            rule_key="test_email",
             status=NotificationDeliveryLog.Status.FAILED,
             recipients=recipient,
             subject=subject,
-            summary=f"Manual test email failed ({smtp.transport_mode}).",
+            summary="Manual test email failed.",
             error_message=err_text,
         )
         AuditLog.objects.create(
             actor=request.user,
             module="notifications",
-            record_id="smtp_test_email",
-            action="SMTP_TEST_EMAIL_FAILED",
+            record_id="test_email",
+            action="EMAIL_TEST_FAILED",
             diff_json={
                 "recipient": recipient,
-                "transport_mode": smtp.transport_mode,
                 "error": err_text,
             },
         )
@@ -201,27 +168,21 @@ def send_test_email(request):
 
     NotificationDeliveryLog.objects.create(
         rule=None,
-        rule_key="smtp_test_email",
+        rule_key="test_email",
         status=NotificationDeliveryLog.Status.SENT,
         recipients=recipient,
         subject=subject,
-        summary=f"Manual test email sent to {recipient} via {smtp.transport_mode}.",
+        summary=f"Manual test email sent to {recipient} via Gmail API.",
     )
-    audit_meta = {
-        "recipient": recipient,
-        "transport_mode": smtp.transport_mode,
-    }
-    if is_gmail_api:
-        audit_meta["service_account_client_email"] = smtp.service_account_client_email
-    else:
-        audit_meta["host"] = smtp.host
-        audit_meta["port"] = smtp.port
     AuditLog.objects.create(
         actor=request.user,
         module="notifications",
-        record_id="smtp_test_email",
-        action="SMTP_TEST_EMAIL_SENT",
-        diff_json=audit_meta,
+        record_id="test_email",
+        action="EMAIL_TEST_SENT",
+        diff_json={
+            "recipient": recipient,
+            "service_account_client_email": smtp.service_account_client_email,
+        },
     )
     messages.success(request, f"Test email sent successfully to {recipient}.")
     return redirect("notifications:email_settings")

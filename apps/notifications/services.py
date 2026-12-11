@@ -4,7 +4,6 @@ import logging
 from email.utils import formataddr
 
 from django.core.mail import EmailMultiAlternatives
-from django.core.mail.backends.smtp import EmailBackend
 from django.db import transaction
 from django.utils import timezone
 from google.auth.transport.requests import AuthorizedSession
@@ -78,7 +77,7 @@ def send_via_gmail_api(
     if not clean_recipients:
         raise ValueError("No valid recipient email addresses configured.")
 
-    sender_email = (cfg.from_email or cfg.username or "").strip()
+    sender_email = (cfg.from_email or "").strip()
     if not sender_email:
         raise ValueError("Delegated sender email (From Email) is not configured.")
 
@@ -117,64 +116,7 @@ def send_via_gmail_api(
     return 1
 
 
-def send_via_smtp(
-    subject: str,
-    text_body: str,
-    html_body: str,
-    recipients: list[str],
-    smtp_config: SmtpSettings | None = None,
-) -> int:
-    """
-    Send an email using a dynamically instantiated Django SMTP EmailBackend
-    configured from the Admin-managed SmtpSettings singleton (no restart required).
-    """
-    cfg = smtp_config or SmtpSettings.get_solo()
-    clean_recipients = [r.strip() for r in recipients if r and r.strip()]
-    if not clean_recipients:
-        raise ValueError("No valid recipient email addresses configured.")
-    if not (cfg.host or "").strip():
-        raise ValueError("SMTP host is not configured.")
-
-    password = cfg.get_password()
-    if not password:
-        raise ValueError("SMTP password is not configured.")
-
-    from_addr = (cfg.from_email or cfg.username or "").strip()
-    if not from_addr:
-        raise ValueError("SMTP From Email or Username must be configured.")
-
-    from_name = (cfg.from_name or "").strip()
-    formatted_from = formataddr((from_name, from_addr)) if from_name else from_addr
-
-    backend = EmailBackend(
-        host=cfg.host.strip(),
-        port=int(cfg.port or 587),
-        username=(cfg.username or "").strip(),
-        password=password,
-        use_tls=bool(cfg.use_tls),
-        use_ssl=bool(cfg.use_ssl),
-        fail_silently=False,
-        timeout=15,
-    )
-
-    message = EmailMultiAlternatives(
-        subject=subject,
-        body=text_body,
-        from_email=formatted_from,
-        to=clean_recipients,
-        connection=backend,
-    )
-    if html_body:
-        message.attach_alternative(html_body, "text/html")
-
-    sent_count = backend.send_messages([message])
-    if not sent_count:
-        raise RuntimeError("SMTP server did not accept the message.")
-    return sent_count
-
-
 def send_configured_email(
-    *,
     subject: str,
     text_body: str,
     html_body: str,
@@ -182,27 +124,16 @@ def send_configured_email(
     smtp_config: SmtpSettings | None = None,
 ) -> int:
     """
-    Dispatch outbound email through the configured transport mode
-    (Google Workspace Gmail REST API over HTTPS 443 or fallback SMTP).
+    Send an outbound email exclusively via the Google Workspace Gmail REST API
+    over HTTPS (port 443).
     """
-    cfg = smtp_config or SmtpSettings.get_solo()
-    if cfg.transport_mode == SmtpSettings.TransportMode.GMAIL_API:
-        return send_via_gmail_api(
-            subject=subject,
-            text_body=text_body,
-            html_body=html_body,
-            recipients=recipients,
-            smtp_config=cfg,
-        )
-    if cfg.transport_mode == SmtpSettings.TransportMode.SMTP:
-        return send_via_smtp(
-            subject=subject,
-            text_body=text_body,
-            html_body=html_body,
-            recipients=recipients,
-            smtp_config=cfg,
-        )
-    raise ValueError(f"Unsupported email transport mode: {cfg.transport_mode}")
+    return send_via_gmail_api(
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        recipients=recipients,
+        smtp_config=smtp_config,
+    )
 
 
 def _heartbeat_is_fresh(now) -> tuple[bool, str]:
@@ -608,13 +539,16 @@ def run_medallion_roster_check(*, dry_run: bool = False) -> dict:
     if not recipients or not smtp_config.is_configured:
         if not recipients:
             err_msg = "No valid recipient email addresses configured for this rule."
-        elif smtp_config.transport_mode == SmtpSettings.TransportMode.GMAIL_API:
+        elif not (smtp_config.from_email or "").strip():
             err_msg = (
-                "Google Service Account JSON or From Email is not configured in "
-                "Settings -> Email & SMTP."
+                "Delegated sender email (From Email) is not configured in "
+                "Settings -> Email Settings."
             )
         else:
-            err_msg = "SMTP host or password is not set in Settings -> Email & SMTP."
+            err_msg = (
+                "Google Service Account JSON is not configured in "
+                "Settings -> Email Settings."
+            )
         rule.last_checked_at = now
         rule.save(update_fields=["last_checked_at", "updated_at"])
         NotificationDeliveryLog.objects.create(
