@@ -425,7 +425,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
     assert client.get(reverse("contracts_dashboard")).status_code == 200
     ops_admin = client.get("/ops/")
     assert ops_admin.status_code == 200
-    assert "Contract Coverage" in ops_admin.content.decode()
+    assert 'data-attention-card="missing_contracts"' in ops_admin.content.decode()
     assert "All Modules (Admin)" in client.get(reverse("staff_directory")).content.decode()
 
     # 2. Admin creates an Operations user WITH NO modules checked
@@ -458,7 +458,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
     assert ops_nomod_home.status_code == 200
     nomod_body = ops_nomod_home.content.decode()
     assert "Medallion Owner Contracts" not in nomod_body
-    assert "Contract Coverage" not in nomod_body
+    assert "Missing Contracts" not in nomod_body
     assert "Bekman's Roster Health" not in nomod_body
     assert "No Operational Modules Assigned" in nomod_body
 
@@ -489,7 +489,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
     assert client.get(reverse("contracts_dashboard")).status_code == 200
     assert client.get(reverse("contracts_upload")).status_code == 200
     granted_home = client.get("/ops/")
-    assert "Contract Coverage" in granted_home.content.decode()
+    assert 'data-attention-card="missing_contracts"' in granted_home.content.decode()
     assert "Medallion Owner Contracts" in granted_home.content.decode()
 
     # 5. Read-Only user WITH 'contracts' can view /ops/contracts/ (200) but gets 403 on POST upload/exempt

@@ -243,16 +243,21 @@ def test_driver_audit_module_rbac_for_non_admin_roles(
     assert "$550.00 / WEEKLY" in covered_body
     assert "7010" not in covered_body
 
-    # /ops/ scorecard shows both Missing and Paused Preset counts
+    # /ops/ exception dashboard shows Driver Lease Audit card with exact counts & zero embedded tables
     ops_with = client.get("/ops/")
     assert ops_with.status_code == 200
+    ops_cards = {c["key"]: c for c in ops_with.context["attention_cards"]}
+    assert set(ops_cards.keys()) == {"driver_lease_audit"}
+    assert ops_cards["driver_lease_audit"]["count"] == 4
+    assert ops_cards["driver_lease_audit"]["severity"] == "red"
+    assert ops_cards["driver_lease_audit"]["details"] == ["3 Missing Lease", "1 Paused Preset"]
+    assert ops_cards["driver_lease_audit"]["url"] == "/ops/driver-audit/?tab=flagged"
     ops_with_body = html.unescape(ops_with.content.decode())
-    assert "3 Missing" in ops_with_body
+    assert "3 Missing Lease" in ops_with_body
     assert "1 Paused Preset" in ops_with_body
-    assert "Paul PausedPreset" in ops_with_body
-    assert "View Full Driver Audit" in ops_with_body
-    # Does NOT show Contracts scorecard since only driver_audit was granted
-    assert "Contract Coverage" not in ops_with_body
+    assert "<table" not in ops_with_body
+    # Does NOT show Contracts cards since only driver_audit was granted
+    assert "Missing Contracts" not in ops_with_body
 
     # Export CSV works
     csv_resp = client.get(export_url)
@@ -363,12 +368,16 @@ def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
 
     amber_ops = client.get("/ops/")
     assert amber_ops.status_code == 200
+    amber_cards = {c["key"]: c for c in amber_ops.context["attention_cards"]}
+    assert amber_cards["driver_lease_audit"]["count"] == 1
+    assert amber_cards["driver_lease_audit"]["severity"] == "amber"
+    assert amber_cards["driver_lease_audit"]["details"] == ["1 Paused Preset"]
     amber_body = html.unescape(amber_ops.content.decode())
-    assert "0 Missing" in amber_body
     assert "1 Paused Preset" in amber_body
+    assert "Missing Lease" not in amber_body
     assert "border-l-amber-500" in amber_body
 
-    # Unpause 7004's preset -> clean 0-flagged green state on both views
+    # Unpause 7004's preset -> Driver Lease Audit card disappears completely on /ops/!
     with isolated_driver_audit_data.cursor() as cur:
         cur.execute(
             "UPDATE pos_mirror.pos_driver_presets SET pause = FALSE WHERE driver_preset_id = 8005;"
@@ -385,7 +394,5 @@ def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
 
     clean_ops = client.get("/ops/")
     assert clean_ops.status_code == 200
-    assert (
-        "Driver Lease Audit: 7 / 7 Primary Active Drivers Actively Billed (0 Flagged)"
-        in html.unescape(clean_ops.content.decode())
-    )
+    clean_cards = {c["key"]: c for c in clean_ops.context["attention_cards"]}
+    assert "driver_lease_audit" not in clean_cards
