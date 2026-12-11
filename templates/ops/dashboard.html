@@ -14,6 +14,12 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2.5">
+            {% if can_access_driver_audit %}
+                <a href="{% url 'driver_audit:dashboard' %}"
+                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                    Driver Lease Audit
+                </a>
+            {% endif %}
             {% if can_access_contracts %}
                 <a href="{% url 'contracts_dashboard' %}"
                    class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
@@ -326,7 +332,68 @@
             {% endif %}
         </section>
     </div>
-    {% else %}
+    {% endif %}
+
+    {% if can_access_driver_audit %}
+        {% if driver_audit.missing_count > 0 %}
+            <section class="w-full bg-white rounded-xl border border-red-200 border-l-4 border-l-red-600 shadow-sm overflow-hidden">
+                <div class="px-5 py-4 border-b border-red-100 bg-red-50/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div class="flex items-center gap-2.5 flex-wrap">
+                        <span class="h-2.5 w-2.5 rounded-full bg-red-600 shrink-0"></span>
+                        <h2 class="text-base font-semibold text-red-900">
+                            {{ driver_audit.missing_count }} Primary Active Driver{{ driver_audit.missing_count|pluralize }} Missing Medallion Lease
+                        </h2>
+                    </div>
+                    <a href="{% url 'driver_audit:dashboard' %}"
+                       class="text-xs font-semibold text-red-700 hover:text-red-900 hover:underline whitespace-nowrap">
+                        View Full Driver Audit &rarr;
+                    </a>
+                </div>
+
+                <div class="w-full overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-5 py-2.5">Driver Name</th>
+                                <th class="px-4 py-2.5">Medallion</th>
+                                <th class="px-4 py-2.5">Lease Type</th>
+                                <th class="px-5 py-2.5">Issue Flag</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            {% for row in driver_audit_missing_top %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-5 py-2.5 font-medium text-slate-900">{{ row.driver_name }}</td>
+                                    <td class="px-4 py-2.5 font-mono text-xs text-slate-700">{{ row.medallion_no|default:"-" }}</td>
+                                    <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.lease_type }}</td>
+                                    <td class="px-5 py-2.5">
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
+                                            {{ row.issue_reason }}
+                                        </span>
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        {% else %}
+            <div class="w-full rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div class="flex items-center gap-2">
+                    <span class="h-2 w-2 rounded-full bg-emerald-500 shrink-0"></span>
+                    <span>
+                        Driver Lease Audit: {{ driver_audit.covered_count }} / {{ driver_audit.total_primary }} Primary Active Drivers Covered (0 Missing)
+                    </span>
+                </div>
+                <a href="{% url 'driver_audit:dashboard' %}"
+                   class="text-xs font-semibold text-emerald-800 hover:underline whitespace-nowrap">
+                    View Driver Lease Audit &rarr;
+                </a>
+            </div>
+        {% endif %}
+    {% endif %}
+
+    {% if not has_any_module %}
         <section class="w-full max-w-2xl bg-white rounded-xl border border-slate-200 p-8 shadow-sm">
             <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Module Access</div>
             <h2 class="text-lg font-semibold text-slate-900 mt-1">No Operational Modules Assigned</h2>

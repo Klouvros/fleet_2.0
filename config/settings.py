@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     "apps.core.apps.CoreConfig",
     "apps.pos_mirror.apps.PosMirrorConfig",
     "apps.contracts.apps.ContractsConfig",
+    "apps.driver_audit.apps.DriverAuditConfig",
 ]
 
 # Custom User model MUST be configured before the first migration

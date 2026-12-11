@@ -35,6 +35,7 @@ from apps.core.modules import (
     has_module_access,
 )
 from apps.core.permissions import admin_required, staff_required
+from apps.driver_audit.services import get_driver_lease_audit
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
@@ -54,15 +55,22 @@ def healthz(request):
 @require_GET
 def ops_dashboard(request):
     can_access_contracts = has_module_access(request.user, "contracts")
+    can_access_driver_audit = has_module_access(request.user, "driver_audit")
+
+    context: dict = {
+        "can_access_contracts": can_access_contracts,
+        "can_access_driver_audit": can_access_driver_audit,
+        "has_any_module": can_access_contracts or can_access_driver_audit,
+        "can_write": False,
+    }
+
+    if can_access_driver_audit:
+        driver_audit = get_driver_lease_audit()
+        context["driver_audit"] = driver_audit
+        context["driver_audit_missing_top"] = driver_audit["missing_drivers"][:5]
+
     if not can_access_contracts:
-        return render(
-            request,
-            "ops/dashboard.html",
-            {
-                "can_access_contracts": False,
-                "can_write": False,
-            },
-        )
+        return render(request, "ops/dashboard.html", context)
 
     today = timezone.localdate()
     window_60 = today + timedelta(days=60)
@@ -216,19 +224,20 @@ def ops_dashboard(request):
 
     roster_audit = get_bekmans_roster_audit()
 
-    context = {
-        "can_access_contracts": True,
-        "scorecard": scorecard,
-        "roster_audit": roster_audit,
-        "roster_health": roster_audit["counts"],
-        "attention_contracts_top": attention_contracts_top,
-        "attention_contracts_total": attention_contracts_total,
-        "missing_owners_top": missing_owners_top,
-        "missing_contracts_count": missing_contracts_count,
-        "can_write": user_can_write_contracts(request.user),
-        "active_medallions_count": active_medallions_count,
-        "active_owners_count": active_owners_count,
-    }
+    context.update(
+        {
+            "scorecard": scorecard,
+            "roster_audit": roster_audit,
+            "roster_health": roster_audit["counts"],
+            "attention_contracts_top": attention_contracts_top,
+            "attention_contracts_total": attention_contracts_total,
+            "missing_owners_top": missing_owners_top,
+            "missing_contracts_count": missing_contracts_count,
+            "can_write": user_can_write_contracts(request.user),
+            "active_medallions_count": active_medallions_count,
+            "active_owners_count": active_owners_count,
+        }
+    )
     return render(request, "ops/dashboard.html", context)
 
 
