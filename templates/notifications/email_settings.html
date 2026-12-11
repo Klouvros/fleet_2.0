@@ -7,41 +7,40 @@
     <div>
         <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
         <p class="text-sm text-slate-500 mt-1">
-            Configure outbound Google SMTP delivery, automated Bekman's email alerts, and staff access.
+            Configure outbound email delivery (Google Workspace Gmail API over HTTPS 443 or fallback SMTP), automated Bekman's alerts, and staff access.
         </p>
     </div>
 
     {% include "core/_settings_nav.html" %}
 
     <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <!-- Main SMTP Configuration Card -->
+        <!-- Main Email Delivery Configuration Card -->
         <section class="xl:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
             <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
                 <div>
-                    <h2 class="text-base font-semibold text-slate-900">Google SMTP Configuration</h2>
+                    <h2 class="text-base font-semibold text-slate-900">Outbound Email Delivery</h2>
                     <p class="text-xs text-slate-500 mt-0.5">
-                        Changes take effect immediately without restarting the server. Passwords are encrypted at rest.
+                        Changes take effect immediately without restarting the server. All credentials are encrypted at rest.
                     </p>
                 </div>
-                {% if smtp.has_password %}
+                {% if smtp.is_configured %}
                     <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
                         <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
-                        Password Saved
+                        {% if smtp.transport_mode == 'GMAIL_API' %}Gmail API Ready{% else %}SMTP Ready{% endif %}
                     </span>
                 {% else %}
                     <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
                         <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
-                        Not Set
+                        Not Configured
                     </span>
                 {% endif %}
             </div>
 
-            <div class="mt-4 rounded-lg bg-blue-50 border border-blue-200 px-4 py-3 text-xs text-blue-900">
-                <strong>Google SMTP Note:</strong> Sending through <span class="font-mono">smtp.gmail.com:587</span> (STARTTLS) requires a 16-character
-                <strong>Google App Password</strong> from an account with 2-Step Verification enabled (not your regular Gmail login password).
-            </div>
-
-            <form method="post" action="{% url 'notifications:email_settings' %}" class="mt-5 space-y-5" autocomplete="off">
+            <form method="post"
+                  action="{% url 'notifications:email_settings' %}"
+                  enctype="multipart/form-data"
+                  class="mt-5 space-y-5"
+                  autocomplete="off">
                 {% csrf_token %}
 
                 {% if form.non_field_errors %}
@@ -69,100 +68,21 @@
                            class="h-5 w-5 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div class="sm:col-span-2">
-                        <label for="id_host" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            SMTP Host *
-                        </label>
-                        <input type="text"
-                               name="host"
-                               id="id_host"
-                               value="{{ form.host.value|default:'' }}"
-                               required
-                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for err in form.host.errors %}
-                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-                        {% endfor %}
-                    </div>
-
-                    <div>
-                        <label for="id_port" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            Port *
-                        </label>
-                        <input type="number"
-                               name="port"
-                               id="id_port"
-                               min="1"
-                               max="65535"
-                               value="{{ form.port.value|default:'587' }}"
-                               required
-                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for err in form.port.errors %}
-                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-                        {% endfor %}
-                    </div>
-                </div>
-
-                <div class="flex flex-wrap items-center gap-6">
-                    <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-                        <input type="checkbox"
-                               name="use_tls"
-                               id="id_use_tls"
-                               {% if form.use_tls.value %}checked{% endif %}
-                               class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
-                        <span>Use STARTTLS (Port 587)</span>
-                    </label>
-                    <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-                        <input type="checkbox"
-                               name="use_ssl"
-                               id="id_use_ssl"
-                               {% if form.use_ssl.value %}checked{% endif %}
-                               class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
-                        <span>Use Implicit SSL/TLS (Port 465)</span>
-                    </label>
-                </div>
-
+                <!-- Sender Fields (Shared Across Both Transports) -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                        <label for="id_username" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            SMTP Username
-                        </label>
-                        <input type="text"
-                               name="username"
-                               id="id_username"
-                               value="{{ form.username.value|default:'' }}"
-                               autocomplete="username"
-                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for err in form.username.errors %}
-                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-                        {% endfor %}
-                    </div>
-
-                    <div>
-                        <label for="id_password" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            App Password
-                        </label>
-                        <input type="password"
-                               name="password"
-                               id="id_password"
-                               value=""
-                               autocomplete="new-password"
-                               placeholder="Leave blank to keep saved password"
-                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for err in form.password.errors %}
-                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
-                        {% endfor %}
-                    </div>
-
-                    <div>
                         <label for="id_from_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                            From Email
+                            From Email (Delegated Sender) *
                         </label>
                         <input type="email"
                                name="from_email"
                                id="id_from_email"
                                value="{{ form.from_email.value|default:'' }}"
+                               placeholder="kosta@qmltaxi.com"
                                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <p class="text-[11px] text-slate-500 mt-1">
+                            Licensed Google Workspace mailbox used to send alerts.
+                        </p>
                         {% for err in form.from_email.errors %}
                             <p class="text-xs text-red-600 mt-1">{{ err }}</p>
                         {% endfor %}
@@ -176,6 +96,7 @@
                                name="from_name"
                                id="id_from_name"
                                value="{{ form.from_name.value|default:'' }}"
+                               placeholder="Fleet 2.0 Alerts"
                                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
                         {% for err in form.from_name.errors %}
                             <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -183,10 +104,223 @@
                     </div>
                 </div>
 
+                <!-- Transport Mode Selector -->
+                <div>
+                    <span class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-2">
+                        Delivery Transport Mode
+                    </span>
+                    {% with selected_mode=form.transport_mode.value|default:smtp.transport_mode %}
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label class="flex items-start gap-3 rounded-lg border p-3.5 cursor-pointer transition {% if selected_mode == 'GMAIL_API' %}border-slate-900 bg-slate-50{% else %}border-slate-200 hover:bg-slate-50{% endif %}"
+                               data-transport-card="GMAIL_API">
+                            <input type="radio"
+                                   name="transport_mode"
+                                   value="GMAIL_API"
+                                   {% if selected_mode == 'GMAIL_API' %}checked{% endif %}
+                                   class="mt-0.5 border-slate-300 text-slate-900 focus:ring-slate-900">
+                            <div>
+                                <div class="text-sm font-semibold text-slate-900">Gmail API (HTTPS 443 &mdash; Recommended)</div>
+                                <p class="text-xs text-slate-500 mt-0.5">
+                                    Uses Google Service Account JSON + Domain-Wide Delegation over port 443. Works on cloud servers where SMTP port 587 is blocked.
+                                </p>
+                            </div>
+                        </label>
+
+                        <label class="flex items-start gap-3 rounded-lg border p-3.5 cursor-pointer transition {% if selected_mode == 'SMTP' %}border-slate-900 bg-slate-50{% else %}border-slate-200 hover:bg-slate-50{% endif %}"
+                               data-transport-card="SMTP">
+                            <input type="radio"
+                                   name="transport_mode"
+                                   value="SMTP"
+                                   {% if selected_mode == 'SMTP' %}checked{% endif %}
+                                   class="mt-0.5 border-slate-300 text-slate-900 focus:ring-slate-900">
+                            <div>
+                                <div class="text-sm font-semibold text-slate-900">SMTP (Fallback)</div>
+                                <p class="text-xs text-slate-500 mt-0.5">
+                                    Connects to an SMTP relay (e.g., <span class="font-mono">smtp.gmail.com:587</span>) using a username and App Password.
+                                </p>
+                            </div>
+                        </label>
+                    </div>
+                    {% endwith %}
+                    {% for err in form.transport_mode.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                    {% endfor %}
+                </div>
+
+                <!-- Gmail API Panel -->
+                <div id="panel-gmail-api" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div>
+                            <h3 class="text-sm font-semibold text-slate-900">Google Workspace Gmail API Credentials</h3>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                Encrypted at rest with Fernet. Saved private keys are never displayed back in the browser.
+                            </p>
+                        </div>
+                        {% if smtp.has_service_account_json %}
+                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+                                Service Account Loaded ({{ smtp.service_account_client_email }})
+                            </span>
+                        {% else %}
+                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+                                <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                                Not Configured
+                            </span>
+                        {% endif %}
+                    </div>
+
+                    <div class="rounded-lg bg-blue-50 border border-blue-200 px-4 py-3 text-xs text-blue-900 space-y-1">
+                        <div class="font-semibold">Google Workspace Domain-Wide Delegation Checklist:</div>
+                        <ul class="list-disc pl-4 space-y-0.5">
+                            <li>Enable the <strong>Gmail API</strong> in your Google Cloud project and download a Service Account JSON key.</li>
+                            <li>In Google Workspace Admin Console &rarr; <em>Security &rarr; API Controls &rarr; Domain-Wide Delegation</em>, authorize the Service Account Client ID with scope <span class="font-mono font-semibold">https://www.googleapis.com/auth/gmail.send</span>.</li>
+                            <li>Set <strong>From Email</strong> above to a licensed Workspace mailbox (e.g., <span class="font-mono">kosta@qmltaxi.com</span>).</li>
+                        </ul>
+                    </div>
+
+                    <div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <label for="id_service_account_json" class="block text-xs font-semibold uppercase tracking-wider text-slate-600">
+                                Service Account JSON Key
+                            </label>
+                            <label for="id_service_account_file"
+                                   class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer transition">
+                                <span>Load .json File</span>
+                                <input type="file"
+                                       name="service_account_file"
+                                       id="id_service_account_file"
+                                       accept=".json,application/json"
+                                       class="sr-only">
+                            </label>
+                        </div>
+                        <p id="sa-file-status" class="text-[11px] text-emerald-700 mb-1 hidden"></p>
+                        <textarea name="service_account_json"
+                                  id="id_service_account_json"
+                                  rows="5"
+                                  placeholder="Paste full Google Service Account JSON here. Leave blank to keep saved credentials."
+                                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                        {% for err in form.service_account_json.errors %}
+                            <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <!-- SMTP Panel (Fallback) -->
+                <div id="panel-smtp" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div>
+                            <h3 class="text-sm font-semibold text-slate-900">SMTP Server Configuration</h3>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                Fallback SMTP transport for environments with outbound port 587/465 open.
+                            </p>
+                        </div>
+                        {% if smtp.has_password %}
+                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                                Password Saved
+                            </span>
+                        {% else %}
+                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+                                <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                                Password Not Set
+                            </span>
+                        {% endif %}
+                    </div>
+
+                    <div class="rounded-lg bg-blue-50 border border-blue-200 px-4 py-3 text-xs text-blue-900">
+                        <strong>Google SMTP Note:</strong> Sending through <span class="font-mono">smtp.gmail.com:587</span> (STARTTLS) requires a 16-character
+                        <strong>Google App Password</strong> from an account with 2-Step Verification enabled (not your regular Gmail login password).
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div class="sm:col-span-2">
+                            <label for="id_host" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                SMTP Host *
+                            </label>
+                            <input type="text"
+                                   name="host"
+                                   id="id_host"
+                                   value="{{ form.host.value|default:'' }}"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for err in form.host.errors %}
+                                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                            {% endfor %}
+                        </div>
+
+                        <div>
+                            <label for="id_port" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                Port *
+                            </label>
+                            <input type="number"
+                                   name="port"
+                                   id="id_port"
+                                   min="1"
+                                   max="65535"
+                                   value="{{ form.port.value|default:'587' }}"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for err in form.port.errors %}
+                                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-6">
+                        <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                            <input type="checkbox"
+                                   name="use_tls"
+                                   id="id_use_tls"
+                                   {% if form.use_tls.value %}checked{% endif %}
+                                   class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                            <span>Use STARTTLS (Port 587)</span>
+                        </label>
+                        <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                            <input type="checkbox"
+                                   name="use_ssl"
+                                   id="id_use_ssl"
+                                   {% if form.use_ssl.value %}checked{% endif %}
+                                   class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                            <span>Use Implicit SSL/TLS (Port 465)</span>
+                        </label>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label for="id_username" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                SMTP Username
+                            </label>
+                            <input type="text"
+                                   name="username"
+                                   id="id_username"
+                                   value="{{ form.username.value|default:'' }}"
+                                   autocomplete="username"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for err in form.username.errors %}
+                                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                            {% endfor %}
+                        </div>
+
+                        <div>
+                            <label for="id_password" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                App Password
+                            </label>
+                            <input type="password"
+                                   name="password"
+                                   id="id_password"
+                                   value=""
+                                   autocomplete="new-password"
+                                   placeholder="Leave blank to keep saved password"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for err in form.password.errors %}
+                                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </div>
+
                 <div class="pt-2 flex flex-wrap items-center justify-between gap-3">
                     <button type="submit"
                             class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
-                        Save SMTP Settings
+                        Save Email Settings
                     </button>
                     {% if smtp.updated_by %}
                         <span class="text-xs text-slate-500">
@@ -202,7 +336,9 @@
             <div>
                 <h2 class="text-base font-semibold text-slate-900">Send Test Email</h2>
                 <p class="text-xs text-slate-500 mt-1">
-                    Verifies your saved SMTP host, port, and App Password by delivering a live test message.
+                    Verifies your active delivery transport
+                    (<strong>{% if smtp.transport_mode == 'GMAIL_API' %}Gmail API over HTTPS 443{% else %}SMTP{% endif %}</strong>)
+                    by delivering a live test message.
                 </p>
             </div>
 
@@ -226,12 +362,70 @@
                 </button>
             </form>
 
-            {% if not smtp.has_password %}
+            {% if not smtp.is_configured %}
                 <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                    Save an App Password first before sending a test email.
+                    {% if smtp.transport_mode == 'GMAIL_API' %}
+                        Upload or paste your Google Service Account JSON and save before sending a test email.
+                    {% else %}
+                        Save an SMTP host and App Password first before sending a test email.
+                    {% endif %}
                 </p>
             {% endif %}
         </section>
     </div>
 </div>
+
+<script>
+(function () {
+    const radios = document.querySelectorAll('input[name="transport_mode"]');
+    const gmailPanel = document.getElementById("panel-gmail-api");
+    const smtpPanel = document.getElementById("panel-smtp");
+    const hostInput = document.getElementById("id_host");
+    const portInput = document.getElementById("id_port");
+    const cards = document.querySelectorAll("[data-transport-card]");
+
+    function syncTransportPanels() {
+        let mode = "GMAIL_API";
+        radios.forEach(function (r) {
+            if (r.checked) mode = r.value;
+        });
+        const isGmail = mode === "GMAIL_API";
+        if (gmailPanel) gmailPanel.classList.toggle("hidden", !isGmail);
+        if (smtpPanel) smtpPanel.classList.toggle("hidden", isGmail);
+        if (hostInput) hostInput.required = !isGmail;
+        if (portInput) portInput.required = !isGmail;
+
+        cards.forEach(function (card) {
+            const active = card.getAttribute("data-transport-card") === mode;
+            card.classList.toggle("border-slate-900", active);
+            card.classList.toggle("bg-slate-50", active);
+            card.classList.toggle("border-slate-200", !active);
+        });
+    }
+
+    radios.forEach(function (r) {
+        r.addEventListener("change", syncTransportPanels);
+    });
+    syncTransportPanels();
+
+    const fileInput = document.getElementById("id_service_account_file");
+    const jsonTextarea = document.getElementById("id_service_account_json");
+    const fileStatus = document.getElementById("sa-file-status");
+    if (fileInput && jsonTextarea) {
+        fileInput.addEventListener("change", function () {
+            const file = fileInput.files && fileInput.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function (ev) {
+                jsonTextarea.value = String(ev.target.result || "");
+                if (fileStatus) {
+                    fileStatus.textContent = "Loaded " + file.name + " into key field. Click Save Email Settings to encrypt and store.";
+                    fileStatus.classList.remove("hidden");
+                }
+            };
+            reader.readAsText(file);
+        });
+    }
+})();
+</script>
 {% endblock %}

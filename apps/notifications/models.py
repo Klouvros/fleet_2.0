@@ -1,3 +1,4 @@
+import json
 import re
 
 from django.conf import settings
@@ -8,16 +9,52 @@ from django.db import models
 from apps.notifications.crypto import decrypt_secret, encrypt_secret
 
 
+def validate_service_account_json(raw_json_str: str) -> dict:
+    """Validate Google Service Account JSON payload and return parsed dict."""
+    if not raw_json_str or not raw_json_str.strip():
+        raise ValueError("Service Account JSON cannot be empty.")
+    try:
+        data = json.loads(raw_json_str)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON format: {exc.msg}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("Service Account JSON must be a JSON object.")
+    if data.get("type") != "service_account":
+        raise ValueError('JSON must contain "type": "service_account".')
+
+    client_email = str(data.get("client_email") or "").strip()
+    if not client_email or "@" not in client_email:
+        raise ValueError('Service Account JSON is missing a valid "client_email".')
+
+    private_key = str(data.get("private_key") or "").strip()
+    if not private_key:
+        raise ValueError('Service Account JSON is missing a valid "private_key".')
+
+    return data
+
+
 class SmtpSettings(models.Model):
-    """Singleton (pk=1) Admin-managed SMTP configuration stored in the ops schema."""
+    """Singleton (pk=1) Admin-managed outbound email configuration stored in the ops schema."""
+
+    class TransportMode(models.TextChoices):
+        GMAIL_API = "GMAIL_API", "Gmail API (HTTPS 443 - Recommended)"
+        SMTP = "SMTP", "SMTP"
 
     master_enabled = models.BooleanField(default=True)
+    transport_mode = models.CharField(
+        max_length=20,
+        choices=TransportMode.choices,
+        default=TransportMode.GMAIL_API,
+    )
     host = models.CharField(max_length=255, default="smtp.gmail.com")
     port = models.PositiveIntegerField(default=587)
     use_tls = models.BooleanField(default=True)
     use_ssl = models.BooleanField(default=False)
     username = models.CharField(max_length=255, default="kosta@qmltaxi.com", blank=True)
     encrypted_password = models.TextField(blank=True, default="")
+    encrypted_service_account_json = models.TextField(blank=True, default="")
+    service_account_client_email = models.CharField(max_length=255, blank=True, default="")
     from_email = models.EmailField(default="kosta@qmltaxi.com", blank=True)
     from_name = models.CharField(max_length=120, default="Fleet 2.0 Alerts", blank=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -54,8 +91,33 @@ class SmtpSettings(models.Model):
     def has_password(self) -> bool:
         return bool((self.encrypted_password or "").strip())
 
+    def set_service_account_json(self, raw_json_str: str) -> None:
+        data = validate_service_account_json(raw_json_str)
+        self.service_account_client_email = str(data["client_email"]).strip()[:255]
+        self.encrypted_service_account_json = encrypt_secret(raw_json_str)
+
+    def get_service_account_info(self) -> dict | None:
+        if not self.encrypted_service_account_json:
+            return None
+        decrypted = decrypt_secret(self.encrypted_service_account_json)
+        return json.loads(decrypted)
+
+    @property
+    def has_service_account_json(self) -> bool:
+        return bool((self.encrypted_service_account_json or "").strip())
+
+    @property
+    def is_configured(self) -> bool:
+        if self.transport_mode == self.TransportMode.GMAIL_API:
+            return self.has_service_account_json and bool(
+                (self.from_email or self.username or "").strip()
+            )
+        return bool((self.host or "").strip()) and self.has_password
+
     def __str__(self) -> str:
-        return f"SMTP Settings ({self.host}:{self.port})"
+        if self.transport_mode == self.TransportMode.GMAIL_API:
+            return f"Email Settings (Gmail API: {self.service_account_client_email or 'Not Set'})"
+        return f"Email Settings (SMTP: {self.host}:{self.port})"
 
 
 class NotificationRule(models.Model):
