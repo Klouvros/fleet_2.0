@@ -54,50 +54,36 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     body = response.content.decode()
     unescaped_body = html.unescape(body)
 
-    # Scorecard layout & Bekman's branding
-    assert "Operations Scorecard" in unescaped_body
-    assert "Contract Coverage" in unescaped_body
-    assert "Missing Contracts" in unescaped_body
-    assert "Expired / Past Cutoff" in unescaped_body
-    assert "Coming Due (Next 60 Days)" in unescaped_body
-    assert "Active Fleet (Bekman's)" in unescaped_body
+    # Exception-only Operations Dashboard & Bekman's branding (zero embedded tables)
+    assert "Operations Dashboard" in unescaped_body
+    assert "<table" not in body
     assert "Medallion Owner Contracts" in unescaped_body
     assert 'data-sync-status="fresh"' in body
     assert "Bekman's Synced:" in unescaped_body
     assert "POS Synced:" not in unescaped_body
 
-    # Long synced medallion list must NOT be rendered on /ops/
+    # Collapsible sidebar toggle & localStorage persistence key, and NO duplicate nav links in <header>
+    assert 'id="sidebar-toggle-btn"' in body
+    assert "fleet2_sidebar_collapsed" in body
+    header_html = body.split("<header", 1)[1].split("</header>", 1)[0]
+    assert "/ops/contracts/" not in header_html
+    assert "/ops/driver-audit/" not in header_html
+    assert "/ops/staff/" not in header_html
+
+    # Seeded state has 7 missing contracts (excluding 509 with 0 active meds),
+    # 1 roster hygiene issue (509 ready to archive), and 0 expired/coming-due contracts (card hidden)
+    cards_by_key = {c["key"]: c for c in response.context["attention_cards"]}
+    assert set(cards_by_key.keys()) == {"missing_contracts", "bekmans_roster_health"}
+    assert cards_by_key["missing_contracts"]["count"] == 7
+    assert cards_by_key["missing_contracts"]["url"] == "/ops/contracts/?tab=missing"
+    assert cards_by_key["bekmans_roster_health"]["count"] == 1
+    assert cards_by_key["bekmans_roster_health"]["severity"] == "amber"
+    assert cards_by_key["bekmans_roster_health"]["details"] == ["1 Active w/ 0 Meds to Archive"]
+    assert "contracts_due_no_renewal" not in cards_by_key
+    assert "driver_lease_audit" not in cards_by_key  # staff_user only has 'contracts'
+
+    # Numeric pos_owner_id labels and raw medallion tables must not appear on /ops/
     assert "Y201432C" not in body
-    assert "Y199432C" not in body
-
-    # Active fleet counts on scorecard exclude inactive medallions/owners and 0-active-medallion owners (509)
-    scorecard = response.context["scorecard"]
-    assert scorecard["active_medallions_count"] == 12
-    assert scorecard["active_owners_count"] == 7
-    assert scorecard["coverage_covered"] == 0
-    assert scorecard["coverage_total"] == 7
-    assert scorecard["missing_contracts_count"] == 7
-    assert scorecard["expired_or_past_cutoff_count"] == 0
-    assert scorecard["coming_due_60d_count"] == 0
-
-    # Roster health bar reflects seeded 0-active-medallion active owner (509) and 0 critical issues
-    roster_health = response.context["roster_health"]
-    assert roster_health["critical_count"] == 0
-    assert roster_health["ready_to_archive_count"] == 1
-    assert roster_health["total_issues"] == 1
-    assert "1 Active Owner to Archive (0 Meds)" in unescaped_body
-
-    # Missing Contracts action queue prioritizes highest active medallion count first (excludes 509 with 0 active meds)
-    missing_top = response.context["missing_owners_top"]
-    assert len(missing_top) == 7
-    assert missing_top[0]["owner"].owner_name == "Harbor Cab Holdings LLC"
-    assert missing_top[0]["active_medallion_count"] == 3
-    assert "Gramercy Fleet Associates" not in unescaped_body
-    assert [row["active_medallion_count"] for row in missing_top] == sorted(
-        [row["active_medallion_count"] for row in missing_top], reverse=True
-    )
-
-    # Numeric pos_owner_id labels must not appear on the dashboard
     assert "Owner #" not in unescaped_body
     assert "#501" not in unescaped_body
     assert "#502" not in unescaped_body
@@ -116,125 +102,126 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
 
 
 @pytest.mark.django_db
-def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client, seeded_pos_mirror):
+def test_exception_dashboard_auto_renew_exclusion_roster_health_and_all_clear(
+    client, seeded_pos_mirror
+):
     ops_group, _ = Group.objects.get_or_create(name="Operations")
     ops_user = User.objects.create_user(
-        username="test_scorecard_ops",
+        username="test_exc_ops",
         password="testpassword123!",
         user_type=User.UserType.STAFF,
     )
     ops_user.groups.add(ops_group)
     StaffModuleAccess.objects.get_or_create(user=ops_user, module_key="contracts")
-
-    cs_group, _ = Group.objects.get_or_create(name="Customer Service")
-    cs_user = User.objects.create_user(
-        username="test_scorecard_cs",
-        password="testpassword123!",
-        user_type=User.UserType.STAFF,
-    )
-    cs_user.groups.add(cs_group)
-    StaffModuleAccess.objects.get_or_create(user=cs_user, module_key="contracts")
+    StaffModuleAccess.objects.get_or_create(user=ops_user, module_key="driver_audit")
 
     today = timezone.localdate()
 
-    # 501: EXPIRED contract (must appear FIRST in Left Card)
+    # Cover all 7 active-medallion owners (501, 502, 503, 504, 505, 508, 510):
+    # - 501: EXECUTED with auto_renew=True expiring in 25 days -> MUST NOT trigger Coming Due (No Renewal)
     OwnerContract.objects.create(
         pos_owner_id=501,
-        status=OwnerContract.Status.EXPIRED,
+        status=OwnerContract.Status.EXECUTED,
         counterparty_name="Harbor Cab Holdings LLC",
         counterparty_email="billing@harborcab.example",
-        effective_date=today - timedelta(days=400),
-        expiration_date=today - timedelta(days=10),
-        auto_renew=False,
-        notice_days=60,
-        updated_by=ops_user,
-    )
-    # 502: EXECUTED coming due in 10 days to cutoff
-    OwnerContract.objects.create(
-        pos_owner_id=502,
-        status=OwnerContract.Status.EXECUTED,
-        counterparty_name="Midtown Transit Group",
-        counterparty_email="ops@midtowntransit.example",
-        effective_date=today - timedelta(days=300),
-        expiration_date=today + timedelta(days=70),
-        auto_renew=False,
-        notice_days=60,
-        updated_by=ops_user,
-    )
-    # 503: EXECUTED in auto-renewing window (cutoff passed, expires in 20 days -> Coming Due, NOT Past Cutoff)
-    OwnerContract.objects.create(
-        pos_owner_id=503,
-        status=OwnerContract.Status.EXECUTED,
-        counterparty_name="Queensboro Medallion Corp",
-        counterparty_email="admin@queensboro.example",
-        effective_date=today - timedelta(days=345),
-        expiration_date=today + timedelta(days=20),
+        effective_date=today - timedelta(days=340),
+        expiration_date=today + timedelta(days=25),
         auto_renew=True,
         notice_days=60,
         updated_by=ops_user,
     )
-    # 505: EXECUTED safely far out (200 days -> NOT in Coming Due card)
-    OwnerContract.objects.create(
-        pos_owner_id=505,
-        status=OwnerContract.Status.EXECUTED,
-        counterparty_name="Gotham Yellow Partners",
-        counterparty_email="info@gotham.example",
-        effective_date=today - timedelta(days=30),
-        expiration_date=today + timedelta(days=260),
-        auto_renew=True,
-        notice_days=60,
-        updated_by=ops_user,
-    )
-    # 508: Exempt active owner
-    OwnerContractExemption.objects.create(
-        pos_owner_id=508,
-        exempted_by=ops_user,
-    )
+    # - Remaining 6 owners: EXECUTED far out (>180d)
+    for oid, name in (
+        (502, "Midtown Transit Group"),
+        (503, "Queensboro Medallion Corp"),
+        (504, "East River Mobility LLC"),
+        (505, "Brooklyn Yellow Fleet Inc"),
+        (508, "Bronx River Cab Co"),
+        (510, "Flatiron Medallion Trust"),
+    ):
+        OwnerContract.objects.create(
+            pos_owner_id=oid,
+            status=OwnerContract.Status.EXECUTED,
+            counterparty_name=name,
+            counterparty_email=f"owner{oid}@example.com",
+            effective_date=today - timedelta(days=30),
+            expiration_date=today + timedelta(days=300),
+            auto_renew=True,
+            notice_days=60,
+            updated_by=ops_user,
+        )
 
     assert client.login(username=ops_user.username, password="testpassword123!")
-    resp = client.get("/ops/")
-    assert resp.status_code == 200
-    body = html.unescape(resp.content.decode())
 
-    scorecard = resp.context["scorecard"]
-    # 7 active-medallion owners - 1 exempt (508) = 6 non-exempt; 3 of them have EXECUTED contracts (502, 503, 505)
-    assert scorecard["coverage_covered"] == 3
-    assert scorecard["coverage_total"] == 6
-    # Missing: 6 non-exempt - 4 covered (501 EXPIRED + 502,503,505 EXECUTED) = 2 (504, 510; 509 has 0 active meds)
-    assert scorecard["missing_contracts_count"] == 2
-    assert scorecard["expired_or_past_cutoff_count"] == 1
-    assert scorecard["coming_due_60d_count"] == 2
-    assert scorecard["exempt_active_owners_count"] == 1
+    # 1. Auto-renew=True expiring in 25d must NOT trigger Coming Due (No Renewal) card
+    resp1 = client.get("/ops/")
+    cards1 = {c["key"]: c for c in resp1.context["attention_cards"]}
+    assert "missing_contracts" not in cards1
+    assert "contracts_due_no_renewal" not in cards1
+    # Seeded 509 (0 active meds) still triggers Bekman's Roster Health card
+    assert "bekmans_roster_health" in cards1
 
-    # Left Card: EXPIRED (501) first, then Auto-Renewing (503) & Due in 10d (502); 505 excluded
-    attention = resp.context["attention_contracts_top"]
-    assert len(attention) == 3
-    assert attention[0]["contract"].pos_owner_id == 501
-    assert attention[0]["badge_label"] == "Expired"
-    attention_ids = {r["contract"].pos_owner_id for r in attention}
-    assert attention_ids == {501, 502, 503}
-    assert "Auto-Renewing" in body
-    assert "Due in 10d" in body
-    assert "Gotham Yellow Partners" not in body
+    # 2. Switch 502 to auto_renew=False expiring in 30 days -> triggers Coming Due (No Renewal) (amber)
+    c502 = OwnerContract.objects.get(pos_owner_id=502)
+    c502.auto_renew = False
+    c502.expiration_date = today + timedelta(days=30)
+    c502.save()
 
-    # Right Card: 504 (2 active meds) must rank ahead of 510 (1 active med); 509 (0 active meds) excluded
-    missing = resp.context["missing_owners_top"]
-    assert len(missing) == 2
-    assert [row["owner"].owner_id for row in missing] == [504, 510]
-    assert missing[0]["active_medallion_count"] == 2
-    assert "Add Contract" in body
-    assert "Exempt" in body
-    assert "Owner #" not in body
-    assert "#504" not in body
+    resp2 = client.get("/ops/")
+    cards2 = {c["key"]: c for c in resp2.context["attention_cards"]}
+    assert "contracts_due_no_renewal" in cards2
+    assert cards2["contracts_due_no_renewal"]["count"] == 1
+    assert cards2["contracts_due_no_renewal"]["severity"] == "amber"
+    assert cards2["contracts_due_no_renewal"]["details"] == ["1 Coming Due (No Auto-Renew)"]
 
-    # Read-only role cannot see Add Contract / Exempt buttons on scorecard
-    client.logout()
-    assert client.login(username=cs_user.username, password="testpassword123!")
-    cs_resp = client.get("/ops/")
-    assert cs_resp.status_code == 200
-    cs_body = html.unescape(cs_resp.content.decode())
-    assert "Add Contract" not in cs_body
-    assert "Read-Only" in cs_body
+    # 3. Mark 503 EXPIRED -> upgrades severity to red and shows both sub-counts
+    c503 = OwnerContract.objects.get(pos_owner_id=503)
+    c503.status = OwnerContract.Status.EXPIRED
+    c503.expiration_date = today - timedelta(days=5)
+    c503.save()
+
+    resp3 = client.get("/ops/")
+    cards3 = {c["key"]: c for c in resp3.context["attention_cards"]}
+    assert cards3["contracts_due_no_renewal"]["count"] == 2
+    assert cards3["contracts_due_no_renewal"]["severity"] == "red"
+    assert cards3["contracts_due_no_renewal"]["details"] == [
+        "1 Expired",
+        "1 Coming Due (No Auto-Renew)",
+    ]
+
+    # 4. Resolve all issues across Contracts, Bekman's Roster, and Driver Lease Audit -> All Clear state!
+    c502.auto_renew = True
+    c502.expiration_date = today + timedelta(days=300)
+    c502.save()
+    c503.status = OwnerContract.Status.EXECUTED
+    c503.expiration_date = today + timedelta(days=300)
+    c503.save()
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            # Archive 509 (0 active meds) so Bekman's Roster Health is 100% clean
+            cur.execute(
+                "UPDATE pos_mirror.pos_owners SET status_id = 1, status = 'INACTIVE' WHERE owner_id = 509;"
+            )
+            # Clear status_id=0 drivers without leases so Driver Lease Audit is 100% clean
+            cur.execute("UPDATE pos_mirror.pos_drivers SET status_id = 1 WHERE status_id = 0;")
+        seeded_pos_mirror.commit()
+
+        clean_resp = client.get("/ops/")
+        assert clean_resp.status_code == 200
+        assert clean_resp.context["attention_cards"] == []
+        clean_body = html.unescape(clean_resp.content.decode())
+        assert 'data-dashboard-state="all-clear"' in clean_body
+        assert "All clear. No open items need attention right now." in clean_body
+        assert "Missing Contracts" not in clean_body
+        assert "Bekman's Roster Health" not in clean_body
+        assert "<table" not in clean_body
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_owners SET status_id = 0, status = 'ACTIVE' WHERE owner_id = 509;"
+            )
+        seeded_pos_mirror.commit()
 
 
 @pytest.mark.django_db

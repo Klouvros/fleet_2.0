@@ -6,92 +6,212 @@
     <title>{% block title %}Fleet 2.0 Ops{% endblock %}</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+    <style>
+        @media (min-width: 768px) {
+            html.sidebar-collapsed #app-sidebar {
+                width: 4rem;
+            }
+            html.sidebar-collapsed .sidebar-label,
+            html.sidebar-collapsed .sidebar-hide-collapsed {
+                display: none !important;
+            }
+            html.sidebar-collapsed .sidebar-monogram {
+                display: flex !important;
+            }
+            html.sidebar-collapsed .sidebar-nav-item {
+                justify-content: center;
+                padding-left: 0.5rem;
+                padding-right: 0.5rem;
+            }
+            html.sidebar-collapsed .sidebar-header-inner {
+                justify-content: center;
+                padding-left: 0.5rem;
+                padding-right: 0.5rem;
+            }
+            html.sidebar-collapsed .sidebar-footer-area {
+                padding-left: 0.5rem;
+                padding-right: 0.5rem;
+            }
+        }
+    </style>
+    <script>
+        (function () {
+            try {
+                if (window.localStorage.getItem("fleet2_sidebar_collapsed") === "1") {
+                    document.documentElement.classList.add("sidebar-collapsed");
+                }
+            } catch (e) {}
+        })();
+    </script>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen flex">
-    <!-- Left Sidebar -->
-    <aside class="w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 min-h-screen">
-        <div class="px-6 py-5 border-b border-slate-800">
-            <div class="text-lg font-bold tracking-tight text-white">Fleet 2.0</div>
-            <div class="text-xs text-slate-400 mt-0.5">Internal Operations Console</div>
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="mobile-sidebar-backdrop"
+         class="fixed inset-0 bg-slate-950/50 z-30 hidden md:hidden"></div>
+
+    <!-- Collapsible Left Sidebar -->
+    <aside id="app-sidebar"
+           class="fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 min-h-screen -translate-x-full md:static md:translate-x-0 transition-all duration-200">
+        <!-- Brand Header -->
+        <div class="sidebar-header-inner px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2 min-h-[64px]">
+            <div class="sidebar-label min-w-0">
+                <div class="text-lg font-bold tracking-tight text-white truncate">Fleet 2.0</div>
+                <div class="text-xs text-slate-400 truncate">Internal Operations Console</div>
+            </div>
+            <div class="sidebar-monogram hidden h-8 w-8 rounded-lg bg-slate-800 border border-slate-700 items-center justify-center text-xs font-bold tracking-tight text-white"
+                 title="Fleet 2.0">
+                F2
+            </div>
         </div>
 
-        <nav class="flex-1 px-3 py-4 space-y-1 text-sm">
+        <!-- Primary Navigation (Sole Module Navigation Menu) -->
+        <nav aria-label="Main navigation" class="flex-1 px-2.5 py-4 space-y-1 text-sm overflow-y-auto">
             {% with path=request.path %}
             <a href="{% url 'ops_dashboard' %}"
-               class="flex items-center justify-between px-3 py-2.5 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span>Dashboard</span>
+               title="Dashboard"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
+                    </svg>
+                    <span class="sidebar-label leading-snug truncate">Dashboard</span>
+                </span>
                 {% if path == '/ops/' %}
-                    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
 
             {% if 'contracts' in allowed_modules %}
             <a href="{% url 'contracts_dashboard' %}"
-               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/contracts/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span class="leading-snug">Medallion Owner Contracts</span>
+               title="Medallion Owner Contracts"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/contracts/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Medallion Owner Contracts</span>
+                </span>
                 {% if '/ops/contracts/' in path %}
-                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endif %}
 
             {% if 'driver_audit' in allowed_modules %}
             <a href="{% url 'driver_audit:dashboard' %}"
-               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/driver-audit/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span class="leading-snug">Driver Lease Audit</span>
+               title="Driver Lease Audit"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/driver-audit/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Driver Lease Audit</span>
+                </span>
                 {% if '/ops/driver-audit/' in path %}
-                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endif %}
 
             {% if is_admin_staff %}
             <a href="{% url 'staff_directory' %}"
-               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span class="leading-snug">Staff &amp; Access</span>
+               title="Staff & Access"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Staff &amp; Access</span>
+                </span>
                 {% if '/ops/staff/' in path %}
-                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endif %}
             {% endwith %}
 
-            <div class="pt-4 pb-1 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
+            <div class="sidebar-hide-collapsed pt-4 pb-1 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Upcoming Modules
             </div>
 
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
+            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Onboarding</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
+            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Comms</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
+            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Check-In</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
+            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>CRM</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
-            <span class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
+            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Insights</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
         </nav>
 
-        <div class="px-6 py-4 border-t border-slate-800 text-xs text-slate-500">
-            Fleet 2.0 &middot; Operations
+        <!-- Account Footer Links (Icons + Tooltips when collapsed) -->
+        <div class="sidebar-footer-area px-2.5 py-3 border-t border-slate-800 space-y-1 text-sm">
+            {% with path=request.path %}
+            <a href="{% url 'account_password_change' %}"
+               title="Change Password"
+               class="sidebar-nav-item flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition {% if '/ops/account/password/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
+                </svg>
+                <span class="sidebar-label truncate">Change Password</span>
+            </a>
+            {% endwith %}
+
+            <form method="post" action="{% url 'logout' %}">
+                {% csrf_token %}
+                <button type="submit"
+                        title="Log Out"
+                        class="sidebar-nav-item w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium text-slate-300 hover:bg-slate-800/60 hover:text-white transition text-left">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                    </svg>
+                    <span class="sidebar-label truncate">Log Out</span>
+                </button>
+            </form>
         </div>
     </aside>
 
     <!-- Main Area -->
     <div class="flex-1 flex flex-col min-w-0">
-        <!-- Top Bar -->
-        <header class="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-4">
-            <div class="flex items-center gap-3">
+        <!-- Slim Utility Header Bar (No Duplicate Navigation Menu) -->
+        <header class="bg-white border-b border-slate-200 px-4 lg:px-6 py-3 flex items-center justify-between gap-4">
+            <div class="flex items-center gap-2.5">
+                <!-- Mobile Drawer Toggle -->
+                <button type="button"
+                        id="mobile-sidebar-btn"
+                        aria-label="Open navigation menu"
+                        title="Open navigation menu"
+                        class="md:hidden inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 transition">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+                    </svg>
+                </button>
+
+                <!-- Desktop Minimize / Expand Sidebar Toggle -->
+                <button type="button"
+                        id="sidebar-toggle-btn"
+                        aria-label="Toggle sidebar"
+                        title="Minimize or expand sidebar"
+                        class="hidden md:inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 transition">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h10M4 18h16" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="flex items-center gap-4 text-sm">
                 {% if pos_sync.is_fresh %}
                     <span id="pos-sync-badge"
                           data-sync-status="fresh"
@@ -107,26 +227,11 @@
                         {{ pos_sync.label }}
                     </span>
                 {% endif %}
-            </div>
 
-            <div class="flex items-center gap-3 text-sm">
                 <div class="text-right">
-                    <div class="font-medium text-slate-900">{{ request.user.username }}</div>
-                    <div class="text-xs text-slate-500">{{ request.user.primary_role_group }}</div>
+                    <div class="font-medium text-slate-900 leading-tight">{{ request.user.username }}</div>
+                    <div class="text-xs text-slate-500 leading-tight">{{ request.user.primary_role_group }}</div>
                 </div>
-
-                <a href="{% url 'account_password_change' %}"
-                   class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-medium transition whitespace-nowrap">
-                    Change Password
-                </a>
-
-                <form method="post" action="{% url 'logout' %}">
-                    {% csrf_token %}
-                    <button type="submit"
-                            class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-medium transition">
-                        Logout
-                    </button>
-                </form>
             </div>
         </header>
 
@@ -152,5 +257,42 @@
             {% block content %}{% endblock %}
         </main>
     </div>
+
+    <script>
+        (function () {
+            const STORAGE_KEY = "fleet2_sidebar_collapsed";
+            const desktopBtn = document.getElementById("sidebar-toggle-btn");
+            const mobileBtn = document.getElementById("mobile-sidebar-btn");
+            const sidebar = document.getElementById("app-sidebar");
+            const backdrop = document.getElementById("mobile-sidebar-backdrop");
+
+            if (desktopBtn) {
+                desktopBtn.addEventListener("click", function () {
+                    const collapsed = document.documentElement.classList.toggle("sidebar-collapsed");
+                    try {
+                        window.localStorage.setItem(STORAGE_KEY, collapsed ? "1" : "0");
+                    } catch (e) {}
+                });
+            }
+
+            function closeMobileSidebar() {
+                if (sidebar) sidebar.classList.add("-translate-x-full");
+                if (backdrop) backdrop.classList.add("hidden");
+            }
+
+            if (mobileBtn && sidebar && backdrop) {
+                mobileBtn.addEventListener("click", function () {
+                    const isHidden = sidebar.classList.contains("-translate-x-full");
+                    if (isHidden) {
+                        sidebar.classList.remove("-translate-x-full");
+                        backdrop.classList.remove("hidden");
+                    } else {
+                        closeMobileSidebar();
+                    }
+                });
+                backdrop.addEventListener("click", closeMobileSidebar);
+            }
+        })();
+    </script>
 </body>
 </html>

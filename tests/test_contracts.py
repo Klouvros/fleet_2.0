@@ -773,16 +773,12 @@ def test_zero_active_medallion_owners_hidden_from_missing_upload_and_scorecard(c
         assert 960 not in dropdown_ids
         assert 509 not in dropdown_ids
 
-        # Excluded from /ops/ scorecard Missing Contracts, Contract Coverage denominator, and Active Owners count
+        # Excluded from /ops/ Missing Contracts card (still 7, excluding 960 and 509)
         ops_resp = client.get("/ops/")
         assert ops_resp.status_code == 200
-        scorecard = ops_resp.context["scorecard"]
-        assert scorecard["active_owners_count"] == 7
-        assert scorecard["coverage_total"] == 7
-        assert scorecard["missing_contracts_count"] == 7
-        ops_missing_ids = {r["owner"].owner_id for r in ops_resp.context["missing_owners_top"]}
-        assert 960 not in ops_missing_ids
-        assert 509 not in ops_missing_ids
+        ops_cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
+        assert ops_cards["missing_contracts"]["count"] == 7
+        assert ops_cards["bekmans_roster_health"]["count"] == 2
 
         # Existing OwnerContract for a 0-active-medallion owner STILL appears on Tracked Contracts with "0 Active Meds" badge
         contract_960 = OwnerContract.objects.create(
@@ -1210,16 +1206,24 @@ def test_bekmans_cleanup_tab_audit_csv_export_and_inactive_owner_upload(client, 
             "Archived Holding Corp"
         ]
 
-        # /ops/ Scorecard Roster Health counts match 1-to-1 and link directly to cleanup anchors
+        # /ops/ Exception Dashboard Bekman's Roster Health card matches audit counts 1-to-1
         ops_resp = client.get("/ops/")
         assert ops_resp.status_code == 200
-        assert ops_resp.context["roster_health"] == audit["counts"]
+        ops_cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
+        roster_card = ops_cards["bekmans_roster_health"]
+        assert roster_card["count"] == audit["counts"]["total_issues"]
+        assert roster_card["severity"] == "red"
+        assert roster_card["url"] == "/ops/contracts/?tab=cleanup"
+        assert roster_card["details"] == [
+            "1 Inactive w/ Active Meds",
+            "1 Orphan Active Meds",
+            "3 Active w/ 0 Meds to Archive",
+        ]
         ops_body = html.unescape(ops_resp.content.decode())
-        assert "1 Inactive Owner w/ Active Meds" in ops_body
-        assert "1 Orphan Med" in ops_body
-        assert "3 Active Owners to Archive (0 Meds)" in ops_body
-        assert "?tab=cleanup#inactive-with-meds" in ops_body
-        assert "?tab=cleanup#ready-to-archive" in ops_body
+        assert "1 Inactive w/ Active Meds" in ops_body
+        assert "1 Orphan Active Meds" in ops_body
+        assert "3 Active w/ 0 Meds to Archive" in ops_body
+        assert "/ops/contracts/?tab=cleanup" in ops_body
 
         # 4. Clicking Add Contract from Card 1 for inactive owner 971 holding active med 8Z71 works cleanly
         upload_971_url = reverse("contracts_upload_owner", kwargs={"owner_id": 971})
