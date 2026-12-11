@@ -1,3 +1,5 @@
+from collections import Counter, defaultdict
+
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
@@ -8,6 +10,7 @@ from apps.contracts.models import (
     OwnerContractExemption,
 )
 from apps.core.models import AuditLog
+from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
 def _snapshot_contract(contract: OwnerContract) -> dict:
@@ -438,3 +441,185 @@ def remove_owner_contract_exemption(*, user, pos_owner_id: int) -> bool:
             },
         )
         return True
+
+
+def _format_bekmans_status(status: str | None, status_id: int | None) -> str:
+    raw = (status or "").strip()
+    if raw:
+        return raw
+    if status_id is not None:
+        return f"Status {status_id}"
+    return "Unknown"
+
+
+def sanitize_csv_cell(value) -> str:
+    """Neutralize spreadsheet formula-injection prefixes (=, +, -, @, tab, CR) on string cells."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def get_bekmans_roster_audit() -> dict:
+    """
+    Audit Bekman's read-only pos_mirror roster against Fleet 2.0 OwnerContracts.
+
+    Returns 1-to-1 consistent counts and structured lists for both /ops/ and
+    /ops/contracts/?tab=cleanup:
+      1. inactive_owners_with_active_meds: Inactive/archived owners still holding >=1 active medallion.
+      2. orphan_active_medallions: Active medallions with missing/unmatched PosOwner record.
+      3. active_owners_zero_meds: Active owners holding 0 active medallions (ready to archive).
+      4. counts: Summary totals across all anomaly buckets.
+    """
+    owners_by_id: dict[int, PosOwner] = {
+        owner.owner_id: owner for owner in PosOwner.objects.all()
+    }
+
+    active_meds_by_owner: dict[int, list[str]] = defaultdict(list)
+    inactive_med_counts_by_owner: Counter[int] = Counter()
+    orphan_active_medallions: list[dict] = []
+
+    medallion_rows = (
+        PosMedallion.objects.values(
+            "owner_id", "medallion_no", "status", "status_id", "taxi_id"
+        ).order_by("medallion_no", "taxi_id")
+    )
+    for row in medallion_rows:
+        status_str = (row["status"] or "").strip()
+        is_active = row["status_id"] == 0 or status_str.upper() == "ACTIVE"
+        owner_id = row["owner_id"]
+
+        if is_active:
+            if owner_id is None or owner_id not in owners_by_id:
+                orphan_active_medallions.append(
+                    {
+                        "medallion_no": row["medallion_no"],
+                        "status": _format_bekmans_status(row["status"], row["status_id"]),
+                    }
+                )
+            else:
+                active_meds_by_owner[owner_id].append(row["medallion_no"])
+        elif owner_id is not None:
+            inactive_med_counts_by_owner[owner_id] += 1
+
+    orphan_active_medallions.sort(key=lambda item: (item["medallion_no"] or "").upper())
+
+    # Map latest non-terminated contract per owner (preferring EXECUTED over EXPIRED)
+    open_contract_by_owner: dict[int, OwnerContract] = {}
+    for contract in (
+        OwnerContract.objects.exclude(status=OwnerContract.Status.TERMINATED)
+        .order_by("status", "-updated_at", "-id")
+    ):
+        open_contract_by_owner.setdefault(contract.pos_owner_id, contract)
+
+    exempt_owner_ids = set(
+        OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
+    )
+
+    inactive_owners_with_active_meds: list[dict] = []
+    active_owners_zero_meds: list[dict] = []
+
+    for owner_id, owner in owners_by_id.items():
+        active_med_nos = sorted(active_meds_by_owner.get(owner_id, []))
+        open_contract = open_contract_by_owner.get(owner_id)
+        is_exempt = owner_id in exempt_owner_ids
+        bekmans_status = _format_bekmans_status(owner.status, owner.status_id)
+
+        if not owner.is_active and active_med_nos:
+            if open_contract and open_contract.status == OwnerContract.Status.EXECUTED:
+                fleet_status = "Executed"
+            elif open_contract and open_contract.status == OwnerContract.Status.EXPIRED:
+                fleet_status = "Expired"
+            elif is_exempt:
+                fleet_status = "Exempt"
+            else:
+                fleet_status = "Missing"
+
+            inactive_owners_with_active_meds.append(
+                {
+                    "owner": owner,
+                    "pos_owner_id": owner_id,
+                    "owner_name": owner.owner_name,
+                    "officer_name": owner.officer_name or "",
+                    "bekmans_status": bekmans_status,
+                    "status_id": owner.status_id,
+                    "active_medallion_count": len(active_med_nos),
+                    "active_medallion_nos": active_med_nos,
+                    "active_medallion_nos_preview": active_med_nos[:6],
+                    "active_medallion_nos_extra": max(0, len(active_med_nos) - 6),
+                    "current_contract": open_contract,
+                    "is_exempt": is_exempt,
+                    "fleet_status": fleet_status,
+                }
+            )
+        elif owner.is_active and not active_med_nos:
+            if open_contract is not None:
+                archive_readiness = "HAS_OPEN_CONTRACT"
+                if open_contract.status == OwnerContract.Status.EXECUTED:
+                    fleet_status = "Has Open Contract (Executed)"
+                else:
+                    fleet_status = "Has Open Contract (Expired)"
+            else:
+                archive_readiness = "SAFE_TO_ARCHIVE"
+                fleet_status = "Exempt" if is_exempt else "Safe to Archive"
+
+            active_owners_zero_meds.append(
+                {
+                    "owner": owner,
+                    "pos_owner_id": owner_id,
+                    "owner_name": owner.owner_name,
+                    "officer_name": owner.officer_name or "",
+                    "bekmans_status": bekmans_status,
+                    "status_id": owner.status_id,
+                    "inactive_medallion_count": inactive_med_counts_by_owner.get(owner_id, 0),
+                    "open_contract": open_contract,
+                    "is_exempt": is_exempt,
+                    "archive_readiness": archive_readiness,
+                    "fleet_status": fleet_status,
+                }
+            )
+
+    inactive_owners_with_active_meds.sort(
+        key=lambda item: (
+            -item["active_medallion_count"],
+            (item["owner_name"] or "").lower(),
+        )
+    )
+
+    def _archive_sort_key(item: dict):
+        contract = item["open_contract"]
+        if contract is not None and contract.status == OwnerContract.Status.EXECUTED:
+            priority = 0
+        elif contract is not None:
+            priority = 1
+        else:
+            priority = 2
+        return (priority, (item["owner_name"] or "").lower())
+
+    active_owners_zero_meds.sort(key=_archive_sort_key)
+
+    inactive_with_meds_count = len(inactive_owners_with_active_meds)
+    orphan_meds_count = len(orphan_active_medallions)
+    critical_count = inactive_with_meds_count + orphan_meds_count
+    ready_to_archive_count = len(active_owners_zero_meds)
+    archive_with_open_contract_count = sum(
+        1
+        for item in active_owners_zero_meds
+        if item["archive_readiness"] == "HAS_OPEN_CONTRACT"
+    )
+
+    return {
+        "inactive_owners_with_active_meds": inactive_owners_with_active_meds,
+        "orphan_active_medallions": orphan_active_medallions,
+        "active_owners_zero_meds": active_owners_zero_meds,
+        "counts": {
+            "critical_count": critical_count,
+            "inactive_with_meds_count": inactive_with_meds_count,
+            "orphan_meds_count": orphan_meds_count,
+            "ready_to_archive_count": ready_to_archive_count,
+            "archive_with_open_contract_count": archive_with_open_contract_count,
+            "total_issues": critical_count + ready_to_archive_count,
+        },
+    }

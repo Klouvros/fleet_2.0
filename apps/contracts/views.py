@@ -1,10 +1,11 @@
+import csv
 import os
 from collections import Counter, defaultdict
 from datetime import timedelta
 
 from django.contrib import messages
 from django.db.models import Q
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -26,7 +27,9 @@ from apps.contracts.permissions import (
 from apps.contracts.services import (
     delete_owner_contract,
     exempt_owner_from_contract,
+    get_bekmans_roster_audit,
     remove_owner_contract_exemption,
+    sanitize_csv_cell,
     save_contract_upload,
     toggle_contract_auto_email,
 )
@@ -134,11 +137,16 @@ def contracts_dashboard(request):
     review_limit = today + timedelta(days=60)
 
     tab = request.GET.get("tab", "tracked").strip().lower()
-    if tab not in ("tracked", "missing", "exempt"):
+    if tab not in ("tracked", "missing", "exempt", "cleanup"):
         tab = "tracked"
 
     query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip().upper()
+    archive_filter = request.GET.get("archive_filter", "all").strip().lower()
+    if archive_filter not in ("all", "open_contract", "safe"):
+        archive_filter = "all"
+
+    roster_audit = get_bekmans_roster_audit()
 
     medallions_by_owner = _load_active_medallions_by_owner()
 
@@ -269,15 +277,58 @@ def contracts_dashboard(request):
             }
         )
 
+    cleanup_inactive_rows = roster_audit["inactive_owners_with_active_meds"]
+    cleanup_orphan_medallions = roster_audit["orphan_active_medallions"]
+    cleanup_archive_rows = roster_audit["active_owners_zero_meds"]
+
+    if query:
+        q_lower = query.lower()
+        cleanup_inactive_rows = [
+            item
+            for item in cleanup_inactive_rows
+            if q_lower in (item["owner_name"] or "").lower()
+            or q_lower in (item["officer_name"] or "").lower()
+            or any(q_lower in (m or "").lower() for m in item["active_medallion_nos"])
+        ]
+        cleanup_orphan_medallions = [
+            item
+            for item in cleanup_orphan_medallions
+            if q_lower in (item["medallion_no"] or "").lower()
+        ]
+        cleanup_archive_rows = [
+            item
+            for item in cleanup_archive_rows
+            if q_lower in (item["owner_name"] or "").lower()
+            or q_lower in (item["officer_name"] or "").lower()
+        ]
+
+    if archive_filter == "open_contract":
+        cleanup_archive_rows = [
+            item
+            for item in cleanup_archive_rows
+            if item["archive_readiness"] == "HAS_OPEN_CONTRACT"
+        ]
+    elif archive_filter == "safe":
+        cleanup_archive_rows = [
+            item
+            for item in cleanup_archive_rows
+            if item["archive_readiness"] == "SAFE_TO_ARCHIVE"
+        ]
+
     context = {
         "tab": tab,
         "query": query,
         "status_filter": status_filter,
+        "archive_filter": archive_filter,
         "status_choices": OwnerContract.Status.choices,
         "kpis": kpis,
         "contract_rows": contract_rows,
         "missing_owner_rows": missing_owner_rows,
         "exempt_owner_rows": exempt_owner_rows,
+        "roster_audit": roster_audit,
+        "cleanup_inactive_rows": cleanup_inactive_rows,
+        "cleanup_orphan_medallions": cleanup_orphan_medallions,
+        "cleanup_archive_rows": cleanup_archive_rows,
         "can_write": user_can_write_contracts(request.user),
         "is_contract_admin": user_is_contract_admin(request.user),
     }
@@ -350,9 +401,9 @@ def upload_contract(request, owner_id: int | None = None):
     )
     if existing_contract is not None:
         eligible_owner_ids.add(existing_contract.pos_owner_id)
-    elif (
-        selected_owner_id is not None
-        and OwnerContract.objects.filter(pos_owner_id=selected_owner_id).exists()
+    elif selected_owner_id is not None and (
+        OwnerContract.objects.filter(pos_owner_id=selected_owner_id).exists()
+        or PosMedallion.objects.active().filter(owner_id=selected_owner_id).exists()
     ):
         eligible_owner_ids.add(selected_owner_id)
 
@@ -580,4 +631,91 @@ def stream_contract_pdf(request, doc_id: int):
     response = FileResponse(file_handle, content_type="application/pdf")
     response["Content-Disposition"] = f'inline; filename="{filename}"'
     response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@staff_required
+@require_GET
+def export_bekmans_cleanup_csv(request):
+    """Export Bekman's Data Hygiene / Cleanup audit rows as an Excel-safe CSV (no numeric owner IDs)."""
+    audit = get_bekmans_roster_audit()
+    today_str = timezone.localdate().isoformat()
+
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="bekmans-cleanup-{today_str}.csv"'
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Issue Type",
+            "Priority",
+            "Owner Name",
+            "Officer",
+            "Bekman's Status",
+            "Active Medallion Count",
+            "Active Medallion Numbers",
+            "Historical Meds Count",
+            "Fleet 2.0 Status",
+            "Recommended Action",
+        ]
+    )
+
+    for item in audit["inactive_owners_with_active_meds"]:
+        writer.writerow(
+            [
+                sanitize_csv_cell("Inactive Owner With Active Medallions"),
+                sanitize_csv_cell("Critical"),
+                sanitize_csv_cell(item["owner_name"]),
+                sanitize_csv_cell(item["officer_name"]),
+                sanitize_csv_cell(item["bekmans_status"]),
+                item["active_medallion_count"],
+                sanitize_csv_cell(", ".join(item["active_medallion_nos"])),
+                "",
+                sanitize_csv_cell(item["fleet_status"]),
+                sanitize_csv_cell(
+                    "Reactivate owner or transfer active medallions in Bekman's"
+                ),
+            ]
+        )
+
+    for orphan in audit["orphan_active_medallions"]:
+        writer.writerow(
+            [
+                sanitize_csv_cell("Orphan Active Medallion"),
+                sanitize_csv_cell("Critical"),
+                sanitize_csv_cell("No Matching Owner in Bekman's"),
+                "",
+                sanitize_csv_cell(orphan["status"]),
+                1,
+                sanitize_csv_cell(orphan["medallion_no"]),
+                "",
+                sanitize_csv_cell("Unlinked"),
+                sanitize_csv_cell("Assign medallion to an active owner in Bekman's"),
+            ]
+        )
+
+    for item in audit["active_owners_zero_meds"]:
+        has_open = item["archive_readiness"] == "HAS_OPEN_CONTRACT"
+        writer.writerow(
+            [
+                sanitize_csv_cell("Active Owner With 0 Active Medallions"),
+                sanitize_csv_cell("High" if has_open else "Standard"),
+                sanitize_csv_cell(item["owner_name"]),
+                sanitize_csv_cell(item["officer_name"]),
+                sanitize_csv_cell(item["bekmans_status"]),
+                0,
+                "",
+                item["inactive_medallion_count"],
+                sanitize_csv_cell(item["fleet_status"]),
+                sanitize_csv_cell(
+                    "Terminate open Fleet 2.0 contract before archiving owner in Bekman's"
+                    if has_open
+                    else "Archive owner in Bekman's"
+                ),
+            ]
+        )
+
     return response

@@ -62,12 +62,32 @@
                    class="px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'exempt' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                     Exempt Owners ({{ kpis.exempt_count }})
                 </a>
+                <a href="{% url 'contracts_dashboard' %}?tab=cleanup{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'cleanup' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+                    <span>Bekman's Cleanup</span>
+                    {% if roster_audit.counts.critical_count > 0 %}
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200">
+                            {{ roster_audit.counts.total_issues }}
+                        </span>
+                    {% elif roster_audit.counts.ready_to_archive_count > 0 %}
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                            {{ roster_audit.counts.total_issues }}
+                        </span>
+                    {% else %}
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-700 border border-emerald-200">
+                            0
+                        </span>
+                    {% endif %}
+                </a>
             </div>
 
             <form method="get"
                   action="{% url 'contracts_dashboard' %}"
                   class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <input type="hidden" name="tab" value="{{ tab }}">
+                {% if tab == 'cleanup' and archive_filter != 'all' %}
+                    <input type="hidden" name="archive_filter" value="{{ archive_filter }}">
+                {% endif %}
                 <input type="search"
                        name="q"
                        value="{{ query }}"
