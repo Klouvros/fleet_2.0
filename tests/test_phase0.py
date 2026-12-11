@@ -10,7 +10,7 @@ from django.db import ProgrammingError, connection, transaction
 from django.utils import timezone
 
 from apps.contracts.models import OwnerContract, OwnerContractExemption
-from apps.core.models import User
+from apps.core.models import StaffModuleAccess, User
 from apps.pos_mirror.models import PosDriver, PosDriverPreset, PosMedallion, PosOwner
 
 
@@ -46,6 +46,7 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
         is_superuser=False,
     )
     staff_user.groups.add(ops_group)
+    StaffModuleAccess.objects.get_or_create(user=staff_user, module_key="contracts")
     assert client.login(username=staff_user.username, password="testpassword123!")
 
     response = client.get("/ops/")
@@ -123,6 +124,7 @@ def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client
         user_type=User.UserType.STAFF,
     )
     ops_user.groups.add(ops_group)
+    StaffModuleAccess.objects.get_or_create(user=ops_user, module_key="contracts")
 
     cs_group, _ = Group.objects.get_or_create(name="Customer Service")
     cs_user = User.objects.create_user(
@@ -131,6 +133,7 @@ def test_ops_scorecard_highlights_coming_due_expired_and_priority_missing(client
         user_type=User.UserType.STAFF,
     )
     cs_user.groups.add(cs_group)
+    StaffModuleAccess.objects.get_or_create(user=cs_user, module_key="contracts")
 
     today = timezone.localdate()
 

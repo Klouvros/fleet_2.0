@@ -4,6 +4,7 @@ from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.db.models import Q
 
 from apps.core.models import User
+from apps.core.modules import get_live_modules, get_valid_module_keys
 from apps.core.permissions import ADMIN_GROUP_NAME
 
 STAFF_ROLE_ADMIN = "Admin"
@@ -73,7 +74,29 @@ class StaffCreateForm(forms.Form):
     last_name = forms.CharField(max_length=150, required=False)
     email = forms.EmailField(required=False)
     role = forms.ChoiceField(choices=STAFF_ROLE_CHOICES, initial=STAFF_ROLE_OPERATIONS)
+    modules = forms.MultipleChoiceField(
+        choices=(),
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+    )
     password = forms.CharField(max_length=128)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        live_modules = get_live_modules()
+        self.fields["modules"].choices = [(m["key"], m["label"]) for m in live_modules]
+        if not self.is_bound and "modules" not in self.initial:
+            self.initial["modules"] = [
+                m["key"] for m in live_modules if m["key"] == "contracts"
+            ]
+
+    def clean_modules(self):
+        selected = self.cleaned_data.get("modules") or []
+        valid_keys = get_valid_module_keys()
+        invalid = [k for k in selected if k not in valid_keys]
+        if invalid:
+            raise forms.ValidationError(f"Unknown module(s): {', '.join(invalid)}")
+        return sorted(set(selected))
 
     def clean_username(self):
         raw = (self.cleaned_data.get("username") or "").strip().lower()
@@ -117,11 +140,26 @@ class StaffEditForm(forms.Form):
     last_name = forms.CharField(max_length=150, required=False)
     email = forms.EmailField(required=False)
     role = forms.ChoiceField(choices=STAFF_ROLE_CHOICES)
+    modules = forms.MultipleChoiceField(
+        choices=(),
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+    )
 
     def __init__(self, *args, actor: User, target_user: User, **kwargs):
         self.actor = actor
         self.target_user = target_user
         super().__init__(*args, **kwargs)
+        live_modules = get_live_modules()
+        self.fields["modules"].choices = [(m["key"], m["label"]) for m in live_modules]
+
+    def clean_modules(self):
+        selected = self.cleaned_data.get("modules") or []
+        valid_keys = get_valid_module_keys()
+        invalid = [k for k in selected if k not in valid_keys]
+        if invalid:
+            raise forms.ValidationError(f"Unknown module(s): {', '.join(invalid)}")
+        return sorted(set(selected))
 
     def clean_first_name(self):
         return (self.cleaned_data.get("first_name") or "").strip()

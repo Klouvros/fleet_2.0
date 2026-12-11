@@ -98,6 +98,7 @@ TEMPLATES = [
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
                 "apps.core.context_processors.pos_sync_status",
+                "apps.core.context_processors.staff_access_context",
             ],
         },
     },

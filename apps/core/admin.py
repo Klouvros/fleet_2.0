@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 
-from apps.core.models import AuditLog, User
+from apps.core.models import AuditLog, StaffModuleAccess, User
 
 
 @admin.register(User)
@@ -52,3 +52,10 @@ class AuditLogAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(StaffModuleAccess)
+class StaffModuleAccessAdmin(admin.ModelAdmin):
+    list_display = ("user", "module_key", "granted_by", "created_at")
+    list_filter = ("module_key",)
+    search_fields = ("user__username", "module_key")

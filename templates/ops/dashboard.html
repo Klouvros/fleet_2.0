@@ -14,19 +14,22 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2.5">
-            <a href="{% url 'contracts_dashboard' %}"
-               class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
-                Medallion Owner Contracts
-            </a>
-            {% if can_write %}
-                <a href="{% url 'contracts_upload' %}"
-                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
-                    + Upload Contract
+            {% if can_access_contracts %}
+                <a href="{% url 'contracts_dashboard' %}"
+                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                    Medallion Owner Contracts
                 </a>
+                {% if can_write %}
+                    <a href="{% url 'contracts_upload' %}"
+                       class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
+                        + Upload Contract
+                    </a>
+                {% endif %}
             {% endif %}
         </div>
     </div>
 
+    {% if can_access_contracts %}
     <!-- Top Scorecard Row (5 Clickable KPI Cards) -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <!-- 1. Contract Coverage -->
@@ -323,5 +326,15 @@
             {% endif %}
         </section>
     </div>
+    {% else %}
+        <section class="w-full max-w-2xl bg-white rounded-xl border border-slate-200 p-8 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Module Access</div>
+            <h2 class="text-lg font-semibold text-slate-900 mt-1">No Operational Modules Assigned</h2>
+            <p class="text-sm text-slate-600 mt-2">
+                Your Fleet 2.0 staff account is active, but no operational modules are currently assigned to it.
+                Please contact an Admin to request access to the modules you need.
+            </p>
+        </section>
+    {% endif %}
 </div>
 {% endblock %}

@@ -15,7 +15,7 @@ from django.urls import reverse
 from storages.backends.s3 import S3Storage
 
 from apps.contracts.models import ContractDocument, OwnerContract
-from apps.core.models import User
+from apps.core.models import StaffModuleAccess, User
 from config.settings import (
     DEFAULT_DEV_SECRET_KEY,
     build_storages_config,
@@ -73,6 +73,7 @@ def test_stream_contract_pdf_works_with_s3_like_storage_raising_not_implemented_
         password="testpassword123!",
         user_type=User.UserType.STAFF,
     )
+    StaffModuleAccess.objects.get_or_create(user=ops_user, module_key="contracts")
     assert client.login(username=ops_user.username, password="testpassword123!")
 
     contract = OwnerContract.objects.create(

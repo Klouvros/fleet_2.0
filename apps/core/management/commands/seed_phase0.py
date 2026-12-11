@@ -5,7 +5,7 @@ from django.contrib.auth.models import Group
 from django.core.management.base import BaseCommand, CommandError
 
 from apps.core.management.commands.init_roles import ROLE_GROUPS
-from apps.core.models import User
+from apps.core.models import StaffModuleAccess, User
 
 DEV_USERS = (
     {
@@ -121,6 +121,16 @@ class Command(BaseCommand):
                 user.groups.set([groups_by_name[spec["group"]]])
             else:
                 user.groups.clear()
+
+            if (
+                spec["user_type"] == User.UserType.STAFF
+                and not spec["is_superuser"]
+                and spec["group"] != "Admin"
+            ):
+                StaffModuleAccess.objects.get_or_create(
+                    user=user,
+                    module_key="contracts",
+                )
 
             status = "created" if created else "updated"
             self.stdout.write(

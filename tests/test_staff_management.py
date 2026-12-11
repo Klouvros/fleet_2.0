@@ -5,7 +5,7 @@ from django.contrib.auth.models import Group
 from django.urls import reverse
 
 from apps.core.forms import StaffEditForm
-from apps.core.models import AuditLog, User
+from apps.core.models import AuditLog, StaffModuleAccess, User
 
 
 def _make_staff_user(
@@ -87,6 +87,7 @@ def test_admin_creates_ops_and_readonly_staff_and_they_can_login_without_django_
             "last_name": "Smith",
             "email": "JSMITH@fleet.example",
             "role": "Operations",
+            "modules": ["contracts"],
             "password": ops_secret,
         },
     )
@@ -126,6 +127,7 @@ def test_admin_creates_ops_and_readonly_staff_and_they_can_login_without_django_
             "last_name": "Viewer",
             "email": "viewer1@fleet.example",
             "role": "Read-Only",
+            "modules": ["contracts"],
             "password": ro_secret,
         },
     )
@@ -411,3 +413,177 @@ def test_operations_user_can_change_own_password_and_stays_logged_in(client, see
         actor=ops_user,
     ).exists()
     _assert_no_secret_in_audit_logs([old_pass, new_pass])
+
+
+@pytest.mark.django_db
+def test_module_level_access_control_admin_ops_readonly_and_promotions(client, seeded_pos_mirror):
+    # 1. Admin automatically accesses /ops/contracts/ even with ZERO StaffModuleAccess rows
+    admin = _make_staff_user("admin_mod_ctrl", "Admin")
+    assert StaffModuleAccess.objects.filter(user=admin).count() == 0
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    assert client.get(reverse("contracts_dashboard")).status_code == 200
+    ops_admin = client.get("/ops/")
+    assert ops_admin.status_code == 200
+    assert "Contract Coverage" in ops_admin.content.decode()
+    assert "All Modules (Admin)" in client.get(reverse("staff_directory")).content.decode()
+
+    # 2. Admin creates an Operations user WITH NO modules checked
+    ops_no_mod_pass = "OpsNoModPass#2026!"
+    resp_create_none = client.post(
+        reverse("staff_create"),
+        {
+            "username": "ops_nomod",
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Operations",
+            "modules": [],
+            "password": ops_no_mod_pass,
+        },
+    )
+    assert resp_create_none.status_code == 302
+    ops_nomod = User.objects.get(username="ops_nomod")
+    assert StaffModuleAccess.objects.filter(user=ops_nomod).count() == 0
+    assert "No Modules" in client.get(reverse("staff_directory")).content.decode()
+
+    # 3. Operations user WITHOUT contracts access gets 403 on contracts & sees neutral /ops/ dashboard
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 403
+    assert client.get(reverse("contracts_upload")).status_code == 403
+    assert client.get(reverse("contracts_cleanup_export")).status_code == 403
+
+    ops_nomod_home = client.get("/ops/")
+    assert ops_nomod_home.status_code == 200
+    nomod_body = ops_nomod_home.content.decode()
+    assert "Medallion Owner Contracts" not in nomod_body
+    assert "Contract Coverage" not in nomod_body
+    assert "Bekman's Roster Health" not in nomod_body
+    assert "No Operational Modules Assigned" in nomod_body
+
+    # 4. Admin grants 'contracts' module on Edit -> takes effect immediately + writes STAFF_MODULES_UPDATED
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    grant_resp = client.post(
+        reverse("staff_edit", kwargs={"user_id": ops_nomod.id}),
+        {
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Operations",
+            "modules": ["contracts"],
+        },
+    )
+    assert grant_resp.status_code == 302
+    mod_log = AuditLog.objects.get(
+        module="core",
+        record_id=str(ops_nomod.pk),
+        action="STAFF_MODULES_UPDATED",
+    )
+    assert mod_log.diff_json["old_modules"] == []
+    assert mod_log.diff_json["new_modules"] == ["contracts"]
+
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 200
+    assert client.get(reverse("contracts_upload")).status_code == 200
+    granted_home = client.get("/ops/")
+    assert "Contract Coverage" in granted_home.content.decode()
+    assert "Medallion Owner Contracts" in granted_home.content.decode()
+
+    # 5. Read-Only user WITH 'contracts' can view /ops/contracts/ (200) but gets 403 on POST upload/exempt
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    ro_pass = "ReadOnlyMod#2026!"
+    assert client.post(
+        reverse("staff_create"),
+        {
+            "username": "ro_contracts",
+            "first_name": "Ray",
+            "last_name": "Reader",
+            "email": "ray@fleet.example",
+            "role": "Read-Only",
+            "modules": ["contracts"],
+            "password": ro_pass,
+        },
+    ).status_code == 302
+    client.logout()
+    assert client.login(username="ro_contracts", password=ro_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 200
+    assert client.post(reverse("contracts_upload"), {}).status_code == 403
+    assert client.post(reverse("contracts_exempt_owner", kwargs={"pos_owner_id": 501})).status_code == 403
+
+    # 6. Admin revokes 'contracts' from ops_nomod -> 403 immediately
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    assert client.post(
+        reverse("staff_edit", kwargs={"user_id": ops_nomod.id}),
+        {
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Operations",
+            "modules": [],
+        },
+    ).status_code == 302
+
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 403
+
+    # 7. Promoting 0-module Operations user to Admin grants full access immediately;
+    #    demoting back to Operations enforces ONLY their checked modules.
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    assert client.post(
+        reverse("staff_edit", kwargs={"user_id": ops_nomod.id}),
+        {
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Admin",
+            "modules": [],
+        },
+    ).status_code == 302
+
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 200
+    assert client.get(reverse("staff_directory")).status_code == 200
+
+    # Demote back to Operations with NO modules checked -> contracts blocked again
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    assert client.post(
+        reverse("staff_edit", kwargs={"user_id": ops_nomod.id}),
+        {
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Operations",
+            "modules": [],
+        },
+    ).status_code == 302
+
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 403
+
+    # Demote/edit to Operations WITH 'contracts' checked -> contracts allowed again
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    assert client.post(
+        reverse("staff_edit", kwargs={"user_id": ops_nomod.id}),
+        {
+            "first_name": "Nora",
+            "last_name": "NoMod",
+            "email": "nora@fleet.example",
+            "role": "Operations",
+            "modules": ["contracts"],
+        },
+    ).status_code == 302
+
+    client.logout()
+    assert client.login(username="ops_nomod", password=ops_no_mod_pass)
+    assert client.get(reverse("contracts_dashboard")).status_code == 200

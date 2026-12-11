@@ -27,7 +27,13 @@ from apps.core.forms import (
     get_user_staff_role,
     user_is_active_admin,
 )
-from apps.core.models import AuditLog, User
+from apps.core.models import AuditLog, StaffModuleAccess, User
+from apps.core.modules import (
+    MODULE_BY_KEY,
+    get_live_modules,
+    get_valid_module_keys,
+    has_module_access,
+)
 from apps.core.permissions import admin_required, staff_required
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
@@ -47,6 +53,17 @@ def healthz(request):
 @staff_required
 @require_GET
 def ops_dashboard(request):
+    can_access_contracts = has_module_access(request.user, "contracts")
+    if not can_access_contracts:
+        return render(
+            request,
+            "ops/dashboard.html",
+            {
+                "can_access_contracts": False,
+                "can_write": False,
+            },
+        )
+
     today = timezone.localdate()
     window_60 = today + timedelta(days=60)
 
@@ -200,6 +217,7 @@ def ops_dashboard(request):
     roster_audit = get_bekmans_roster_audit()
 
     context = {
+        "can_access_contracts": True,
         "scorecard": scorecard,
         "roster_audit": roster_audit,
         "roster_health": roster_audit["counts"],
@@ -223,6 +241,37 @@ def _assign_single_staff_role(user: User, role_name: str) -> None:
     user.groups.add(target_group)
 
 
+def _sync_user_modules(
+    user: User,
+    desired_keys: list[str],
+    *,
+    granted_by: User,
+) -> tuple[list[str], list[str]]:
+    """Atomically sync StaffModuleAccess rows for `user` to match `desired_keys`."""
+    valid_keys = get_valid_module_keys()
+    old_keys = sorted(
+        StaffModuleAccess.objects.filter(user=user).values_list("module_key", flat=True)
+    )
+    new_keys = sorted(set(desired_keys) & valid_keys)
+
+    to_remove = set(old_keys) - set(new_keys)
+    to_add = set(new_keys) - set(old_keys)
+
+    if to_remove:
+        StaffModuleAccess.objects.filter(user=user, module_key__in=to_remove).delete()
+    for key in sorted(to_add):
+        StaffModuleAccess.objects.get_or_create(
+            user=user,
+            module_key=key,
+            defaults={"granted_by": granted_by},
+        )
+
+    if hasattr(user, "_cached_module_keys"):
+        delattr(user, "_cached_module_keys")
+
+    return old_keys, new_keys
+
+
 @admin_required
 @require_GET
 def staff_directory(request):
@@ -233,9 +282,11 @@ def staff_directory(request):
 
     all_staff = list(
         User.objects.filter(user_type=User.UserType.STAFF)
-        .prefetch_related("groups")
+        .prefetch_related("groups", "module_access")
         .order_by("-is_active", "username")
     )
+
+    live_key_order = [m["key"] for m in get_live_modules()]
 
     summary = {
         "total_staff": len(all_staff),
@@ -260,11 +311,21 @@ def staff_directory(request):
         else:
             summary["read_only"] += 1
 
+        is_admin_role = role_label == STAFF_ROLE_ADMIN or staff_user.is_superuser
+        granted_keys = {m.module_key for m in staff_user.module_access.all()}
+        module_labels = [
+            MODULE_BY_KEY[k]["label"]
+            for k in live_key_order
+            if k in granted_keys and k in MODULE_BY_KEY
+        ]
+
         enriched_rows.append(
             {
                 "user": staff_user,
                 "full_name": staff_user.get_full_name().strip(),
                 "role": role_label,
+                "is_admin_role": is_admin_role,
+                "module_labels": module_labels,
                 "is_self": staff_user.pk == request.user.pk,
             }
         )
@@ -298,10 +359,12 @@ def staff_directory(request):
 
 @admin_required
 def staff_create(request):
+    live_modules = get_live_modules()
     if request.method == "POST":
         form = StaffCreateForm(request.POST)
         if form.is_valid():
             data = form.cleaned_data
+            role = data["role"]
             with transaction.atomic():
                 new_user = User.objects.create_user(
                     username=data["username"],
@@ -314,7 +377,15 @@ def staff_create(request):
                     is_staff=False,
                     is_superuser=False,
                 )
-                _assign_single_staff_role(new_user, data["role"])
+                _assign_single_staff_role(new_user, role)
+                if role == STAFF_ROLE_ADMIN:
+                    assigned_modules = ["ALL (Admin)"]
+                else:
+                    _, assigned_modules = _sync_user_modules(
+                        new_user,
+                        data.get("modules") or [],
+                        granted_by=request.user,
+                    )
                 AuditLog.objects.create(
                     actor=request.user,
                     module="core",
@@ -325,29 +396,43 @@ def staff_create(request):
                         "first_name": new_user.first_name,
                         "last_name": new_user.last_name,
                         "email": new_user.email,
-                        "role": data["role"],
+                        "role": role,
+                        "modules": assigned_modules,
                         "user_type": new_user.user_type,
                     },
                 )
             messages.success(
                 request,
-                f"Created staff account '{new_user.username}' with role {data['role']}.",
+                f"Created staff account '{new_user.username}' with role {role}.",
             )
             return redirect("staff_directory")
     else:
         form = StaffCreateForm()
 
-    return render(request, "core/staff_create.html", {"form": form})
+    selected_modules = set(form["modules"].value() or [])
+    return render(
+        request,
+        "core/staff_create.html",
+        {
+            "form": form,
+            "live_modules": live_modules,
+            "selected_modules": selected_modules,
+        },
+    )
 
 
 @admin_required
 def staff_edit(request, user_id: int):
     target_user = get_object_or_404(
-        User.objects.prefetch_related("groups"),
+        User.objects.prefetch_related("groups", "module_access"),
         pk=user_id,
         user_type=User.UserType.STAFF,
     )
     old_role = get_user_staff_role(target_user)
+    live_modules = get_live_modules()
+    current_explicit_modules = sorted(
+        m.module_key for m in target_user.module_access.all()
+    )
 
     if request.method == "POST":
         form = StaffEditForm(
@@ -368,14 +453,42 @@ def staff_edit(request, user_id: int):
                 diff["email"] = {"old": target_user.email, "new": data["email"]}
             diff["role"] = {"old": old_role, "new": new_role}
 
-            action = "STAFF_ROLE_CHANGED" if old_role != new_role else "STAFF_UPDATED"
-
             with transaction.atomic():
                 target_user.first_name = data["first_name"]
                 target_user.last_name = data["last_name"]
                 target_user.email = data["email"]
                 target_user.save(update_fields=["first_name", "last_name", "email"])
                 _assign_single_staff_role(target_user, new_role)
+
+                if new_role == STAFF_ROLE_ADMIN:
+                    old_mods, _ = _sync_user_modules(
+                        target_user,
+                        [],
+                        granted_by=request.user,
+                    )
+                    old_modules_log = ["ALL (Admin)"] if old_role == STAFF_ROLE_ADMIN else old_mods
+                    new_modules_log = ["ALL (Admin)"]
+                else:
+                    old_mods, new_mods = _sync_user_modules(
+                        target_user,
+                        data.get("modules") or [],
+                        granted_by=request.user,
+                    )
+                    old_modules_log = ["ALL (Admin)"] if old_role == STAFF_ROLE_ADMIN else old_mods
+                    new_modules_log = new_mods
+
+                modules_changed = old_modules_log != new_modules_log
+                if modules_changed:
+                    diff["old_modules"] = old_modules_log
+                    diff["new_modules"] = new_modules_log
+
+                if old_role != new_role:
+                    action = "STAFF_ROLE_CHANGED"
+                elif modules_changed:
+                    action = "STAFF_MODULES_UPDATED"
+                else:
+                    action = "STAFF_UPDATED"
+
                 AuditLog.objects.create(
                     actor=request.user,
                     module="core",
@@ -390,17 +503,24 @@ def staff_edit(request, user_id: int):
             )
             return redirect("staff_directory")
     else:
+        initial_modules = (
+            [m["key"] for m in live_modules]
+            if old_role == STAFF_ROLE_ADMIN
+            else current_explicit_modules
+        )
         form = StaffEditForm(
             initial={
                 "first_name": target_user.first_name,
                 "last_name": target_user.last_name,
                 "email": target_user.email,
                 "role": old_role,
+                "modules": initial_modules,
             },
             actor=request.user,
             target_user=target_user,
         )
 
+    selected_modules = set(form["modules"].value() or [])
     return render(
         request,
         "core/staff_edit.html",
@@ -408,6 +528,8 @@ def staff_edit(request, user_id: int):
             "form": form,
             "target_user": target_user,
             "current_role": old_role,
+            "live_modules": live_modules,
+            "selected_modules": selected_modules,
             "is_self": target_user.pk == request.user.pk,
         },
     )
