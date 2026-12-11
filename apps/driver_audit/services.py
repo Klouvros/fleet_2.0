@@ -8,6 +8,7 @@ from apps.pos_mirror.models import PosDriver, PosDriverPreset
 
 MEDALLION_LEASE_EXPENSE_TYPE_ID = 1
 LEASE_TYPE_FILTER_CHOICES = ("DOV", "WKLY", "MANAGER", "MOD")
+ISSUE_FILTER_CHOICES = ("all", "missing", "paused")
 
 
 def sanitize_csv_cell(value) -> str:
@@ -42,13 +43,30 @@ def _format_currency(amount: Decimal | None) -> str:
     return f"${amount:,.2f}"
 
 
+def _format_lease_charge(preset: PosDriverPreset) -> tuple[str, str, str]:
+    per_type = (preset.per_type or "").strip()
+    amount_formatted = _format_currency(preset.amount)
+    charge_display = f"{amount_formatted} / {per_type}" if per_type else amount_formatted
+    return amount_formatted, per_type, charge_display
+
+
+def _pick_primary_preset(presets: list[PosDriverPreset]) -> PosDriverPreset:
+    return max(
+        presets,
+        key=lambda p: (
+            p.date_from.date() if p.date_from is not None else date.min,
+            p.driver_preset_id,
+        ),
+    )
+
+
 def get_driver_lease_audit(as_of: date | None = None) -> dict:
     """
-    Audit all primary active Bekman's drivers (pos_drivers.status_id = 0) against
-    MEDALLION LEASE presets (pos_driver_presets.expense_type_id = 1).
+    Audit all primary active Bekman's drivers (pos_drivers.status_id = 0) strictly by
+    their MEDALLION LEASE presets (pos_driver_presets.expense_type_id = 1).
 
+    Flags ONLY preset-level pauses (pos_driver_presets.pause = True) — never pos_drivers.pause.
     Read-only against pos_mirror. No exemptions allowed.
-    Returns 1-to-1 consistent lists and summary counts for /ops/driver-audit/ and /ops/.
     """
     today = as_of or timezone.localdate()
 
@@ -65,13 +83,15 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
             presets_by_driver[preset.driver_id].append(preset)
 
     missing_drivers: list[dict] = []
+    paused_drivers: list[dict] = []
     covered_drivers: list[dict] = []
     lease_type_counts: Counter[str] = Counter()
 
     for driver in primary_drivers:
         driver_presets = presets_by_driver.get(driver.driver_id, [])
         active_leases: list[PosDriverPreset] = []
-        inactive_leases: list[PosDriverPreset] = []
+        paused_leases: list[PosDriverPreset] = []
+        expired_or_deleted_leases: list[PosDriverPreset] = []
 
         for preset in driver_presets:
             is_deleted = bool(preset.deleted)
@@ -79,8 +99,10 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
             is_expired = preset.date_to is not None and preset.date_to.date() < today
             if not is_deleted and not is_paused and not is_expired:
                 active_leases.append(preset)
+            elif not is_deleted and is_paused:
+                paused_leases.append(preset)
             else:
-                inactive_leases.append(preset)
+                expired_or_deleted_leases.append(preset)
 
         driver_name = (
             driver.full_name
@@ -92,7 +114,6 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
         lease_type_raw = (driver.lease_type_txt or "").strip()
         lease_type_code = normalize_lease_type(lease_type_raw)
         lease_type_display = lease_type_raw or lease_type_code
-        is_driver_paused = driver.pause == 1
 
         lease_type_counts[lease_type_code] += 1
 
@@ -105,54 +126,60 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
             "lease_type": lease_type_display,
             "lease_type_code": lease_type_code,
             "date_hire": driver.date_hire,
-            "is_driver_paused": is_driver_paused,
         }
 
-        if not active_leases:
-            if not inactive_leases:
-                issue_reason = "No Medallion Lease Preset"
-            else:
-                non_deleted = [p for p in inactive_leases if not bool(p.deleted)]
-                if any(bool(p.pause) for p in non_deleted):
-                    issue_reason = "Lease Preset Paused"
-                elif any(p.date_to is not None and p.date_to.date() < today for p in non_deleted):
-                    issue_reason = "Lease Preset Expired"
-                elif any(bool(p.pause) for p in inactive_leases):
-                    issue_reason = "Lease Preset Paused"
-                elif any(p.date_to is not None and p.date_to.date() < today for p in inactive_leases):
-                    issue_reason = "Lease Preset Expired"
-                else:
-                    issue_reason = "Lease Preset Deleted"
-
-            missing_drivers.append(
-                {
-                    **base_row,
-                    "issue_reason": issue_reason,
-                }
-            )
-        else:
-            primary_lease = max(
-                active_leases,
-                key=lambda p: (
-                    p.date_from.date() if p.date_from is not None else date.min,
-                    p.driver_preset_id,
-                ),
-            )
-            per_type = (primary_lease.per_type or "").strip()
-            amount_formatted = _format_currency(primary_lease.amount)
-            lease_charge_display = (
-                f"{amount_formatted} / {per_type}" if per_type else amount_formatted
-            )
-
+        if active_leases:
+            primary_lease = _pick_primary_preset(active_leases)
+            amount_formatted, per_type, lease_charge_display = _format_lease_charge(primary_lease)
             covered_drivers.append(
                 {
                     **base_row,
+                    "flag_category": "covered",
                     "amount": primary_lease.amount,
                     "amount_formatted": amount_formatted,
                     "per_type": per_type,
                     "lease_charge_display": lease_charge_display,
                     "date_from": primary_lease.date_from,
                     "active_lease_count": len(active_leases),
+                }
+            )
+        elif paused_leases:
+            primary_paused = _pick_primary_preset(paused_leases)
+            amount_formatted, per_type, lease_charge_display = _format_lease_charge(primary_paused)
+            paused_drivers.append(
+                {
+                    **base_row,
+                    "flag_category": "paused",
+                    "issue_category_label": "Paused Preset",
+                    "issue_reason": "Lease Preset Paused",
+                    "severity": "amber",
+                    "amount": primary_paused.amount,
+                    "amount_formatted": amount_formatted,
+                    "per_type": per_type,
+                    "lease_charge_display": lease_charge_display,
+                    "preset_note": (primary_paused.note or "").strip(),
+                }
+            )
+        else:
+            if any(not bool(p.deleted) for p in expired_or_deleted_leases):
+                issue_reason = "Lease Preset Expired"
+            elif any(bool(p.deleted) for p in expired_or_deleted_leases):
+                issue_reason = "Lease Preset Deleted"
+            else:
+                issue_reason = "No Medallion Lease Preset"
+
+            missing_drivers.append(
+                {
+                    **base_row,
+                    "flag_category": "missing",
+                    "issue_category_label": "Missing Lease",
+                    "issue_reason": issue_reason,
+                    "severity": "red",
+                    "amount": None,
+                    "amount_formatted": "",
+                    "per_type": "",
+                    "lease_charge_display": "None",
+                    "preset_note": "",
                 }
             )
 
@@ -166,10 +193,14 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
         )
 
     missing_drivers.sort(key=_sort_key)
+    paused_drivers.sort(key=_sort_key)
     covered_drivers.sort(key=_sort_key)
+    flagged_drivers = missing_drivers + paused_drivers
 
     total_primary = len(primary_drivers)
     missing_count = len(missing_drivers)
+    paused_count = len(paused_drivers)
+    flagged_count = missing_count + paused_count
     covered_count = len(covered_drivers)
     coverage_pct = round((covered_count / total_primary) * 100) if total_primary else 100
 
@@ -178,10 +209,14 @@ def get_driver_lease_audit(as_of: date | None = None) -> dict:
     }
 
     return {
+        "flagged_drivers": flagged_drivers,
         "missing_drivers": missing_drivers,
+        "paused_drivers": paused_drivers,
         "covered_drivers": covered_drivers,
         "total_primary": total_primary,
+        "flagged_count": flagged_count,
         "missing_count": missing_count,
+        "paused_count": paused_count,
         "covered_count": covered_count,
         "coverage_pct": coverage_pct,
         "lease_type_breakdown": lease_type_breakdown,
@@ -193,9 +228,15 @@ def filter_audit_rows(
     *,
     query: str = "",
     lease_type: str = "",
+    issue: str = "",
 ) -> list[dict]:
-    """Filter driver audit rows by search query (name, hack license, medallion) and lease type."""
+    """Filter driver audit rows by issue category, lease type, and search query."""
     filtered = rows
+
+    issue_norm = (issue or "").strip().lower()
+    if issue_norm in ("missing", "paused"):
+        filtered = [r for r in filtered if r.get("flag_category") == issue_norm]
+
     lt = (lease_type or "").strip().upper()
     if lt and lt in LEASE_TYPE_FILTER_CHOICES:
         filtered = [r for r in filtered if r["lease_type_code"] == lt]
