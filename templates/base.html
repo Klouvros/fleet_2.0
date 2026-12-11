@@ -35,6 +35,16 @@
             </a>
             {% endif %}
 
+            {% if 'driver_audit' in allowed_modules %}
+            <a href="{% url 'driver_audit:dashboard' %}"
+               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/driver-audit/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="leading-snug">Driver Lease Audit</span>
+                {% if '/ops/driver-audit/' in path %}
+                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
             {% if is_admin_staff %}
             <a href="{% url 'staff_directory' %}"
                class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">

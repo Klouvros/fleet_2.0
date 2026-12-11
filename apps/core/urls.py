@@ -11,4 +11,5 @@ urlpatterns = [
     path("staff/<int:user_id>/toggle-active/", views.staff_toggle_active, name="staff_toggle_active"),
     path("account/password/", views.account_password_change, name="account_password_change"),
     path("contracts/", include("apps.contracts.urls")),
+    path("driver-audit/", include("apps.driver_audit.urls")),
 ]

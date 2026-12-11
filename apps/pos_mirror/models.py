@@ -1,5 +1,8 @@
+from datetime import date
+
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 class PosActiveQuerySet(models.QuerySet):
@@ -125,6 +128,27 @@ class PosMedallion(models.Model):
         return f"{self.medallion_no} - {self.owner_name}"
 
 
+class PosDriverQuerySet(models.QuerySet):
+    def primary_active(self):
+        """Return primary active Bekman's drivers (status_id = 0)."""
+        return self.filter(status_id=0)
+
+
+class PosDriverPresetQuerySet(models.QuerySet):
+    def active_medallion_leases(self, as_of: date | None = None):
+        """
+        Return active MEDALLION LEASE presets (expense_type_id = 1):
+        deleted is FALSE/NULL, pause is FALSE/NULL, and date_to is NULL or >= today.
+        """
+        today = as_of or timezone.localdate()
+        return (
+            self.filter(expense_type_id=1)
+            .filter(Q(deleted=False) | Q(deleted__isnull=True))
+            .filter(Q(pause=False) | Q(pause__isnull=True))
+            .filter(Q(date_to__isnull=True) | Q(date_to__date__gte=today))
+        )
+
+
 class PosDriver(models.Model):
     driver_id = models.IntegerField(primary_key=True)
     first_name = models.CharField(max_length=20, null=True, blank=True)
@@ -158,6 +182,8 @@ class PosDriver(models.Model):
     alert_message = models.TextField(null=True, blank=True)
     pos_note = models.TextField(null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
+
+    objects = PosDriverQuerySet.as_manager()
 
     class Meta:
         managed = False
@@ -202,6 +228,8 @@ class PosDriverPreset(models.Model):
     deleted = models.BooleanField(default=False, null=True, blank=True)
     note = models.CharField(max_length=50, null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
+
+    objects = PosDriverPresetQuerySet.as_manager()
 
     class Meta:
         managed = False

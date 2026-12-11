@@ -10,6 +10,13 @@ MODULE_REGISTRY = (
         "url_name": "contracts_dashboard",
         "is_live": True,
     },
+    {
+        "key": "driver_audit",
+        "label": "Driver Lease Audit",
+        "description": "Audits primary active Bekman's drivers and flags missing Medallion Lease charges.",
+        "url_name": "driver_audit:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}
