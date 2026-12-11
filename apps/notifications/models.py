@@ -35,28 +35,13 @@ def validate_service_account_json(raw_json_str: str) -> dict:
 
 
 class SmtpSettings(models.Model):
-    """Singleton (pk=1) Admin-managed outbound email configuration stored in the ops schema."""
-
-    class TransportMode(models.TextChoices):
-        GMAIL_API = "GMAIL_API", "Gmail API (HTTPS 443 - Recommended)"
-        SMTP = "SMTP", "SMTP"
+    """Singleton (pk=1) Admin-managed Gmail REST API email configuration stored in the ops schema."""
 
     master_enabled = models.BooleanField(default=True)
-    transport_mode = models.CharField(
-        max_length=20,
-        choices=TransportMode.choices,
-        default=TransportMode.GMAIL_API,
-    )
-    host = models.CharField(max_length=255, default="smtp.gmail.com")
-    port = models.PositiveIntegerField(default=587)
-    use_tls = models.BooleanField(default=True)
-    use_ssl = models.BooleanField(default=False)
-    username = models.CharField(max_length=255, default="kosta@qmltaxi.com", blank=True)
-    encrypted_password = models.TextField(blank=True, default="")
-    encrypted_service_account_json = models.TextField(blank=True, default="")
-    service_account_client_email = models.CharField(max_length=255, blank=True, default="")
     from_email = models.EmailField(default="kosta@qmltaxi.com", blank=True)
     from_name = models.CharField(max_length=120, default="Fleet 2.0 Alerts", blank=True)
+    encrypted_service_account_json = models.TextField(blank=True, default="")
+    service_account_client_email = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -67,8 +52,8 @@ class SmtpSettings(models.Model):
     )
 
     class Meta:
-        verbose_name = "SMTP Settings"
-        verbose_name_plural = "SMTP Settings"
+        verbose_name = "Email Settings"
+        verbose_name_plural = "Email Settings"
 
     def save(self, *args, **kwargs):
         self.pk = 1
@@ -78,18 +63,6 @@ class SmtpSettings(models.Model):
     def get_solo(cls) -> "SmtpSettings":
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
-
-    def set_password(self, raw_password: str) -> None:
-        self.encrypted_password = encrypt_secret(raw_password) if raw_password else ""
-
-    def get_password(self) -> str:
-        if not self.encrypted_password:
-            return ""
-        return decrypt_secret(self.encrypted_password)
-
-    @property
-    def has_password(self) -> bool:
-        return bool((self.encrypted_password or "").strip())
 
     def set_service_account_json(self, raw_json_str: str) -> None:
         data = validate_service_account_json(raw_json_str)
@@ -108,16 +81,10 @@ class SmtpSettings(models.Model):
 
     @property
     def is_configured(self) -> bool:
-        if self.transport_mode == self.TransportMode.GMAIL_API:
-            return self.has_service_account_json and bool(
-                (self.from_email or self.username or "").strip()
-            )
-        return bool((self.host or "").strip()) and self.has_password
+        return bool(self.has_service_account_json and (self.from_email or "").strip())
 
     def __str__(self) -> str:
-        if self.transport_mode == self.TransportMode.GMAIL_API:
-            return f"Email Settings (Gmail API: {self.service_account_client_email or 'Not Set'})"
-        return f"Email Settings (SMTP: {self.host}:{self.port})"
+        return f"Email Settings (Gmail API: {self.service_account_client_email or 'Not Set'})"
 
 
 class NotificationRule(models.Model):

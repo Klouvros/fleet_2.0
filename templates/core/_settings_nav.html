@@ -3,7 +3,7 @@
     <nav aria-label="Settings sections" class="flex flex-wrap items-center gap-1 -mb-px">
         <a href="{% url 'notifications:email_settings' %}"
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/email/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Email &amp; SMTP
+            Email Settings
         </a>
         <a href="{% url 'notifications:notifications_settings' %}"
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/notifications/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
