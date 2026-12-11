@@ -1,3 +1,4 @@
+import csv
 import html
 import os
 from datetime import date, timedelta
@@ -24,6 +25,7 @@ from apps.contracts.models import (
     OwnerContractExemption,
     add_months,
 )
+from apps.contracts.services import get_bekmans_roster_audit, sanitize_csv_cell
 from apps.core.models import AuditLog, User
 from apps.pos_mirror.models import PosOwner
 
@@ -1032,3 +1034,219 @@ def test_admin_permissions_for_contracts_documents_and_alerts():
     assert alert_admin.has_add_permission(admin_req) is False
     assert alert_admin.has_change_permission(admin_req) is False
     assert alert_admin.has_delete_permission(admin_req) is False
+
+
+@pytest.mark.django_db
+def test_bekmans_cleanup_tab_audit_csv_export_and_inactive_owner_upload(client, seeded_pos_mirror):
+    ops_user = _create_staff_user("ops_cleanup", "Operations")
+    cs_user = _create_staff_user("cs_cleanup", "Customer Service")
+    driver_user = User.objects.create_user(
+        username="driver_cleanup",
+        password="testpassword123!",
+        user_type=User.UserType.DRIVER,
+    )
+
+    # Sanity-check spreadsheet formula neutralization helper
+    assert sanitize_csv_cell("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert sanitize_csv_cell("+cmd|' /C calc'!A0") == "'+cmd|' /C calc'!A0"
+    assert sanitize_csv_cell("-2+3") == "'-2+3"
+    assert sanitize_csv_cell("@SUM(1+1)") == "'@SUM(1+1)"
+    assert sanitize_csv_cell("Normal Fleet LLC") == "Normal Fleet LLC"
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_owners (
+                    owner_id, owner_name, officer_name, status_id, status, tco,
+                    corp_email, synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 0, %s, NOW())
+                ON CONFLICT (owner_id) DO UPDATE SET
+                    owner_name = EXCLUDED.owner_name,
+                    officer_name = EXCLUDED.officer_name,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    synced_at = NOW();
+                """,
+                [
+                    (971, "Archived Holding Corp", "Victor Vance", 2, "ARCHIVED", "archived@holding.example"),
+                    (973, "=Evil Formula Owner", "Eve Excel", 0, "ACTIVE", "eve@formula.example"),
+                    (974, "Open Contract Zero Meds LLC", "Oscar Open", 0, "ACTIVE", "oscar@open.example"),
+                ],
+            )
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, plate, status_id, status,
+                    owner_id, owner_name, synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (taxi_id) DO UPDATE SET
+                    medallion_no = EXCLUDED.medallion_no,
+                    status_id = EXCLUDED.status_id,
+                    status = EXCLUDED.status,
+                    owner_id = EXCLUDED.owner_id,
+                    synced_at = NOW();
+                """,
+                [
+                    (9971, "8Z71", "Y9971C", 0, "ACTIVE", 971, "Archived Holding Corp"),
+                    (9972, "8Z72", "Y9972C", 0, "ACTIVE", 99972, "Missing Owner Corp"),
+                ],
+            )
+        seeded_pos_mirror.commit()
+
+        # Owner 974 has an open EXECUTED contract despite holding 0 active medallions
+        contract_974 = OwnerContract.objects.create(
+            pos_owner_id=974,
+            status=OwnerContract.Status.EXECUTED,
+            counterparty_name="Open Contract Zero Meds LLC",
+            officer_name="Oscar Open",
+            counterparty_email="oscar@open.example",
+            effective_date=date(2026, 1, 1),
+            expiration_date=date(2027, 1, 1),
+            updated_by=ops_user,
+        )
+
+        # 1. Verify centralized audit service counts & ordering
+        audit = get_bekmans_roster_audit()
+        assert audit["counts"]["inactive_with_meds_count"] == 1
+        assert audit["counts"]["orphan_meds_count"] == 1
+        assert audit["counts"]["critical_count"] == 2
+        # Seeded 509 (Gramercy Fleet Associates) + 973 + 974 = 3 active owners with 0 active meds
+        assert audit["counts"]["ready_to_archive_count"] == 3
+        assert audit["counts"]["archive_with_open_contract_count"] == 1
+        assert audit["counts"]["total_issues"] == 5
+
+        assert audit["inactive_owners_with_active_meds"][0]["owner_name"] == "Archived Holding Corp"
+        assert audit["inactive_owners_with_active_meds"][0]["active_medallion_nos"] == ["8Z71"]
+        assert audit["orphan_active_medallions"] == [{"medallion_no": "8Z72", "status": "ACTIVE"}]
+        # Owner with open EXECUTED contract must be sorted first in Card 2
+        assert audit["active_owners_zero_meds"][0]["owner_name"] == "Open Contract Zero Meds LLC"
+        assert audit["active_owners_zero_meds"][0]["archive_readiness"] == "HAS_OPEN_CONTRACT"
+        safe_by_name = {
+            item["owner_name"]: item for item in audit["active_owners_zero_meds"][1:]
+        }
+        assert safe_by_name["Gramercy Fleet Associates"]["archive_readiness"] == "SAFE_TO_ARCHIVE"
+        assert safe_by_name["=Evil Formula Owner"]["archive_readiness"] == "SAFE_TO_ARCHIVE"
+
+        # 2. Verify CSV export RBAC (unauthenticated -> 302, DRIVER -> 403, STAFF -> 200)
+        export_url = reverse("contracts_cleanup_export")
+        assert client.get(export_url).status_code == 302
+
+        assert client.login(username=driver_user.username, password="testpassword123!")
+        assert client.get(export_url).status_code == 403
+        client.logout()
+
+        assert client.login(username=cs_user.username, password="testpassword123!")
+        cs_csv_resp = client.get(export_url)
+        assert cs_csv_resp.status_code == 200
+        assert cs_csv_resp["Content-Type"].startswith("text/csv")
+        csv_text = cs_csv_resp.content.decode("utf-8")
+        rows = list(csv.reader(StringIO(csv_text)))
+        assert rows[0] == [
+            "Issue Type",
+            "Priority",
+            "Owner Name",
+            "Officer",
+            "Bekman's Status",
+            "Active Medallion Count",
+            "Active Medallion Numbers",
+            "Historical Meds Count",
+            "Fleet 2.0 Status",
+            "Recommended Action",
+        ]
+        # Verify all anomaly categories and Excel formula neutralization, with NO raw numeric owner IDs
+        assert any(r[2] == "Archived Holding Corp" and r[6] == "8Z71" and r[1] == "Critical" for r in rows[1:])
+        assert any(r[0] == "Orphan Active Medallion" and r[6] == "8Z72" and r[1] == "Critical" for r in rows[1:])
+        assert any(
+            r[2] == "Open Contract Zero Meds LLC" and r[8] == "Has Open Contract (Executed)"
+            for r in rows[1:]
+        )
+        assert any(r[2] == "'=Evil Formula Owner" for r in rows[1:])
+        for forbidden_id in ("971", "99972", "973", "974", "509"):
+            assert forbidden_id not in csv_text
+        client.logout()
+
+        # 3. Verify Cleanup tab UI, filters, search, and /ops/ Scorecard Roster Health 1-to-1 match
+        assert client.login(username=ops_user.username, password="testpassword123!")
+        cleanup_resp = client.get(reverse("contracts_dashboard") + "?tab=cleanup")
+        assert cleanup_resp.status_code == 200
+        cleanup_body = html.unescape(cleanup_resp.content.decode())
+        assert "Inactive or Archived Owners With Active Medallions" in cleanup_body
+        assert "Archived Holding Corp" in cleanup_body
+        assert "8Z71" in cleanup_body
+        assert "Orphan Active Medallions" in cleanup_body
+        assert "8Z72" in cleanup_body
+        assert "Open Contract Zero Meds LLC" in cleanup_body
+        assert "Has Open Contract" in cleanup_body
+        assert "Safe to Archive" in cleanup_body
+        assert "Download Cleanup CSV" in cleanup_body
+        assert "Owner #" not in cleanup_body
+        assert "#971" not in cleanup_body
+        assert "#974" not in cleanup_body
+
+        # Quick filters on Card 2
+        open_only = client.get(reverse("contracts_dashboard") + "?tab=cleanup&archive_filter=open_contract")
+        assert [r["owner_name"] for r in open_only.context["cleanup_archive_rows"]] == [
+            "Open Contract Zero Meds LLC"
+        ]
+        safe_only = client.get(reverse("contracts_dashboard") + "?tab=cleanup&archive_filter=safe")
+        safe_names = {r["owner_name"] for r in safe_only.context["cleanup_archive_rows"]}
+        assert "Open Contract Zero Meds LLC" not in safe_names
+        assert "Gramercy Fleet Associates" in safe_names
+
+        # Search filters Card 1 by medallion number
+        med_search = client.get(reverse("contracts_dashboard") + "?tab=cleanup&q=8Z71")
+        assert [r["owner_name"] for r in med_search.context["cleanup_inactive_rows"]] == [
+            "Archived Holding Corp"
+        ]
+
+        # /ops/ Scorecard Roster Health counts match 1-to-1 and link directly to cleanup anchors
+        ops_resp = client.get("/ops/")
+        assert ops_resp.status_code == 200
+        assert ops_resp.context["roster_health"] == audit["counts"]
+        ops_body = html.unescape(ops_resp.content.decode())
+        assert "1 Inactive Owner w/ Active Meds" in ops_body
+        assert "1 Orphan Med" in ops_body
+        assert "3 Active Owners to Archive (0 Meds)" in ops_body
+        assert "?tab=cleanup#inactive-with-meds" in ops_body
+        assert "?tab=cleanup#ready-to-archive" in ops_body
+
+        # 4. Clicking Add Contract from Card 1 for inactive owner 971 holding active med 8Z71 works cleanly
+        upload_971_url = reverse("contracts_upload_owner", kwargs={"owner_id": 971})
+        upload_get = client.get(upload_971_url)
+        assert upload_get.status_code == 200
+        dropdown_by_id = {o["owner_id"]: o for o in upload_get.context["pos_owners"]}
+        assert 971 in dropdown_by_id
+        assert "[Bekman's Inactive]" in dropdown_by_id[971]["display_label"]
+
+        upload_post = client.post(
+            upload_971_url,
+            _valid_upload_payload(
+                971,
+                counterparty_name="Archived Holding Corp",
+                officer_name="Victor Vance",
+                counterparty_email="archived@holding.example",
+                pdf_file=_make_pdf("owner_971_v1.pdf", unique_tag="owner-971-inactive-active-meds"),
+            ),
+        )
+        assert upload_post.status_code == 302
+        contract_971 = OwnerContract.objects.get(pos_owner_id=971)
+
+        # Tracked Contracts and Detail must highlight EXECUTED contract on inactive owner w/ active meds in red
+        tracked_resp = client.get(reverse("contracts_dashboard") + "?tab=tracked")
+        tracked_body = html.unescape(tracked_resp.content.decode())
+        assert "Bekman's Inactive (Active Meds)" in tracked_body
+        # Contract 974 (0 active meds) keeps amber 0 Active Meds badge
+        assert "0 Active Meds" in tracked_body
+
+        detail_971 = client.get(reverse("contracts_detail", kwargs={"contract_id": contract_971.id}))
+        assert detail_971.status_code == 200
+        assert "Bekman's Inactive (Active Meds)" in html.unescape(detail_971.content.decode())
+        assert contract_974.id is not None
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (9971, 9972);")
+            cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (971, 973, 974);")
+        seeded_pos_mirror.commit()

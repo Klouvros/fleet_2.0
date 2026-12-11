@@ -10,6 +10,7 @@ from django.views.decorators.http import require_GET
 
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.permissions import user_can_write_contracts
+from apps.contracts.services import get_bekmans_roster_audit
 from apps.core.permissions import staff_required
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
@@ -179,8 +180,12 @@ def ops_dashboard(request):
         "exempt_active_owners_count": exempt_active_owners_count,
     }
 
+    roster_audit = get_bekmans_roster_audit()
+
     context = {
         "scorecard": scorecard,
+        "roster_audit": roster_audit,
+        "roster_health": roster_audit["counts"],
         "attention_contracts_top": attention_contracts_top,
         "attention_contracts_total": attention_contracts_total,
         "missing_owners_top": missing_owners_top,

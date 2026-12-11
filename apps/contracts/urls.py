@@ -10,6 +10,7 @@ urlpatterns = [
     path("documents/<int:doc_id>/pdf/", views.stream_contract_pdf, name="contracts_document_pdf"),
     path("exempt/<int:pos_owner_id>/", views.exempt_owner, name="contracts_exempt_owner"),
     path("exempt/<int:pos_owner_id>/remove/", views.remove_exemption, name="contracts_remove_exemption"),
+    path("cleanup/export/", views.export_bekmans_cleanup_csv, name="contracts_cleanup_export"),
     path("<int:contract_id>/toggle-auto-email/", views.toggle_auto_email, name="contracts_toggle_auto_email"),
     path("<int:contract_id>/delete/", views.delete_contract, name="contracts_delete"),
     # Keep catch-all contract_id route LAST after all static prefixes

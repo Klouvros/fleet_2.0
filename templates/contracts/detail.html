@@ -11,7 +11,11 @@
             </div>
             <h1 class="text-2xl font-bold text-slate-900 mt-1 flex items-center gap-2 flex-wrap">
                 <span>{{ contract.counterparty_name }}</span>
-                {% if pos_owner_inactive %}
+                {% if pos_owner_inactive and contract.status == 'EXECUTED' and owner_medallions|length > 0 %}
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
+                        Bekman's Inactive (Active Meds)
+                    </span>
+                {% elif pos_owner_inactive %}
                     <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
                         Bekman's Inactive
                     </span>

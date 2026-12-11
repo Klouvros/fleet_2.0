@@ -116,6 +116,47 @@
         </a>
     </div>
 
+    <!-- Bekman's Roster Health Bar -->
+    {% if roster_health.total_issues > 0 %}
+        <div class="w-full rounded-xl bg-white border border-slate-200 px-4 py-3 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+            <div class="flex items-center gap-3 flex-wrap">
+                <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Bekman's Roster Health
+                </span>
+
+                {% if roster_health.critical_count > 0 %}
+                    <a href="{% url 'contracts_dashboard' %}?tab=cleanup#inactive-with-meds"
+                       class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition">
+                        <span class="h-2 w-2 rounded-full bg-red-600"></span>
+                        <span>
+                            {{ roster_health.inactive_with_meds_count }} Inactive Owner{{ roster_health.inactive_with_meds_count|pluralize }} w/ Active Meds{% if roster_health.orphan_meds_count > 0 %} &middot; {{ roster_health.orphan_meds_count }} Orphan Med{{ roster_health.orphan_meds_count|pluralize }}{% endif %}
+                        </span>
+                    </a>
+                {% endif %}
+
+                {% if roster_health.ready_to_archive_count > 0 %}
+                    <a href="{% url 'contracts_dashboard' %}?tab=cleanup#ready-to-archive"
+                       class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition">
+                        <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                        <span>
+                            {{ roster_health.ready_to_archive_count }} Active Owner{{ roster_health.ready_to_archive_count|pluralize }} to Archive (0 Meds)
+                        </span>
+                    </a>
+                {% endif %}
+            </div>
+
+            <a href="{% url 'contracts_dashboard' %}?tab=cleanup"
+               class="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline whitespace-nowrap">
+                Open Bekman's Cleanup &rarr;
+            </a>
+        </div>
+    {% else %}
+        <div class="w-full rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-xs font-medium text-emerald-800 flex items-center gap-2">
+            <span class="h-2 w-2 rounded-full bg-emerald-500 shrink-0"></span>
+            <span>Bekman's Roster Clean: All active medallions belong to active owners, and no 0-medallion owners need archiving.</span>
+        </div>
+    {% endif %}
+
     <!-- Two Side-by-Side "Needs Attention" Action Cards (Compact, Max 8 Rows Each) -->
     <div class="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         <!-- Left Card: Contracts Coming Due & Expired -->

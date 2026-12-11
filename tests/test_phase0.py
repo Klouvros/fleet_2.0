@@ -79,6 +79,13 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     assert scorecard["expired_or_past_cutoff_count"] == 0
     assert scorecard["coming_due_60d_count"] == 0
 
+    # Roster health bar reflects seeded 0-active-medallion active owner (509) and 0 critical issues
+    roster_health = response.context["roster_health"]
+    assert roster_health["critical_count"] == 0
+    assert roster_health["ready_to_archive_count"] == 1
+    assert roster_health["total_issues"] == 1
+    assert "1 Active Owner to Archive (0 Meds)" in unescaped_body
+
     # Missing Contracts action queue prioritizes highest active medallion count first (excludes 509 with 0 active meds)
     missing_top = response.context["missing_owners_top"]
     assert len(missing_top) == 7
