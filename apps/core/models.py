@@ -61,3 +61,32 @@ class AuditLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.module}:{self.record_id} ({self.action})"
+
+
+class StaffModuleAccess(models.Model):
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="module_access",
+    )
+    module_key = models.CharField(max_length=50, db_index=True)
+    granted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="granted_module_access",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["module_key"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "module_key"],
+                name="uniq_staff_module_access_user_module",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user_id}:{self.module_key}"

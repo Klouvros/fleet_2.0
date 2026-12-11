@@ -26,7 +26,7 @@ from apps.contracts.models import (
     add_months,
 )
 from apps.contracts.services import get_bekmans_roster_audit, sanitize_csv_cell
-from apps.core.models import AuditLog, User
+from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.pos_mirror.models import PosOwner
 
 
@@ -45,7 +45,13 @@ def isolated_media_root(settings, tmp_path):
     return settings.MEDIA_ROOT
 
 
-def _create_staff_user(username: str, group_name: str, *, is_superuser: bool = False) -> User:
+def _create_staff_user(
+    username: str,
+    group_name: str,
+    *,
+    is_superuser: bool = False,
+    grant_contracts: bool = True,
+) -> User:
     group, _ = Group.objects.get_or_create(name=group_name)
     user = User.objects.create_user(
         username=username,
@@ -55,6 +61,8 @@ def _create_staff_user(username: str, group_name: str, *, is_superuser: bool = F
         is_superuser=is_superuser,
     )
     user.groups.add(group)
+    if grant_contracts and group_name != "Admin" and not is_superuser:
+        StaffModuleAccess.objects.get_or_create(user=user, module_key="contracts")
     return user
 
 
@@ -1250,3 +1258,31 @@ def test_bekmans_cleanup_tab_audit_csv_export_and_inactive_owner_upload(client, 
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (9971, 9972);")
             cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id IN (971, 973, 974);")
         seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_non_admin_without_contracts_module_gets_403_on_all_contract_endpoints(client, seeded_pos_mirror):
+    # Seed a contract using an Operations user WITH contracts access
+    ops_with = _create_staff_user("ops_with_contracts", "Operations", grant_contracts=True)
+    assert client.login(username=ops_with.username, password="testpassword123!")
+    assert client.post(reverse("contracts_upload"), _valid_upload_payload(501)).status_code == 302
+    contract = OwnerContract.objects.get(pos_owner_id=501)
+    doc = contract.current_doc
+    client.logout()
+
+    # Operations user WITHOUT contracts module access receives 403 on EVERY contracts endpoint
+    ops_without = _create_staff_user("ops_no_contracts", "Operations", grant_contracts=False)
+    assert client.login(username=ops_without.username, password="testpassword123!")
+
+    assert client.get(reverse("contracts_dashboard")).status_code == 403
+    assert client.get(reverse("contracts_upload")).status_code == 403
+    assert client.post(reverse("contracts_upload"), _valid_upload_payload(502)).status_code == 403
+    assert client.get(reverse("contracts_upload_owner", kwargs={"owner_id": 502})).status_code == 403
+    assert client.get(reverse("contracts_htmx_prefill") + "?owner_id=502").status_code == 403
+    assert client.get(reverse("contracts_detail", kwargs={"contract_id": contract.id})).status_code == 403
+    assert client.get(reverse("contracts_document_pdf", kwargs={"doc_id": doc.id})).status_code == 403
+    assert client.post(reverse("contracts_toggle_auto_email", kwargs={"contract_id": contract.id})).status_code == 403
+    assert client.post(reverse("contracts_exempt_owner", kwargs={"pos_owner_id": 502})).status_code == 403
+    assert client.post(reverse("contracts_remove_exemption", kwargs={"pos_owner_id": 502})).status_code == 403
+    assert client.post(reverse("contracts_delete", kwargs={"contract_id": contract.id})).status_code == 403
+    assert client.get(reverse("contracts_cleanup_export")).status_code == 403

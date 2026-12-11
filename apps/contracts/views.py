@@ -33,7 +33,7 @@ from apps.contracts.services import (
     save_contract_upload,
     toggle_contract_auto_email,
 )
-from apps.core.permissions import staff_required
+from apps.core.permissions import require_module_access
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
@@ -129,7 +129,7 @@ def _build_prefill_initial(
     return initial, None, pos_owner, owner_medallions
 
 
-@staff_required
+@require_module_access("contracts")
 @require_GET
 def contracts_dashboard(request):
     today = timezone.localdate()
@@ -339,7 +339,7 @@ def contracts_dashboard(request):
     return render(request, "contracts/dashboard.html", context)
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_write_required
 def upload_contract(request, owner_id: int | None = None):
     is_admin = user_is_contract_admin(request.user)
@@ -455,7 +455,7 @@ def upload_contract(request, owner_id: int | None = None):
     return render(request, "contracts/upload.html", context)
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_write_required
 @require_GET
 def htmx_prefill(request):
@@ -485,7 +485,7 @@ def htmx_prefill(request):
     return render(request, "contracts/_upload_form_panel.html", context)
 
 
-@staff_required
+@require_module_access("contracts")
 @require_GET
 def contract_detail(request, contract_id: int):
     contract = get_object_or_404(
@@ -522,7 +522,7 @@ def contract_detail(request, contract_id: int):
     return render(request, "contracts/detail.html", context)
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_write_required
 @require_POST
 def toggle_auto_email(request, contract_id: int):
@@ -545,7 +545,7 @@ def toggle_auto_email(request, contract_id: int):
     return redirect(next_url)
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_admin_required
 @require_POST
 def delete_contract(request, contract_id: int):
@@ -559,7 +559,7 @@ def delete_contract(request, contract_id: int):
     return redirect("contracts_dashboard")
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_write_required
 @require_POST
 def exempt_owner(request, pos_owner_id: int):
@@ -583,7 +583,7 @@ def exempt_owner(request, pos_owner_id: int):
     return redirect(next_url)
 
 
-@staff_required
+@require_module_access("contracts")
 @contracts_write_required
 @require_POST
 def remove_exemption(request, pos_owner_id: int):
@@ -602,7 +602,7 @@ def remove_exemption(request, pos_owner_id: int):
     return redirect(next_url)
 
 
-@staff_required
+@require_module_access("contracts")
 @require_GET
 @xframe_options_sameorigin
 def stream_contract_pdf(request, doc_id: int):
@@ -634,7 +634,7 @@ def stream_contract_pdf(request, doc_id: int):
     return response
 
 
-@staff_required
+@require_module_access("contracts")
 @require_GET
 def export_bekmans_cleanup_csv(request):
     """Export Bekman's Data Hygiene / Cleanup audit rows as an Excel-safe CSV (no numeric owner IDs)."""

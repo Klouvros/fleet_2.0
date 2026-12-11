@@ -104,6 +104,38 @@
                 {% endfor %}
             </div>
 
+            <!-- Module Access -->
+            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-700">Module Access</div>
+                    <p class="text-xs text-slate-500 mt-0.5">Choose which Fleet 2.0 modules this staff member can access.</p>
+                </div>
+
+                <div id="admin-modules-note"
+                     class="hidden rounded-lg bg-purple-50 border border-purple-200 px-3 py-2 text-xs font-medium text-purple-800">
+                    Admins automatically have access to all modules.
+                </div>
+
+                <div class="space-y-2.5">
+                    {% for mod in live_modules %}
+                        <label class="flex items-start gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-3 cursor-pointer hover:border-slate-300 transition">
+                            <input type="checkbox"
+                                   name="modules"
+                                   value="{{ mod.key }}"
+                                   class="module-checkbox mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                                   {% if mod.key in selected_modules %}checked{% endif %}>
+                            <span class="flex-1">
+                                <span class="block text-sm font-medium text-slate-900">{{ mod.label }}</span>
+                                <span class="block text-xs text-slate-500 mt-0.5">{{ mod.description }}</span>
+                            </span>
+                        </label>
+                    {% endfor %}
+                </div>
+                {% for err in form.modules.errors %}
+                    <p class="text-xs text-red-600">{{ err }}</p>
+                {% endfor %}
+            </div>
+
             <div class="pt-2 flex items-center gap-3">
                 <button type="submit"
                         class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
@@ -117,4 +149,41 @@
         </form>
     </section>
 </div>
+
+<script>
+(function () {
+    const roleSelect = document.getElementById("id_role");
+    const adminNote = document.getElementById("admin-modules-note");
+    const checkboxes = Array.from(document.querySelectorAll(".module-checkbox"));
+    let savedNonAdminState = checkboxes.map(function (cb) { return cb.checked; });
+
+    function syncRoleModules(fromChange) {
+        if (!roleSelect) return;
+        const isAdmin = roleSelect.value === "Admin";
+        if (isAdmin) {
+            if (fromChange) {
+                savedNonAdminState = checkboxes.map(function (cb) { return cb.checked; });
+            }
+            checkboxes.forEach(function (cb) {
+                cb.checked = true;
+                cb.disabled = true;
+            });
+            if (adminNote) adminNote.classList.remove("hidden");
+        } else {
+            checkboxes.forEach(function (cb, idx) {
+                cb.disabled = false;
+                if (fromChange) {
+                    cb.checked = Boolean(savedNonAdminState[idx]);
+                }
+            });
+            if (adminNote) adminNote.classList.add("hidden");
+        }
+    }
+
+    if (roleSelect) {
+        roleSelect.addEventListener("change", function () { syncRoleModules(true); });
+        syncRoleModules(false);
+    }
+})();
+</script>
 {% endblock %}

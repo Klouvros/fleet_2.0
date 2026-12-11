@@ -90,6 +90,7 @@
                         <th class="px-5 py-3">Name</th>
                         <th class="px-5 py-3">Email</th>
                         <th class="px-5 py-3">Role</th>
+                        <th class="px-5 py-3">Modules</th>
                         <th class="px-5 py-3">Status</th>
                         <th class="px-5 py-3">Last Login</th>
                         <th class="px-5 py-3 text-right">Actions</th>
@@ -123,6 +124,25 @@
                                     {% if staff.is_superuser %}
                                         <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-900 text-white">
                                             Superuser
+                                        </span>
+                                    {% endif %}
+                                </div>
+                            </td>
+                            <td class="px-5 py-3.5">
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                    {% if row.is_admin_role %}
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-purple-50 text-purple-700 border border-purple-200">
+                                            All Modules (Admin)
+                                        </span>
+                                    {% elif row.module_labels %}
+                                        {% for label in row.module_labels %}
+                                            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                {{ label }}
+                                            </span>
+                                        {% endfor %}
+                                    {% else %}
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                                            No Modules
                                         </span>
                                     {% endif %}
                                 </div>
@@ -181,7 +201,7 @@
                         {% endwith %}
                     {% empty %}
                         <tr>
-                            <td colspan="6" class="px-5 py-8 text-center text-slate-500">
+                            <td colspan="7" class="px-5 py-8 text-center text-slate-500">
                                 No staff accounts found{% if query %} matching "{{ query }}"{% endif %}.
                             </td>
                         </tr>

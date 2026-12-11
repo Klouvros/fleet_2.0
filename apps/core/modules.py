@@ -1,0 +1,81 @@
+from apps.core.models import StaffModuleAccess, User
+
+ADMIN_GROUP_NAME = "Admin"
+
+MODULE_REGISTRY = (
+    {
+        "key": "contracts",
+        "label": "Medallion Owner Contracts",
+        "description": "Owner contracts, PDF uploads, exemptions, and Bekman's Cleanup.",
+        "url_name": "contracts_dashboard",
+        "is_live": True,
+    },
+)
+
+MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}
+
+
+def get_live_modules() -> tuple[dict, ...]:
+    """Return live operational modules shown in navigation and Staff & Access checkboxes."""
+    return tuple(m for m in MODULE_REGISTRY if m.get("is_live"))
+
+
+def get_valid_module_keys() -> set[str]:
+    """Return the set of all valid module keys from MODULE_REGISTRY."""
+    return {m["key"] for m in MODULE_REGISTRY}
+
+
+def is_admin_user(user) -> bool:
+    """Return True if authenticated, active STAFF user is in Admin group or is_superuser."""
+    if not getattr(user, "is_authenticated", False):
+        return False
+    if not getattr(user, "is_active", False):
+        return False
+    if getattr(user, "user_type", None) != User.UserType.STAFF:
+        return False
+    return bool(user.is_superuser or user.groups.filter(name=ADMIN_GROUP_NAME).exists())
+
+
+def get_user_module_keys(user) -> set[str]:
+    """
+    Return the set of live module keys accessible to `user`.
+    - Admins/superusers automatically receive all live module keys.
+    - Non-admin STAFF accounts query StaffModuleAccess once and cache the set
+      on `user._cached_module_keys` for the request lifecycle.
+    """
+    if not getattr(user, "is_authenticated", False):
+        return set()
+    if not getattr(user, "is_active", False):
+        return set()
+    if getattr(user, "user_type", None) != User.UserType.STAFF:
+        return set()
+
+    if is_admin_user(user):
+        return {m["key"] for m in get_live_modules()}
+
+    cached = getattr(user, "_cached_module_keys", None)
+    if cached is not None:
+        return set(cached)
+
+    live_keys = {m["key"] for m in get_live_modules()}
+    granted = set(
+        StaffModuleAccess.objects.filter(
+            user_id=user.pk,
+            module_key__in=live_keys,
+        ).values_list("module_key", flat=True)
+    )
+    user._cached_module_keys = granted
+    return set(granted)
+
+
+def has_module_access(user, module_key: str) -> bool:
+    """Return True if user is an active STAFF Admin or has explicit access to module_key."""
+    if not getattr(user, "is_authenticated", False):
+        return False
+    if not getattr(user, "is_active", False):
+        return False
+    if getattr(user, "user_type", None) != User.UserType.STAFF:
+        return False
+    if is_admin_user(user):
+        return True
+    return module_key in get_user_module_keys(user)

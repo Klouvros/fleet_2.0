@@ -1,6 +1,7 @@
 from django.db import OperationalError, ProgrammingError
 from django.utils import timezone
 
+from apps.core.modules import get_user_module_keys, is_admin_user
 from apps.pos_mirror.models import PosSyncHeartbeat
 
 SYNC_FRESHNESS_THRESHOLD_MINUTES = 15
@@ -48,4 +49,24 @@ def pos_sync_status(request):
             "label": label,
             "last_success_at": heartbeat.last_success_at,
         }
+    }
+
+
+def staff_access_context(request):
+    """Expose allowed_modules and is_admin_staff to all templates without extra DB queries."""
+    user = getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        return {
+            "allowed_modules": set(),
+            "is_admin_staff": False,
+        }
+    try:
+        admin_flag = is_admin_user(user)
+        modules = get_user_module_keys(user)
+    except (OperationalError, ProgrammingError):
+        admin_flag = False
+        modules = set()
+    return {
+        "allowed_modules": modules,
+        "is_admin_staff": admin_flag,
     }
