@@ -1,0 +1,570 @@
+import html
+import logging
+from email.utils import formataddr
+
+from django.core.mail import EmailMultiAlternatives
+from django.core.mail.backends.smtp import EmailBackend
+from django.db import transaction
+from django.utils import timezone
+
+from apps.core.context_processors import SYNC_FRESHNESS_THRESHOLD_MINUTES
+from apps.notifications.models import (
+    MedallionRosterSnapshot,
+    NotificationDeliveryLog,
+    NotificationRule,
+    SmtpSettings,
+)
+from apps.pos_mirror.models import PosMedallion, PosOwner, PosSyncHeartbeat
+
+logger = logging.getLogger(__name__)
+
+OPS_DASHBOARD_LINK = "https://ops.qmlfleet2.com/ops/"
+
+
+def _format_vehicle_summary(medallion: PosMedallion) -> str:
+    parts: list[str] = []
+    if medallion.make_year and medallion.make_year.strip():
+        parts.append(medallion.make_year.strip())
+    if medallion.maker and medallion.maker.strip():
+        parts.append(medallion.maker.strip().title())
+    if medallion.model and medallion.model.strip():
+        parts.append(medallion.model.strip().title())
+    return " ".join(parts)
+
+
+def send_configured_email(
+    *,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    recipients: list[str],
+    smtp_config: SmtpSettings | None = None,
+) -> int:
+    """
+    Send an email using a dynamically instantiated Django SMTP EmailBackend
+    configured from the Admin-managed SmtpSettings singleton (no restart required).
+    """
+    cfg = smtp_config or SmtpSettings.get_solo()
+    clean_recipients = [r.strip() for r in recipients if r and r.strip()]
+    if not clean_recipients:
+        raise ValueError("No valid recipient email addresses configured.")
+    if not (cfg.host or "").strip():
+        raise ValueError("SMTP host is not configured.")
+
+    password = cfg.get_password()
+    if not password:
+        raise ValueError("SMTP password is not configured.")
+
+    from_addr = (cfg.from_email or cfg.username or "").strip()
+    if not from_addr:
+        raise ValueError("SMTP From Email or Username must be configured.")
+
+    from_name = (cfg.from_name or "").strip()
+    formatted_from = formataddr((from_name, from_addr)) if from_name else from_addr
+
+    backend = EmailBackend(
+        host=cfg.host.strip(),
+        port=int(cfg.port or 587),
+        username=(cfg.username or "").strip(),
+        password=password,
+        use_tls=bool(cfg.use_tls),
+        use_ssl=bool(cfg.use_ssl),
+        fail_silently=False,
+        timeout=15,
+    )
+
+    message = EmailMultiAlternatives(
+        subject=subject,
+        body=text_body,
+        from_email=formatted_from,
+        to=clean_recipients,
+        connection=backend,
+    )
+    if html_body:
+        message.attach_alternative(html_body, "text/html")
+
+    sent_count = backend.send_messages([message])
+    if not sent_count:
+        raise RuntimeError("SMTP server did not accept the message.")
+    return sent_count
+
+
+def _heartbeat_is_fresh(now) -> tuple[bool, str]:
+    heartbeat = PosSyncHeartbeat.objects.order_by("-last_success_at").first()
+    if not heartbeat or not heartbeat.last_success_at:
+        return False, "Bekman's sync heartbeat is missing."
+    if (heartbeat.status or "").strip().upper() != "OK":
+        return False, f"Bekman's sync heartbeat status is '{heartbeat.status}'."
+    age_seconds = max(0, (now - heartbeat.last_success_at).total_seconds())
+    if age_seconds > SYNC_FRESHNESS_THRESHOLD_MINUTES * 60:
+        age_minutes = int(age_seconds // 60)
+        return (
+            False,
+            f"Bekman's sync heartbeat is stale ({age_minutes}m old; threshold {SYNC_FRESHNESS_THRESHOLD_MINUTES}m).",
+        )
+    return True, ""
+
+
+def _build_roster_change_email(
+    *,
+    added_items: list[dict],
+    removed_items: list[dict],
+) -> tuple[str, str, str]:
+    subject_parts: list[str] = []
+    if added_items:
+        subject_parts.append(f"+{len(added_items)} Added")
+    if removed_items:
+        subject_parts.append(f"-{len(removed_items)} Removed")
+    subject = f"[Fleet 2.0] Medallion Roster Update: {', '.join(subject_parts)}"
+
+    text_lines = [
+        "Fleet 2.0 detected changes to Bekman's active medallion roster:",
+        "",
+    ]
+    if added_items:
+        text_lines.append(f"ADDED TO ACTIVE ROSTER ({len(added_items)}):")
+        for item in added_items:
+            vehicle_part = f"{item['plate']} {item['vehicle_summary']}".strip()
+            text_lines.append(
+                f"  + {item['medallion_no']} | Owner: {item['owner_name'] or '-'}"
+                f"{' | ' + vehicle_part if vehicle_part else ''}"
+            )
+        text_lines.append("")
+
+    if removed_items:
+        text_lines.append(f"REMOVED FROM ACTIVE ROSTER ({len(removed_items)}):")
+        for item in removed_items:
+            vehicle_part = f"{item['plate']} {item['vehicle_summary']}".strip()
+            text_lines.append(
+                f"  - {item['medallion_no']} | Owner: {item['owner_name'] or '-'}"
+                f"{' | ' + vehicle_part if vehicle_part else ''}"
+                f" | Bekman's Status: {item['current_bekmans_status']}"
+            )
+        text_lines.append("")
+
+    text_lines.append(f"Open Fleet 2.0 Operations: {OPS_DASHBOARD_LINK}")
+    text_body = "\n".join(text_lines)
+
+    html_sections: list[str] = []
+    if added_items:
+        added_rows = "".join(
+            "<tr>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;color:#065f46;'>{html.escape(item['medallion_no'])}</td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#0f172a;'>{html.escape(item['owner_name'] or '-')}</td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#475569;'>{html.escape((item['plate'] + ' ' + item['vehicle_summary']).strip() or '-')}</td>"
+            "</tr>"
+            for item in added_items
+        )
+        html_sections.append(
+            f"<h3 style='margin:18px 0 8px;font-size:15px;color:#065f46;'>Added to Active Roster ({len(added_items)})</h3>"
+            "<table style='width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;'>"
+            "<thead><tr style='background:#f8fafc;text-align:left;color:#475569;'>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Medallion #</th>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Owner Name</th>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Plate / Vehicle</th>"
+            "</tr></thead>"
+            f"<tbody>{added_rows}</tbody></table>"
+        )
+
+    if removed_items:
+        removed_rows = "".join(
+            "<tr>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;color:#991b1b;'>{html.escape(item['medallion_no'])}</td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#0f172a;'>{html.escape(item['owner_name'] or '-')}</td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#475569;'>{html.escape((item['plate'] + ' ' + item['vehicle_summary']).strip() or '-')}</td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#991b1b;'>{html.escape(item['current_bekmans_status'])}</td>"
+            "</tr>"
+            for item in removed_items
+        )
+        html_sections.append(
+            f"<h3 style='margin:18px 0 8px;font-size:15px;color:#991b1b;'>Removed from Active Roster ({len(removed_items)})</h3>"
+            "<table style='width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;'>"
+            "<thead><tr style='background:#f8fafc;text-align:left;color:#475569;'>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Medallion #</th>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Owner Name</th>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Plate / Vehicle</th>"
+            "<th style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>Current Bekman's Status</th>"
+            "</tr></thead>"
+            f"<tbody>{removed_rows}</tbody></table>"
+        )
+
+    html_body = (
+        "<!DOCTYPE html><html><body style='font-family:Segoe UI,Arial,sans-serif;color:#0f172a;max-width:680px;margin:0 auto;padding:16px;'>"
+        "<h2 style='margin:0 0 6px;font-size:18px;color:#0f172a;'>Fleet 2.0 &middot; Medallion Roster Update</h2>"
+        "<p style='margin:0 0 12px;font-size:13px;color:#475569;'>Changes were detected in Bekman's active medallion roster.</p>"
+        + "".join(html_sections)
+        + f"<p style='margin:20px 0 0;font-size:13px;'><a href='{OPS_DASHBOARD_LINK}' style='display:inline-block;padding:8px 14px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;'>Open Fleet 2.0 Operations &rarr;</a></p>"
+        "</body></html>"
+    )
+
+    return subject, text_body, html_body
+
+
+def _build_change_summary(added_nos: list[str], removed_nos: list[str]) -> str:
+    parts: list[str] = []
+    if added_nos:
+        parts.append(f"Added ({len(added_nos)}): {', '.join(added_nos)}")
+    if removed_nos:
+        parts.append(f"Removed ({len(removed_nos)}): {', '.join(removed_nos)}")
+    return " | ".join(parts)
+
+
+def _apply_snapshot_updates(
+    *,
+    current_active: dict[str, dict],
+    existing_snapshots: dict[str, MedallionRosterSnapshot],
+    added_nos: list[str],
+    removed_nos: list[str],
+    now,
+) -> None:
+    if removed_nos:
+        MedallionRosterSnapshot.objects.filter(medallion_no__in=removed_nos).delete()
+
+    if added_nos:
+        MedallionRosterSnapshot.objects.bulk_create(
+            [
+                MedallionRosterSnapshot(
+                    medallion_no=med_no,
+                    owner_name=current_active[med_no]["owner_name"],
+                    plate=current_active[med_no]["plate"],
+                    vehicle_summary=current_active[med_no]["vehicle_summary"],
+                    status=current_active[med_no]["status"],
+                )
+                for med_no in added_nos
+            ]
+        )
+
+    to_update: list[MedallionRosterSnapshot] = []
+    for med_no, snap in existing_snapshots.items():
+        if med_no not in current_active:
+            continue
+        cur = current_active[med_no]
+        if (
+            snap.owner_name != cur["owner_name"]
+            or snap.plate != cur["plate"]
+            or snap.vehicle_summary != cur["vehicle_summary"]
+            or snap.status != cur["status"]
+        ):
+            snap.owner_name = cur["owner_name"]
+            snap.plate = cur["plate"]
+            snap.vehicle_summary = cur["vehicle_summary"]
+            snap.status = cur["status"]
+            snap.last_seen_at = now
+            to_update.append(snap)
+
+    if to_update:
+        MedallionRosterSnapshot.objects.bulk_update(
+            to_update,
+            ["owner_name", "plate", "vehicle_summary", "status", "last_seen_at"],
+        )
+
+
+def run_medallion_roster_check(*, dry_run: bool = False) -> dict:
+    """
+    Compare current active Bekman's medallions against MedallionRosterSnapshot
+    and send a consolidated email alert on additions/removals.
+    """
+    now = timezone.now()
+    smtp_config = SmtpSettings.get_solo()
+    rule, _ = NotificationRule.objects.get_or_create(
+        rule_key=NotificationRule.RULE_MEDALLION_ROSTER_CHANGE,
+        defaults={
+            "name": "Medallion Added or Removed",
+            "description": (
+                "Sends an email whenever an active medallion is added to or "
+                "removed from Bekman's active roster."
+            ),
+            "is_enabled": True,
+            "recipients": "kosta@qmltaxi.com",
+        },
+    )
+
+    # Guard 0: Verify Bekman's sync heartbeat is fresh and healthy
+    is_fresh, stale_reason = _heartbeat_is_fresh(now)
+    if not is_fresh:
+        logger.warning("Skipping medallion roster check: %s", stale_reason)
+        return {
+            "status": "SKIPPED_STALE_SYNC",
+            "message": f"Skipped: {stale_reason}",
+            "added": [],
+            "removed": [],
+        }
+
+    # Fetch current active medallions keyed by normalized medallion_no
+    owner_names_by_id = dict(
+        PosOwner.objects.values_list("owner_id", "owner_name")
+    )
+    current_active: dict[str, dict] = {}
+    for med in PosMedallion.objects.active().order_by("medallion_no", "-taxi_id"):
+        med_no = (med.medallion_no or "").strip().upper()
+        if not med_no or med_no in current_active:
+            continue
+        owner_name = (
+            (owner_names_by_id.get(med.owner_id) or "").strip()
+            or (med.company_name or "").strip()
+            or (med.owner_name or "").strip()
+        )
+        current_active[med_no] = {
+            "medallion_no": med_no,
+            "owner_name": owner_name,
+            "plate": (med.plate or "").strip(),
+            "vehicle_summary": _format_vehicle_summary(med),
+            "status": (med.status or "").strip() or f"Status {med.status_id}",
+        }
+
+    existing_snapshots: dict[str, MedallionRosterSnapshot] = {
+        snap.medallion_no: snap for snap in MedallionRosterSnapshot.objects.all()
+    }
+
+    # Safety Guard 1: Never treat an empty mirror as mass removals when baseline exists
+    if len(current_active) == 0 and len(existing_snapshots) > 0:
+        msg = (
+            "Aborted: Bekman's active medallion mirror returned 0 rows while "
+            f"{len(existing_snapshots)} baseline rows exist. Snapshot preserved."
+        )
+        logger.warning(msg)
+        return {
+            "status": "ABORTED_EMPTY_MIRROR",
+            "message": msg,
+            "added": [],
+            "removed": [],
+        }
+
+    # Safety Guard 2: Cold-start baseline seed (silent, no email)
+    if len(existing_snapshots) == 0 and len(current_active) > 0:
+        summary = (
+            f"Seeded baseline with {len(current_active)} active medallions. No email sent."
+        )
+        if dry_run:
+            return {
+                "status": "DRY_RUN",
+                "message": f"[DRY-RUN] Would seed baseline with {len(current_active)} active medallions.",
+                "added": [],
+                "removed": [],
+            }
+
+        with transaction.atomic():
+            MedallionRosterSnapshot.objects.bulk_create(
+                [
+                    MedallionRosterSnapshot(
+                        medallion_no=item["medallion_no"],
+                        owner_name=item["owner_name"],
+                        plate=item["plate"],
+                        vehicle_summary=item["vehicle_summary"],
+                        status=item["status"],
+                    )
+                    for item in current_active.values()
+                ]
+            )
+            rule.last_checked_at = now
+            rule.save(update_fields=["last_checked_at", "updated_at"])
+            NotificationDeliveryLog.objects.create(
+                rule=rule,
+                rule_key=rule.rule_key,
+                status=NotificationDeliveryLog.Status.BASELINE_SEEDED,
+                summary=summary,
+            )
+        return {
+            "status": NotificationDeliveryLog.Status.BASELINE_SEEDED,
+            "message": summary,
+            "added": [],
+            "removed": [],
+        }
+
+    added_nos = sorted(set(current_active.keys()) - set(existing_snapshots.keys()))
+    removed_nos = sorted(set(existing_snapshots.keys()) - set(current_active.keys()))
+
+    # No roster changes -> silently refresh metadata & last_checked_at
+    if not added_nos and not removed_nos:
+        if not dry_run:
+            with transaction.atomic():
+                _apply_snapshot_updates(
+                    current_active=current_active,
+                    existing_snapshots=existing_snapshots,
+                    added_nos=[],
+                    removed_nos=[],
+                    now=now,
+                )
+                rule.last_checked_at = now
+                rule.save(update_fields=["last_checked_at", "updated_at"])
+        return {
+            "status": "NO_CHANGES",
+            "message": f"No roster changes ({len(current_active)} active medallions tracked).",
+            "added": [],
+            "removed": [],
+        }
+
+    # Enrich removed medallions with their latest non-active status in pos_medallions,
+    # preferring the row matching the previously active car's plate when duplicate TAXIIDs exist.
+    latest_removed_status: dict[str, str] = {}
+    if removed_nos:
+        removed_by_med: dict[str, list[PosMedallion]] = {}
+        for med in PosMedallion.objects.filter(medallion_no__in=removed_nos).order_by(
+            "medallion_no", "-taxi_id"
+        ):
+            med_key = (med.medallion_no or "").strip().upper()
+            removed_by_med.setdefault(med_key, []).append(med)
+
+        for med_no in removed_nos:
+            candidates = removed_by_med.get(med_no, [])
+            if not candidates:
+                continue
+            snap_plate = (existing_snapshots[med_no].plate or "").strip().upper()
+            chosen = next(
+                (m for m in candidates if snap_plate and (m.plate or "").strip().upper() == snap_plate),
+                candidates[0],
+            )
+            latest_removed_status[med_no] = (
+                (chosen.status or "").strip() or f"Status {chosen.status_id}"
+            )
+
+    added_items = [current_active[med_no] for med_no in added_nos]
+    removed_items = []
+    for med_no in removed_nos:
+        snap = existing_snapshots[med_no]
+        removed_items.append(
+            {
+                "medallion_no": med_no,
+                "owner_name": snap.owner_name,
+                "plate": snap.plate,
+                "vehicle_summary": snap.vehicle_summary,
+                "current_bekmans_status": latest_removed_status.get(
+                    med_no, "Removed from Bekman's"
+                ),
+            }
+        )
+
+    subject, text_body, html_body = _build_roster_change_email(
+        added_items=added_items,
+        removed_items=removed_items,
+    )
+    summary = _build_change_summary(added_nos, removed_nos)
+    recipients = rule.get_recipient_list()
+    recipients_csv = ", ".join(recipients)
+
+    if dry_run:
+        NotificationDeliveryLog.objects.create(
+            rule=rule,
+            rule_key=rule.rule_key,
+            status=NotificationDeliveryLog.Status.DRY_RUN,
+            recipients=recipients_csv,
+            subject=subject,
+            summary=summary,
+        )
+        return {
+            "status": NotificationDeliveryLog.Status.DRY_RUN,
+            "message": f"[DRY-RUN] {summary}",
+            "added": added_nos,
+            "removed": removed_nos,
+        }
+
+    if not smtp_config.master_enabled or not rule.is_enabled:
+        disabled_reason = (
+            "Master email notifications switch is OFF."
+            if not smtp_config.master_enabled
+            else "Rule is turned OFF."
+        )
+        with transaction.atomic():
+            _apply_snapshot_updates(
+                current_active=current_active,
+                existing_snapshots=existing_snapshots,
+                added_nos=added_nos,
+                removed_nos=removed_nos,
+                now=now,
+            )
+            rule.last_checked_at = now
+            rule.save(update_fields=["last_checked_at", "updated_at"])
+            NotificationDeliveryLog.objects.create(
+                rule=rule,
+                rule_key=rule.rule_key,
+                status=NotificationDeliveryLog.Status.SKIPPED_DISABLED,
+                recipients=recipients_csv,
+                subject=subject,
+                summary=f"{summary} ({disabled_reason})",
+            )
+        return {
+            "status": NotificationDeliveryLog.Status.SKIPPED_DISABLED,
+            "message": f"Skipped (disabled): {summary}",
+            "added": added_nos,
+            "removed": removed_nos,
+        }
+
+    if not recipients or not smtp_config.has_password:
+        err_msg = (
+            "No valid recipient email addresses configured for this rule."
+            if not recipients
+            else "SMTP password is not set in Settings -> Email & SMTP."
+        )
+        rule.last_checked_at = now
+        rule.save(update_fields=["last_checked_at", "updated_at"])
+        NotificationDeliveryLog.objects.create(
+            rule=rule,
+            rule_key=rule.rule_key,
+            status=NotificationDeliveryLog.Status.FAILED,
+            recipients=recipients_csv,
+            subject=subject,
+            summary=summary,
+            error_message=err_msg,
+        )
+        return {
+            "status": NotificationDeliveryLog.Status.FAILED,
+            "message": f"Failed: {err_msg}",
+            "added": added_nos,
+            "removed": removed_nos,
+        }
+
+    try:
+        send_configured_email(
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            recipients=recipients,
+            smtp_config=smtp_config,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_text = str(exc)[:1000]
+        logger.exception("Failed sending medallion roster alert email")
+        rule.last_checked_at = now
+        rule.save(update_fields=["last_checked_at", "updated_at"])
+        NotificationDeliveryLog.objects.create(
+            rule=rule,
+            rule_key=rule.rule_key,
+            status=NotificationDeliveryLog.Status.FAILED,
+            recipients=recipients_csv,
+            subject=subject,
+            summary=summary,
+            error_message=err_text,
+        )
+        return {
+            "status": NotificationDeliveryLog.Status.FAILED,
+            "message": f"SMTP send failed: {err_text}",
+            "added": added_nos,
+            "removed": removed_nos,
+        }
+
+    with transaction.atomic():
+        _apply_snapshot_updates(
+            current_active=current_active,
+            existing_snapshots=existing_snapshots,
+            added_nos=added_nos,
+            removed_nos=removed_nos,
+            now=now,
+        )
+        rule.last_checked_at = now
+        rule.last_sent_at = now
+        rule.save(update_fields=["last_checked_at", "last_sent_at", "updated_at"])
+        NotificationDeliveryLog.objects.create(
+            rule=rule,
+            rule_key=rule.rule_key,
+            status=NotificationDeliveryLog.Status.SENT,
+            recipients=recipients_csv,
+            subject=subject,
+            summary=summary,
+        )
+
+    return {
+        "status": NotificationDeliveryLog.Status.SENT,
+        "message": f"Sent alert to {recipients_csv}: {summary}",
+        "added": added_nos,
+        "removed": removed_nos,
+    }
