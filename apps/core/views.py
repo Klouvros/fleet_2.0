@@ -1,17 +1,34 @@
 from collections import Counter
 from datetime import timedelta
 
-from django.db import DatabaseError, connection
+from django.contrib import messages
+from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.forms import PasswordChangeForm
+from django.contrib.auth.models import Group
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.http import JsonResponse
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.http import require_GET
+from django.views.decorators.http import require_GET, require_POST
 
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.permissions import user_can_write_contracts
 from apps.contracts.services import get_bekmans_roster_audit
-from apps.core.permissions import staff_required
+from apps.core.forms import (
+    ALL_STAFF_ROLE_GROUPS,
+    STAFF_ROLE_ADMIN,
+    STAFF_ROLE_OPERATIONS,
+    STAFF_ROLE_READ_ONLY,
+    StaffCreateForm,
+    StaffEditForm,
+    StaffPasswordResetForm,
+    count_other_active_admins,
+    get_user_staff_role,
+    user_is_active_admin,
+)
+from apps.core.models import AuditLog, User
+from apps.core.permissions import admin_required, staff_required
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
@@ -195,3 +212,319 @@ def ops_dashboard(request):
         "active_owners_count": active_owners_count,
     }
     return render(request, "ops/dashboard.html", context)
+
+
+def _assign_single_staff_role(user: User, role_name: str) -> None:
+    """Replace any existing staff role group memberships with strictly the chosen role."""
+    existing_role_groups = Group.objects.filter(name__in=ALL_STAFF_ROLE_GROUPS)
+    if existing_role_groups.exists():
+        user.groups.remove(*existing_role_groups)
+    target_group, _ = Group.objects.get_or_create(name=role_name)
+    user.groups.add(target_group)
+
+
+@admin_required
+@require_GET
+def staff_directory(request):
+    query = request.GET.get("q", "").strip()
+    status_filter = request.GET.get("status", "active").strip().lower()
+    if status_filter not in ("active", "disabled", "all"):
+        status_filter = "active"
+
+    all_staff = list(
+        User.objects.filter(user_type=User.UserType.STAFF)
+        .prefetch_related("groups")
+        .order_by("-is_active", "username")
+    )
+
+    summary = {
+        "total_staff": len(all_staff),
+        "active_staff": 0,
+        "admins": 0,
+        "operations": 0,
+        "read_only": 0,
+        "disabled": 0,
+    }
+    enriched_rows = []
+    for staff_user in all_staff:
+        role_label = get_user_staff_role(staff_user)
+        if staff_user.is_active:
+            summary["active_staff"] += 1
+        else:
+            summary["disabled"] += 1
+
+        if role_label == STAFF_ROLE_ADMIN:
+            summary["admins"] += 1
+        elif role_label == STAFF_ROLE_OPERATIONS:
+            summary["operations"] += 1
+        else:
+            summary["read_only"] += 1
+
+        enriched_rows.append(
+            {
+                "user": staff_user,
+                "full_name": staff_user.get_full_name().strip(),
+                "role": role_label,
+                "is_self": staff_user.pk == request.user.pk,
+            }
+        )
+
+    filtered_rows = enriched_rows
+    if status_filter == "active":
+        filtered_rows = [r for r in filtered_rows if r["user"].is_active]
+    elif status_filter == "disabled":
+        filtered_rows = [r for r in filtered_rows if not r["user"].is_active]
+
+    if query:
+        q_lower = query.lower()
+        filtered_rows = [
+            r
+            for r in filtered_rows
+            if q_lower in (r["user"].username or "").lower()
+            or q_lower in (r["user"].first_name or "").lower()
+            or q_lower in (r["user"].last_name or "").lower()
+            or q_lower in (r["full_name"] or "").lower()
+            or q_lower in (r["user"].email or "").lower()
+        ]
+
+    context = {
+        "query": query,
+        "status_filter": status_filter,
+        "summary": summary,
+        "staff_rows": filtered_rows,
+    }
+    return render(request, "core/staff_directory.html", context)
+
+
+@admin_required
+def staff_create(request):
+    if request.method == "POST":
+        form = StaffCreateForm(request.POST)
+        if form.is_valid():
+            data = form.cleaned_data
+            with transaction.atomic():
+                new_user = User.objects.create_user(
+                    username=data["username"],
+                    email=data["email"],
+                    password=data["password"],
+                    first_name=data["first_name"],
+                    last_name=data["last_name"],
+                    user_type=User.UserType.STAFF,
+                    is_active=True,
+                    is_staff=False,
+                    is_superuser=False,
+                )
+                _assign_single_staff_role(new_user, data["role"])
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id=str(new_user.pk),
+                    action="STAFF_CREATED",
+                    diff_json={
+                        "username": new_user.username,
+                        "first_name": new_user.first_name,
+                        "last_name": new_user.last_name,
+                        "email": new_user.email,
+                        "role": data["role"],
+                        "user_type": new_user.user_type,
+                    },
+                )
+            messages.success(
+                request,
+                f"Created staff account '{new_user.username}' with role {data['role']}.",
+            )
+            return redirect("staff_directory")
+    else:
+        form = StaffCreateForm()
+
+    return render(request, "core/staff_create.html", {"form": form})
+
+
+@admin_required
+def staff_edit(request, user_id: int):
+    target_user = get_object_or_404(
+        User.objects.prefetch_related("groups"),
+        pk=user_id,
+        user_type=User.UserType.STAFF,
+    )
+    old_role = get_user_staff_role(target_user)
+
+    if request.method == "POST":
+        form = StaffEditForm(
+            request.POST,
+            actor=request.user,
+            target_user=target_user,
+        )
+        if form.is_valid():
+            data = form.cleaned_data
+            new_role = data["role"]
+            diff: dict = {"username": target_user.username}
+
+            if target_user.first_name != data["first_name"]:
+                diff["first_name"] = {"old": target_user.first_name, "new": data["first_name"]}
+            if target_user.last_name != data["last_name"]:
+                diff["last_name"] = {"old": target_user.last_name, "new": data["last_name"]}
+            if target_user.email != data["email"]:
+                diff["email"] = {"old": target_user.email, "new": data["email"]}
+            diff["role"] = {"old": old_role, "new": new_role}
+
+            action = "STAFF_ROLE_CHANGED" if old_role != new_role else "STAFF_UPDATED"
+
+            with transaction.atomic():
+                target_user.first_name = data["first_name"]
+                target_user.last_name = data["last_name"]
+                target_user.email = data["email"]
+                target_user.save(update_fields=["first_name", "last_name", "email"])
+                _assign_single_staff_role(target_user, new_role)
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id=str(target_user.pk),
+                    action=action,
+                    diff_json=diff,
+                )
+
+            messages.success(
+                request,
+                f"Updated staff account '{target_user.username}' (Role: {new_role}).",
+            )
+            return redirect("staff_directory")
+    else:
+        form = StaffEditForm(
+            initial={
+                "first_name": target_user.first_name,
+                "last_name": target_user.last_name,
+                "email": target_user.email,
+                "role": old_role,
+            },
+            actor=request.user,
+            target_user=target_user,
+        )
+
+    return render(
+        request,
+        "core/staff_edit.html",
+        {
+            "form": form,
+            "target_user": target_user,
+            "current_role": old_role,
+            "is_self": target_user.pk == request.user.pk,
+        },
+    )
+
+
+@admin_required
+def staff_reset_password(request, user_id: int):
+    target_user = get_object_or_404(
+        User,
+        pk=user_id,
+        user_type=User.UserType.STAFF,
+    )
+
+    if request.method == "POST":
+        form = StaffPasswordResetForm(request.POST, target_user=target_user)
+        if form.is_valid():
+            with transaction.atomic():
+                target_user.set_password(form.cleaned_data["new_password"])
+                target_user.save(update_fields=["password"])
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id=str(target_user.pk),
+                    action="STAFF_PASSWORD_RESET",
+                    diff_json={
+                        "username": target_user.username,
+                    },
+                )
+            if target_user.pk == request.user.pk:
+                update_session_auth_hash(request, target_user)
+            messages.success(
+                request,
+                f"Reset password for '{target_user.username}'. Share the temporary password securely.",
+            )
+            return redirect("staff_directory")
+    else:
+        form = StaffPasswordResetForm(target_user=target_user)
+
+    return render(
+        request,
+        "core/staff_reset_password.html",
+        {
+            "form": form,
+            "target_user": target_user,
+        },
+    )
+
+
+@admin_required
+@require_POST
+def staff_toggle_active(request, user_id: int):
+    with transaction.atomic():
+        target_user = get_object_or_404(
+            User.objects.select_for_update(),
+            pk=user_id,
+            user_type=User.UserType.STAFF,
+        )
+
+        if target_user.is_active:
+            if target_user.pk == request.user.pk:
+                messages.error(request, "You cannot disable your own account.")
+                return redirect("staff_directory")
+            if user_is_active_admin(target_user) and count_other_active_admins(target_user.pk) == 0:
+                messages.error(request, "Cannot disable the last active Admin account.")
+                return redirect("staff_directory")
+
+            target_user.is_active = False
+            target_user.save(update_fields=["is_active"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="core",
+                record_id=str(target_user.pk),
+                action="STAFF_DISABLED",
+                diff_json={
+                    "username": target_user.username,
+                    "is_active": {"old": True, "new": False},
+                },
+            )
+            messages.success(request, f"Disabled staff account '{target_user.username}'.")
+        else:
+            target_user.is_active = True
+            target_user.save(update_fields=["is_active"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="core",
+                record_id=str(target_user.pk),
+                action="STAFF_REACTIVATED",
+                diff_json={
+                    "username": target_user.username,
+                    "is_active": {"old": False, "new": True},
+                },
+            )
+            messages.success(request, f"Reactivated staff account '{target_user.username}'.")
+
+    return redirect("staff_directory")
+
+
+@staff_required
+def account_password_change(request):
+    if request.method == "POST":
+        form = PasswordChangeForm(user=request.user, data=request.POST)
+        if form.is_valid():
+            with transaction.atomic():
+                user = form.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id=str(user.pk),
+                    action="SELF_PASSWORD_CHANGED",
+                    diff_json={
+                        "username": user.username,
+                    },
+                )
+            update_session_auth_hash(request, user)
+            messages.success(request, "Your password has been updated.")
+            return redirect("ops_dashboard")
+    else:
+        form = PasswordChangeForm(user=request.user)
+
+    return render(request, "core/password_change.html", {"form": form})

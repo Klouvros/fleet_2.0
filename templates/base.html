@@ -32,6 +32,16 @@
                     <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
+
+            {% if request.user.is_ops_admin %}
+            <a href="{% url 'staff_directory' %}"
+               class="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="leading-snug">Staff &amp; Access</span>
+                {% if '/ops/staff/' in path %}
+                    <span class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
             {% endwith %}
 
             <div class="pt-4 pb-1 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -87,11 +97,16 @@
                 {% endif %}
             </div>
 
-            <div class="flex items-center gap-4 text-sm">
+            <div class="flex items-center gap-3 text-sm">
                 <div class="text-right">
                     <div class="font-medium text-slate-900">{{ request.user.username }}</div>
                     <div class="text-xs text-slate-500">{{ request.user.primary_role_group }}</div>
                 </div>
+
+                <a href="{% url 'account_password_change' %}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-medium transition whitespace-nowrap">
+                    Change Password
+                </a>
 
                 <form method="post" action="{% url 'logout' %}">
                     {% csrf_token %}
