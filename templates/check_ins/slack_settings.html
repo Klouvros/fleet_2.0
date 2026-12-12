@@ -1,0 +1,290 @@
+{% extends "base.html" %}
+
+{% block title %}Check-In & Slack Settings · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+            Configure Front Desk Check-In Slack Incoming Webhook alerts and assignable Reps &amp; Groups.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- 1. Slack Webhook Settings Card -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Slack Incoming Webhook</h2>
+                <p class="text-xs text-slate-500">
+                    Webhook URL is encrypted at rest with Fernet and never rendered back in plain text.
+                </p>
+            </div>
+            <div>
+                {% if config.has_webhook_url %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        Webhook Saved
+                    </span>
+                {% else %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                        <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                        Not Configured
+                    </span>
+                {% endif %}
+            </div>
+        </div>
+
+        <form method="post" action="{% url 'check_ins_settings:slack_settings' %}" class="space-y-4">
+            {% csrf_token %}
+
+            <label class="flex items-center gap-2.5 text-sm font-medium text-slate-900 cursor-pointer">
+                <input type="checkbox"
+                       name="is_enabled"
+                       {% if form.is_enabled.value %}checked{% endif %}
+                       class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                <span>Enable Front Desk Check-In Slack notifications</span>
+            </label>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_channel_label" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Channel Label (Display Hint)
+                    </label>
+                    <input type="text"
+                           name="channel_label"
+                           id="id_channel_label"
+                           value="{{ form.channel_label.value|default:'#check-in' }}"
+                           placeholder="#check-in"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                </div>
+
+                <div>
+                    <label for="id_webhook_url" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Slack Incoming Webhook URL
+                    </label>
+                    <input type="password"
+                           name="webhook_url"
+                           id="id_webhook_url"
+                           value=""
+                           autocomplete="new-password"
+                           placeholder="Leave blank to keep saved webhook"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.webhook_url.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.webhook_url.errors.0 }}</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 pt-1">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Save Settings
+                </button>
+                {% if config.updated_at %}
+                    <span class="text-xs text-slate-500">
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </form>
+
+        <div class="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div class="text-xs text-slate-600">
+                Send a test ping to verify your saved Incoming Webhook posts to <strong>{{ config.channel_label|default:"#check-in" }}</strong>.
+            </div>
+            <form method="post" action="{% url 'check_ins_settings:slack_test' %}">
+                {% csrf_token %}
+                <button type="submit"
+                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    Send Test Slack Message
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- 2. Check-In Reps & Groups Management Card -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Check-In Reps &amp; Groups</h2>
+                <p class="text-xs text-slate-500">
+                    Manage staff reps and multi-user groups tagged via <code class="font-mono">&lt;@USERID&gt;</code> in Slack when assigned.
+                </p>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 text-xs text-slate-600">
+                <strong>Tip:</strong> Find a Slack Member ID via <em>Profile &rarr; 3 dots (&hellip;) &rarr; Copy member ID</em>.
+            </div>
+        </div>
+
+        <!-- Add New Assignee Form -->
+        <form method="post" action="{% url 'check_ins_settings:assignee_create' %}" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            {% csrf_token %}
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-600 mb-3">Add Rep or Group</div>
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div class="md:col-span-2">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Name</label>
+                    <input type="text"
+                           name="name"
+                           required
+                           placeholder="e.g. Dispatch"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                </div>
+                <div class="md:col-span-3">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Slack User ID(s)</label>
+                    <input type="text"
+                           name="slack_user_ids"
+                           placeholder="U01234567,U07654321"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono">
+                </div>
+                <div class="md:col-span-3">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Member Labels (Optional)</label>
+                    <input type="text"
+                           name="member_labels"
+                           placeholder="e.g. Maggie, Kelly, Peter"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                </div>
+                <div class="md:col-span-1">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Order</label>
+                    <input type="number"
+                           name="sort_order"
+                           value="10"
+                           min="0"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                </div>
+                <div class="md:col-span-1 flex items-center pb-2">
+                    <label class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input type="checkbox" name="is_group" class="rounded border-slate-300">
+                        Group
+                    </label>
+                    <input type="hidden" name="is_active" value="on">
+                </div>
+                <div class="md:col-span-2">
+                    <button type="submit"
+                            class="w-full px-3 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        + Add Assignee
+                    </button>
+                </div>
+            </div>
+        </form>
+
+        <!-- Assignees Table -->
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-3 py-2.5">Name</th>
+                        <th class="px-3 py-2.5">Type</th>
+                        <th class="px-3 py-2.5">Slack Member ID(s)</th>
+                        <th class="px-3 py-2.5">Member Labels</th>
+                        <th class="px-3 py-2.5">Order</th>
+                        <th class="px-3 py-2.5">Status</th>
+                        <th class="px-3 py-2.5 text-right">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 bg-white">
+                    {% for item in assignees %}
+                        <tr class="{% if not item.is_active %}bg-slate-50/70 opacity-65{% endif %}">
+                            <td class="px-3 py-2.5 font-semibold text-slate-900">{{ item.name }}</td>
+                            <td class="px-3 py-2.5 text-xs">
+                                {% if item.is_group %}
+                                    <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold">Group</span>
+                                {% else %}
+                                    <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">Rep</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-2.5 font-mono text-xs text-slate-700">
+                                {{ item.slack_user_ids|default:"(Not set — falls back to name)" }}
+                            </td>
+                            <td class="px-3 py-2.5 text-xs text-slate-600">{{ item.member_labels|default:"-" }}</td>
+                            <td class="px-3 py-2.5 text-xs font-mono text-slate-600">{{ item.sort_order }}</td>
+                            <td class="px-3 py-2.5 text-xs">
+                                {% if item.is_active %}
+                                    <span class="inline-flex px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">Active</span>
+                                {% else %}
+                                    <span class="inline-flex px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 font-semibold">Inactive</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                                <a href="{% url 'check_ins_settings:assignee_edit' item.pk %}"
+                                   class="inline-flex px-2.5 py-1 rounded border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                    Edit
+                                </a>
+                                <form method="post" action="{% url 'check_ins_settings:assignee_toggle' item.pk %}" class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            class="px-2.5 py-1 rounded border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                        {% if item.is_active %}Disable{% else %}Enable{% endif %}
+                                    </button>
+                                </form>
+                                <form method="post"
+                                      action="{% url 'check_ins_settings:assignee_delete' item.pk %}"
+                                      onsubmit="return confirm('Delete assignee {{ item.name|escapejs }}? Existing check-in records will remain intact.');"
+                                      class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            class="px-2.5 py-1 rounded border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50">
+                                        Delete
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- 3. Recent Slack Delivery Log -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div>
+            <h2 class="text-base font-semibold text-slate-900">Recent Slack Delivery Log</h2>
+            <p class="text-xs text-slate-500">Latest 20 Check-In Slack alerts and test pings.</p>
+        </div>
+
+        {% if recent_logs %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-left text-xs">
+                    <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-3 py-2">Time</th>
+                            <th class="px-3 py-2">Assignee</th>
+                            <th class="px-3 py-2">Status</th>
+                            <th class="px-3 py-2">Preview / Error</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-200 bg-white">
+                        {% for log in recent_logs %}
+                            <tr>
+                                <td class="px-3 py-2 whitespace-nowrap text-slate-600">{{ log.created_at|date:"M j, Y g:i:s A" }}</td>
+                                <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">{{ log.assignee_name|default:"-" }}</td>
+                                <td class="px-3 py-2 whitespace-nowrap">
+                                    {% if log.status == 'SENT' or log.status == 'TEST_SENT' %}
+                                        <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">{{ log.get_status_display }}</span>
+                                    {% elif log.status == 'SKIPPED_DISABLED' %}
+                                        <span class="px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 font-semibold">{{ log.get_status_display }}</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-semibold">{{ log.get_status_display }}</span>
+                                    {% endif %}
+                                </td>
+                                <td class="px-3 py-2 text-slate-700">
+                                    {% if log.error_message %}
+                                        <div class="text-red-700 font-medium mb-1">{{ log.error_message }}</div>
+                                    {% endif %}
+                                    {% if log.payload_preview %}
+                                        <pre class="whitespace-pre-wrap font-mono text-[11px] text-slate-600 bg-slate-50 rounded p-2 border border-slate-200">{{ log.payload_preview }}</pre>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="text-xs text-slate-500">No Check-In Slack notifications have been logged yet.</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

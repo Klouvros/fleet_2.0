@@ -66,7 +66,9 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert "GETDATE() - 2190" in ALL_SYNC_QUERIES["pos_savings_transactions"]
     assert "v_driver_balance" in ALL_SYNC_QUERIES["pos_driver_balances"]
     assert "v_cc_transaction" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
-    assert "WHERE drpaymentid = 0" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
+    assert "SELECT DISTINCT prof_lic" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
+    assert "c.drpaymentid = 0" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
+    assert "c.trdate >= GETDATE() - 30" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "GETDATE() - 7" not in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "1094, 1095, 1097" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
 

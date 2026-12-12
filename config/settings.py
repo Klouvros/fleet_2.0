@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     "apps.savings.apps.SavingsConfig",
     "apps.hack_ups.apps.HackUpsConfig",
     "apps.balances.apps.BalancesConfig",
+    "apps.check_ins.apps.CheckInsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

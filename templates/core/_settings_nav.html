@@ -17,6 +17,10 @@
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/vehicle-models/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Vehicle Models
         </a>
+        <a href="{% url 'check_ins_settings:slack_settings' %}"
+           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/slack/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Check-In &amp; Slack
+        </a>
     </nav>
 </div>
 {% endwith %}
