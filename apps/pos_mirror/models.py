@@ -287,6 +287,8 @@ class PosDriverBalance(models.Model):
 class PosDriverLiveMetric(models.Model):
     hack_license = models.CharField(max_length=40, primary_key=True)
     medallion_no = models.CharField(max_length=20, null=True, blank=True)
+    # Physical column remains cc_unsettled_7d for zero-downtime Postgres compatibility,
+    # while storing ALL open unsettled credit cards (drpaymentid = 0, no 7-day cap).
     cc_unsettled_7d = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     installments_remaining = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     synced_at = models.DateTimeField(null=True, blank=True)
@@ -298,8 +300,12 @@ class PosDriverLiveMetric(models.Model):
         verbose_name = "POS Driver Live Metric"
         verbose_name_plural = "POS Driver Live Metrics"
 
+    @property
+    def open_cc(self):
+        return self.cc_unsettled_7d
+
     def __str__(self) -> str:
-        return f"{self.hack_license} | CC: {self.cc_unsettled_7d} | Inst: {self.installments_remaining}"
+        return f"{self.hack_license} | Open CC: {self.open_cc} | Inst: {self.installments_remaining}"
 
 
 class PosSyncHeartbeat(models.Model):

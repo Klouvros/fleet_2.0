@@ -1,5 +1,5 @@
-from datetime import date
-from decimal import Decimal
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 
 from django.db import DatabaseError, transaction
 from django.db.models import Sum
@@ -24,6 +24,7 @@ from apps.pos_mirror.models import (
 ZERO = Decimal("0.00")
 LEASE_TYPE_FILTER_CHOICES = ("DOV", "WKLY", "MANAGER", "MOD")
 STATUS_FILTER_CHOICES = ("all", "open", "paid_full", "cc_covering", "not_covered")
+MIN_OWED_PRESETS = (Decimal("150.00"), Decimal("300.00"), Decimal("500.00"))
 
 
 def sanitize_csv_cell(value) -> str:
@@ -47,6 +48,45 @@ def format_currency(amount: Decimal | None) -> str:
     return f"${val:,.2f}"
 
 
+def format_min_owed_label(threshold: Decimal | None) -> str:
+    if threshold is None or threshold <= ZERO:
+        return ""
+    if threshold == threshold.to_integral_value():
+        return f"${int(threshold):,}+"
+    return f"${threshold:,.2f}+"
+
+
+def format_min_owed_param(threshold: Decimal | None) -> str:
+    if threshold is None or threshold <= ZERO:
+        return ""
+    if threshold == threshold.to_integral_value():
+        return str(int(threshold))
+    return f"{threshold:.2f}"
+
+
+def parse_min_owed(raw: str | Decimal | int | float | None) -> Decimal | None:
+    """Parse positive or negative min_owed input (e.g. '150', '-150', '$300') into abs(Decimal)."""
+    if raw is None:
+        return None
+    if isinstance(raw, Decimal):
+        val = abs(raw).quantize(Decimal("0.01"))
+        return val if val > ZERO else None
+    text = str(raw).strip().replace("$", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        val = abs(Decimal(text)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return None
+    return val if val > ZERO else None
+
+
+def get_current_week_monday(as_of: date | None = None) -> date:
+    """Return the Monday of the week containing `as_of` (defaults to local today)."""
+    ref = as_of or timezone.localdate()
+    return ref - timedelta(days=ref.weekday())
+
+
 def normalize_lease_type(raw_txt: str | None) -> str:
     cleaned = (raw_txt or "").strip().upper()
     if not cleaned:
@@ -60,6 +100,23 @@ def normalize_lease_type(raw_txt: str | None) -> str:
     if cleaned == "MOD" or cleaned.startswith("MOD"):
         return "MOD"
     return cleaned
+
+
+def get_row_highlight(payment_status: str, cc_is_covering: bool) -> tuple[str, str, str]:
+    """
+    Deterministic full-row highlighting for screen (Tailwind) and print (hex):
+      1. PAID_FULL -> Yellow (bg-yellow-200 / #FEF08A)
+      2. PARTIAL -> Light Blue (bg-blue-100 / #DBEAFE)
+      3. UNPAID + CC Covering -> Light Green (bg-green-100 / #DCFCE7)
+      4. UNPAID + Not Covering -> Light Red (bg-red-100 / #FEE2E2)
+    """
+    if payment_status == WeeklyBalanceEntry.PaymentStatus.PAID_FULL:
+        return ("bg-yellow-200 hover:bg-yellow-300/80", "#FEF08A", "paid_full")
+    if payment_status == WeeklyBalanceEntry.PaymentStatus.PARTIAL:
+        return ("bg-blue-100 hover:bg-blue-200/80", "#DBEAFE", "partial")
+    if cc_is_covering:
+        return ("bg-green-100 hover:bg-green-200/80", "#DCFCE7", "unpaid_cc_covering")
+    return ("bg-red-100 hover:bg-red-200/80", "#FEE2E2", "unpaid_action_needed")
 
 
 def check_bekmans_sync_freshness(now=None) -> tuple[bool, str]:
@@ -90,11 +147,12 @@ def create_weekly_balance_sheet(
     is_auto: bool = False,
 ) -> tuple[WeeklyBalanceSheet, bool, str]:
     """
-    Create a frozen WeeklyBalanceSheet snapshot from pos_mirror.pos_driver_balances.
-    Idempotent on week_date: if a sheet already exists for that date, returns it
+    Create a frozen WeeklyBalanceSheet snapshot from pos_mirror.pos_driver_balances,
+    always normalized to the Monday of the target week.
+    Idempotent on Monday week_date: if a sheet already exists for that week, returns it
     without modifying staff notes or payment statuses.
     """
-    target_date = week_date or timezone.localdate()
+    target_date = get_current_week_monday(week_date)
 
     existing = WeeklyBalanceSheet.objects.filter(week_date=target_date).first()
     if existing is not None:
@@ -184,14 +242,14 @@ def _load_live_enrichment_maps(hack_licenses: set[str]) -> dict:
             "live_balances_available": True,
         }
 
-    # 1. Live CC + Installments
+    # 1. Live Open CC + Installments
     try:
         for m in (
             PosDriverLiveMetric.objects.annotate(norm_hack=Upper(Trim("hack_license")))
             .filter(norm_hack__in=hack_licenses)
         ):
             metrics_by_hack[m.norm_hack] = (
-                Decimal(m.cc_unsettled_7d or 0).quantize(Decimal("0.01")),
+                Decimal(m.open_cc or 0).quantize(Decimal("0.01")),
                 Decimal(m.installments_remaining or 0).quantize(Decimal("0.01")),
             )
     except DatabaseError:
@@ -279,7 +337,7 @@ def _build_enriched_row(
     prev_notes_by_hack: dict[str, str],
 ) -> dict:
     norm_hack = normalize_hack(entry.hack_license)
-    cc_unsettled, installments_rem = enrichment["metrics_by_hack"].get(
+    open_cc, installments_rem = enrichment["metrics_by_hack"].get(
         norm_hack, (ZERO, ZERO)
     )
     savings_balance = enrichment["savings_by_hack"].get(norm_hack, ZERO)
@@ -289,7 +347,7 @@ def _build_enriched_row(
     live_balance = enrichment["live_balance_by_hack"].get(norm_hack)
     live_available = enrichment["live_balances_available"]
 
-    cc_is_covering = cc_unsettled > abs(entry.monday_balance)
+    cc_is_covering = open_cc > abs(entry.monday_balance)
     medallion_changed = bool(
         current_medallion
         and entry.medallion_no
@@ -301,14 +359,19 @@ def _build_enriched_row(
     )
     previous_week_note = prev_notes_by_hack.get(norm_hack, "")
     is_paid_full = entry.payment_status == WeeklyBalanceEntry.PaymentStatus.PAID_FULL
+    row_bg_class, print_bg_hex, row_state = get_row_highlight(
+        entry.payment_status, cc_is_covering
+    )
 
     return {
         "entry": entry,
         "hack_license": norm_hack,
         "lease_type_code": normalize_lease_type(entry.lease_type),
         "monday_balance_formatted": format_currency(entry.monday_balance),
-        "cc_unsettled_7d": cc_unsettled,
-        "cc_unsettled_7d_formatted": format_currency(cc_unsettled),
+        "open_cc": open_cc,
+        "open_cc_formatted": format_currency(open_cc),
+        "cc_unsettled_7d": open_cc,
+        "cc_unsettled_7d_formatted": format_currency(open_cc),
         "installments_remaining": installments_rem,
         "installments_remaining_formatted": format_currency(installments_rem),
         "savings_balance": savings_balance,
@@ -325,34 +388,27 @@ def _build_enriched_row(
         "cc_is_covering": cc_is_covering,
         "previous_week_note": previous_week_note,
         "is_paid_full": is_paid_full,
+        "row_bg_class": row_bg_class,
+        "print_bg_hex": print_bg_hex,
+        "row_state": row_state,
     }
 
 
-def get_enriched_sheet_data(sheet: WeeklyBalanceSheet) -> dict:
-    """
-    Return all WeeklyBalanceEntry rows for `sheet` enriched with live 5-minute
-    Bekman's metrics, savings balance, previous week notes, and summary KPIs.
-    """
-    entries = list(
-        sheet.entries.select_related("updated_by").order_by(
-            "monday_balance", "medallion_no", "id"
-        )
-    )
-    hacks = {normalize_hack(e.hack_license) for e in entries if normalize_hack(e.hack_license)}
+def apply_min_owed_filter(rows: list[dict], min_owed: Decimal | None) -> list[dict]:
+    """Filter rows to abs(monday_balance) >= min_owed (i.e. monday_balance <= -min_owed)."""
+    if min_owed is None or min_owed <= ZERO:
+        return list(rows)
+    return [r for r in rows if abs(r["entry"].monday_balance) >= min_owed]
 
-    enrichment = _load_live_enrichment_maps(hacks)
-    prev_notes = _load_previous_week_notes(sheet, hacks)
 
-    rows = [
-        _build_enriched_row(
-            entry,
-            enrichment=enrichment,
-            prev_notes_by_hack=prev_notes,
-        )
-        for entry in entries
-    ]
-
+def compute_sheet_kpis(
+    rows: list[dict],
+    *,
+    total_unfiltered: int | None = None,
+    min_owed: Decimal | None = None,
+) -> dict:
     total_drivers = len(rows)
+    unfiltered = total_drivers if total_unfiltered is None else total_unfiltered
     paid_full_count = sum(1 for r in rows if r["is_paid_full"])
     unpaid_count = total_drivers - paid_full_count
     total_monday_balance = sum(
@@ -367,19 +423,62 @@ def get_enriched_sheet_data(sheet: WeeklyBalanceSheet) -> dict:
     )
 
     return {
+        "total_drivers": total_drivers,
+        "total_unfiltered": unfiltered,
+        "min_owed": min_owed,
+        "min_owed_label": format_min_owed_label(min_owed),
+        "is_min_owed_active": min_owed is not None and min_owed > ZERO,
+        "unpaid_count": unpaid_count,
+        "paid_full_count": paid_full_count,
+        "total_monday_balance": total_monday_balance,
+        "total_monday_balance_formatted": format_currency(total_monday_balance),
+        "open_balance_total": open_balance_total,
+        "open_balance_total_formatted": format_currency(open_balance_total),
+        "cc_covering_count": cc_covering_count,
+        "unpaid_not_covered_count": unpaid_not_covered_count,
+    }
+
+
+def get_enriched_sheet_data(
+    sheet: WeeklyBalanceSheet,
+    *,
+    min_owed: Decimal | None = None,
+) -> dict:
+    """
+    Return all WeeklyBalanceEntry rows for `sheet` enriched with live 5-minute
+    Bekman's metrics (Open CC, installments), savings balance, previous week notes,
+    and summary KPIs (respecting optional `min_owed` threshold).
+    """
+    entries = list(
+        sheet.entries.select_related("updated_by").order_by(
+            "monday_balance", "medallion_no", "id"
+        )
+    )
+    hacks = {normalize_hack(e.hack_license) for e in entries if normalize_hack(e.hack_license)}
+
+    enrichment = _load_live_enrichment_maps(hacks)
+    prev_notes = _load_previous_week_notes(sheet, hacks)
+
+    all_rows = [
+        _build_enriched_row(
+            entry,
+            enrichment=enrichment,
+            prev_notes_by_hack=prev_notes,
+        )
+        for entry in entries
+    ]
+    scoped_rows = apply_min_owed_filter(all_rows, min_owed)
+    kpis = compute_sheet_kpis(
+        scoped_rows,
+        total_unfiltered=len(all_rows),
+        min_owed=min_owed,
+    )
+
+    return {
         "sheet": sheet,
-        "rows": rows,
-        "kpis": {
-            "total_drivers": total_drivers,
-            "unpaid_count": unpaid_count,
-            "paid_full_count": paid_full_count,
-            "total_monday_balance": total_monday_balance,
-            "total_monday_balance_formatted": format_currency(total_monday_balance),
-            "open_balance_total": open_balance_total,
-            "open_balance_total_formatted": format_currency(open_balance_total),
-            "cc_covering_count": cc_covering_count,
-            "unpaid_not_covered_count": unpaid_not_covered_count,
-        },
+        "all_rows": all_rows,
+        "rows": scoped_rows,
+        "kpis": kpis,
     }
 
 
@@ -402,8 +501,9 @@ def filter_balance_entries(
     query: str = "",
     status_filter: str = "all",
     lease_type: str = "",
+    min_owed: Decimal | None = None,
 ) -> list[dict]:
-    filtered = rows
+    filtered = apply_min_owed_filter(rows, min_owed)
 
     sf = (status_filter or "all").strip().lower()
     if sf == "open":

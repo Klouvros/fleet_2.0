@@ -1,9 +1,11 @@
 <tr id="balance-row-{{ row.entry.pk }}"
-    class="{% if row.is_paid_full %}bg-amber-50/80 hover:bg-amber-100/70{% else %}bg-white hover:bg-slate-50{% endif %} transition">
+    data-row-state="{{ row.row_state }}"
+    class="{{ row.row_bg_class }} transition">
     <!-- 1. Medallion (Frozen + Live Change Badge) -->
     <td class="px-3 py-2.5 whitespace-nowrap align-top">
+        <input type="hidden" name="min_owed" value="{{ min_owed_str|default:'' }}">
         <div class="flex flex-col items-start gap-1">
-            <span class="inline-flex px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-slate-900">
+            <span class="inline-flex px-2 py-0.5 rounded bg-white/80 border border-slate-300 font-mono text-xs font-bold text-slate-900">
                 {{ row.entry.medallion_no|default:"-" }}
             </span>
             {% if row.medallion_changed %}
@@ -16,33 +18,33 @@
 
     <!-- 2. Driver Name + Driver Since -->
     <td class="px-3 py-2.5 align-top min-w-[155px]">
-        <div class="font-medium text-slate-900 text-xs">{{ row.entry.driver_name }}</div>
+        <div class="font-semibold text-slate-900 text-xs">{{ row.entry.driver_name }}</div>
         {% if row.driver_since %}
-            <div class="text-[10px] text-slate-500 mt-0.5">Since {{ row.driver_since|date:"Y-m-d" }}</div>
+            <div class="text-[10px] text-slate-600 mt-0.5">Since {{ row.driver_since|date:"Y-m-d" }}</div>
         {% endif %}
     </td>
 
     <!-- 3. Hack License -->
-    <td class="px-3 py-2.5 font-mono text-xs text-slate-700 whitespace-nowrap align-top">
+    <td class="px-3 py-2.5 font-mono text-xs text-slate-800 whitespace-nowrap align-top">
         {{ row.hack_license|default:"-" }}
     </td>
 
     <!-- 4. Lease Type -->
-    <td class="px-2.5 py-2.5 text-xs text-slate-700 whitespace-nowrap align-top">
+    <td class="px-2.5 py-2.5 text-xs font-medium text-slate-800 whitespace-nowrap align-top">
         {{ row.entry.lease_type|default:"-" }}
     </td>
 
     <!-- 5. Monday Balance (Frozen) + Live Bekman's Status -->
     <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
-        <div class="font-mono text-xs font-bold text-red-700">
+        <div class="font-mono text-xs font-bold text-red-800">
             {{ row.monday_balance_formatted }}
         </div>
         {% if row.cleared_in_bekmans %}
-            <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+            <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded-full bg-white/85 text-emerald-800 border border-emerald-300 text-[10px] font-semibold">
                 Cleared in Bekman's
             </span>
         {% elif row.live_balance_changed %}
-            <div class="text-[10px] font-mono text-slate-500 mt-0.5">
+            <div class="text-[10px] font-mono text-slate-700 mt-0.5">
                 Live: {{ row.live_bekmans_balance_formatted }}
             </div>
         {% endif %}
@@ -58,9 +60,9 @@
                         hx-target="#balance-row-{{ row.entry.pk }}"
                         hx-swap="outerHTML"
                         hx-disabled-elt="this"
-                        hx-vals='{"quick_action": "toggle_paid_full"}'
+                        hx-vals='{"quick_action": "toggle_paid_full", "min_owed": "{{ min_owed_str|default:"" }}"}'
                         title="{% if row.is_paid_full %}Revert to Unpaid{% else %}Mark Paid Full{% endif %}"
-                        class="px-2 py-1 rounded text-[11px] font-semibold border transition whitespace-nowrap {% if row.is_paid_full %}bg-amber-400 border-amber-500 text-slate-900 hover:bg-amber-300{% else %}bg-white border-slate-300 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300 hover:text-emerald-800{% endif %}">
+                        class="px-2 py-1 rounded text-[11px] font-semibold border transition whitespace-nowrap {% if row.is_paid_full %}bg-yellow-400 border-yellow-600 text-slate-900 hover:bg-yellow-300{% else %}bg-white/85 border-slate-400/70 text-slate-800 hover:bg-emerald-50 hover:border-emerald-400 hover:text-emerald-900{% endif %}">
                     {% if row.is_paid_full %}Paid Full &#10003;{% else %}Paid Full{% endif %}
                 </button>
 
@@ -71,7 +73,7 @@
                         hx-include="closest tr"
                         hx-target="#balance-row-{{ row.entry.pk }}"
                         hx-swap="outerHTML"
-                        class="rounded border border-slate-300 bg-white px-1.5 py-1 text-[11px] font-medium text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900">
+                        class="rounded border border-slate-400/70 bg-white/85 px-1.5 py-1 text-[11px] font-medium text-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
                     {% for val, label in payment_status_choices %}
                         <option value="{{ val }}" {% if row.entry.payment_status == val %}selected{% endif %}>{{ label }}</option>
                     {% endfor %}
@@ -87,15 +89,15 @@
                        hx-include="closest tr"
                        hx-target="#balance-row-{{ row.entry.pk }}"
                        hx-swap="outerHTML"
-                       class="w-32 rounded border border-slate-300 bg-white px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-slate-900">
+                       class="w-32 rounded border border-slate-400/70 bg-white/85 px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
             </div>
         {% else %}
             <div class="flex items-center gap-1.5 flex-wrap">
-                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border {% if row.is_paid_full %}bg-amber-100 text-amber-900 border-amber-300{% elif row.entry.payment_status == 'PARTIAL' %}bg-blue-50 text-blue-700 border-blue-200{% else %}bg-red-50 text-red-700 border-red-200{% endif %}">
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white/85 border border-slate-300 text-slate-900">
                     {{ row.entry.get_payment_status_display }}
                 </span>
                 {% if row.entry.amount_paid_note %}
-                    <span class="text-xs font-medium text-slate-700">{{ row.entry.amount_paid_note }}</span>
+                    <span class="text-xs font-semibold text-slate-900">{{ row.entry.amount_paid_note }}</span>
                 {% endif %}
             </div>
         {% endif %}
@@ -115,36 +117,36 @@
                        hx-include="closest tr"
                        hx-target="#balance-row-{{ row.entry.pk }}"
                        hx-swap="outerHTML"
-                       class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-slate-900">
+                       class="w-full rounded border border-slate-400/70 bg-white/85 px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
                 {% if saved_flash %}
-                    <span class="text-[10px] font-semibold text-emerald-700 whitespace-nowrap">Saved</span>
+                    <span class="text-[10px] font-bold text-emerald-900 bg-white/80 px-1.5 py-0.5 rounded whitespace-nowrap">Saved</span>
                 {% endif %}
             </div>
         {% else %}
-            <div class="text-xs text-slate-700">{{ row.entry.notes|default:"-" }}</div>
+            <div class="text-xs text-slate-800">{{ row.entry.notes|default:"-" }}</div>
         {% endif %}
         {% if not row.entry.notes and row.previous_week_note %}
-            <div class="text-[11px] italic text-slate-400 mt-0.5 truncate max-w-[220px]"
+            <div class="text-[11px] italic text-slate-600 mt-0.5 truncate max-w-[220px]"
                  title="Last week: {{ row.previous_week_note }}">
                 Last wk: {{ row.previous_week_note }}
             </div>
         {% endif %}
     </td>
 
-    <!-- 8. 7d CC (Live) + CC IS COVERING Badge -->
+    <!-- 8. Open CC (Live) + CC IS COVERING Badge -->
     <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
-        <div class="font-mono text-xs font-semibold {% if row.cc_is_covering %}text-emerald-700{% else %}text-slate-700{% endif %}">
-            {{ row.cc_unsettled_7d_formatted }}
+        <div class="font-mono text-xs font-semibold {% if row.cc_is_covering %}text-emerald-900{% else %}text-slate-800{% endif %}">
+            {{ row.open_cc_formatted }}
         </div>
         {% if row.cc_is_covering %}
-            <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold uppercase tracking-wide">
+            <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-white/85 text-emerald-900 border border-emerald-400 text-[10px] font-bold uppercase tracking-wide">
                 CC IS COVERING
             </span>
         {% endif %}
     </td>
 
     <!-- 9. Installments (Live) -->
-    <td class="px-3 py-2.5 text-right font-mono text-xs text-slate-700 whitespace-nowrap align-top">
+    <td class="px-3 py-2.5 text-right font-mono text-xs text-slate-800 whitespace-nowrap align-top">
         {{ row.installments_remaining_formatted }}
     </td>
 
@@ -152,11 +154,11 @@
     <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap align-top">
         {% if can_access_savings and row.hack_license %}
             <a href="{% url 'savings:ledger' row.hack_license %}"
-               class="font-semibold hover:underline {% if row.savings_balance < 0 %}text-red-700{% elif row.savings_balance > 0 %}text-emerald-700{% else %}text-slate-500{% endif %}">
+               class="font-semibold hover:underline {% if row.savings_balance < 0 %}text-red-800{% elif row.savings_balance > 0 %}text-emerald-900{% else %}text-slate-700{% endif %}">
                 {{ row.savings_balance_formatted }}
             </a>
         {% else %}
-            <span class="font-semibold {% if row.savings_balance < 0 %}text-red-700{% elif row.savings_balance > 0 %}text-emerald-700{% else %}text-slate-500{% endif %}">
+            <span class="font-semibold {% if row.savings_balance < 0 %}text-red-800{% elif row.savings_balance > 0 %}text-emerald-900{% else %}text-slate-700{% endif %}">
                 {{ row.savings_balance_formatted }}
             </span>
         {% endif %}

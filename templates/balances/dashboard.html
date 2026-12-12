@@ -4,12 +4,12 @@
 
 {% block content %}
 <div class="w-full space-y-6">
-    <!-- Top Bar: Header, Week Selector, Start New Sheet, CSV Export -->
+    <!-- Top Bar: Header, Week Selector, 1-Click Start Current Week, Print List, CSV Export -->
     <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
         <div>
             <h1 class="text-2xl font-bold text-slate-900">Driver Balances</h1>
             <p class="text-sm text-slate-500 mt-1">
-                Frozen weekly Monday collections tracker enriched with live 5-minute Bekman's 7-day CC, installments, and savings.
+                Frozen weekly Monday collections tracker enriched with live 5-minute Bekman's Open CC, installments, and savings.
             </p>
         </div>
 
@@ -19,6 +19,9 @@
                     <label for="id_week_select" class="text-xs font-semibold uppercase tracking-wider text-slate-500">
                         Week
                     </label>
+                    {% if min_owed_str %}
+                        <input type="hidden" name="min_owed" value="{{ min_owed_str }}">
+                    {% endif %}
                     <select name="week"
                             id="id_week_select"
                             onchange="this.form.submit()"
@@ -32,16 +35,27 @@
                 </form>
             {% endif %}
 
-            {% if can_write %}
-                <button type="button"
-                        id="open-new-sheet-btn"
-                        onclick="document.getElementById('new-sheet-panel').classList.toggle('hidden')"
-                        class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
-                    + Start New Weekly Sheet
-                </button>
+            {% if current_week_exists %}
+                <span class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                    <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                    Current Week Active
+                </span>
+            {% elif can_write %}
+                <form method="post" action="{% url 'balances:start_week' %}">
+                    {% csrf_token %}
+                    <button type="submit"
+                            class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+                        + Start New Weekly Sheet
+                    </button>
+                </form>
             {% endif %}
 
             {% if selected_sheet %}
+                <a href="{% url 'balances:print' %}?{{ export_query_string }}"
+                   target="_blank"
+                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                    Print List
+                </a>
                 <a href="{% url 'balances:export' %}?{{ export_query_string }}"
                    class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
                     Download CSV
@@ -50,48 +64,20 @@
         </div>
     </div>
 
-    <!-- Collapsible Start New Weekly Sheet Bar (Admin/Operations) -->
-    {% if can_write %}
-        <section id="new-sheet-panel"
-                 class="{% if sheets %}hidden {% endif %}w-full bg-blue-50/70 rounded-xl border border-blue-200 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-                <h2 class="text-sm font-semibold text-slate-900">Snapshot Current Bekman's Negative Balances</h2>
-                <p class="text-xs text-slate-600 mt-0.5">
-                    Freezes all currently active drivers with negative balances in Bekman's into a new weekly collection sheet. Existing sheets for the same date are never overwritten.
-                </p>
-            </div>
-            <form method="post"
-                  action="{% url 'balances:create_sheet' %}"
-                  onsubmit="return confirm('Create a frozen weekly balance snapshot for the selected date from live Bekman\'s balances?');"
-                  class="flex flex-wrap items-center gap-2 shrink-0">
-                {% csrf_token %}
-                <input type="date"
-                       name="week_date"
-                       value="{{ today_iso }}"
-                       required
-                       class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
-                <button type="submit"
-                        class="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition whitespace-nowrap">
-                    Pull Snapshot
-                </button>
-            </form>
-        </section>
-    {% endif %}
-
     {% if not selected_sheet %}
         <section class="w-full bg-white rounded-xl border border-slate-200 p-10 text-center shadow-sm">
             <h2 class="text-lg font-semibold text-slate-900">No Weekly Balance Sheets Yet</h2>
             <p class="text-sm text-slate-600 mt-1">
-                Start your first weekly sheet above (or wait for the automated Monday 8:00 AM snapshot) to begin tracking driver balance collections.
+                Click <strong>+ Start New Weekly Sheet</strong> above (or wait for the automated Monday 8:00 AM snapshot) to begin tracking driver balance collections for the week of {{ current_week_monday|date:"M j, Y" }}.
             </p>
         </section>
     {% else %}
-        <!-- Top 4 KPI Cards (OOB-updated on inline edits) -->
+        <!-- Top 4 KPI Cards (OOB-updated on inline edits, respecting min_owed) -->
         {% include "balances/_kpi_strip.html" %}
 
         <!-- Collections Table Container -->
         <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <!-- Sheet Metadata + Status Pills + Filters -->
+            <!-- Sheet Metadata + Min Owed + Status Pills + Filters -->
             <div class="px-5 pt-4 pb-3 border-b border-slate-200 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-3">
                     <div class="flex flex-wrap items-center gap-2">
@@ -120,33 +106,49 @@
                     </div>
                 </div>
 
-                <!-- Status Filter Pills -->
-                <div class="flex flex-wrap items-center gap-2">
-                    {% with wk=selected_sheet.week_date|date:'Y-m-d' %}
-                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=all{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
-                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
-                        All ({{ total_sheet_rows }})
-                    </a>
-                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=open{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
-                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'open' %}bg-red-700 text-white border-red-700{% else %}bg-red-50 text-red-700 border-red-200 hover:bg-red-100{% endif %}">
-                        Unpaid / Open
-                    </a>
-                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=paid_full{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
-                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'paid_full' %}bg-amber-600 text-white border-amber-600{% else %}bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100{% endif %}">
-                        Paid Full
-                    </a>
-                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=cc_covering{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
-                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'cc_covering' %}bg-emerald-700 text-white border-emerald-700{% else %}bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100{% endif %}">
-                        CC Covering
-                    </a>
-                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=not_covered{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
-                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'not_covered' %}bg-slate-800 text-white border-slate-800{% else %}bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200{% endif %}">
-                        Not Covered by CC
-                    </a>
-                    {% endwith %}
-                </div>
+                <!-- Min Owed ($) Quick Pills + Status Filter Pills -->
+                {% with wk=selected_sheet.week_date|date:'Y-m-d' %}
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Min Owed ($):</span>
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status={{ filters.status }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-2.5 py-1 rounded-full text-xs font-medium border transition {% if not filters.min_owed %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                            All
+                        </a>
+                        {% for preset in min_owed_presets %}
+                            <a href="{% url 'balances:dashboard' %}?week={{ wk }}&min_owed={{ preset.value }}&status={{ filters.status }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                               class="px-2.5 py-1 rounded-full text-xs font-medium border transition {% if preset.active %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                                {{ preset.label }}
+                            </a>
+                        {% endfor %}
+                    </div>
 
-                <!-- Search & Lease Type Bar -->
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=all{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                            All
+                        </a>
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=open{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'open' %}bg-red-700 text-white border-red-700{% else %}bg-red-50 text-red-700 border-red-200 hover:bg-red-100{% endif %}">
+                            Unpaid / Open
+                        </a>
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=paid_full{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'paid_full' %}bg-yellow-500 text-slate-900 border-yellow-600{% else %}bg-yellow-100 text-amber-900 border-yellow-300 hover:bg-yellow-200{% endif %}">
+                            Paid Full
+                        </a>
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=cc_covering{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'cc_covering' %}bg-emerald-700 text-white border-emerald-700{% else %}bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100{% endif %}">
+                            CC Covering
+                        </a>
+                        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=not_covered{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                           class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'not_covered' %}bg-slate-800 text-white border-slate-800{% else %}bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200{% endif %}">
+                            Not Covered by CC
+                        </a>
+                    </div>
+                </div>
+                {% endwith %}
+
+                <!-- Search, Custom Min Owed Input & Lease Type Bar -->
                 <form method="get"
                       action="{% url 'balances:dashboard' %}"
                       class="flex flex-wrap items-center gap-2">
@@ -157,7 +159,15 @@
                            name="q"
                            value="{{ filters.query }}"
                            placeholder="Search medallion, driver name, hack license, or notes..."
-                           class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                           class="w-full sm:w-72 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+
+                    <input type="text"
+                           inputmode="decimal"
+                           name="min_owed"
+                           value="{{ min_owed_str }}"
+                           placeholder="Min $ e.g. 150"
+                           aria-label="Minimum balance owed"
+                           class="w-36 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
 
                     <select name="lease_type"
                             onchange="this.form.submit()"
@@ -173,18 +183,39 @@
                         Filter
                     </button>
 
-                    {% if filters.query or filters.lease_type or filters.status != 'all' %}
+                    {% if filters.query or filters.lease_type or filters.status != 'all' or filters.min_owed %}
                         <a href="{% url 'balances:dashboard' %}?week={{ selected_sheet.week_date|date:'Y-m-d' }}"
                            class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-900">
                             Clear
                         </a>
                     {% endif %}
                 </form>
+
+                <!-- 4-State Full-Row Color Legend -->
+                <div class="pt-1 flex flex-wrap items-center gap-4 text-xs text-slate-600">
+                    <span class="font-semibold text-slate-500 uppercase tracking-wider text-[10px]">Row Legend:</span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-3.5 w-3.5 rounded bg-yellow-200 border border-yellow-400"></span>
+                        <span>Paid Full</span>
+                    </span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-3.5 w-3.5 rounded bg-blue-100 border border-blue-300"></span>
+                        <span>Partial</span>
+                    </span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-3.5 w-3.5 rounded bg-green-100 border border-green-300"></span>
+                        <span>Unpaid &mdash; CC Covering</span>
+                    </span>
+                    <span class="inline-flex items-center gap-1.5">
+                        <span class="h-3.5 w-3.5 rounded bg-red-100 border border-red-300"></span>
+                        <span>Unpaid &mdash; Action Needed</span>
+                    </span>
+                </div>
             </div>
 
             {% if rows %}
                 <div class="w-full overflow-x-auto">
-                    <table class="w-full divide-y divide-slate-200 text-sm">
+                    <table class="w-full divide-y divide-slate-300/70 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
                                 <th class="px-3 py-3">Medallion</th>
@@ -194,12 +225,12 @@
                                 <th class="px-3 py-3 text-right">Monday Balance</th>
                                 <th class="px-3 py-3">Payment Status &amp; Amount Paid</th>
                                 <th class="px-3 py-3">Notes</th>
-                                <th class="px-3 py-3 text-right">7d CC (Live)</th>
+                                <th class="px-3 py-3 text-right">Open CC</th>
                                 <th class="px-3 py-3 text-right">Installments (Live)</th>
                                 <th class="px-3 py-3 text-right">Savings (Live)</th>
                             </tr>
                         </thead>
-                        <tbody class="divide-y divide-slate-100 bg-white">
+                        <tbody class="divide-y divide-slate-300/70">
                             {% for row in rows %}
                                 {% include "balances/_entry_row.html" %}
                             {% endfor %}

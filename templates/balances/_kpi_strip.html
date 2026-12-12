@@ -1,56 +1,70 @@
 <div id="balances-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-    <!-- 1. Open / Unpaid Drivers -->
-    <div class="rounded-xl border p-4 shadow-sm flex flex-col justify-between {% if kpis.unpaid_count > 0 %}bg-red-50/50 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            Open / Unpaid Drivers
+     class="space-y-2">
+    {% if kpis.is_min_owed_active %}
+        <div class="flex items-center justify-between text-xs text-slate-600 px-1">
+            <span>
+                Filtered by <strong>Min Owed {{ kpis.min_owed_label }}</strong> &mdash;
+                Showing <strong>{{ kpis.total_drivers }}</strong> of <strong>{{ kpis.total_unfiltered }}</strong> drivers
+            </span>
         </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            {{ kpis.unpaid_count }}
+    {% endif %}
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <!-- 1. Open / Unpaid Drivers -->
+        <div class="rounded-xl border p-4 shadow-sm flex flex-col justify-between {% if kpis.unpaid_count > 0 %}bg-red-50/50 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                Open / Unpaid Drivers
+            </div>
+            <div class="mt-2 text-3xl font-bold {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                {{ kpis.unpaid_count }}
+            </div>
+            <div class="mt-2 text-xs {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                Open Balance: <span class="font-mono font-semibold">{{ kpis.open_balance_total_formatted }}</span>
+            </div>
         </div>
-        <div class="mt-2 text-xs {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            Open Balance: <span class="font-mono font-semibold">{{ kpis.open_balance_total_formatted }}</span>
-        </div>
-    </div>
 
-    <!-- 2. Paid Full -->
-    <div class="bg-white rounded-xl border border-amber-200 p-4 shadow-sm flex flex-col justify-between">
-        <div class="text-xs font-semibold uppercase tracking-wider text-amber-800">
-            Paid Full
+        <!-- 2. Paid Full -->
+        <div class="bg-white rounded-xl border border-yellow-300 p-4 shadow-sm flex flex-col justify-between">
+            <div class="text-xs font-semibold uppercase tracking-wider text-amber-800">
+                Paid Full
+            </div>
+            <div class="mt-2 flex items-baseline gap-1.5">
+                <span class="text-3xl font-bold text-slate-900">{{ kpis.paid_full_count }}</span>
+                <span class="text-sm text-slate-500">/ {{ kpis.total_drivers }}</span>
+            </div>
+            <div class="mt-2 text-xs text-slate-500">
+                Marked paid in full this week
+            </div>
         </div>
-        <div class="mt-2 flex items-baseline gap-1.5">
-            <span class="text-3xl font-bold text-slate-900">{{ kpis.paid_full_count }}</span>
-            <span class="text-sm text-slate-500">/ {{ kpis.total_drivers }}</span>
-        </div>
-        <div class="mt-2 text-xs text-slate-500">
-            Marked paid in full this week
-        </div>
-    </div>
 
-    <!-- 3. CC Is Covering -->
-    <div class="bg-white rounded-xl border border-emerald-200 p-4 shadow-sm flex flex-col justify-between">
-        <div class="text-xs font-semibold uppercase tracking-wider text-emerald-700">
-            CC Is Covering
+        <!-- 3. CC Is Covering -->
+        <div class="bg-white rounded-xl border border-emerald-200 p-4 shadow-sm flex flex-col justify-between">
+            <div class="text-xs font-semibold uppercase tracking-wider text-emerald-700">
+                CC Is Covering
+            </div>
+            <div class="mt-2 text-3xl font-bold text-emerald-700">
+                {{ kpis.cc_covering_count }}
+            </div>
+            <div class="mt-2 text-xs text-emerald-700">
+                Open CC exceeds Monday balance
+            </div>
         </div>
-        <div class="mt-2 text-3xl font-bold text-emerald-700">
-            {{ kpis.cc_covering_count }}
-        </div>
-        <div class="mt-2 text-xs text-emerald-700">
-            7d unsettled CC exceeds Monday balance
-        </div>
-    </div>
 
-    <!-- 4. Total Monday Exposure -->
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Total Monday Exposure
-        </div>
-        <div class="mt-2 text-3xl font-bold font-mono text-slate-900">
-            {{ kpis.total_monday_balance_formatted }}
-        </div>
-        <div class="mt-2 text-xs text-slate-500">
-            {{ kpis.total_drivers }} driver{{ kpis.total_drivers|pluralize }} snapshotted
+        <!-- 4. Total Monday Exposure -->
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Total Monday Exposure
+            </div>
+            <div class="mt-2 text-3xl font-bold font-mono text-slate-900">
+                {{ kpis.total_monday_balance_formatted }}
+            </div>
+            <div class="mt-2 text-xs text-slate-500">
+                {% if kpis.is_min_owed_active %}
+                    Showing {{ kpis.total_drivers }} of {{ kpis.total_unfiltered }} drivers
+                {% else %}
+                    {{ kpis.total_drivers }} driver{{ kpis.total_drivers|pluralize }} snapshotted
+                {% endif %}
+            </div>
         </div>
     </div>
 </div>

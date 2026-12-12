@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Driver Balances Print &middot; {% if selected_sheet %}{{ selected_sheet.title }}{% else %}QML{% endif %}</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+        }
+        @page {
+            size: landscape;
+            margin: 0.35in;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            color: #0f172a;
+            background: #f8fafc;
+            margin: 0;
+            padding: 18px;
+            font-size: 11px;
+            line-height: 1.35;
+        }
+        .toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 14px;
+            padding: 10px 14px;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+        }
+        .toolbar-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            padding: 7px 14px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            color: #0f172a;
+        }
+        .btn-primary {
+            background: #0f172a;
+            border-color: #0f172a;
+            color: #ffffff;
+        }
+        .print-tip {
+            font-size: 11px;
+            color: #475569;
+        }
+        .sheet {
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            padding: 18px 20px;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            border-bottom: 2px solid #0f172a;
+            padding-bottom: 10px;
+            margin-bottom: 12px;
+            gap: 16px;
+        }
+        .title {
+            font-size: 18px;
+            font-weight: 800;
+            margin: 0;
+        }
+        .subtitle {
+            font-size: 11px;
+            color: #475569;
+            margin: 3px 0 0;
+        }
+        .meta {
+            text-align: right;
+            font-size: 11px;
+            color: #334155;
+        }
+        .summary-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 10px;
+            padding: 8px 10px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+        }
+        .kpi-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            font-size: 11px;
+        }
+        .legend {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 12px;
+            font-size: 10.5px;
+        }
+        .legend-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }
+        .swatch {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border: 1px solid #94a3b8;
+            border-radius: 2px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 10.5px;
+        }
+        thead th {
+            text-align: left;
+            font-size: 9.5px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #334155;
+            background-color: #f1f5f9 !important;
+            padding: 6px 7px;
+            border: 1px solid #cbd5e1;
+        }
+        tbody td {
+            padding: 5px 7px;
+            border: 1px solid #cbd5e1;
+            vertical-align: top;
+        }
+        .right {
+            text-align: right;
+        }
+        .mono {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
+        .bold {
+            font-weight: 700;
+        }
+        .neg {
+            color: #991b1b;
+        }
+        .pos {
+            color: #065f46;
+        }
+        .muted {
+            color: #475569;
+            font-size: 9.5px;
+        }
+        .row-paid-full,
+        .row-paid-full td {
+            background-color: #FEF08A !important;
+        }
+        .row-partial,
+        .row-partial td {
+            background-color: #DBEAFE !important;
+        }
+        .row-unpaid-cc,
+        .row-unpaid-cc td {
+            background-color: #DCFCE7 !important;
+        }
+        .row-unpaid-action,
+        .row-unpaid-action td {
+            background-color: #FEE2E2 !important;
+        }
+        .badge {
+            display: inline-block;
+            padding: 1px 4px;
+            border-radius: 3px;
+            font-size: 9px;
+            font-weight: 700;
+            border: 1px solid #94a3b8;
+            background-color: #ffffff !important;
+            margin-top: 2px;
+        }
+        @media print {
+            body {
+                background: #ffffff;
+                padding: 0;
+            }
+            .no-print {
+                display: none !important;
+            }
+            .sheet {
+                border: none;
+                border-radius: 0;
+                padding: 0;
+            }
+            thead {
+                display: table-header-group;
+            }
+            tr {
+                page-break-inside: avoid;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="toolbar no-print">
+        <div class="toolbar-actions">
+            <a href="{% url 'balances:dashboard' %}{% if back_query_string %}?{{ back_query_string }}{% endif %}"
+               class="btn">
+                &larr; Back to Driver Balances
+            </a>
+            <button type="button" onclick="window.print()" class="btn btn-primary">
+                Print / Save PDF
+            </button>
+        </div>
+        <div class="print-tip">
+            In the print dialog, ensure <strong>"Background graphics"</strong> is checked to print row colors.
+        </div>
+    </div>
+
+    <div class="sheet">
+        <header class="header">
+            <div>
+                <h1 class="title">QML Fleet Management &mdash; Driver Balances</h1>
+                <p class="subtitle">
+                    {% if selected_sheet %}{{ selected_sheet.title }} ({{ selected_sheet.week_date|date:"Y-m-d" }}){% else %}No Weekly Sheet Selected{% endif %}
+                    {% if active_filters_summary %}
+                        &middot; {{ active_filters_summary|join:" &middot; " }}
+                    {% endif %}
+                </p>
+            </div>
+            <div class="meta">
+                <div><strong>Printed:</strong> {{ printed_at|date:"Y-m-d H:i" }}</div>
+                <div>
+                    <strong>Rows Printed:</strong> {{ rows|length }}
+                    {% if kpis and kpis.is_min_owed_active %}
+                        (Showing {{ kpis.total_drivers }} of {{ kpis.total_unfiltered }} drivers)
+                    {% endif %}
+                </div>
+            </div>
+        </header>
+
+        {% if kpis %}
+            <div class="summary-bar">
+                <div class="kpi-strip">
+                    <span><strong>Open / Unpaid:</strong> {{ kpis.unpaid_count }} (<span class="mono neg">{{ kpis.open_balance_total_formatted }}</span>)</span>
+                    <span><strong>Paid Full:</strong> {{ kpis.paid_full_count }} / {{ kpis.total_drivers }}</span>
+                    <span><strong>CC Covering:</strong> {{ kpis.cc_covering_count }}</span>
+                    <span><strong>Total Monday Exposure:</strong> <span class="mono">{{ kpis.total_monday_balance_formatted }}</span></span>
+                </div>
+                <div class="legend">
+                    <span class="legend-item">
+                        <span class="swatch" style="background-color: #FEF08A;"></span>
+                        Paid Full
+                    </span>
+                    <span class="legend-item">
+                        <span class="swatch" style="background-color: #DBEAFE;"></span>
+                        Partial
+                    </span>
+                    <span class="legend-item">
+                        <span class="swatch" style="background-color: #DCFCE7;"></span>
+                        Unpaid &mdash; CC Covering
+                    </span>
+                    <span class="legend-item">
+                        <span class="swatch" style="background-color: #FEE2E2;"></span>
+                        Unpaid &mdash; Action Needed
+                    </span>
+                </div>
+            </div>
+        {% endif %}
+
+        {% if rows %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>Medallion</th>
+                        <th>Driver Name</th>
+                        <th>Hack</th>
+                        <th>Lease Type</th>
+                        <th class="right">Monday Balance</th>
+                        <th>Payment Status / Paid</th>
+                        <th>Notes</th>
+                        <th class="right">Open CC</th>
+                        <th class="right">Installments</th>
+                        <th class="right">Savings</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in rows %}
+                        <tr class="{% if row.row_state == 'paid_full' %}row-paid-full{% elif row.row_state == 'partial' %}row-partial{% elif row.row_state == 'unpaid_cc_covering' %}row-unpaid-cc{% else %}row-unpaid-action{% endif %}"
+                            style="background-color: {{ row.print_bg_hex }};">
+                            <td class="mono bold" style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.entry.medallion_no|default:"-" }}
+                                {% if row.medallion_changed %}
+                                    <div class="badge">Now: {{ row.current_medallion }}</div>
+                                {% endif %}
+                            </td>
+                            <td style="background-color: {{ row.print_bg_hex }};">
+                                <div class="bold">{{ row.entry.driver_name }}</div>
+                                {% if row.driver_since %}
+                                    <div class="muted">Since {{ row.driver_since|date:"Y-m-d" }}</div>
+                                {% endif %}
+                            </td>
+                            <td class="mono" style="background-color: {{ row.print_bg_hex }};">{{ row.hack_license|default:"-" }}</td>
+                            <td style="background-color: {{ row.print_bg_hex }};">{{ row.entry.lease_type|default:"-" }}</td>
+                            <td class="right mono bold neg" style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.monday_balance_formatted }}
+                                {% if row.cleared_in_bekmans %}
+                                    <div class="badge pos">Cleared</div>
+                                {% endif %}
+                            </td>
+                            <td style="background-color: {{ row.print_bg_hex }};">
+                                <div class="bold">{{ row.entry.get_payment_status_display }}</div>
+                                {% if row.entry.amount_paid_note %}
+                                    <div class="muted">{{ row.entry.amount_paid_note }}</div>
+                                {% endif %}
+                            </td>
+                            <td style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.entry.notes|default:"-" }}
+                            </td>
+                            <td class="right mono {% if row.cc_is_covering %}bold pos{% endif %}" style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.open_cc_formatted }}
+                                {% if row.cc_is_covering %}
+                                    <div class="badge pos">COVERING</div>
+                                {% endif %}
+                            </td>
+                            <td class="right mono" style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.installments_remaining_formatted }}
+                            </td>
+                            <td class="right mono {% if row.savings_balance < 0 %}neg{% elif row.savings_balance > 0 %}pos{% endif %}" style="background-color: {{ row.print_bg_hex }};">
+                                {{ row.savings_balance_formatted }}
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p class="muted" style="text-align: center; padding: 24px 0;">
+                No driver balance entries match the selected filters.
+            </p>
+        {% endif %}
+    </div>
+</body>
+</html>

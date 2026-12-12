@@ -258,9 +258,9 @@ def ops_dashboard(request):
                     f"{bal_summary['sheet'].title}: {unpaid_count} unpaid ({bal_kpis['open_balance_total_formatted']})",
                 ]
                 if not_covered > 0:
-                    bal_details.append(f"{not_covered} not covered by 7d CC")
+                    bal_details.append(f"{not_covered} not covered by Open CC")
                 else:
-                    bal_details.append("All unpaid drivers covered by 7d CC")
+                    bal_details.append("All unpaid drivers covered by Open CC")
                 attention_cards.append(
                     {
                         "key": "driver_balances",

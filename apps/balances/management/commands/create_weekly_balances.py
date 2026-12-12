@@ -8,6 +8,7 @@ from apps.balances.models import WeeklyBalanceSheet
 from apps.balances.services import (
     check_bekmans_sync_freshness,
     create_weekly_balance_sheet,
+    get_current_week_monday,
 )
 from apps.pos_mirror.models import PosDriverBalance
 
@@ -37,13 +38,14 @@ class Command(BaseCommand):
 
         if raw_date:
             try:
-                target_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
+                parsed = datetime.strptime(raw_date, "%Y-%m-%d").date()
             except ValueError as exc:
                 raise CommandError(
                     f"Invalid --date '{raw_date}'. Use YYYY-MM-DD format."
                 ) from exc
+            target_date = get_current_week_monday(parsed)
         else:
-            target_date = timezone.localdate()
+            target_date = get_current_week_monday()
 
         # Guard 1: Verify Bekman's sync heartbeat is fresh and healthy
         is_fresh, reason = check_bekmans_sync_freshness()

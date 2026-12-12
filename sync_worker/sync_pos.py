@@ -204,9 +204,9 @@ ORDER BY cte.balance ASC
 
 SQL_DRIVER_LIVE_METRICS = """
 WITH cc AS (
-    SELECT prof_lic, SUM(amount) AS cc_unsettled_7d
+    SELECT prof_lic, SUM(amount) AS open_cc
     FROM dbo.v_cc_transaction WITH (NOLOCK)
-    WHERE drpaymentid = 0 AND trdate >= (GETDATE() - 7)
+    WHERE drpaymentid = 0
     GROUP BY prof_lic
 ), inst AS (
     SELECT PROF_LIC AS prof_lic, SUM(AMOUNT_LEFT) AS installments_remaining
@@ -217,7 +217,7 @@ WITH cc AS (
 SELECT
     v.prof_lic AS hack_license,
     v.medallion AS medallion_no,
-    COALESCE(cc.cc_unsettled_7d, 0) AS cc_unsettled_7d,
+    COALESCE(cc.open_cc, 0) AS open_cc,
     COALESCE(inst.installments_remaining, 0) AS installments_remaining
 FROM dbo.v_driver_export v WITH (NOLOCK)
 LEFT JOIN cc ON v.prof_lic = cc.prof_lic

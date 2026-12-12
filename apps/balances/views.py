@@ -19,16 +19,29 @@ from apps.balances.permissions import (
 )
 from apps.balances.services import (
     LEASE_TYPE_FILTER_CHOICES,
+    MIN_OWED_PRESETS,
     STATUS_FILTER_CHOICES,
     create_weekly_balance_sheet,
     filter_balance_entries,
+    format_min_owed_label,
+    format_min_owed_param,
+    get_current_week_monday,
     get_enriched_sheet_data,
     get_enriched_single_entry,
+    parse_min_owed,
     sanitize_csv_cell,
 )
 from apps.core.models import AuditLog
 from apps.core.modules import has_module_access
 from apps.core.permissions import require_module_access
+
+STATUS_DISPLAY_LABELS = {
+    "all": "All",
+    "open": "Unpaid / Open",
+    "paid_full": "Paid Full",
+    "cc_covering": "CC Covering",
+    "not_covered": "Not Covered by CC",
+}
 
 
 def _resolve_selected_sheet(raw_week: str) -> tuple[list[WeeklyBalanceSheet], WeeklyBalanceSheet | None]:
@@ -60,11 +73,31 @@ def _parse_filters(request) -> dict:
     if lease_type not in LEASE_TYPE_FILTER_CHOICES:
         lease_type = ""
 
+    min_owed = parse_min_owed(request.GET.get("min_owed", ""))
+
     return {
         "query": query,
         "status": status_filter,
         "lease_type": lease_type,
+        "min_owed": min_owed,
+        "min_owed_str": format_min_owed_param(min_owed),
+        "min_owed_label": format_min_owed_label(min_owed),
     }
+
+
+def _build_query_string(sheet: WeeklyBalanceSheet | None, filters: dict) -> str:
+    params: dict[str, str] = {}
+    if sheet is not None:
+        params["week"] = sheet.week_date.isoformat()
+    if filters["min_owed_str"]:
+        params["min_owed"] = filters["min_owed_str"]
+    if filters["status"] and filters["status"] != "all":
+        params["status"] = filters["status"]
+    if filters["lease_type"]:
+        params["lease_type"] = filters["lease_type"]
+    if filters["query"]:
+        params["q"] = filters["query"]
+    return urlencode(params)
 
 
 @require_module_access("balances")
@@ -77,45 +110,55 @@ def balances_dashboard(request):
     is_admin = user_is_balances_admin(request.user)
     can_access_savings = has_module_access(request.user, "savings")
 
-    enriched_rows: list[dict] = []
+    current_week_monday = get_current_week_monday()
+    current_week_exists = any(s.week_date == current_week_monday for s in sheets)
+
     filtered_rows: list[dict] = []
+    total_sheet_rows = 0
     kpis = None
     export_query_string = ""
 
     if selected_sheet is not None:
-        sheet_data = get_enriched_sheet_data(selected_sheet)
-        enriched_rows = sheet_data["rows"]
+        sheet_data = get_enriched_sheet_data(
+            selected_sheet,
+            min_owed=filters["min_owed"],
+        )
+        total_sheet_rows = len(sheet_data["all_rows"])
         kpis = sheet_data["kpis"]
         filtered_rows = filter_balance_entries(
-            enriched_rows,
+            sheet_data["rows"],
             query=filters["query"],
             status_filter=filters["status"],
             lease_type=filters["lease_type"],
         )
+        export_query_string = _build_query_string(selected_sheet, filters)
 
-        export_params = {"week": selected_sheet.week_date.isoformat()}
-        if filters["query"]:
-            export_params["q"] = filters["query"]
-        if filters["status"] and filters["status"] != "all":
-            export_params["status"] = filters["status"]
-        if filters["lease_type"]:
-            export_params["lease_type"] = filters["lease_type"]
-        export_query_string = urlencode(export_params)
+    min_owed_presets = [
+        {
+            "value": format_min_owed_param(p),
+            "label": format_min_owed_label(p),
+            "active": filters["min_owed"] == p,
+        }
+        for p in MIN_OWED_PRESETS
+    ]
 
     context = {
         "sheets": sheets,
         "selected_sheet": selected_sheet,
+        "current_week_monday": current_week_monday,
+        "current_week_exists": current_week_exists,
         "rows": filtered_rows,
-        "total_sheet_rows": len(enriched_rows),
+        "total_sheet_rows": total_sheet_rows,
         "filtered_count": len(filtered_rows),
         "kpis": kpis,
         "filters": filters,
+        "min_owed_str": filters["min_owed_str"],
+        "min_owed_presets": min_owed_presets,
         "lease_type_choices": LEASE_TYPE_FILTER_CHOICES,
         "payment_status_choices": WeeklyBalanceEntry.PaymentStatus.choices,
         "can_write": can_write,
         "is_admin": is_admin,
         "can_access_savings": can_access_savings,
-        "today_iso": timezone.localdate().isoformat(),
         "export_query_string": export_query_string,
     }
     return render(request, "balances/dashboard.html", context)
@@ -124,20 +167,16 @@ def balances_dashboard(request):
 @require_module_access("balances")
 @balances_write_required
 @require_POST
-def create_sheet(request):
-    raw_date = (request.POST.get("week_date") or "").strip()
-    if raw_date:
-        try:
-            target_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
-        except ValueError:
-            messages.error(request, "Invalid date format. Please pick a valid calendar date.")
-            return redirect("balances:dashboard")
-    else:
-        target_date = timezone.localdate()
+def start_current_week_sheet(request):
+    """
+    1-click idempotent creation of the current week's Monday WeeklyBalanceSheet
+    from live Bekman's negative balances (no date picker).
+    """
+    target_monday = get_current_week_monday()
 
     try:
         sheet, created, msg = create_weekly_balance_sheet(
-            week_date=target_date,
+            week_date=target_monday,
             actor=request.user,
             is_auto=False,
         )
@@ -151,7 +190,7 @@ def create_sheet(request):
     if created:
         messages.success(request, msg)
     else:
-        messages.error(request, msg)
+        messages.info(request, msg)
 
     return redirect(f"{reverse('balances:dashboard')}?week={sheet.week_date.isoformat()}")
 
@@ -187,6 +226,8 @@ def delete_sheet(request, pk: int):
 @require_POST
 def update_entry(request, pk: int):
     valid_statuses = set(WeeklyBalanceEntry.PaymentStatus.values)
+    min_owed = parse_min_owed(request.POST.get("min_owed", ""))
+    min_owed_str = format_min_owed_param(min_owed)
 
     with transaction.atomic():
         entry = get_object_or_404(
@@ -257,13 +298,14 @@ def update_entry(request, pk: int):
 
     if request.headers.get("HX-Request") == "true":
         row = get_enriched_single_entry(entry)
-        kpis = get_enriched_sheet_data(entry.sheet)["kpis"]
+        kpis = get_enriched_sheet_data(entry.sheet, min_owed=min_owed)["kpis"]
         return render(
             request,
             "balances/_entry_update_response.html",
             {
                 "row": row,
                 "kpis": kpis,
+                "min_owed_str": min_owed_str,
                 "can_write": True,
                 "can_access_savings": has_module_access(request.user, "savings"),
                 "payment_status_choices": WeeklyBalanceEntry.PaymentStatus.choices,
@@ -271,7 +313,10 @@ def update_entry(request, pk: int):
             },
         )
 
-    return redirect(f"{reverse('balances:dashboard')}?week={entry.sheet.week_date.isoformat()}")
+    redirect_url = f"{reverse('balances:dashboard')}?week={entry.sheet.week_date.isoformat()}"
+    if min_owed_str:
+        redirect_url += f"&min_owed={min_owed_str}"
+    return redirect(redirect_url)
 
 
 @require_module_access("balances")
@@ -284,7 +329,10 @@ def export_balances_csv(request):
         rows = []
         date_slug = timezone.localdate().isoformat()
     else:
-        sheet_data = get_enriched_sheet_data(selected_sheet)
+        sheet_data = get_enriched_sheet_data(
+            selected_sheet,
+            min_owed=filters["min_owed"],
+        )
         rows = filter_balance_entries(
             sheet_data["rows"],
             query=filters["query"],
@@ -313,7 +361,7 @@ def export_balances_csv(request):
             "Payment Status",
             "Amount Paid",
             "Notes",
-            "7d CC (Live)",
+            "Open CC",
             "CC Covering",
             "Installments (Live)",
             "Savings (Live)",
@@ -344,7 +392,7 @@ def export_balances_csv(request):
                 sanitize_csv_cell(e.get_payment_status_display()),
                 sanitize_csv_cell(e.amount_paid_note),
                 sanitize_csv_cell(e.notes),
-                f"{r['cc_unsettled_7d']:.2f}",
+                f"{r['open_cc']:.2f}",
                 "YES" if r["cc_is_covering"] else "NO",
                 f"{r['installments_remaining']:.2f}",
                 f"{r['savings_balance']:.2f}",
@@ -352,3 +400,54 @@ def export_balances_csv(request):
         )
 
     return response
+
+
+@require_module_access("balances")
+@require_GET
+def print_balances(request):
+    """Standalone colored landscape print / Save-to-PDF view for Driver Balances."""
+    _, selected_sheet = _resolve_selected_sheet(request.GET.get("week", ""))
+    filters = _parse_filters(request)
+
+    rows: list[dict] = []
+    kpis = None
+    back_query_string = _build_query_string(selected_sheet, filters)
+
+    if selected_sheet is not None:
+        sheet_data = get_enriched_sheet_data(
+            selected_sheet,
+            min_owed=filters["min_owed"],
+        )
+        kpis = sheet_data["kpis"]
+        rows = filter_balance_entries(
+            sheet_data["rows"],
+            query=filters["query"],
+            status_filter=filters["status"],
+            lease_type=filters["lease_type"],
+        )
+
+    active_filters_summary: list[str] = []
+    if filters["min_owed_label"]:
+        active_filters_summary.append(f"Min Owed: {filters['min_owed_label']}")
+    if filters["status"] and filters["status"] != "all":
+        active_filters_summary.append(
+            f"Status: {STATUS_DISPLAY_LABELS.get(filters['status'], filters['status'])}"
+        )
+    if filters["lease_type"]:
+        active_filters_summary.append(f"Lease Type: {filters['lease_type']}")
+    if filters["query"]:
+        active_filters_summary.append(f'Search: "{filters["query"]}"')
+
+    return render(
+        request,
+        "balances/print.html",
+        {
+            "selected_sheet": selected_sheet,
+            "rows": rows,
+            "kpis": kpis,
+            "filters": filters,
+            "active_filters_summary": active_filters_summary,
+            "back_query_string": back_query_string,
+            "printed_at": timezone.localtime(),
+        },
+    )

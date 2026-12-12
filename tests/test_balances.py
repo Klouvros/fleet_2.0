@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -8,7 +9,11 @@ from django.core.management import call_command
 from django.urls import reverse
 
 from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
-from apps.balances.services import create_weekly_balance_sheet, get_enriched_sheet_data
+from apps.balances.services import (
+    create_weekly_balance_sheet,
+    get_current_week_monday,
+    get_enriched_sheet_data,
+)
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from sync_worker.sync_pos import (
     ensure_pos_balance_tables,
@@ -209,6 +214,7 @@ def test_enriched_sheet_data_joins_live_metrics_savings_medallion_change_and_pre
 
         # HACK9001: CC 2500 > 1927.47 -> cc_is_covering=True; medallion changed 1B01 -> 4V24
         r1 = rows_by_hack["HACK9001"]
+        assert r1["open_cc"] == Decimal("2500.00")
         assert r1["cc_unsettled_7d"] == Decimal("2500.00")
         assert r1["installments_remaining"] == Decimal("400.00")
         assert r1["savings_balance"] == Decimal("350.00")
@@ -259,6 +265,8 @@ def test_htmx_entry_update_oob_kpis_audit_log_and_rbac(client, seeded_pos_mirror
         assert reverse("balances:dashboard") not in client.get("/ops/").content.decode()
         assert client.get(reverse("balances:dashboard")).status_code == 403
         assert client.get(reverse("balances:export")).status_code == 403
+        assert client.get(reverse("balances:print")).status_code == 403
+        assert client.post(reverse("balances:start_week"), {}).status_code == 403
         assert client.post(reverse("balances:create_sheet"), {}).status_code == 403
         assert client.post(
             reverse("balances:update_entry", kwargs={"pk": entry1.pk}), {}
@@ -267,13 +275,18 @@ def test_htmx_entry_update_oob_kpis_audit_log_and_rbac(client, seeded_pos_mirror
             reverse("balances:delete_sheet", kwargs={"pk": sheet.pk})
         ).status_code == 403
 
-        # 2. Read-Only WITH balances -> 200 on dashboard & CSV (formula sanitized), 403 on mutations
+        # 2. Read-Only WITH balances -> 200 on dashboard, print & CSV (formula sanitized), 403 on mutations
         client.logout()
         assert client.login(username=ro_user.username, password="StrongPass#2026!")
         assert client.get(reverse("balances:dashboard")).status_code == 200
+        assert client.get(reverse("balances:print") + "?week=2026-12-14").status_code == 200
         csv_resp = client.get(reverse("balances:export") + "?week=2026-12-14")
         assert csv_resp.status_code == 200
-        assert "'=Formula Unpaid" in csv_resp.content.decode()
+        csv_text = csv_resp.content.decode()
+        assert "'=Formula Unpaid" in csv_text
+        assert "Open CC" in csv_text
+        assert "7d CC" not in csv_text
+        assert client.post(reverse("balances:start_week"), {}).status_code == 403
         assert client.post(reverse("balances:create_sheet"), {"week_date": "2026-12-21"}).status_code == 403
         assert client.post(
             reverse("balances:update_entry", kwargs={"pk": entry1.pk}),
@@ -304,11 +317,11 @@ def test_htmx_entry_update_oob_kpis_audit_log_and_rbac(client, seeded_pos_mirror
         assert entry1.updated_by == ops_user
         paid_html = resp_paid.content.decode()
         assert f'id="balance-row-{entry1.pk}"' in paid_html
-        assert "bg-amber-50/80" in paid_html
+        assert "bg-yellow-200" in paid_html
         assert 'id="balances-kpi-strip"' in paid_html
         assert 'hx-swap-oob="true"' in paid_html
 
-        # Inline partial payment + notes via HTMX
+        # Inline partial payment + notes via HTMX -> full-row blue highlight
         resp_partial = client.post(
             reverse("balances:update_entry", kwargs={"pk": entry2.pk}),
             {
@@ -319,6 +332,7 @@ def test_htmx_entry_update_oob_kpis_audit_log_and_rbac(client, seeded_pos_mirror
             HTTP_HX_REQUEST="true",
         )
         assert resp_partial.status_code == 200
+        assert "bg-blue-100" in resp_partial.content.decode()
         entry2.refresh_from_db()
         assert entry2.payment_status == WeeklyBalanceEntry.PaymentStatus.PARTIAL
         assert entry2.amount_paid_note == "PAID $300"
@@ -371,7 +385,7 @@ def test_ops_scorecard_driver_balances_card_visibility_and_severity(client, seed
         assert cards_red["driver_balances"]["severity"] == "red"
         assert cards_red["driver_balances"]["count"] == 3
         assert cards_red["driver_balances"]["url"] == reverse("balances:dashboard")
-        assert "2 not covered by 7d CC" in cards_red["driver_balances"]["details"]
+        assert "2 not covered by Open CC" in cards_red["driver_balances"]["details"]
 
         # 3. Mark the 2 non-covered drivers PAID_FULL, leaving only HACK9001 (covered by CC) -> AMBER card
         sheet.entries.filter(hack_license__in=["HACK9002", "HACK9003"]).update(
@@ -381,6 +395,7 @@ def test_ops_scorecard_driver_balances_card_visibility_and_severity(client, seed
         cards_amber = {c["key"]: c for c in resp_amber.context["attention_cards"]}
         assert cards_amber["driver_balances"]["severity"] == "amber"
         assert cards_amber["driver_balances"]["count"] == 1
+        assert "All unpaid drivers covered by Open CC" in cards_amber["driver_balances"]["details"]
 
         # 4. Mark all entries PAID_FULL -> card disappears completely (All Clear)
         sheet.entries.update(payment_status=WeeklyBalanceEntry.PaymentStatus.PAID_FULL)
@@ -389,5 +404,258 @@ def test_ops_scorecard_driver_balances_card_visibility_and_severity(client, seed
             c["key"] for c in resp_clear.context["attention_cards"]
         }
         assert 'data-dashboard-state="all-clear"' in resp_clear.content.decode()
+    finally:
+        _cleanup_balances_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_start_current_week_sheet_one_click_no_date_picker_and_monday_normalization(
+    client, seeded_pos_mirror
+):
+    _seed_balances_mirror(seeded_pos_mirror)
+    ops_user = _make_user("ops_bal_startweek", "Operations", modules=["balances"])
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
+    try:
+        # 1. Passing a Wednesday normalizes cleanly to that week's Monday
+        wednesday_sheet, created, _ = create_weekly_balance_sheet(
+            week_date=date(2026, 12, 16)
+        )
+        assert created is True
+        assert wednesday_sheet.week_date == date(2026, 12, 14)
+        wednesday_sheet.delete()
+
+        current_monday = get_current_week_monday()
+        assert current_monday.weekday() == 0
+
+        # 2. Before current week exists: 1-click Start button visible, NO date picker
+        resp_before = client.get(reverse("balances:dashboard"))
+        assert resp_before.status_code == 200
+        body_before = resp_before.content.decode()
+        assert "Start New Weekly Sheet" in body_before
+        assert reverse("balances:start_week") in body_before
+        assert 'type="date"' not in body_before
+        assert "Current Week Active" not in body_before
+
+        # 3. 1-click POST creates current week's Monday sheet
+        resp_start = client.post(reverse("balances:start_week"))
+        assert resp_start.status_code == 302
+        sheet = WeeklyBalanceSheet.objects.get(week_date=current_monday)
+        assert sheet.entries.count() == 3
+
+        # Mark an entry edited so we can prove repeat POST is idempotent
+        entry = sheet.entries.get(hack_license="HACK9001")
+        entry.notes = "Keep this note"
+        entry.save()
+
+        # 4. Repeat POST is idempotent (no duplicate sheet, edits preserved)
+        resp_repeat = client.post(reverse("balances:start_week"))
+        assert resp_repeat.status_code == 302
+        assert WeeklyBalanceSheet.objects.filter(week_date=current_monday).count() == 1
+        entry.refresh_from_db()
+        assert entry.notes == "Keep this note"
+
+        # 5. Once current week exists: Start button hidden, green "Current Week Active" badge shown
+        resp_after = client.get(reverse("balances:dashboard"))
+        assert resp_after.status_code == 200
+        body_after = resp_after.content.decode()
+        assert "Current Week Active" in body_after
+        assert "Start New Weekly Sheet" not in body_after
+        assert 'type="date"' not in body_after
+    finally:
+        _cleanup_balances_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_min_owed_filter_dashboard_kpis_htmx_csv_and_print(client, seeded_pos_mirror):
+    _seed_balances_mirror(seeded_pos_mirror)
+    # Add a 4th small-balance driver (-95.00) to test min_owed=150 filtering
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, date_hire,
+                status_id, medallion_no, lease_type_txt, synced_at
+            )
+            VALUES (9004, 'Small', 'Owed', 'HACK9004', '2024-01-01', 0, '4B04', 'WKLY', NOW());
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_balances (
+                balance_date, medallion_no, driver_name, hack_license,
+                balance, lease_type, synced_at
+            )
+            VALUES ('2026-12-14', '4B04', 'Small Owed', 'HACK9004', -95.00, 'WKLY', NOW());
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_live_metrics (
+                hack_license, medallion_no, cc_unsettled_7d, installments_remaining, synced_at
+            )
+            VALUES ('HACK9004', '4B04', 0.00, 0.00, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    ops_user = _make_user("ops_bal_minowed", "Operations", modules=["balances"])
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
+    try:
+        sheet, _, _ = create_weekly_balance_sheet(week_date=date(2026, 12, 14))
+        assert sheet.entries.count() == 4
+
+        # Both positive (150) and negative (-150) inputs normalize identically
+        for param_val in ("150", "-150"):
+            resp = client.get(
+                reverse("balances:dashboard") + f"?week=2026-12-14&min_owed={param_val}"
+            )
+            assert resp.status_code == 200
+            html = resp.content.decode()
+            assert "HACK9001" in html
+            assert "HACK9002" in html
+            assert "HACK9003" in html
+            assert "HACK9004" not in html
+            assert "Showing 3 of 4 drivers" in html
+            assert resp.context["kpis"]["total_drivers"] == 3
+            assert resp.context["kpis"]["total_unfiltered"] == 4
+            assert resp.context["kpis"]["is_min_owed_active"] is True
+
+        # HTMX row update preserves min_owed scope in OOB KPI strip
+        entry1 = sheet.entries.get(hack_license="HACK9001")
+        resp_htmx = client.post(
+            reverse("balances:update_entry", kwargs={"pk": entry1.pk}),
+            {"quick_action": "toggle_paid_full", "min_owed": "150"},
+            HTTP_HX_REQUEST="true",
+        )
+        assert resp_htmx.status_code == 200
+        htmx_html = resp_htmx.content.decode()
+        assert "Showing 3 of 4 drivers" in htmx_html
+        assert 'hx-swap-oob="true"' in htmx_html
+
+        # CSV export respects min_owed
+        csv_resp = client.get(
+            reverse("balances:export") + "?week=2026-12-14&min_owed=150"
+        )
+        assert csv_resp.status_code == 200
+        csv_text = csv_resp.content.decode()
+        assert "HACK9001" in csv_text
+        assert "HACK9002" in csv_text
+        assert "HACK9003" in csv_text
+        assert "HACK9004" not in csv_text
+
+        # Print view respects min_owed (including negative input)
+        print_resp = client.get(
+            reverse("balances:print") + "?week=2026-12-14&min_owed=-150"
+        )
+        assert print_resp.status_code == 200
+        print_html = print_resp.content.decode()
+        assert "HACK9001" in print_html
+        assert "HACK9002" in print_html
+        assert "HACK9003" in print_html
+        assert "HACK9004" not in print_html
+        assert "Showing 3 of 4 drivers" in print_html
+    finally:
+        _cleanup_balances_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_full_row_color_highlighting_and_colored_landscape_print_view(
+    client, seeded_pos_mirror
+):
+    _seed_balances_mirror(seeded_pos_mirror)
+    # Add 4th driver who is UNPAID + CC covering so all 4 states appear simultaneously:
+    # HACK9001 -> PAID_FULL (bg-yellow-200 / #FEF08A)
+    # HACK9002 -> PARTIAL (bg-blue-100 / #DBEAFE)
+    # HACK9003 -> UNPAID + CC NOT covering (bg-red-100 / #FEE2E2)
+    # HACK9004 -> UNPAID + CC covering (bg-green-100 / #DCFCE7)
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, date_hire,
+                status_id, medallion_no, lease_type_txt, synced_at
+            )
+            VALUES (9004, 'Green', 'Covered', 'HACK9004', '2024-02-01', 0, '4B04', 'DOV', NOW());
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_balances (
+                balance_date, medallion_no, driver_name, hack_license,
+                balance, lease_type, synced_at
+            )
+            VALUES ('2026-12-14', '4B04', 'Green Covered', 'HACK9004', -400.00, 'DOV', NOW());
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_live_metrics (
+                hack_license, medallion_no, cc_unsettled_7d, installments_remaining, synced_at
+            )
+            VALUES ('HACK9004', '4B04', 900.00, 0.00, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    ops_user = _make_user("ops_bal_colors", "Operations", modules=["balances"])
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
+    try:
+        sheet, _, _ = create_weekly_balance_sheet(week_date=date(2026, 12, 14))
+        e1 = sheet.entries.get(hack_license="HACK9001")
+        e2 = sheet.entries.get(hack_license="HACK9002")
+        e3 = sheet.entries.get(hack_license="HACK9003")
+        e4 = sheet.entries.get(hack_license="HACK9004")
+
+        e1.payment_status = WeeklyBalanceEntry.PaymentStatus.PAID_FULL
+        e1.amount_paid_note = "PAID FULL"
+        e1.save()
+
+        e2.payment_status = WeeklyBalanceEntry.PaymentStatus.PARTIAL
+        e2.amount_paid_note = "PAID $200"
+        e2.save()
+
+        # 1. Dashboard renders exact full-row highlight class on each <tr> and Row Legend
+        dash_resp = client.get(reverse("balances:dashboard") + "?week=2026-12-14")
+        assert dash_resp.status_code == 200
+        dash_html = dash_resp.content.decode()
+        assert "Open CC" in dash_html
+        assert "7d CC" not in dash_html
+        assert "Row Legend:" in dash_html
+        assert "Print List" in dash_html
+
+        expected_row_classes = {
+            e1.pk: "bg-yellow-200",
+            e2.pk: "bg-blue-100",
+            e3.pk: "bg-red-100",
+            e4.pk: "bg-green-100",
+        }
+        for pk, css_class in expected_row_classes.items():
+            tr_match = re.search(rf'<tr[^>]*id="balance-row-{pk}"[^>]*>', dash_html)
+            assert tr_match is not None, f"Row {pk} not found"
+            assert css_class in tr_match.group(0), (
+                f"Expected {css_class} on row {pk}, got: {tr_match.group(0)}"
+            )
+
+        # 2. Standalone Colored Landscape Print View
+        print_resp = client.get(reverse("balances:print") + "?week=2026-12-14")
+        assert print_resp.status_code == 200
+        print_html = print_resp.content.decode()
+
+        assert "size: landscape" in print_html
+        assert "print-color-adjust: exact" in print_html
+        assert "Open CC" in print_html
+        assert "7d CC" not in print_html
+        for hex_color in ("#FEF08A", "#DBEAFE", "#DCFCE7", "#FEE2E2"):
+            assert hex_color in print_html
+
+        # Zero form controls anywhere on print page, and zero buttons inside the table
+        assert "<input" not in print_html
+        assert "<select" not in print_html
+        table_match = re.search(r"<table[\s\S]*?</table>", print_html)
+        assert table_match is not None
+        assert "<button" not in table_match.group(0)
     finally:
         _cleanup_balances_mirror(seeded_pos_mirror)
