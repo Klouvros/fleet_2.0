@@ -19,6 +19,14 @@ from apps.driver_audit.services import (
 COVERED_PAGE_SIZE = 50
 
 
+def _select_flagged_source(audit: dict, issue: str) -> list[dict]:
+    if issue == "missing":
+        return audit["missing_drivers"]
+    if issue == "paused":
+        return audit["paused_presets"]
+    return audit["flagged_items"]
+
+
 @require_module_access("driver_audit")
 @require_GET
 def driver_audit_dashboard(request):
@@ -42,11 +50,11 @@ def driver_audit_dashboard(request):
 
     audit = get_driver_lease_audit()
 
+    flagged_source = _select_flagged_source(audit, issue)
     filtered_flagged = filter_audit_rows(
-        audit["flagged_drivers"],
+        flagged_source,
         query=query,
         lease_type=lease_type,
-        issue=issue,
     )
     filtered_covered = filter_audit_rows(
         audit["covered_drivers"],
@@ -85,7 +93,7 @@ def driver_audit_dashboard(request):
 @require_module_access("driver_audit")
 @require_GET
 def export_missing_leases_csv(request):
-    """Export flagged primary active drivers (missing or paused MEDALLION LEASE preset)."""
+    """Export flagged missing leases and paused presets (all types) matching active filters."""
     issue = request.GET.get("issue", "all").strip().lower()
     if issue not in ISSUE_FILTER_CHOICES:
         issue = "all"
@@ -97,10 +105,9 @@ def export_missing_leases_csv(request):
 
     audit = get_driver_lease_audit()
     rows = filter_audit_rows(
-        audit["flagged_drivers"],
+        _select_flagged_source(audit, issue),
         query=query,
         lease_type=lease_type,
-        issue=issue,
     )
 
     today_str = timezone.localdate().isoformat()
@@ -116,10 +123,12 @@ def export_missing_leases_csv(request):
             "Issue Category",
             "Issue Flag",
             "Driver Name",
+            "Driver Status",
             "Hack License",
             "Medallion",
             "Lease Type",
-            "Lease Charge",
+            "Preset Type",
+            "Preset Charge",
             "Hire Date",
             "Preset Note",
         ]
@@ -132,9 +141,11 @@ def export_missing_leases_csv(request):
                 sanitize_csv_cell(row["issue_category_label"]),
                 sanitize_csv_cell(row["issue_reason"]),
                 sanitize_csv_cell(row["driver_name"]),
+                sanitize_csv_cell(row["driver_status_label"]),
                 sanitize_csv_cell(row["hack_license"]),
                 sanitize_csv_cell(row["medallion_no"]),
                 sanitize_csv_cell(row["lease_type"]),
+                sanitize_csv_cell(row.get("preset_type") or ""),
                 sanitize_csv_cell(row["lease_charge_display"]),
                 sanitize_csv_cell(hire_str),
                 sanitize_csv_cell(row["preset_note"]),

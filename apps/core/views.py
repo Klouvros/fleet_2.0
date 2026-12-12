@@ -167,19 +167,26 @@ def ops_dashboard(request):
 
     if can_access_driver_audit:
         driver_audit = get_driver_lease_audit()
-        if driver_audit["flagged_count"] > 0:
+        missing_count = driver_audit["missing_count"]
+        paused_presets_count = driver_audit["paused_presets_count"]
+        paused_drivers_count = driver_audit["paused_drivers_count"]
+        if missing_count > 0 or paused_presets_count > 0:
             driver_details = []
-            if driver_audit["missing_count"] > 0:
-                driver_details.append(f"{driver_audit['missing_count']} Missing Lease")
-            if driver_audit["paused_count"] > 0:
-                driver_details.append(f"{driver_audit['paused_count']} Paused Preset")
+            if missing_count > 0:
+                driver_details.append(f"{missing_count} Missing Medallion Lease")
+            if paused_presets_count > 0:
+                preset_word = "Preset" if paused_presets_count == 1 else "Presets"
+                driver_word = "driver" if paused_drivers_count == 1 else "drivers"
+                driver_details.append(
+                    f"{paused_presets_count} Paused {preset_word} ({paused_drivers_count} {driver_word})"
+                )
             attention_cards.append(
                 {
                     "key": "driver_lease_audit",
                     "module_label": "Driver Lease Audit",
                     "title": "Driver Lease Audit",
                     "count": driver_audit["flagged_count"],
-                    "severity": "red" if driver_audit["missing_count"] > 0 else "amber",
+                    "severity": "red" if missing_count > 0 else "amber",
                     "details": driver_details,
                     "url": reverse("driver_audit:dashboard") + "?tab=flagged",
                     "cta_label": "Review",

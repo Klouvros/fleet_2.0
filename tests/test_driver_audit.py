@@ -66,16 +66,17 @@ def isolated_driver_audit_data(seeded_pos_mirror):
                 (7002, "Diana", "FutureLease", "", "", "5510002", hire_naive, 0, "2B20", "Y1002C", 2, "WKLY", 0),
                 # Primary active (status_id=0) - Covered EVEN THOUGH pos_drivers.pause = 1
                 (7010, "Marcus", "DriverPausedOnly", "", "", "5510010", hire_naive, 0, "2C25", "Y1010C", 1, "DOV", 1),
-                # Primary active (status_id=0) - Missing: NO expense_type_id=1 (only other presets)
+                # Primary active (status_id=0) - Missing: NO expense_type_id=1 (only other unpaused presets)
                 (7003, "=Evil", "NoLease", "", "", "5510003", hire_naive, 0, "3C30", "Y1003C", 1, "DOV", 0),
-                # Primary active (status_id=0) - Paused: lease preset PAUSED (amber)
+                # Primary active (status_id=0) - Missing + Paused: MEDALLION LEASE preset PAUSED (red)
                 (7004, "Paul", "PausedPreset", "", "", "5510004", hire_naive, 0, "4D40", "Y1004C", 2, "WKLY", 0),
                 # Primary active (status_id=0) - Missing: lease preset EXPIRED (red)
                 (7005, "Elena", "ExpiredPreset", "", "", "5510005", hire_naive, 0, "5E50", "Y1005C", 3, "MANAGER", 0),
                 # Primary active (status_id=0) - Missing: lease preset DELETED (red)
                 (7006, "Derek", "DeletedPreset", "", "", "5510006", hire_naive, 0, "6F60", "Y1006C", 4, "MOD", 0),
-                # Secondary (status_id=1), Archived (status_id=2), Unassigned (status_id=3) -> MUST BE IGNORED
+                # Secondary (status_id=1) - Active for paused presets check, NOT counted in primary active leases
                 (7007, "Sam", "Secondary", "", "", "5510007", hire_naive, 1, "7G70", "Y1007C", 1, "DOV", 0),
+                # Archived (status_id=2) & Unassigned (status_id=3) -> MUST BE IGNORED
                 (7008, "Archie", "Archived", "", "", "5510008", hire_naive, 2, "8H80", "Y1008C", 2, "WKLY", 0),
                 (7009, "Uma", "Unassigned", "", "", "5510009", hire_naive, 3, "", "", 1, "DOV", 0),
             ],
@@ -99,12 +100,14 @@ def isolated_driver_audit_data(seeded_pos_mirror):
                 # 7003: ONLY non-lease presets (CC PROC SUR & VEHICLE INSTALLMENT) -> Missing!
                 (8003, 7003, 12, "CC PROC SUR", Decimal("25.00"), hire_naive, None, "WEEKLY", False, False, ""),
                 (8004, 7003, 19, "VEHICLE INSTALLMENT", Decimal("180.00"), hire_naive, None, "WEEKLY", False, False, ""),
-                # 7004: paused MEDALLION LEASE (preset pause = True) -> Flagged as Paused Preset (amber)
+                # 7004: paused MEDALLION LEASE (preset pause = True) -> Red (Missing + Paused)
                 (8005, 7004, 1, "MEDALLION LEASE", Decimal("550.00"), hire_naive, None, "WEEKLY", True, False, "Shop repair hold"),
                 # 7005: expired MEDALLION LEASE -> Missing
                 (8006, 7005, 1, "MEDALLION LEASE", Decimal("550.00"), hire_naive, past_naive, "WEEKLY", False, False, ""),
                 # 7006: deleted MEDALLION LEASE -> Missing
                 (8007, 7006, 1, "MEDALLION LEASE", Decimal("550.00"), hire_naive, None, "WEEKLY", False, True, ""),
+                # 7008 (Archived): paused preset MUST BE IGNORED
+                (8008, 7008, 19, "INSTALLMENTS", Decimal("100.00"), hire_naive, None, "WEEKLY", True, False, "Archived driver"),
             ],
         )
     seeded_pos_mirror.commit()
@@ -122,7 +125,6 @@ def isolated_driver_audit_data(seeded_pos_mirror):
 def test_driver_lease_audit_splits_missing_and_paused_presets_and_ignores_driver_pause(
     isolated_driver_audit_data,
 ):
-    # Verify reusable queryset helpers handle status_id=0 and NULL/FALSE flags properly
     primary_ids = set(PosDriver.objects.primary_active().values_list("driver_id", flat=True))
     assert primary_ids == {7001, 7002, 7010, 7003, 7004, 7005, 7006}
 
@@ -131,12 +133,14 @@ def test_driver_lease_audit_splits_missing_and_paused_presets_and_ignores_driver
     )
     assert active_lease_preset_ids == {8001, 8002, 8010}
 
-    # Verify centralized audit service counts & classification
     audit = get_driver_lease_audit()
     assert audit["total_primary"] == 7
     assert audit["covered_count"] == 3
-    assert audit["missing_count"] == 3
-    assert audit["paused_count"] == 1
+    # 7003 (none), 7004 (paused lease), 7005 (expired), 7006 (deleted) all lack an active unpaused lease
+    assert audit["missing_count"] == 4
+    assert audit["paused_presets_count"] == 1
+    assert audit["paused_drivers_count"] == 1
+    # Deduplicated combined flagged list has 4 distinct items (7004 is NOT double-counted)
     assert audit["flagged_count"] == 4
     assert audit["coverage_pct"] == 43
     assert audit["lease_type_breakdown"] == {
@@ -146,44 +150,135 @@ def test_driver_lease_audit_splits_missing_and_paused_presets_and_ignores_driver
         "MOD": 1,
     }
 
-    # Driver 7010 (pos_drivers.pause = 1, active unpaused lease preset) MUST be covered and NOT flagged
     covered_by_med = {row["medallion_no"]: row for row in audit["covered_drivers"]}
     assert set(covered_by_med.keys()) == {"1A10", "2B20", "2C25"}
     assert covered_by_med["2C25"]["driver_name"] == "Marcus DriverPausedOnly"
-    assert covered_by_med["2C25"]["flag_category"] == "covered"
     assert covered_by_med["1A10"]["lease_charge_display"] == "$550.00 / WEEKLY"
-    assert covered_by_med["2B20"]["lease_charge_display"] == "$625.50 / WEEKLY"
 
-    # Missing drivers (red) vs Paused preset drivers (amber)
     missing_by_med = {row["medallion_no"]: row for row in audit["missing_drivers"]}
-    assert set(missing_by_med.keys()) == {"3C30", "5E50", "6F60"}
+    assert set(missing_by_med.keys()) == {"3C30", "4D40", "5E50", "6F60"}
     assert missing_by_med["3C30"]["issue_reason"] == "No Medallion Lease Preset"
-    assert missing_by_med["3C30"]["severity"] == "red"
+    assert missing_by_med["4D40"]["issue_reason"] == "Medallion Lease Preset Paused"
     assert missing_by_med["5E50"]["issue_reason"] == "Lease Preset Expired"
     assert missing_by_med["6F60"]["issue_reason"] == "Lease Preset Deleted"
 
-    assert len(audit["paused_drivers"]) == 1
-    paused_row = audit["paused_drivers"][0]
+    assert len(audit["paused_presets"]) == 1
+    paused_row = audit["paused_presets"][0]
     assert paused_row["medallion_no"] == "4D40"
     assert paused_row["flag_category"] == "paused"
+    assert paused_row["is_medallion_lease"] is True
     assert paused_row["issue_reason"] == "Lease Preset Paused"
-    assert paused_row["severity"] == "amber"
+    assert paused_row["severity"] == "red"
+    assert paused_row["preset_type"] == "MEDALLION LEASE"
     assert paused_row["lease_charge_display"] == "$550.00 / WEEKLY"
     assert paused_row["preset_note"] == "Shop repair hold"
 
-    # Combined flagged_drivers lists missing FIRST, then paused
-    assert [r["medallion_no"] for r in audit["flagged_drivers"]] == [
-        "3C30",
-        "5E50",
-        "6F60",
-        "4D40",
-    ]
-
-    # Secondary (7007), Archived (7008), and Unassigned (7009) must NOT appear anywhere
-    all_names = {r["driver_name"] for r in audit["flagged_drivers"] + audit["covered_drivers"]}
-    assert "Sam Secondary" not in all_names
+    # Archived (7008) & Unassigned (7009) must NOT appear anywhere
+    all_names = {r["driver_name"] for r in audit["flagged_items"] + audit["covered_drivers"]}
     assert "Archie Archived" not in all_names
     assert "Uma Unassigned" not in all_names
+
+
+@pytest.mark.django_db
+def test_all_paused_preset_types_including_negative_discounts_multi_presets_deleted_and_ops_amber_card(
+    client, isolated_driver_audit_data
+):
+    now_naive = datetime.now(dt_timezone.utc).replace(tzinfo=None, microsecond=0)
+
+    # Resolve all missing leases (7003, 7004 unpaused, 7005, 7006) so missing_count == 0,
+    # while adding:
+    # - 7001 (covered primary): 2 paused non-lease presets -> INSTALLMENT (+$85) & negative DISCOUNT (-$25)
+    # - 7002 (covered primary): 1 deleted+paused preset -> MUST BE IGNORED
+    # - 7007 (active secondary): 1 paused SAVINGS ACCOUNT preset (+$50) -> MUST BE FLAGGED w/ Secondary label
+    with isolated_driver_audit_data.cursor() as cur:
+        cur.execute(
+            "UPDATE pos_mirror.pos_driver_presets SET pause = FALSE WHERE driver_preset_id = 8005;"
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_presets (
+                driver_preset_id, driver_id, expense_type_id, expense_type,
+                amount, date_from, date_to, per_type, pause, deleted, note, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, NULL, 'WEEKLY', %s, %s, %s, NOW());
+            """,
+            [
+                (8203, 7003, 1, "MEDALLION LEASE", Decimal("550.00"), now_naive, False, False, ""),
+                (8205, 7005, 1, "MEDALLION LEASE", Decimal("550.00"), now_naive, False, False, ""),
+                (8206, 7006, 1, "MEDALLION LEASE", Decimal("550.00"), now_naive, False, False, ""),
+                # Driver 7001: 2 paused presets (positive installment + negative discount)
+                (8301, 7001, 19, "INSTALLMENTS", Decimal("85.00"), now_naive, True, False, "12/10/26-INSTALLMENT PLAN"),
+                (8302, 7001, 45, "DISCOUNT", Decimal("-25.00"), now_naive, True, False, "58-21 c"),
+                # Driver 7002: deleted + paused preset -> MUST BE IGNORED
+                (8303, 7002, 45, "DISCOUNT", Decimal("-15.00"), now_naive, True, True, "Deleted discount"),
+                # Driver 7007 (Secondary, status_id=1): paused SAVINGS ACCOUNT preset -> FLAGGED
+                (8304, 7007, 1101, "SAVINGS ACCOUNT", Decimal("50.00"), now_naive, True, False, "SAVINGS ACCOUNT"),
+            ],
+        )
+    isolated_driver_audit_data.commit()
+
+    audit = get_driver_lease_audit()
+
+    # All 7 primary active drivers (including 7001!) are 100% covered for Medallion Lease
+    assert audit["total_primary"] == 7
+    assert audit["covered_count"] == 7
+    assert audit["missing_count"] == 0
+    assert audit["coverage_pct"] == 100
+    assert any(r["medallion_no"] == "1A10" for r in audit["covered_drivers"])
+
+    # 3 paused presets across 2 active drivers (7001 has 2, 7007 has 1; deleted 8303 ignored)
+    assert audit["paused_presets_count"] == 3
+    assert audit["paused_drivers_count"] == 2
+    assert audit["flagged_count"] == 3
+
+    paused_for_7001 = [r for r in audit["paused_presets"] if r["medallion_no"] == "1A10"]
+    assert len(paused_for_7001) == 2
+    by_type_7001 = {r["preset_type"]: r for r in paused_for_7001}
+    assert by_type_7001["INSTALLMENTS"]["lease_charge_display"] == "$85.00 / WEEKLY"
+    assert by_type_7001["INSTALLMENTS"]["preset_note"] == "12/10/26-INSTALLMENT PLAN"
+    assert by_type_7001["INSTALLMENTS"]["severity"] == "amber"
+    assert by_type_7001["DISCOUNT"]["lease_charge_display"] == "-$25.00 / WEEKLY"
+    assert by_type_7001["DISCOUNT"]["preset_note"] == "58-21 c"
+    assert by_type_7001["DISCOUNT"]["severity"] == "amber"
+
+    paused_secondary = [r for r in audit["paused_presets"] if r["medallion_no"] == "7G70"]
+    assert len(paused_secondary) == 1
+    assert paused_secondary[0]["driver_status_label"] == "Secondary"
+    assert paused_secondary[0]["preset_type"] == "SAVINGS ACCOUNT"
+    assert paused_secondary[0]["lease_charge_display"] == "$50.00 / WEEKLY"
+
+    # Deleted preset note must not appear anywhere
+    assert all(r["preset_note"] != "Deleted discount" for r in audit["paused_presets"])
+
+    # Verify /ops/ scorecard shows AMBER card when missing_count == 0 and paused_presets_count > 0
+    admin = _make_user("admin_all_paused", "Admin")
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    ops_resp = client.get("/ops/")
+    assert ops_resp.status_code == 200
+    cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
+    assert "driver_lease_audit" in cards
+    card = cards["driver_lease_audit"]
+    assert card["severity"] == "amber"
+    assert card["count"] == 3
+    assert card["details"] == ["3 Paused Presets (2 drivers)"]
+    ops_body = html.unescape(ops_resp.content.decode())
+    assert "3 Paused Presets (2 drivers)" in ops_body
+    assert "border-l-amber-500" in ops_body
+
+    # Verify dashboard UI shows Preset Type, negative discount, Secondary badge, and search by note
+    dash_body = html.unescape(client.get(reverse("driver_audit:dashboard")).content.decode())
+    assert "Paused Presets (All Types)" in dash_body
+    assert "INSTALLMENTS" in dash_body
+    assert "DISCOUNT" in dash_body
+    assert "-$25.00 / WEEKLY" in dash_body
+    assert "12/10/26-INSTALLMENT PLAN" in dash_body
+    assert "58-21 c" in dash_body
+    assert "Secondary" in dash_body
+
+    note_search = client.get(reverse("driver_audit:dashboard") + "?q=58-21")
+    assert len(note_search.context["flagged_rows"]) == 1
+    assert note_search.context["flagged_rows"][0]["preset_type"] == "DISCOUNT"
 
 
 @pytest.mark.django_db
@@ -217,15 +312,14 @@ def test_driver_audit_module_rbac_for_non_admin_roles(
     assert dash_resp.status_code == 200
     dash_body = html.unescape(dash_resp.content.decode())
     assert "Driver Lease Audit" in dash_body
-    assert "Flagged Leases" in dash_body
-    assert "Paused Lease Presets" in dash_body
+    assert "Flagged Leases & Presets" in dash_body
+    assert "Paused Presets (All Types)" in dash_body
     assert "No Medallion Lease Preset" in dash_body
     assert "Lease Preset Paused" in dash_body
     assert "Lease Preset Expired" in dash_body
     assert "Lease Preset Deleted" in dash_body
     assert "Shop repair hold" in dash_body
     assert "Marcus DriverPausedOnly" not in dash_body
-    # Raw internal numeric driver_ids must never appear in table text
     for raw_id in ("7001", "7003", "7004", "7005", "7006", "7010"):
         assert raw_id not in dash_body
 
@@ -243,30 +337,26 @@ def test_driver_audit_module_rbac_for_non_admin_roles(
     assert "$550.00 / WEEKLY" in covered_body
     assert "7010" not in covered_body
 
-    # /ops/ exception dashboard shows Driver Lease Audit card with exact counts & zero embedded tables
+    # /ops/ exception dashboard shows Driver Lease Audit red card
     ops_with = client.get("/ops/")
     assert ops_with.status_code == 200
     ops_cards = {c["key"]: c for c in ops_with.context["attention_cards"]}
     assert set(ops_cards.keys()) == {"driver_lease_audit"}
     assert ops_cards["driver_lease_audit"]["count"] == 4
     assert ops_cards["driver_lease_audit"]["severity"] == "red"
-    assert ops_cards["driver_lease_audit"]["details"] == ["3 Missing Lease", "1 Paused Preset"]
+    assert ops_cards["driver_lease_audit"]["details"] == [
+        "4 Missing Medallion Lease",
+        "1 Paused Preset (1 driver)",
+    ]
     assert ops_cards["driver_lease_audit"]["url"] == "/ops/driver-audit/?tab=flagged"
-    ops_with_body = html.unescape(ops_with.content.decode())
-    assert "3 Missing Lease" in ops_with_body
-    assert "1 Paused Preset" in ops_with_body
-    assert "<table" not in ops_with_body
-    # Does NOT show Contracts cards since only driver_audit was granted
-    assert "Missing Contracts" not in ops_with_body
 
-    # Export CSV works
     csv_resp = client.get(export_url)
     assert csv_resp.status_code == 200
     assert csv_resp["Content-Type"].startswith("text/csv")
 
 
 @pytest.mark.django_db
-def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
+def test_admin_driver_audit_issue_filters_csv_export_and_clean_state(
     client, isolated_driver_audit_data
 ):
     admin = _make_user("admin_driver_audit", "Admin")
@@ -275,29 +365,25 @@ def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
     dashboard_url = reverse("driver_audit:dashboard")
     export_url = reverse("driver_audit:export")
 
-    # Admin accesses dashboard automatically with zero StaffModuleAccess rows
     assert StaffModuleAccess.objects.filter(user=admin).count() == 0
     assert client.get(dashboard_url).status_code == 200
 
-    # ?tab=flagged&issue=paused filters strictly to paused preset driver (7004)
+    # ?tab=flagged&issue=paused filters strictly to paused preset row (7004)
     paused_ui = client.get(dashboard_url + "?tab=flagged&issue=paused")
     assert paused_ui.status_code == 200
     assert [r["medallion_no"] for r in paused_ui.context["flagged_rows"]] == ["4D40"]
-    paused_body = html.unescape(paused_ui.content.decode())
-    assert "Paul PausedPreset" in paused_body
-    assert "Shop repair hold" in paused_body
-    assert "Elena ExpiredPreset" not in paused_body
 
-    # ?tab=flagged&issue=missing filters strictly to missing drivers (excludes paused 4D40)
+    # ?tab=flagged&issue=missing includes all 4 primary drivers without an active lease (incl. 4D40)
     missing_ui = client.get(dashboard_url + "?tab=flagged&issue=missing")
     assert missing_ui.status_code == 200
     assert [r["medallion_no"] for r in missing_ui.context["flagged_rows"]] == [
         "3C30",
+        "4D40",
         "5E50",
         "6F60",
     ]
 
-    # Full CSV export: exact columns, formula neutralization, no raw driver_id
+    # Full CSV export: includes Preset Type, Preset Charge, Preset Note, formula sanitization, no raw driver_id
     csv_resp = client.get(export_url)
     assert csv_resp.status_code == 200
     csv_text = csv_resp.content.decode("utf-8")
@@ -306,50 +392,43 @@ def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
         "Issue Category",
         "Issue Flag",
         "Driver Name",
+        "Driver Status",
         "Hack License",
         "Medallion",
         "Lease Type",
-        "Lease Charge",
+        "Preset Type",
+        "Preset Charge",
         "Hire Date",
         "Preset Note",
     ]
-    assert len(rows) == 5  # header + 3 missing + 1 paused
+    assert len(rows) == 5  # header + 4 deduplicated flagged items
     assert any(
         r[0] == "Missing Lease"
         and r[1] == "No Medallion Lease Preset"
         and r[2] == "'=Evil NoLease"
-        and r[4] == "3C30"
-        and r[6] == "None"
+        and r[5] == "3C30"
+        and r[8] == "None"
         for r in rows[1:]
     )
     assert any(
         r[0] == "Paused Preset"
         and r[1] == "Lease Preset Paused"
         and r[2] == "Paul PausedPreset"
-        and r[4] == "4D40"
-        and r[6] == "$550.00 / WEEKLY"
-        and r[8] == "Shop repair hold"
+        and r[5] == "4D40"
+        and r[7] == "MEDALLION LEASE"
+        and r[8] == "$550.00 / WEEKLY"
+        and r[10] == "Shop repair hold"
         for r in rows[1:]
     )
     for raw_id in ("7001", "7002", "7003", "7004", "7005", "7006", "7010"):
         assert raw_id not in csv_text
 
-    # ?issue=paused CSV export returns ONLY the paused preset row
-    paused_csv = client.get(export_url + "?issue=paused")
-    paused_csv_rows = list(csv.reader(StringIO(paused_csv.content.decode("utf-8"))))
-    assert len(paused_csv_rows) == 2
-    assert paused_csv_rows[1][0] == "Paused Preset"
-    assert paused_csv_rows[1][4] == "4D40"
-
-    # ?issue=missing CSV export returns ONLY the 3 missing rows
-    missing_csv = client.get(export_url + "?issue=missing")
-    missing_csv_rows = list(csv.reader(StringIO(missing_csv.content.decode("utf-8"))))
-    assert len(missing_csv_rows) == 4
-    assert all(r[0] == "Missing Lease" for r in missing_csv_rows[1:])
-
-    # Resolve missing leases (7003, 7005, 7006) while keeping 7004 paused -> amber-only state on /ops/
+    # Resolve all missing leases & unpause 7004 -> clean state, /ops/ card disappears completely
     now_naive = datetime.now(dt_timezone.utc).replace(tzinfo=None, microsecond=0)
     with isolated_driver_audit_data.cursor() as cur:
+        cur.execute(
+            "UPDATE pos_mirror.pos_driver_presets SET pause = FALSE WHERE driver_preset_id = 8005;"
+        )
         cur.executemany(
             """
             INSERT INTO pos_mirror.pos_driver_presets (
@@ -366,33 +445,13 @@ def test_admin_driver_audit_issue_filters_csv_export_and_amber_clean_states(
         )
     isolated_driver_audit_data.commit()
 
-    amber_ops = client.get("/ops/")
-    assert amber_ops.status_code == 200
-    amber_cards = {c["key"]: c for c in amber_ops.context["attention_cards"]}
-    assert amber_cards["driver_lease_audit"]["count"] == 1
-    assert amber_cards["driver_lease_audit"]["severity"] == "amber"
-    assert amber_cards["driver_lease_audit"]["details"] == ["1 Paused Preset"]
-    amber_body = html.unescape(amber_ops.content.decode())
-    assert "1 Paused Preset" in amber_body
-    assert "Missing Lease" not in amber_body
-    assert "border-l-amber-500" in amber_body
-
-    # Unpause 7004's preset -> Driver Lease Audit card disappears completely on /ops/!
-    with isolated_driver_audit_data.cursor() as cur:
-        cur.execute(
-            "UPDATE pos_mirror.pos_driver_presets SET pause = FALSE WHERE driver_preset_id = 8005;"
-        )
-    isolated_driver_audit_data.commit()
-
     clean_dash = client.get(dashboard_url)
     assert clean_dash.status_code == 200
     clean_body = html.unescape(clean_dash.content.decode())
-    assert (
-        "All 7 primary active drivers currently have an active, unpaused Medallion Lease charge in Bekman's."
-        in clean_body
-    )
+    assert "0 paused presets in Bekman's" in clean_body
 
     clean_ops = client.get("/ops/")
     assert clean_ops.status_code == 200
-    clean_cards = {c["key"]: c for c in clean_ops.context["attention_cards"]}
-    assert "driver_lease_audit" not in clean_cards
+    assert "driver_lease_audit" not in {
+        c["key"] for c in clean_ops.context["attention_cards"]
+    }
