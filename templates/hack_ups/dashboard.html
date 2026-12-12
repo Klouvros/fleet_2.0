@@ -27,68 +27,8 @@
         </div>
     </div>
 
-    <!-- Top 4 Compact KPI Cards -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <!-- 1. On-Site Not Reserved -->
-        <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=1.0"
-           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if kpis.onsite_unreserved_count > 0 %}bg-emerald-50/50 border-emerald-300 hover:border-emerald-400{% else %}bg-white border-slate-200 hover:border-slate-300{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.onsite_unreserved_count > 0 %}text-emerald-800{% else %}text-slate-500{% endif %}">
-                On-Site Not Reserved
-            </div>
-            <div class="mt-2 text-3xl font-bold {% if kpis.onsite_unreserved_count > 0 %}text-emerald-700{% else %}text-slate-900{% endif %}">
-                {{ kpis.onsite_unreserved_count }}
-            </div>
-            <div class="mt-2 text-xs {% if kpis.onsite_unreserved_count > 0 %}text-emerald-800{% else %}text-slate-500{% endif %} group-hover:underline">
-                Ready cars sitting unleased &rarr;
-            </div>
-        </a>
-
-        <!-- 2. On-Site Reserved -->
-        <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=2.0"
-           class="group bg-white rounded-xl border border-cyan-200 hover:border-cyan-300 p-4 shadow-sm transition flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-cyan-800">
-                On-Site Reserved
-            </div>
-            <div class="mt-2 text-3xl font-bold text-cyan-700">
-                {{ kpis.onsite_reserved_count }}
-            </div>
-            <div class="mt-2 text-xs text-cyan-800 group-hover:underline">
-                Hacked up &amp; held for driver &rarr;
-            </div>
-        </a>
-
-        <!-- 3. Overdue TLC Appts -->
-        <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=3.0"
-           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if kpis.overdue_appt_count > 0 %}bg-red-50/60 border-red-300 hover:border-red-400{% else %}bg-white border-emerald-200 hover:border-emerald-300{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                Overdue TLC Appts
-            </div>
-            <div class="mt-2 text-3xl font-bold {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                {{ kpis.overdue_appt_count }}
-            </div>
-            <div class="mt-2 text-xs {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} group-hover:underline">
-                {% if kpis.overdue_appt_count > 0 %}
-                    Appt passed, not hacked up &rarr;
-                {% else %}
-                    0 overdue appointments
-                {% endif %}
-            </div>
-        </a>
-
-        <!-- 4. Active Pipeline Total -->
-        <a href="{% url 'hack_ups:dashboard' %}?tab=active"
-           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-300 p-4 shadow-sm transition flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Active Pipeline Total
-            </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
-                {{ kpis.active_pipeline_count }}
-            </div>
-            <div class="mt-2 text-xs text-slate-500">
-                {{ kpis.leased_count }} archived in Leased History
-            </div>
-        </a>
-    </div>
+    <!-- Top 4 Compact KPI Cards (OOB-updated on milestone toggles) -->
+    {% include "hack_ups/_kpi_strip.html" %}
 
     <!-- Main Board Section -->
     <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
@@ -99,14 +39,16 @@
                     <a href="{% url 'hack_ups:dashboard' %}?tab=active"
                        class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'active' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                         <span>Active Hack Ups</span>
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'active' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
+                        <span id="hackups-active-count"
+                              class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'active' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
                             {{ kpis.active_pipeline_count }}
                         </span>
                     </a>
                     <a href="{% url 'hack_ups:dashboard' %}?tab=leased"
                        class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'leased' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                         <span>Leased History</span>
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'leased' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
+                        <span id="hackups-leased-count"
+                              class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'leased' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
                             {{ kpis.leased_count }}
                         </span>
                     </a>
@@ -126,17 +68,8 @@
                 <input type="search"
                        name="q"
                        value="{{ filters.query }}"
-                       placeholder="Search medallion, VIN, old med, notes, reserved TLC..."
+                       placeholder="Search medallion, VIN, old med, model, or notes..."
                        class="w-full sm:w-72 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
-
-                <select name="agent"
-                        onchange="this.form.submit()"
-                        class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
-                    <option value="">All Agents</option>
-                    {% for val, label in agent_choices %}
-                        <option value="{{ val }}" {% if filters.agent == val %}selected{% endif %}>{{ label }}</option>
-                    {% endfor %}
-                </select>
 
                 <select name="hack_type"
                         onchange="this.form.submit()"
@@ -172,7 +105,7 @@
                     Filter
                 </button>
 
-                {% if filters.query or filters.agent or filters.hack_type or filters.vehicle_type or filters.stage %}
+                {% if filters.query or filters.hack_type or filters.vehicle_type or filters.stage %}
                     <a href="{% url 'hack_ups:dashboard' %}?tab={{ tab }}"
                        class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-900">
                         Clear
@@ -184,12 +117,10 @@
         {% if tab == 'active' %}
             {% if active_rows %}
                 <div class="w-full overflow-x-auto">
-                    <table class="w-full divide-y divide-slate-200 text-sm"
-                           hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+                    <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
                                 <th class="px-3 py-3">Stage</th>
-                                <th class="px-2.5 py-3">Agent</th>
                                 <th class="px-3 py-3">Medallion</th>
                                 <th class="px-3 py-3">Vehicle</th>
                                 <th class="px-3 py-3">TLC Appt</th>
@@ -197,7 +128,7 @@
                                     <th class="px-1.5 py-3 text-center" title="{{ full_label }}">{{ short_label }}</th>
                                 {% endfor %}
                                 <th class="px-2.5 py-3 text-right" title="Days to Hack Up">Days</th>
-                                <th class="px-3 py-3">Reserved TLC / Notes</th>
+                                <th class="px-3 py-3">Notes</th>
                                 <th class="px-3 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
@@ -216,12 +147,10 @@
         {% else %}
             {% if leased_page_obj.object_list %}
                 <div class="w-full overflow-x-auto">
-                    <table class="w-full divide-y divide-slate-200 text-sm"
-                           hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+                    <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
                                 <th class="px-3 py-3">Stage</th>
-                                <th class="px-2.5 py-3">Agent</th>
                                 <th class="px-3 py-3">Medallion</th>
                                 <th class="px-3 py-3">Vehicle</th>
                                 <th class="px-3 py-3">TLC Appt</th>
@@ -229,7 +158,7 @@
                                     <th class="px-1.5 py-3 text-center" title="{{ full_label }}">{{ short_label }}</th>
                                 {% endfor %}
                                 <th class="px-2.5 py-3 text-right" title="Days to Hack Up">Days</th>
-                                <th class="px-3 py-3">Reserved TLC / Notes</th>
+                                <th class="px-3 py-3">Notes</th>
                                 <th class="px-3 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
@@ -249,13 +178,13 @@
                         </div>
                         <div class="flex items-center gap-2">
                             {% if leased_page_obj.has_previous %}
-                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.previous_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.agent %}&agent={{ filters.agent }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
+                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.previous_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     &larr; Previous
                                 </a>
                             {% endif %}
                             {% if leased_page_obj.has_next %}
-                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.next_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.agent %}&agent={{ filters.agent }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
+                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.next_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     Next &rarr;
                                 </a>

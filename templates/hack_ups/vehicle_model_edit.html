@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}Edit {{ vehicle_model.name }} &middot; Vehicle Models &middot; Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="text-sm text-slate-500 mt-1">
+            Edit Vehicle Model name or display order.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <section class="w-full max-w-xl bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-5">
+        <div class="border-b border-slate-200 pb-3 flex items-center justify-between gap-3">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Edit Vehicle Model</h2>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    Renaming this model automatically updates all {{ usage_count }} existing Hack Up vehicle{{ usage_count|pluralize }} using it so reporting stays consistent.
+                </p>
+            </div>
+            <a href="{% url 'hack_ups_settings:list' %}"
+               class="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap">
+                &larr; Back
+            </a>
+        </div>
+
+        <form method="post" class="space-y-4">
+            {% csrf_token %}
+
+            <div>
+                <label for="id_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Model Name *
+                </label>
+                <input type="text"
+                       name="name"
+                       id="id_name"
+                       value="{{ form.name.value|default:'' }}"
+                       required
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for err in form.name.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <div>
+                <label for="id_sort_order" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Sort Order
+                </label>
+                <input type="number"
+                       name="sort_order"
+                       id="id_sort_order"
+                       min="0"
+                       max="32767"
+                       value="{{ form.sort_order.value|default:'0' }}"
+                       class="w-40 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for err in form.sort_order.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <div class="pt-2 flex items-center gap-3">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
+                    Save Changes
+                </button>
+                <a href="{% url 'hack_ups_settings:list' %}"
+                   class="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium transition">
+                    Cancel
+                </a>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

@@ -4,16 +4,21 @@ from urllib.parse import urlencode
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Count, F
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
-from apps.core.permissions import require_module_access
-from apps.hack_ups.forms import HackUpVehicleForm
-from apps.hack_ups.models import MILESTONE_DEFINITIONS, MILESTONE_MAP, HackUpVehicle
+from apps.core.permissions import admin_required, require_module_access
+from apps.hack_ups.forms import HackUpVehicleForm, VehicleModelForm
+from apps.hack_ups.models import (
+    MILESTONE_DEFINITIONS,
+    MILESTONE_MAP,
+    HackUpVehicle,
+    VehicleModel,
+)
 from apps.hack_ups.permissions import (
     hack_ups_admin_required,
     hack_ups_write_required,
@@ -40,9 +45,6 @@ def _parse_filters(request) -> dict:
     tab = "leased" if raw_tab == "leased" else "active"
 
     query = request.GET.get("q", "").strip()
-    agent = request.GET.get("agent", "").strip().upper()
-    if agent not in {c[0] for c in HackUpVehicle.Agent.choices}:
-        agent = ""
 
     hack_type = request.GET.get("hack_type", "").strip()
     if hack_type not in {c[0] for c in HackUpVehicle.HackType.choices}:
@@ -59,7 +61,6 @@ def _parse_filters(request) -> dict:
     return {
         "tab": tab,
         "query": query,
-        "agent": agent,
         "hack_type": hack_type,
         "vehicle_type": vehicle_type,
         "stage": stage,
@@ -95,7 +96,6 @@ def hack_ups_dashboard(request):
         filtered = filter_hack_up_rows(
             built,
             query=filters["query"],
-            agent=filters["agent"],
             hack_type=filters["hack_type"],
             vehicle_type=filters["vehicle_type"],
             stage=filters["stage"],
@@ -114,7 +114,6 @@ def hack_ups_dashboard(request):
         filtered = filter_hack_up_rows(
             built,
             query=filters["query"],
-            agent=filters["agent"],
             hack_type=filters["hack_type"],
             vehicle_type=filters["vehicle_type"],
         )
@@ -123,7 +122,7 @@ def hack_ups_dashboard(request):
         leased_page_obj = paginator.get_page(request.GET.get("page"))
 
     export_params = {"tab": tab}
-    for key in ("q", "agent", "hack_type", "vehicle_type", "stage"):
+    for key in ("q", "hack_type", "vehicle_type", "stage"):
         val = filters["query"] if key == "q" else filters[key]
         if val:
             export_params[key] = val
@@ -137,7 +136,6 @@ def hack_ups_dashboard(request):
         "leased_page_obj": leased_page_obj,
         "filtered_count": filtered_count,
         "milestones": MILESTONE_DEFINITIONS,
-        "agent_choices": HackUpVehicle.Agent.choices,
         "hack_type_choices": HackUpVehicle.HackType.choices,
         "vehicle_type_choices": HackUpVehicle.VehicleType.choices,
         "stage_choices": STAGE_FILTER_CHOICES,
@@ -172,7 +170,7 @@ def hack_up_create(request):
             )
             return redirect("hack_ups:dashboard")
     else:
-        form = HackUpVehicleForm(initial={"agent": HackUpVehicle.Agent.QML})
+        form = HackUpVehicleForm()
 
     return render(
         request,
@@ -258,21 +256,34 @@ def toggle_milestone(request, pk: int, milestone: str):
         )
 
     if request.headers.get("HX-Request") == "true":
-        active_vehicles = list(HackUpVehicle.objects.filter(leased=False))
-        dup_reasons = compute_active_duplicate_reasons(active_vehicles)
-        row = build_vehicle_row(
-            vehicle,
-            duplicate_reason=dup_reasons.get(vehicle.pk, ""),
+        tab = (request.POST.get("tab") or "active").strip().lower()
+        if tab not in ("active", "leased"):
+            tab = "active"
+
+        kpis = get_hack_ups_kpis()
+        moved_out_of_tab = (
+            milestone == "leased"
+            and ((tab == "active" and vehicle.leased) or (tab == "leased" and not vehicle.leased))
         )
-        just_leased = milestone == "leased" and vehicle.leased
+
+        row = None
+        if not moved_out_of_tab:
+            active_vehicles = list(HackUpVehicle.objects.filter(leased=False))
+            dup_reasons = compute_active_duplicate_reasons(active_vehicles)
+            row = build_vehicle_row(
+                vehicle,
+                duplicate_reason=dup_reasons.get(vehicle.pk, ""),
+            )
+
         return render(
             request,
-            "hack_ups/_vehicle_row.html",
+            "hack_ups/_toggle_response.html",
             {
                 "row": row,
+                "kpis": kpis,
                 "can_write": True,
-                "tab": request.POST.get("tab", "active"),
-                "just_leased": just_leased,
+                "tab": tab,
+                "remove_row": moved_out_of_tab,
             },
         )
 
@@ -317,7 +328,6 @@ def export_hack_ups_csv(request):
                     for v in vehicles
                 ],
                 query=filters["query"],
-                agent=filters["agent"],
                 hack_type=filters["hack_type"],
                 vehicle_type=filters["vehicle_type"],
                 stage=filters["stage"],
@@ -334,7 +344,6 @@ def export_hack_ups_csv(request):
         rows = filter_hack_up_rows(
             [build_vehicle_row(v, as_of=today) for v in vehicles],
             query=filters["query"],
-            agent=filters["agent"],
             hack_type=filters["hack_type"],
             vehicle_type=filters["vehicle_type"],
         )
@@ -350,7 +359,6 @@ def export_hack_ups_csv(request):
     header = [
         "Stage",
         "Duplicate",
-        "Agent",
         "Medallion",
         "Old Med",
         "Hack Type",
@@ -361,7 +369,6 @@ def export_hack_ups_csv(request):
         "TLC Appt Date",
         "Time to TLC (Days)",
         "Days to Hack Up",
-        "Reserved TLC License",
         "Notes",
     ]
     for _, _, _, full_label in MILESTONE_DEFINITIONS:
@@ -374,7 +381,6 @@ def export_hack_ups_csv(request):
         csv_row = [
             sanitize_csv_cell(r["stage_label"]),
             sanitize_csv_cell(r["duplicate_reason"]),
-            sanitize_csv_cell(v.agent),
             sanitize_csv_cell(v.medallion_no or "Unassigned"),
             sanitize_csv_cell(v.old_med),
             sanitize_csv_cell(v.hack_type),
@@ -385,7 +391,6 @@ def export_hack_ups_csv(request):
             v.tlc_appt_date.isoformat() if v.tlc_appt_date else "",
             str(r["time_to_tlc"]) if r["time_to_tlc"] is not None else "",
             str(r["days_to_hack_up"]) if r["days_to_hack_up"] is not None else "",
-            sanitize_csv_cell(v.reserved_tlc_license),
             sanitize_csv_cell(v.notes),
         ]
         for m in r["milestones"]:
@@ -394,3 +399,180 @@ def export_hack_ups_csv(request):
         writer.writerow(csv_row)
 
     return response
+
+
+# ============================================================================
+# Admin Settings -> Vehicle Models CRUD (/ops/settings/vehicle-models/)
+# ============================================================================
+
+def _vehicle_model_usage_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in (
+        HackUpVehicle.objects.exclude(vehicle_model="")
+        .values("vehicle_model")
+        .annotate(cnt=Count("id"))
+    ):
+        key = (row["vehicle_model"] or "").strip().upper()
+        if key:
+            counts[key] = counts.get(key, 0) + int(row["cnt"])
+    return counts
+
+
+@admin_required
+@require_GET
+def vehicle_models_list(request):
+    usage_by_name = _vehicle_model_usage_counts()
+    models_rows = [
+        {
+            "model": vm,
+            "usage_count": usage_by_name.get(vm.name.upper(), 0),
+        }
+        for vm in VehicleModel.objects.all()
+    ]
+    return render(
+        request,
+        "hack_ups/vehicle_models_settings.html",
+        {
+            "models_rows": models_rows,
+            "create_form": VehicleModelForm(),
+        },
+    )
+
+
+@admin_required
+@require_POST
+def vehicle_model_create(request):
+    form = VehicleModelForm(request.POST)
+    if form.is_valid():
+        with transaction.atomic():
+            vm = form.save()
+            AuditLog.objects.create(
+                actor=request.user,
+                module="hack_ups",
+                record_id=f"vehicle_model:{vm.pk}",
+                action="VEHICLE_MODEL_CREATED",
+                diff_json={
+                    "name": vm.name,
+                    "sort_order": vm.sort_order,
+                    "is_active": vm.is_active,
+                },
+            )
+        messages.success(request, f"Added vehicle model '{vm.name}'.")
+        return redirect("hack_ups_settings:list")
+
+    usage_by_name = _vehicle_model_usage_counts()
+    models_rows = [
+        {
+            "model": vm,
+            "usage_count": usage_by_name.get(vm.name.upper(), 0),
+        }
+        for vm in VehicleModel.objects.all()
+    ]
+    return render(
+        request,
+        "hack_ups/vehicle_models_settings.html",
+        {
+            "models_rows": models_rows,
+            "create_form": form,
+        },
+    )
+
+
+@admin_required
+def vehicle_model_edit(request, pk: int):
+    vm = get_object_or_404(VehicleModel, pk=pk)
+    usage_count = HackUpVehicle.objects.filter(vehicle_model__iexact=vm.name).count()
+
+    if request.method == "POST":
+        old_name = vm.name
+        old_sort = vm.sort_order
+        form = VehicleModelForm(request.POST, instance=vm)
+        if form.is_valid():
+            with transaction.atomic():
+                updated = form.save()
+                cascaded_count = 0
+                if old_name != updated.name:
+                    cascaded_count = HackUpVehicle.objects.filter(
+                        vehicle_model__iexact=old_name
+                    ).update(vehicle_model=updated.name)
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="hack_ups",
+                    record_id=f"vehicle_model:{updated.pk}",
+                    action="VEHICLE_MODEL_UPDATED",
+                    diff_json={
+                        "name": {"old": old_name, "new": updated.name},
+                        "sort_order": {"old": old_sort, "new": updated.sort_order},
+                        "cascaded_vehicles": cascaded_count,
+                    },
+                )
+            msg = f"Updated vehicle model '{updated.name}'."
+            if cascaded_count:
+                msg += f" Updated {cascaded_count} existing Hack Up vehicle(s) to match."
+            messages.success(request, msg)
+            return redirect("hack_ups_settings:list")
+    else:
+        form = VehicleModelForm(instance=vm)
+
+    return render(
+        request,
+        "hack_ups/vehicle_model_edit.html",
+        {
+            "vehicle_model": vm,
+            "form": form,
+            "usage_count": usage_count,
+        },
+    )
+
+
+@admin_required
+@require_POST
+def vehicle_model_toggle(request, pk: int):
+    with transaction.atomic():
+        vm = get_object_or_404(VehicleModel.objects.select_for_update(), pk=pk)
+        old_val = vm.is_active
+        vm.is_active = not old_val
+        vm.save(update_fields=["is_active", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="hack_ups",
+            record_id=f"vehicle_model:{vm.pk}",
+            action="VEHICLE_MODEL_TOGGLED",
+            diff_json={
+                "name": vm.name,
+                "is_active": {"old": old_val, "new": vm.is_active},
+            },
+        )
+
+    state = "activated" if vm.is_active else "deactivated"
+    messages.success(request, f"Vehicle model '{vm.name}' {state}.")
+    return redirect("hack_ups_settings:list")
+
+
+@admin_required
+@require_POST
+def vehicle_model_delete(request, pk: int):
+    with transaction.atomic():
+        vm = get_object_or_404(VehicleModel.objects.select_for_update(), pk=pk)
+        usage_count = HackUpVehicle.objects.filter(vehicle_model__iexact=vm.name).count()
+        if usage_count > 0:
+            messages.error(
+                request,
+                f"Cannot delete '{vm.name}' because {usage_count} Hack Up vehicle"
+                f"{'s' if usage_count != 1 else ''} currently use it. Deactivate it instead.",
+            )
+            return redirect("hack_ups_settings:list")
+
+        name = vm.name
+        vm_id = vm.pk
+        vm.delete()
+        AuditLog.objects.create(
+            actor=request.user,
+            module="hack_ups",
+            record_id=f"vehicle_model:{vm_id}",
+            action="VEHICLE_MODEL_DELETED",
+            diff_json={"name": name},
+        )
+
+    messages.success(request, f"Deleted vehicle model '{name}'.")
+    return redirect("hack_ups_settings:list")

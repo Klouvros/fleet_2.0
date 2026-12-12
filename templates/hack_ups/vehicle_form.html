@@ -46,19 +46,6 @@
 
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
-                    <label for="id_agent" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                        Agent *
-                    </label>
-                    <select name="agent" id="id_agent"
-                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for val, label in form.fields.agent.choices %}
-                            <option value="{{ val }}" {% if form.agent.value == val %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                    {% for err in form.agent.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
-                </div>
-
-                <div>
                     <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
                         Medallion #
                     </label>
@@ -160,19 +147,6 @@
                            value="{{ form.tlc_appt_date.value|date:'Y-m-d'|default:form.tlc_appt_date.value|default:'' }}"
                            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
                     {% for err in form.tlc_appt_date.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
-                </div>
-
-                <div class="sm:col-span-2 lg:col-span-3">
-                    <label for="id_reserved_tlc_license" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
-                        Reserved TLC License / Driver
-                    </label>
-                    <input type="text"
-                           name="reserved_tlc_license"
-                           id="id_reserved_tlc_license"
-                           value="{{ form.reserved_tlc_license.value|default:'' }}"
-                           placeholder="Hack license or driver name holding reservation"
-                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
-                    {% for err in form.reserved_tlc_license.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
                 </div>
             </div>
 

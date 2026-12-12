@@ -112,15 +112,12 @@ def filter_hack_up_rows(
     rows: list[dict],
     *,
     query: str = "",
-    agent: str = "",
     hack_type: str = "",
     vehicle_type: str = "",
     stage: str = "",
 ) -> list[dict]:
     filtered = rows
 
-    if agent:
-        filtered = [r for r in filtered if r["vehicle"].agent == agent]
     if hack_type:
         filtered = [r for r in filtered if r["vehicle"].hack_type == hack_type]
     if vehicle_type:
@@ -137,7 +134,6 @@ def filter_hack_up_rows(
             or q in (r["vehicle"].vin or "").lower()
             or q in (r["vehicle"].old_med or "").lower()
             or q in (r["vehicle"].notes or "").lower()
-            or q in (r["vehicle"].reserved_tlc_license or "").lower()
             or q in (r["vehicle"].vehicle_model or "").lower()
         ]
     return filtered
@@ -173,7 +169,6 @@ def serialize_vehicle_snapshot(vehicle: HackUpVehicle) -> dict:
     """Serialize a HackUpVehicle for JSON-safe AuditLog snapshots."""
     data = {
         "id": vehicle.pk,
-        "agent": vehicle.agent,
         "medallion_no": vehicle.medallion_no,
         "hack_type": vehicle.hack_type,
         "old_med": vehicle.old_med,
@@ -182,7 +177,6 @@ def serialize_vehicle_snapshot(vehicle: HackUpVehicle) -> dict:
         "vehicle_year": vehicle.vehicle_year,
         "vehicle_model": vehicle.vehicle_model,
         "tlc_appt_date": vehicle.tlc_appt_date.isoformat() if vehicle.tlc_appt_date else None,
-        "reserved_tlc_license": vehicle.reserved_tlc_license,
         "notes": vehicle.notes,
     }
     for bool_field, date_field, _, _ in MILESTONE_DEFINITIONS:

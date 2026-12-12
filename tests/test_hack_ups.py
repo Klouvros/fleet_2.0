@@ -6,7 +6,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.core.models import AuditLog, StaffModuleAccess, User
-from apps.hack_ups.models import HackUpVehicle
+from apps.hack_ups.models import HackUpVehicle, VehicleModel
 
 
 def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
@@ -26,12 +26,13 @@ def _make_user(username: str, role: str, *, modules: list[str] | None = None) ->
 
 
 @pytest.mark.django_db
-def test_blank_medallion_allowed_and_active_duplicate_medallions_flagged(client, seeded_pos_mirror):
+def test_blank_medallion_allowed_active_duplicates_flagged_and_no_agent_or_reserved_tlc(
+    client, seeded_pos_mirror
+):
     admin = _make_user("admin_hack_dup", "Admin")
     assert client.login(username=admin.username, password="StrongPass#2026!")
 
     unassigned = HackUpVehicle.objects.create(
-        agent=HackUpVehicle.Agent.QML,
         medallion_no="",
         vehicle_type=HackUpVehicle.VehicleType.WAV,
         vehicle_year=2025,
@@ -40,20 +41,17 @@ def test_blank_medallion_allowed_and_active_duplicate_medallions_flagged(client,
         ordered_date=date(2026, 4, 1),
     )
     dup_a = HackUpVehicle.objects.create(
-        agent=HackUpVehicle.Agent.QML,
         medallion_no=" 1a32 ",
         vin=" 4t1b11hk7pu100001 ",
         vehicle_year=2025,
         vehicle_model="SIENNA",
     )
     dup_b = HackUpVehicle.objects.create(
-        agent=HackUpVehicle.Agent.SEP,
         medallion_no="1A32",
         vin="4T1B11HK7PU100002",
         vehicle_year=2025,
         vehicle_model="RAV 4",
     )
-    # Leased historical car with same medallion must NOT cause false duplicates when only 1 active exists
     assert unassigned.medallion_no == ""
     assert dup_a.medallion_no == "1A32"
     assert dup_a.vin == "4T1B11HK7PU100001"
@@ -65,6 +63,25 @@ def test_blank_medallion_allowed_and_active_duplicate_medallions_flagged(client,
     assert "Unassigned" in body
     assert "Duplicate" in body
 
+    # Base page includes HTMX + CSRF wiring
+    assert "htmx.org" in body
+    assert "htmx:configRequest" in body
+    assert 'meta name="csrf-token"' in body
+
+    # Agent & Reserved TLC License completely removed from board, form, and CSV
+    assert "All Agents" not in body
+    assert "Reserved TLC" not in body
+    assert "reserved_tlc_license" not in body
+
+    create_body = client.get(reverse("hack_ups:create")).content.decode()
+    assert 'name="agent"' not in create_body
+    assert 'name="reserved_tlc_license"' not in create_body
+
+    csv_body = client.get(reverse("hack_ups:export") + "?tab=active").content.decode()
+    header_line = csv_body.splitlines()[0]
+    assert "Agent" not in header_line
+    assert "Reserved TLC License" not in header_line
+
     rows_by_pk = {r["vehicle"].pk: r for r in resp.context["active_rows"]}
     assert rows_by_pk[unassigned.pk]["is_duplicate"] is False
     assert rows_by_pk[dup_a.pk]["is_duplicate"] is True
@@ -75,7 +92,6 @@ def test_blank_medallion_allowed_and_active_duplicate_medallions_flagged(client,
 def test_stage_info_priority_tiers_and_days_to_hack_up_calculations():
     today = date(2026, 6, 15)
 
-    # 1.0: On-Site + Not Reserved
     v1 = HackUpVehicle(
         hack_up=True,
         reserved=False,
@@ -86,11 +102,9 @@ def test_stage_info_priority_tiers_and_days_to_hack_up_calculations():
     assert v1.get_stage_info(as_of=today) == (1.0, "On-Site + Not Reserved", "emerald")
     assert v1.get_days_to_hack_up(as_of=today) == 10
 
-    # 2.0: On-Site + Reserved
     v2 = HackUpVehicle(hack_up=True, reserved=True)
     assert v2.get_stage_info(as_of=today) == (2.0, "On-Site + Reserved", "cyan")
 
-    # 3.0: Appt Passed + Not Completed (also verifies in-progress days_to_hack_up)
     v3 = HackUpVehicle(
         tlc_appt_date=today - timedelta(days=3),
         delivered_or_rehack=True,
@@ -101,51 +115,60 @@ def test_stage_info_priority_tiers_and_days_to_hack_up_calculations():
     assert v3.get_time_to_tlc(as_of=today) == -3
     assert v3.get_days_to_hack_up(as_of=today) == 14
 
-    # 3.5: Appt Upcoming + Unreserved
     v35 = HackUpVehicle(tlc_appt_date=today + timedelta(days=5), reserved=False)
     assert v35.get_stage_info(as_of=today) == (3.5, "Appt Upcoming + Unreserved", "amber")
     assert v35.get_time_to_tlc(as_of=today) == 5
 
-    # 4.0: Appt Upcoming + Reserved (both future and today when reserved)
     v4_future = HackUpVehicle(tlc_appt_date=today + timedelta(days=2), reserved=True)
     v4_today = HackUpVehicle(tlc_appt_date=today, reserved=True)
     assert v4_future.get_stage_info(as_of=today) == (4.0, "Appt Upcoming + Reserved", "blue")
     assert v4_today.get_stage_info(as_of=today) == (4.0, "Appt Upcoming + Reserved", "blue")
 
-    # 5.0: Appt Today + Unreserved
     v5 = HackUpVehicle(tlc_appt_date=today, reserved=False)
     assert v5.get_stage_info(as_of=today) == (5.0, "Appt Today + Unreserved", "amber")
     assert v5.get_time_to_tlc(as_of=today) == 0
 
-    # 6.0: In Pipeline
     v6 = HackUpVehicle(ordered=True)
     assert v6.get_stage_info(as_of=today) == (6.0, "In Pipeline", "gray")
     assert v6.get_days_to_hack_up(as_of=today) is None
 
-    # 7.0: Leased (takes precedence over everything)
     v7 = HackUpVehicle(leased=True, hack_up=True, reserved=True)
     assert v7.get_stage_info(as_of=today) == (7.0, "Leased", "slate")
 
 
 @pytest.mark.django_db
-def test_htmx_milestone_toggle_stamps_clears_date_updates_stage_and_audits(client, seeded_pos_mirror):
+def test_htmx_button_toggles_leased_confirm_oob_kpis_and_row_removal(client, seeded_pos_mirror):
     ops = _make_user("ops_hack_toggle", "Operations", modules=["hack_ups"])
     assert client.login(username=ops.username, password="StrongPass#2026!")
 
     today = timezone.localdate()
     vehicle = HackUpVehicle.objects.create(
-        agent=HackUpVehicle.Agent.QML,
         medallion_no="4H12",
         vehicle_year=2025,
         vehicle_model="SIENNA",
         delivered_or_rehack=True,
         delivered_or_rehack_date=today - timedelta(days=7),
     )
-    assert vehicle.stage_label == "In Pipeline"
 
-    # Toggle hack_up ON via HTMX -> stamps today's date, updates Stage pill to On-Site + Not Reserved
+    # 1. Board renders server-driven <button type="button"> toggles (not native checkboxes)
+    dash_html = client.get(reverse("hack_ups:dashboard")).content.decode()
+    assert f'id="hackup-row-{vehicle.pk}"' in dash_html
+    assert 'type="checkbox"' not in dash_html
+    assert 'data-milestone-btn="hack_up"' in dash_html
+    assert 'data-milestone-btn="leased"' in dash_html
+    assert f'hx-target="#hackup-row-{vehicle.pk}"' in dash_html
+    assert 'hx-swap="outerHTML"' in dash_html
+    assert 'hx-disabled-elt="this"' in dash_html
+    assert 'hx-confirm="Mark this vehicle as Leased?' in dash_html
+    toggle_url = reverse(
+        "hack_ups:toggle_milestone",
+        kwargs={"pk": vehicle.pk, "milestone": "hack_up"},
+    )
+    assert f'hx-post="{toggle_url}"' in dash_html
+
+    # 2. Toggle hack_up ON -> stamps today's date, swaps updated <tr> + OOB KPI strip
     resp_on = client.post(
-        reverse("hack_ups:toggle_milestone", kwargs={"pk": vehicle.pk, "milestone": "hack_up"}),
+        toggle_url,
         {"value": "1", "tab": "active"},
         HTTP_HX_REQUEST="true",
     )
@@ -155,13 +178,15 @@ def test_htmx_milestone_toggle_stamps_clears_date_updates_stage_and_audits(clien
     assert vehicle.hack_up_date == today
     assert vehicle.updated_by == ops
     html_on = resp_on.content.decode()
-    assert f'id="hack-up-row-{vehicle.pk}"' in html_on
+    assert f'id="hackup-row-{vehicle.pk}"' in html_on
     assert "On-Site + Not Reserved" in html_on
     assert "7d" in html_on
+    assert 'id="hackups-kpi-strip"' in html_on
+    assert 'hx-swap-oob="true"' in html_on
 
-    # Toggle hack_up OFF via HTMX -> clears hack_up_date, reverts Stage to In Pipeline
+    # 3. Toggle hack_up OFF -> clears hack_up_date, reverts Stage to In Pipeline
     resp_off = client.post(
-        reverse("hack_ups:toggle_milestone", kwargs={"pk": vehicle.pk, "milestone": "hack_up"}),
+        toggle_url,
         {"value": "0", "tab": "active"},
         HTTP_HX_REQUEST="true",
     )
@@ -171,12 +196,32 @@ def test_htmx_milestone_toggle_stamps_clears_date_updates_stage_and_audits(clien
     assert vehicle.hack_up_date is None
     assert "In Pipeline" in resp_off.content.decode()
 
+    # 4. Toggle leased ON from Active tab -> persists leased=True, removes <tr> from Active, updates KPI OOB
+    leased_url = reverse(
+        "hack_ups:toggle_milestone",
+        kwargs={"pk": vehicle.pk, "milestone": "leased"},
+    )
+    resp_leased = client.post(
+        leased_url,
+        {"value": "1", "tab": "active"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert resp_leased.status_code == 200
+    vehicle.refresh_from_db()
+    assert vehicle.leased is True
+    assert vehicle.leased_date == today
+    html_leased = resp_leased.content.decode()
+    assert f'id="hackup-row-{vehicle.pk}"' not in html_leased
+    assert 'id="hackups-kpi-strip"' in html_leased
+    assert 'id="hackups-active-count"' in html_leased
+    assert 'id="hackups-leased-count"' in html_leased
+
     assert AuditLog.objects.filter(
         module="hack_ups",
         record_id=str(vehicle.pk),
         action="HACK_UP_MILESTONE_TOGGLED",
         actor=ops,
-    ).count() == 2
+    ).count() == 3
 
 
 @pytest.mark.django_db
@@ -187,7 +232,6 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     admin = _make_user("admin_hackups", "Admin")
 
     vehicle = HackUpVehicle.objects.create(
-        agent=HackUpVehicle.Agent.QML,
         medallion_no="8R01",
         notes="=SUM(1,2) test note",
     )
@@ -205,7 +249,7 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     ).status_code == 403
     assert client.post(reverse("hack_ups:delete", kwargs={"pk": vehicle.pk})).status_code == 403
 
-    # 2. Read-Only WITH hack_ups -> 200 on dashboard & CSV export (formula sanitized), 403 on mutations
+    # 2. Read-Only WITH hack_ups -> 200 on dashboard & CSV export, 403 on mutations
     client.logout()
     assert client.login(username=ro_user.username, password="StrongPass#2026!")
     assert client.get(reverse("hack_ups:dashboard")).status_code == 200
@@ -213,7 +257,7 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     assert csv_resp.status_code == 200
     assert "'=SUM(1,2) test note" in csv_resp.content.decode()
     assert client.get(reverse("hack_ups:create")).status_code == 403
-    assert client.post(reverse("hack_ups:create"), {"agent": "QML"}).status_code == 403
+    assert client.post(reverse("hack_ups:create"), {"hack_type": "New Car"}).status_code == 403
     assert client.get(reverse("hack_ups:edit", kwargs={"pk": vehicle.pk})).status_code == 403
     assert client.post(
         reverse("hack_ups:toggle_milestone", kwargs={"pk": vehicle.pk, "milestone": "ordered"}),
@@ -227,7 +271,6 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     create_resp = client.post(
         reverse("hack_ups:create"),
         {
-            "agent": "SEP",
             "medallion_no": "9T99",
             "hack_type": "Re-Hack",
             "vehicle_type": "HYB",
@@ -247,7 +290,6 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     edit_resp = client.post(
         reverse("hack_ups:edit", kwargs={"pk": created.pk}),
         {
-            "agent": "SEP",
             "medallion_no": "9T99",
             "hack_type": "Re-Hack",
             "vehicle_type": "HYB",
@@ -285,9 +327,9 @@ def test_ops_scorecard_shows_hack_ups_card_only_for_overdue_or_onsite_unreserved
     today = timezone.localdate()
 
     # 1. Only In-Pipeline, On-Site Reserved, and Leased vehicles -> card hidden (All Clear)
-    HackUpVehicle.objects.create(agent="QML", medallion_no="1P01", ordered=True)
-    HackUpVehicle.objects.create(agent="QML", medallion_no="1P02", hack_up=True, reserved=True)
-    HackUpVehicle.objects.create(agent="QML", medallion_no="1P03", leased=True)
+    HackUpVehicle.objects.create(medallion_no="1P01", ordered=True)
+    HackUpVehicle.objects.create(medallion_no="1P02", hack_up=True, reserved=True)
+    HackUpVehicle.objects.create(medallion_no="1P03", leased=True)
 
     resp_clear = client.get("/ops/")
     assert resp_clear.status_code == 200
@@ -297,7 +339,7 @@ def test_ops_scorecard_shows_hack_ups_card_only_for_overdue_or_onsite_unreserved
 
     # 2. Add 1 On-Site Unreserved vehicle -> amber card with count=1
     onsite_v = HackUpVehicle.objects.create(
-        agent="QML", medallion_no="1R01", hack_up=True, reserved=False
+        medallion_no="1R01", hack_up=True, reserved=False
     )
     resp_amber = client.get("/ops/")
     cards_amber = {c["key"]: c for c in resp_amber.context["attention_cards"]}
@@ -308,7 +350,6 @@ def test_ops_scorecard_shows_hack_ups_card_only_for_overdue_or_onsite_unreserved
 
     # 3. Add 1 Overdue TLC Appt vehicle -> red card with count=2 and both detail lines
     HackUpVehicle.objects.create(
-        agent="SEP",
         medallion_no="1O01",
         hack_up=False,
         tlc_appt_date=today - timedelta(days=2),
@@ -320,8 +361,121 @@ def test_ops_scorecard_shows_hack_ups_card_only_for_overdue_or_onsite_unreserved
     assert "1 Overdue TLC Appt" in cards_red["hack_ups"]["details"]
     assert "1 On-Site Ready & Unreserved" in cards_red["hack_ups"]["details"]
 
-    # Clean up check: marking onsite_v reserved reduces count to 1
     onsite_v.toggle_milestone("reserved", True)
     resp_after = client.get("/ops/")
     assert {c["key"]: c for c in resp_after.context["attention_cards"]}["hack_ups"]["count"] == 1
 
+
+@pytest.mark.django_db
+def test_admin_vehicle_models_settings_crud_inactive_preservation_and_rbac(
+    client, seeded_pos_mirror
+):
+    admin = _make_user("admin_vmodels", "Admin")
+    ops = _make_user("ops_vmodels", "Operations", modules=["hack_ups"])
+    ro = _make_user("ro_vmodels", "Read-Only", modules=["hack_ups"])
+
+    # 1. Seeded 7 default models exist and populate /ops/hack-ups/create/ dropdown
+    seeded_names = set(VehicleModel.objects.values_list("name", flat=True))
+    assert {"SIENNA", "RAV 4", "TRANSIT", "ESCAPE", "NV200", "CAMRY", "PRIUS"}.issubset(
+        seeded_names
+    )
+
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    create_page = client.get(reverse("hack_ups:create")).content.decode()
+    for name in ("SIENNA", "RAV 4", "TRANSIT", "PRIUS"):
+        assert f'value="{name}"' in create_page
+
+    # Settings nav includes Vehicle Models tab
+    settings_resp = client.get(reverse("hack_ups_settings:list"))
+    assert settings_resp.status_code == 200
+    settings_body = settings_resp.content.decode()
+    assert 'data-settings-nav="true"' in settings_body
+    assert "Vehicle Models" in settings_body
+
+    # 2. Admin adds a new model (HIGHLANDER) -> normalized uppercase & appears in Hack Ups create dropdown
+    add_resp = client.post(
+        reverse("hack_ups_settings:create"),
+        {"name": " highlander ", "sort_order": "80"},
+    )
+    assert add_resp.status_code == 302
+    highlander = VehicleModel.objects.get(name="HIGHLANDER")
+    assert highlander.sort_order == 80
+    assert highlander.is_active is True
+    assert 'value="HIGHLANDER"' in client.get(reverse("hack_ups:create")).content.decode()
+
+    # 3. Assign HIGHLANDER to a HackUpVehicle -> deletion must be BLOCKED
+    car = HackUpVehicle.objects.create(
+        medallion_no="5V01",
+        vehicle_year=2026,
+        vehicle_model="HIGHLANDER",
+    )
+    blocked_del = client.post(
+        reverse("hack_ups_settings:delete", kwargs={"pk": highlander.pk}),
+        follow=True,
+    )
+    assert VehicleModel.objects.filter(pk=highlander.pk).exists()
+    assert "deactivate it instead" in blocked_del.content.decode().lower()
+
+    # 4. Deactivate HIGHLANDER -> hidden from create dropdown, preserved as "(Inactive)" on edit form
+    toggle_resp = client.post(
+        reverse("hack_ups_settings:toggle", kwargs={"pk": highlander.pk})
+    )
+    assert toggle_resp.status_code == 302
+    highlander.refresh_from_db()
+    assert highlander.is_active is False
+
+    assert 'value="HIGHLANDER"' not in client.get(reverse("hack_ups:create")).content.decode()
+
+    edit_page = client.get(reverse("hack_ups:edit", kwargs={"pk": car.pk})).content.decode()
+    assert "HIGHLANDER (Inactive)" in edit_page
+
+    # Saving the vehicle preserves HIGHLANDER cleanly without failing validation
+    save_inactive = client.post(
+        reverse("hack_ups:edit", kwargs={"pk": car.pk}),
+        {
+            "medallion_no": "5V01",
+            "hack_type": "New Car",
+            "vehicle_type": "WAV",
+            "vehicle_year": "2026",
+            "vehicle_model": "HIGHLANDER",
+            "notes": "Still keeping deactivated model",
+        },
+    )
+    assert save_inactive.status_code == 302
+    car.refresh_from_db()
+    assert car.vehicle_model == "HIGHLANDER"
+
+    # 5. Rename HIGHLANDER -> HIGHLANDER HYB cascades to existing HackUpVehicle
+    rename_resp = client.post(
+        reverse("hack_ups_settings:edit", kwargs={"pk": highlander.pk}),
+        {"name": "HIGHLANDER HYB", "sort_order": "85"},
+    )
+    assert rename_resp.status_code == 302
+    highlander.refresh_from_db()
+    car.refresh_from_db()
+    assert highlander.name == "HIGHLANDER HYB"
+    assert car.vehicle_model == "HIGHLANDER HYB"
+
+    # 6. Admin can delete an unused model cleanly
+    unused = VehicleModel.objects.create(name="TEMP MODEL", sort_order=99)
+    del_unused = client.post(
+        reverse("hack_ups_settings:delete", kwargs={"pk": unused.pk})
+    )
+    assert del_unused.status_code == 302
+    assert not VehicleModel.objects.filter(pk=unused.pk).exists()
+
+    # Audit logs recorded
+    assert AuditLog.objects.filter(module="hack_ups", action="VEHICLE_MODEL_CREATED").exists()
+    assert AuditLog.objects.filter(module="hack_ups", action="VEHICLE_MODEL_TOGGLED").exists()
+    assert AuditLog.objects.filter(module="hack_ups", action="VEHICLE_MODEL_UPDATED").exists()
+    assert AuditLog.objects.filter(module="hack_ups", action="VEHICLE_MODEL_DELETED").exists()
+
+    # 7. Operations & Read-Only receive 403 on all /ops/settings/vehicle-models/ routes
+    for non_admin in (ops, ro):
+        client.logout()
+        assert client.login(username=non_admin.username, password="StrongPass#2026!")
+        assert client.get(reverse("hack_ups_settings:list")).status_code == 403
+        assert client.post(reverse("hack_ups_settings:create"), {"name": "X"}).status_code == 403
+        assert client.get(reverse("hack_ups_settings:edit", kwargs={"pk": highlander.pk})).status_code == 403
+        assert client.post(reverse("hack_ups_settings:toggle", kwargs={"pk": highlander.pk})).status_code == 403
+        assert client.post(reverse("hack_ups_settings:delete", kwargs={"pk": highlander.pk})).status_code == 403

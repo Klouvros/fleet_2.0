@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+
+{% block title %}Vehicle Models &middot; Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="text-sm text-slate-500 mt-1">
+            Manage Admin-configurable Vehicle Models used in Hack Ups dropdowns.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- Inline Add Vehicle Model Card -->
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+        <div class="mb-3">
+            <h2 class="text-base font-semibold text-slate-900">Add Vehicle Model</h2>
+            <p class="text-xs text-slate-500 mt-0.5">
+                Active models immediately appear in the Hack Ups create/edit Model dropdown. Names are stored uppercase.
+            </p>
+        </div>
+
+        <form method="post"
+              action="{% url 'hack_ups_settings:create' %}"
+              class="flex flex-col sm:flex-row sm:items-end gap-3">
+            {% csrf_token %}
+            <div class="flex-1 max-w-md">
+                <label for="id_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Model Name *
+                </label>
+                <input type="text"
+                       name="name"
+                       id="id_name"
+                       value="{{ create_form.name.value|default:'' }}"
+                       placeholder="e.g., HIGHLANDER"
+                       required
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for err in create_form.name.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <div class="w-36">
+                <label for="id_sort_order" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Sort Order
+                </label>
+                <input type="number"
+                       name="sort_order"
+                       id="id_sort_order"
+                       min="0"
+                       max="32767"
+                       value="{{ create_form.sort_order.value|default:'0' }}"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for err in create_form.sort_order.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                {% endfor %}
+            </div>
+
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition whitespace-nowrap">
+                + Add Model
+            </button>
+        </form>
+    </section>
+
+    <!-- Vehicle Models Table -->
+    <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <h2 class="text-base font-semibold text-slate-900">Configured Vehicle Models</h2>
+            <span class="text-xs text-slate-500">{{ models_rows|length }} model{{ models_rows|pluralize }}</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-3">Model Name</th>
+                        <th class="px-5 py-3 text-right">Sort Order</th>
+                        <th class="px-5 py-3 text-right">Vehicles Using</th>
+                        <th class="px-5 py-3">Status</th>
+                        <th class="px-5 py-3 text-right">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for row in models_rows %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-3.5 font-semibold text-slate-900">
+                                {{ row.model.name }}
+                            </td>
+                            <td class="px-5 py-3.5 text-right font-mono text-xs text-slate-600">
+                                {{ row.model.sort_order }}
+                            </td>
+                            <td class="px-5 py-3.5 text-right font-mono text-xs text-slate-700">
+                                {{ row.usage_count }}
+                            </td>
+                            <td class="px-5 py-3.5 whitespace-nowrap">
+                                {% if row.model.is_active %}
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                                        Active
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-300">
+                                        <span class="h-1.5 w-1.5 rounded-full bg-slate-400"></span>
+                                        Inactive
+                                    </span>
+                                {% endif %}
+                            </td>
+                            <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                                <div class="inline-flex items-center gap-1.5">
+                                    <form method="post" action="{% url 'hack_ups_settings:toggle' row.model.pk %}">
+                                        {% csrf_token %}
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded-md border text-xs font-medium transition {% if row.model.is_active %}border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% else %}border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100{% endif %}">
+                                            {% if row.model.is_active %}Deactivate{% else %}Activate{% endif %}
+                                        </button>
+                                    </form>
+
+                                    <a href="{% url 'hack_ups_settings:edit' row.model.pk %}"
+                                       class="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-xs font-medium text-slate-800 transition">
+                                        Edit
+                                    </a>
+
+                                    <form method="post"
+                                          action="{% url 'hack_ups_settings:delete' row.model.pk %}"
+                                          onsubmit="return confirm('Delete vehicle model {{ row.model.name|escapejs }}?');">
+                                        {% csrf_token %}
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded-md border border-red-200 bg-red-50 hover:bg-red-600 hover:text-white text-xs font-medium text-red-700 transition">
+                                            Delete
+                                        </button>
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="5" class="px-5 py-8 text-center text-slate-500 text-sm">
+                                No vehicle models configured yet.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</div>
+{% endblock %}
