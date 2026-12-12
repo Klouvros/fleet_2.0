@@ -1,0 +1,59 @@
+<div id="dr-kpi-strip"
+     {% if oob %}hx-swap-oob="true"{% endif %}
+     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    <!-- 1. Open Requests -->
+    <div class="rounded-xl border p-4 shadow-sm {% if kpis.urgent_open_count > 0 %}bg-red-50/50 border-red-300{% elif kpis.open_count > 0 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %}">
+            Open Requests
+        </div>
+        <div class="mt-2 text-3xl font-bold {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
+            {{ kpis.open_count }}
+        </div>
+        <div class="mt-1.5 text-xs text-slate-600">
+            Pending one or more checkoffs
+        </div>
+    </div>
+
+    <!-- 2. Urgent Adds -->
+    <div class="rounded-xl border p-4 shadow-sm {% if kpis.urgent_open_count > 0 %}bg-red-50/60 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+            Urgent Adds
+        </div>
+        <div class="mt-2 text-3xl font-bold {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+            {{ kpis.urgent_open_count }}
+        </div>
+        <div class="mt-1.5 text-xs {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+            {% if kpis.urgent_open_count > 0 %}
+                Drivers waiting to drive now
+            {% else %}
+                No urgent adds waiting
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 3. Pending Bekman's / Curb -->
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            Pending Bekman's / Curb
+        </div>
+        <div class="mt-2 text-3xl font-bold text-slate-900">
+            {{ kpis.pending_bekmans_curb_count }}
+        </div>
+        <div class="mt-1.5 text-xs text-slate-500">
+            Open rows missing Bekman's or Curb
+        </div>
+    </div>
+
+    <!-- 4. Pending HIC / Charged -->
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            Pending HIC / Charged
+        </div>
+        <div class="mt-2 text-3xl font-bold text-slate-900">
+            {{ kpis.pending_hic_charged_count }}
+        </div>
+        <div class="mt-1.5 text-xs text-slate-500">
+            Open rows missing HIC or Charged
+        </div>
+    </div>
+</div>

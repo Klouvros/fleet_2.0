@@ -383,7 +383,7 @@ def test_slack_firing_rules_formatting_error_handling_and_disabled_toggle(client
 
 
 @pytest.mark.django_db
-def test_check_ins_rbac_owners_history_and_csv_export(client):
+def test_check_ins_rbac_history_and_csv_export(client):
     no_access = _make_user("ops_no_ci", "Operations", modules=[])
     ro_user = _make_user("ro_ci", "Read-Only", modules=["check_ins"])
     ops_user = _make_user("ops_ci_rbac", "Operations", modules=["check_ins"])
@@ -421,12 +421,21 @@ def test_check_ins_rbac_owners_history_and_csv_export(client):
     # 2. Read-Only WITH check_ins -> 200 on read views & CSV, 403 on create/assign/complete & Slack settings
     client.logout()
     assert client.login(username=ro_user.username, password="StrongPass#2026!")
-    assert client.get(reverse("check_ins:dashboard")).status_code == 200
-    assert client.get(reverse("check_ins:dashboard") + "?tab=owners").status_code == 200
+    dash_resp = client.get(reverse("check_ins:dashboard"))
+    assert dash_resp.status_code == 200
+    dash_html = dash_resp.content.decode()
+    assert "Medallion Owners" not in dash_html
+    assert "?tab=owners" not in dash_html
+
+    # Visiting legacy ?tab=owners directly does not error and falls back cleanly to live tab
+    owners_fallback = client.get(reverse("check_ins:dashboard") + "?tab=owners")
+    assert owners_fallback.status_code == 200
+    assert owners_fallback.context["active_tab"] == "live"
+
     assert client.get(reverse("check_ins:dashboard") + "?tab=history").status_code == 200
     assert client.get(reverse("check_ins:live_table")).status_code == 200
 
-    csv_resp = client.get(reverse("check_ins:export") + "?scope=owners")
+    csv_resp = client.get(reverse("check_ins:export") + "?scope=history")
     assert csv_resp.status_code == 200
     assert "'=Formula Owner" in csv_resp.content.decode()
 

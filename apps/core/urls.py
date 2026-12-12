@@ -19,4 +19,5 @@ urlpatterns = [
     path("hack-ups/", include("apps.hack_ups.urls")),
     path("balances/", include("apps.balances.urls")),
     path("check-ins/", include("apps.check_ins.urls")),
+    path("add-remove-drivers/", include("apps.driver_requests.urls")),
 ]

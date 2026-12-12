@@ -45,6 +45,13 @@ MODULE_REGISTRY = (
         "url_name": "check_ins:dashboard",
         "is_live": True,
     },
+    {
+        "key": "driver_requests",
+        "label": "Add / Remove Drivers",
+        "description": "Driver addition and removal queue with live Bekman's driver counts, MVR tracking, and fulfillment checkoffs.",
+        "url_name": "driver_requests:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

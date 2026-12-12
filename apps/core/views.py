@@ -38,6 +38,7 @@ from apps.core.modules import (
 )
 from apps.core.permissions import admin_required, staff_required
 from apps.driver_audit.services import get_driver_lease_audit
+from apps.driver_requests.services import get_driver_requests_kpis
 from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
@@ -65,6 +66,7 @@ def ops_dashboard(request):
     can_access_hack_ups = has_module_access(request.user, "hack_ups")
     can_access_balances = has_module_access(request.user, "balances")
     can_access_check_ins = has_module_access(request.user, "check_ins")
+    can_access_driver_requests = has_module_access(request.user, "driver_requests")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -303,6 +305,35 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_driver_requests:
+        try:
+            dr_kpis = get_driver_requests_kpis()
+        except DatabaseError:
+            dr_kpis = None
+        if dr_kpis is not None and dr_kpis["open_count"] > 0:
+            open_count = dr_kpis["open_count"]
+            urgent_count = dr_kpis["urgent_open_count"]
+            dr_details = []
+            if urgent_count > 0:
+                dr_details.append(
+                    f"{urgent_count} urgent add{'s' if urgent_count != 1 else ''} waiting"
+                )
+            dr_details.append(
+                f"{open_count} open request{'s' if open_count != 1 else ''} pending checkoff"
+            )
+            attention_cards.append(
+                {
+                    "key": "driver_requests",
+                    "module_label": "Add / Remove Drivers",
+                    "title": "Add / Remove Drivers",
+                    "count": open_count,
+                    "severity": "red" if urgent_count > 0 else "amber",
+                    "details": dr_details,
+                    "url": reverse("driver_requests:dashboard") + "?tab=open",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -312,6 +343,7 @@ def ops_dashboard(request):
         "can_access_hack_ups": can_access_hack_ups,
         "can_access_balances": can_access_balances,
         "can_access_check_ins": can_access_check_ins,
+        "can_access_driver_requests": can_access_driver_requests,
     }
     return render(request, "ops/dashboard.html", context)
 

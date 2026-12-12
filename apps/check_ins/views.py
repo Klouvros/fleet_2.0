@@ -118,9 +118,9 @@ def _new_form_context(form: CheckInCreateForm) -> dict:
 @require_module_access("check_ins")
 @require_GET
 def check_ins_dashboard(request):
-    """Main Check-In screen with 4 tabs: Live Service, New Check-In, Medallion Owners, History."""
+    """Main Check-In screen with 3 tabs: Live Service, New Check-In, Historical Service."""
     tab = (request.GET.get("tab") or "live").strip().lower()
-    if tab not in ("live", "new", "owners", "history"):
+    if tab not in ("live", "new", "history"):
         tab = "live"
 
     can_write = user_can_write_check_ins(request.user)
@@ -142,9 +142,6 @@ def check_ins_dashboard(request):
         "slack_enabled": slack_settings_obj.is_enabled,
         "slack_configured": slack_settings_obj.has_webhook_url,
         "relationship_choices": CheckInRecord.Relationship.choices,
-        "owners_count": CheckInRecord.objects.filter(
-            relationship__in=CheckInRecord.MEDALLION_OWNER_RELATIONSHIPS
-        ).count(),
         "history_count": CheckInRecord.objects.filter(serviced=True).count(),
     }
 
@@ -157,41 +154,6 @@ def check_ins_dashboard(request):
             CheckInRecord.objects.filter(serviced=False)
             .select_related("assigned_to", "checked_in_by")
             .order_by("checked_in_at", "id")
-        )
-    elif tab == "owners":
-        owner_status = (request.GET.get("owner_status") or "all").strip().lower()
-        owner_q = (request.GET.get("q") or "").strip()
-        owners_qs = (
-            CheckInRecord.objects.filter(
-                relationship__in=CheckInRecord.MEDALLION_OWNER_RELATIONSHIPS
-            )
-            .select_related("assigned_to", "serviced_by", "checked_in_by")
-            .order_by("serviced", "-checked_in_at", "-id")
-        )
-        if owner_status == "open":
-            owners_qs = owners_qs.filter(serviced=False)
-        elif owner_status == "completed":
-            owners_qs = owners_qs.filter(serviced=True)
-        if owner_q:
-            owners_qs = owners_qs.filter(
-                Q(visitor_name__icontains=owner_q)
-                | Q(owner_medallions_or_corp__icontains=owner_q)
-                | Q(medallion_no__icontains=owner_q)
-                | Q(phone__icontains=owner_q)
-                | Q(reason_for_visit__icontains=owner_q)
-            )
-        export_params = {"scope": "owners"}
-        if owner_q:
-            export_params["q"] = owner_q
-        if owner_status in ("open", "completed"):
-            export_params["owner_status"] = owner_status
-        context.update(
-            {
-                "owner_records": list(owners_qs),
-                "owner_status": owner_status,
-                "owner_q": owner_q,
-                "owners_export_url": f"{reverse('check_ins:export')}?{urlencode(export_params)}",
-            }
         )
     elif tab == "history":
         base_qs = (
@@ -237,9 +199,6 @@ def new_check_in(request):
             "kpis": get_live_queue_kpis(),
             "slack_enabled": slack_settings_obj.is_enabled,
             "slack_configured": slack_settings_obj.has_webhook_url,
-            "owners_count": CheckInRecord.objects.filter(
-                relationship__in=CheckInRecord.MEDALLION_OWNER_RELATIONSHIPS
-            ).count(),
             "history_count": CheckInRecord.objects.filter(serviced=True).count(),
         }
         context.update(_new_form_context(form))
@@ -254,9 +213,6 @@ def new_check_in(request):
             "kpis": get_live_queue_kpis(),
             "slack_enabled": slack_settings_obj.is_enabled,
             "slack_configured": slack_settings_obj.has_webhook_url,
-            "owners_count": CheckInRecord.objects.filter(
-                relationship__in=CheckInRecord.MEDALLION_OWNER_RELATIONSHIPS
-            ).count(),
             "history_count": CheckInRecord.objects.filter(serviced=True).count(),
         }
         context.update(_new_form_context(form))

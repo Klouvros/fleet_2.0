@@ -1,0 +1,16 @@
+{% if query %}
+    {% if data.has_bekmans_profile %}
+        <div class="mt-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-900">
+            <span class="font-semibold">Profile Found in Bekman's:</span>
+            <span class="font-bold">{{ data.full_name|default:"Unnamed Driver" }}</span>
+            {% if data.current_medallion %}
+                <span>(Currently on <span class="font-mono font-semibold">{{ data.current_medallion }}</span>)</span>
+            {% endif %}
+            <span class="ml-1 text-[11px] opacity-80">&bull; {{ data.status_label }}{% if data.lease_type %} &bull; {{ data.lease_type }}{% endif %}</span>
+        </div>
+    {% else %}
+        <div class="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900 font-medium">
+            New Driver &mdash; Not in Bekman's Yet
+        </div>
+    {% endif %}
+{% endif %}

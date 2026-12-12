@@ -1,0 +1,982 @@
+import csv
+from urllib.parse import urlencode
+
+from django.contrib import messages
+from django.core.paginator import Paginator
+from django.db import transaction
+from django.db.models import Case, IntegerField, Q, Value, When
+from django.http import HttpResponse, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.views.decorators.http import require_GET, require_POST
+
+from apps.core.models import AuditLog
+from apps.core.modules import is_admin_user
+from apps.core.permissions import admin_required, require_module_access
+from apps.driver_requests.forms import (
+    VALID_MVR_STATUSES,
+    parse_and_validate_driver_request,
+    post_contains_override_fields,
+)
+from apps.driver_requests.models import (
+    FULFILLMENT_STEPS,
+    VALID_FULFILLMENT_STEP_KEYS,
+    DriverChangeItem,
+    DriverChangeRequest,
+)
+from apps.driver_requests.permissions import (
+    driver_requests_write_required,
+    user_can_write_driver_requests,
+)
+from apps.driver_requests.services import (
+    build_item_snapshot_kwargs,
+    completed_requests_q,
+    enrich_requests_with_live_bekmans,
+    get_driver_requests_kpis,
+    lookup_driver_profile,
+    lookup_medallion_drivers,
+    open_requests_q,
+    sanitize_csv_cell,
+)
+
+
+def _parse_board_filters(request) -> dict:
+    tab = (request.GET.get("tab") or "open").strip().lower()
+    if tab not in ("open", "completed", "cancelled"):
+        tab = "open"
+
+    q = (request.GET.get("q") or "").strip()
+    request_type = (request.GET.get("request_type") or "").strip().upper()
+    if request_type not in ("ADD", "REMOVE", "ADD_REMOVE"):
+        request_type = ""
+
+    urgency = (request.GET.get("urgency") or "").strip().lower()
+    if urgency not in ("urgent", "next_week"):
+        urgency = ""
+
+    missing_step = (request.GET.get("missing_step") or "").strip().lower()
+    if missing_step not in VALID_FULFILLMENT_STEP_KEYS:
+        missing_step = ""
+
+    mvr = (request.GET.get("mvr") or "").strip()
+    if mvr != "pending" and mvr not in VALID_MVR_STATUSES:
+        mvr = ""
+
+    return {
+        "tab": tab,
+        "q": q,
+        "request_type": request_type,
+        "urgency": urgency,
+        "missing_step": missing_step,
+        "mvr": mvr,
+    }
+
+
+def _build_filtered_queryset(filters: dict):
+    tab = filters["tab"]
+    qs = (
+        DriverChangeRequest.objects.select_related(
+            "submitted_by",
+            "overridden_by",
+            "bekmans_done_by",
+            "curb_done_by",
+            "charged_done_by",
+            "hic_done_by",
+            "cancelled_by",
+        )
+        .prefetch_related("items")
+    )
+
+    if tab == "open":
+        qs = qs.filter(open_requests_q())
+    elif tab == "completed":
+        qs = qs.filter(completed_requests_q())
+    else:
+        qs = qs.filter(is_cancelled=True)
+
+    if filters["q"]:
+        q_text = filters["q"]
+        qs = qs.filter(
+            Q(medallion_no__icontains=q_text)
+            | Q(notes__icontains=q_text)
+            | Q(items__hack_license__icontains=q_text)
+            | Q(items__driver_name_snapshot__icontains=q_text)
+        ).distinct()
+
+    if filters["request_type"]:
+        qs = qs.filter(request_type=filters["request_type"])
+
+    if filters["urgency"] == "urgent":
+        qs = qs.filter(add_timing=DriverChangeRequest.AddTiming.URGENT)
+    elif filters["urgency"] == "next_week":
+        qs = qs.filter(
+            Q(add_timing=DriverChangeRequest.AddTiming.NEXT_WEEK)
+            | Q(remove_timing=DriverChangeRequest.RemoveTiming.NEXT_WEEK)
+        )
+
+    if filters["missing_step"]:
+        qs = qs.filter(**{f"{filters['missing_step']}_done": False})
+
+    if filters["mvr"] == "pending":
+        qs = qs.filter(mvr_payment_status="")
+    elif filters["mvr"]:
+        qs = qs.filter(mvr_payment_status=filters["mvr"])
+
+    if tab == "open":
+        qs = qs.annotate(
+            urgent_rank=Case(
+                When(add_timing=DriverChangeRequest.AddTiming.URGENT, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            )
+        ).order_by("urgent_rank", "created_at", "id")
+    elif tab == "completed":
+        qs = qs.order_by("-updated_at", "-id")
+    else:
+        qs = qs.order_by("-cancelled_at", "-updated_at", "-id")
+
+    return qs
+
+
+def _filters_to_querystring(filters: dict) -> str:
+    params = {"tab": filters["tab"]}
+    for key in ("q", "request_type", "urgency", "missing_step", "mvr"):
+        if filters[key]:
+            params[key] = filters[key]
+    return urlencode(params)
+
+
+@require_module_access("driver_requests")
+@require_GET
+def dashboard(request):
+    """Main Add / Remove Drivers board with Live Queue, Completed, and Cancelled tabs."""
+    filters = _parse_board_filters(request)
+    tab = filters["tab"]
+    qs = _build_filtered_queryset(filters)
+
+    page_obj = None
+    if tab == "open":
+        rows = list(qs)
+    else:
+        paginator = Paginator(qs, 50)
+        page_obj = paginator.get_page(request.GET.get("page"))
+        rows = list(page_obj.object_list)
+
+    enrich_requests_with_live_bekmans(rows)
+
+    filter_qs = _filters_to_querystring(filters)
+    context = {
+        "active_tab": tab,
+        "filters": filters,
+        "filter_qs": filter_qs,
+        "rows": rows,
+        "page_obj": page_obj,
+        "kpis": get_driver_requests_kpis(),
+        "can_write": user_can_write_driver_requests(request.user),
+        "is_admin": is_admin_user(request.user),
+        "fulfillment_steps": FULFILLMENT_STEPS,
+        "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+        "export_url": f"{reverse('driver_requests:export')}?{filter_qs}",
+        "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{filter_qs}",
+    }
+    return render(request, "driver_requests/dashboard.html", context)
+
+
+@require_module_access("driver_requests")
+@require_GET
+def live_queue_partial(request):
+    """HTMX 30-second auto-refresh partial for the Live Queue tab."""
+    filters = _parse_board_filters(request)
+    filters["tab"] = "open"
+    rows = list(_build_filtered_queryset(filters))
+    enrich_requests_with_live_bekmans(rows)
+    filter_qs = _filters_to_querystring(filters)
+    return render(
+        request,
+        "driver_requests/_queue_panel.html",
+        {
+            "active_tab": "open",
+            "filters": filters,
+            "filter_qs": filter_qs,
+            "rows": rows,
+            "page_obj": None,
+            "kpis": get_driver_requests_kpis(),
+            "can_write": user_can_write_driver_requests(request.user),
+            "is_admin": is_admin_user(request.user),
+            "fulfillment_steps": FULFILLMENT_STEPS,
+            "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+            "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{filter_qs}",
+        },
+    )
+
+
+def _form_template_context(
+    *,
+    is_edit: bool,
+    req_obj: DriverChangeRequest | None,
+    form_values: dict,
+    errors: list[str],
+    is_admin: bool,
+) -> dict:
+    med_lookup = (
+        lookup_medallion_drivers(form_values.get("medallion_no", ""))
+        if form_values.get("medallion_no")
+        else None
+    )
+    return {
+        "is_edit": is_edit,
+        "req_obj": req_obj,
+        "form_values": form_values,
+        "errors": errors,
+        "is_admin": is_admin,
+        "med_lookup": med_lookup,
+        "add_timing_choices": DriverChangeRequest.AddTiming.choices,
+        "remove_timing_choices": DriverChangeRequest.RemoveTiming.choices,
+        "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+    }
+
+
+@driver_requests_write_required
+def new_request(request):
+    """Create a new Add / Remove Drivers request with live Bekman's driver snapshot."""
+    is_admin = is_admin_user(request.user)
+    if request.method == "GET":
+        initial_med = (request.GET.get("medallion") or "").strip().upper()
+        form_values = {
+            "medallion_no": initial_med,
+            "adds": [("", "")],
+            "removes": [("", "")],
+            "add_timing": "",
+            "remove_timing": "",
+            "mvr_payment_status": "",
+            "notes": "",
+        }
+        return render(
+            request,
+            "driver_requests/request_form.html",
+            _form_template_context(
+                is_edit=False,
+                req_obj=None,
+                form_values=form_values,
+                errors=[],
+                is_admin=is_admin,
+            ),
+        )
+
+    cleaned, errors = parse_and_validate_driver_request(
+        request.POST,
+        is_create=True,
+        allow_admin_overrides=False,
+    )
+    if errors or cleaned is None:
+        raw_adds = list(
+            zip(
+                request.POST.getlist("add_hack_license"),
+                request.POST.getlist("add_driver_name") or [""] * len(request.POST.getlist("add_hack_license")),
+            )
+        ) or [("", "")]
+        raw_removes = list(
+            zip(
+                request.POST.getlist("remove_hack_license"),
+                request.POST.getlist("remove_driver_name") or [""] * len(request.POST.getlist("remove_hack_license")),
+            )
+        ) or [("", "")]
+        form_values = {
+            "medallion_no": (request.POST.get("medallion_no") or "").strip().upper(),
+            "adds": raw_adds,
+            "removes": raw_removes,
+            "add_timing": (request.POST.get("add_timing") or "").strip(),
+            "remove_timing": (request.POST.get("remove_timing") or "").strip(),
+            "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
+            "notes": (request.POST.get("notes") or "").strip(),
+        }
+        return render(
+            request,
+            "driver_requests/request_form.html",
+            _form_template_context(
+                is_edit=False,
+                req_obj=None,
+                form_values=form_values,
+                errors=errors,
+                is_admin=is_admin,
+            ),
+            status=400,
+        )
+
+    med_info = lookup_medallion_drivers(cleaned["medallion_no"])
+    add_snapshots = [
+        build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.ADD,
+            hack_license=hack,
+            sort_order=idx,
+            fallback_name=name,
+        )
+        for idx, (hack, name) in enumerate(cleaned["adds"])
+    ]
+    remove_snapshots = [
+        build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.REMOVE,
+            hack_license=hack,
+            sort_order=idx,
+            fallback_name=name,
+        )
+        for idx, (hack, name) in enumerate(cleaned["removes"])
+    ]
+
+    with transaction.atomic():
+        req_obj = DriverChangeRequest.objects.create(
+            medallion_no=cleaned["medallion_no"],
+            add_timing=cleaned["add_timing"],
+            remove_timing=cleaned["remove_timing"],
+            mvr_payment_status=cleaned["mvr_payment_status"],
+            notes=cleaned["notes"],
+            bekmans_active_before=med_info["active_count"],
+            submitted_by=request.user,
+        )
+        for item_kwargs in add_snapshots + remove_snapshots:
+            DriverChangeItem.objects.create(request=req_obj, **item_kwargs)
+
+        req_obj.recalculate_auto_counts(save=True)
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action="DRIVER_REQUEST_CREATED",
+            diff_json={
+                "medallion_no": req_obj.medallion_no,
+                "request_type": req_obj.request_type,
+                "bekmans_active_before": req_obj.bekmans_active_before,
+                "auto_net_change": req_obj.auto_net_change,
+                "auto_lrc_count": req_obj.auto_lrc_count,
+                "adds": [i["hack_license"] for i in add_snapshots],
+                "removes": [i["hack_license"] for i in remove_snapshots],
+            },
+        )
+
+    messages.success(
+        request,
+        f"Created {req_obj.get_request_type_display()} request for medallion {req_obj.medallion_no}.",
+    )
+    return redirect(reverse("driver_requests:dashboard") + "?tab=open")
+
+
+@driver_requests_write_required
+def edit_request(request, pk: int):
+    """Edit request items/timing/MVR/notes; Admin-only panel for Net +/- & LRC overrides."""
+    req_obj = get_object_or_404(
+        DriverChangeRequest.objects.prefetch_related("items").select_related("overridden_by"),
+        pk=pk,
+    )
+    is_admin = is_admin_user(request.user)
+
+    if request.method == "GET":
+        existing_adds = [
+            (i.hack_license, i.driver_name_snapshot)
+            for i in req_obj.items.all()
+            if i.action == DriverChangeItem.Action.ADD
+        ] or [("", "")]
+        existing_removes = [
+            (i.hack_license, i.driver_name_snapshot)
+            for i in req_obj.items.all()
+            if i.action == DriverChangeItem.Action.REMOVE
+        ] or [("", "")]
+        form_values = {
+            "medallion_no": req_obj.medallion_no,
+            "adds": existing_adds,
+            "removes": existing_removes,
+            "add_timing": req_obj.add_timing,
+            "remove_timing": req_obj.remove_timing,
+            "mvr_payment_status": req_obj.mvr_payment_status,
+            "notes": req_obj.notes,
+            "net_change_override": (
+                "" if req_obj.net_change_override is None else str(req_obj.net_change_override)
+            ),
+            "lrc_count_override": (
+                "" if req_obj.lrc_count_override is None else str(req_obj.lrc_count_override)
+            ),
+            "override_reason": req_obj.override_reason,
+        }
+        return render(
+            request,
+            "driver_requests/request_form.html",
+            _form_template_context(
+                is_edit=True,
+                req_obj=req_obj,
+                form_values=form_values,
+                errors=[],
+                is_admin=is_admin,
+            ),
+        )
+
+    # Explicitly reject non-Admin override attempts with HTTP 403
+    if not is_admin and post_contains_override_fields(request.POST):
+        return render(request, "403.html", status=403)
+
+    cleaned, errors = parse_and_validate_driver_request(
+        request.POST,
+        is_create=False,
+        allow_admin_overrides=is_admin,
+    )
+    if errors or cleaned is None:
+        raw_adds = list(
+            zip(
+                request.POST.getlist("add_hack_license"),
+                request.POST.getlist("add_driver_name") or [""] * len(request.POST.getlist("add_hack_license")),
+            )
+        ) or [("", "")]
+        raw_removes = list(
+            zip(
+                request.POST.getlist("remove_hack_license"),
+                request.POST.getlist("remove_driver_name") or [""] * len(request.POST.getlist("remove_hack_license")),
+            )
+        ) or [("", "")]
+        form_values = {
+            "medallion_no": (request.POST.get("medallion_no") or "").strip().upper(),
+            "adds": raw_adds,
+            "removes": raw_removes,
+            "add_timing": (request.POST.get("add_timing") or "").strip(),
+            "remove_timing": (request.POST.get("remove_timing") or "").strip(),
+            "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
+            "notes": (request.POST.get("notes") or "").strip(),
+            "net_change_override": (request.POST.get("net_change_override") or "").strip(),
+            "lrc_count_override": (request.POST.get("lrc_count_override") or "").strip(),
+            "override_reason": (request.POST.get("override_reason") or "").strip(),
+        }
+        return render(
+            request,
+            "driver_requests/request_form.html",
+            _form_template_context(
+                is_edit=True,
+                req_obj=req_obj,
+                form_values=form_values,
+                errors=errors,
+                is_admin=is_admin,
+            ),
+            status=400,
+        )
+
+    add_snapshots = [
+        build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.ADD,
+            hack_license=hack,
+            sort_order=idx,
+            fallback_name=name,
+        )
+        for idx, (hack, name) in enumerate(cleaned["adds"])
+    ]
+    remove_snapshots = [
+        build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.REMOVE,
+            hack_license=hack,
+            sort_order=idx,
+            fallback_name=name,
+        )
+        for idx, (hack, name) in enumerate(cleaned["removes"])
+    ]
+
+    with transaction.atomic():
+        med_changed = req_obj.medallion_no != cleaned["medallion_no"]
+        req_obj.medallion_no = cleaned["medallion_no"]
+        if med_changed:
+            req_obj.bekmans_active_before = lookup_medallion_drivers(
+                cleaned["medallion_no"]
+            )["active_count"]
+        req_obj.add_timing = cleaned["add_timing"]
+        req_obj.remove_timing = cleaned["remove_timing"]
+        req_obj.mvr_payment_status = cleaned["mvr_payment_status"]
+        req_obj.notes = cleaned["notes"]
+
+        override_changed = False
+        if is_admin:
+            old_ov = (
+                req_obj.net_change_override,
+                req_obj.lrc_count_override,
+                req_obj.override_reason,
+            )
+            if cleaned["clear_override"]:
+                req_obj.net_change_override = None
+                req_obj.lrc_count_override = None
+                req_obj.override_reason = ""
+                req_obj.overridden_by = None
+                req_obj.overridden_at = None
+            else:
+                req_obj.net_change_override = cleaned["net_change_override"]
+                req_obj.lrc_count_override = cleaned["lrc_count_override"]
+                req_obj.override_reason = cleaned["override_reason"]
+                if req_obj.has_admin_override:
+                    req_obj.overridden_by = request.user
+                    req_obj.overridden_at = timezone.now()
+                else:
+                    req_obj.overridden_by = None
+                    req_obj.overridden_at = None
+            new_ov = (
+                req_obj.net_change_override,
+                req_obj.lrc_count_override,
+                req_obj.override_reason,
+            )
+            override_changed = old_ov != new_ov
+
+        req_obj.save()
+        req_obj.items.all().delete()
+        for item_kwargs in add_snapshots + remove_snapshots:
+            DriverChangeItem.objects.create(request=req_obj, **item_kwargs)
+        req_obj.recalculate_auto_counts(save=True)
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action="DRIVER_REQUEST_UPDATED",
+            diff_json={
+                "medallion_no": req_obj.medallion_no,
+                "request_type": req_obj.request_type,
+                "add_timing": req_obj.add_timing,
+                "remove_timing": req_obj.remove_timing,
+                "mvr_payment_status": req_obj.mvr_payment_status,
+                "adds": [i["hack_license"] for i in add_snapshots],
+                "removes": [i["hack_license"] for i in remove_snapshots],
+            },
+        )
+        if override_changed:
+            AuditLog.objects.create(
+                actor=request.user,
+                module="driver_requests",
+                record_id=str(req_obj.pk),
+                action="DRIVER_REQUEST_OVERRIDDEN",
+                diff_json={
+                    "net_change_override": req_obj.net_change_override,
+                    "lrc_count_override": req_obj.lrc_count_override,
+                    "override_reason": req_obj.override_reason,
+                },
+            )
+
+    messages.success(request, f"Updated request for medallion {req_obj.medallion_no}.")
+    target_tab = "cancelled" if req_obj.is_cancelled else ("completed" if req_obj.is_completed else "open")
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={target_tab}")
+
+
+@driver_requests_write_required
+@require_POST
+def toggle_step(request, pk: int, step: str):
+    """Server-driven HTMX button toggle for one of the 4 fulfillment steps."""
+    step_key = (step or "").strip().lower()
+    if step_key not in VALID_FULFILLMENT_STEP_KEYS:
+        return HttpResponse("Invalid fulfillment step.", status=400)
+
+    req_obj = get_object_or_404(
+        DriverChangeRequest.objects.prefetch_related("items").select_related(
+            "submitted_by",
+            "overridden_by",
+            "bekmans_done_by",
+            "curb_done_by",
+            "charged_done_by",
+            "hic_done_by",
+        ),
+        pk=pk,
+    )
+    tab = (request.POST.get("tab") or "open").strip().lower()
+    raw_val = request.POST.get("value")
+    done_field = f"{step_key}_done"
+    at_field = f"{step_key}_done_at"
+    by_field = f"{step_key}_done_by"
+
+    old_val = bool(getattr(req_obj, done_field))
+    if raw_val in ("1", "true", "True"):
+        new_val = True
+    elif raw_val in ("0", "false", "False"):
+        new_val = False
+    else:
+        new_val = not old_val
+
+    with transaction.atomic():
+        setattr(req_obj, done_field, new_val)
+        setattr(req_obj, at_field, timezone.now() if new_val else None)
+        setattr(req_obj, by_field, request.user if new_val else None)
+        req_obj.save(update_fields=[done_field, at_field, by_field, "updated_at"])
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action="DRIVER_REQUEST_STEP_TOGGLED",
+            diff_json={
+                "medallion_no": req_obj.medallion_no,
+                "step": step_key,
+                "old": old_val,
+                "new": new_val,
+                "is_completed": req_obj.is_completed,
+            },
+        )
+
+    if request.headers.get("HX-Request"):
+        kpis = get_driver_requests_kpis()
+        # Checking the 4th step while on Live Queue removes the row cleanly & updates OOB KPIs
+        if tab == "open" and req_obj.is_completed:
+            return render(
+                request,
+                "driver_requests/_kpi_strip.html",
+                {"kpis": kpis, "oob": True},
+            )
+        # Unchecking a step while on Completed removes it from Completed back to Live Queue
+        if tab == "completed" and not req_obj.is_completed:
+            return render(
+                request,
+                "driver_requests/_kpi_strip.html",
+                {"kpis": kpis, "oob": True},
+            )
+
+        enrich_requests_with_live_bekmans([req_obj])
+        return render(
+            request,
+            "driver_requests/_request_row_with_kpis.html",
+            {
+                "req": req_obj,
+                "active_tab": tab,
+                "kpis": kpis,
+                "can_write": True,
+                "is_admin": is_admin_user(request.user),
+                "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+            },
+        )
+
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={tab}")
+
+
+@driver_requests_write_required
+@require_POST
+def update_mvr(request, pk: int):
+    """Inline HTMX update for MVR Payment Status."""
+    req_obj = get_object_or_404(
+        DriverChangeRequest.objects.prefetch_related("items").select_related(
+            "submitted_by",
+            "overridden_by",
+            "bekmans_done_by",
+            "curb_done_by",
+            "charged_done_by",
+            "hic_done_by",
+        ),
+        pk=pk,
+    )
+    new_mvr = (request.POST.get("mvr_payment_status") or "").strip()
+    if new_mvr not in VALID_MVR_STATUSES:
+        return HttpResponse("Invalid MVR payment status.", status=400)
+
+    tab = (request.POST.get("tab") or "open").strip().lower()
+    old_mvr = req_obj.mvr_payment_status
+    if new_mvr != old_mvr:
+        with transaction.atomic():
+            req_obj.mvr_payment_status = new_mvr
+            req_obj.save(update_fields=["mvr_payment_status", "updated_at"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="driver_requests",
+                record_id=str(req_obj.pk),
+                action="DRIVER_REQUEST_MVR_UPDATED",
+                diff_json={
+                    "medallion_no": req_obj.medallion_no,
+                    "old": old_mvr or "Pending",
+                    "new": new_mvr or "Pending",
+                },
+            )
+
+    if request.headers.get("HX-Request"):
+        enrich_requests_with_live_bekmans([req_obj])
+        return render(
+            request,
+            "driver_requests/_request_row_with_kpis.html",
+            {
+                "req": req_obj,
+                "active_tab": tab,
+                "kpis": get_driver_requests_kpis(),
+                "can_write": True,
+                "is_admin": is_admin_user(request.user),
+                "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+            },
+        )
+
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={tab}")
+
+
+@driver_requests_write_required
+@require_POST
+def cancel_request(request, pk: int):
+    """Cancel an open request (or reopen a cancelled request)."""
+    req_obj = get_object_or_404(DriverChangeRequest, pk=pk)
+    action = (request.POST.get("action") or "cancel").strip().lower()
+    reopen = action == "reopen"
+
+    with transaction.atomic():
+        if reopen:
+            req_obj.is_cancelled = False
+            req_obj.cancelled_at = None
+            req_obj.cancelled_by = None
+            audit_action = "DRIVER_REQUEST_REOPENED"
+        else:
+            req_obj.is_cancelled = True
+            req_obj.cancelled_at = timezone.now()
+            req_obj.cancelled_by = request.user
+            audit_action = "DRIVER_REQUEST_CANCELLED"
+        req_obj.save(update_fields=["is_cancelled", "cancelled_at", "cancelled_by", "updated_at"])
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action=audit_action,
+            diff_json={
+                "medallion_no": req_obj.medallion_no,
+                "is_cancelled": req_obj.is_cancelled,
+            },
+        )
+
+    if reopen:
+        messages.success(request, f"Reopened request for medallion {req_obj.medallion_no}.")
+        return redirect(reverse("driver_requests:dashboard") + "?tab=open")
+
+    messages.success(request, f"Cancelled request for medallion {req_obj.medallion_no}.")
+    return redirect(reverse("driver_requests:dashboard") + "?tab=open")
+
+
+@admin_required
+@require_POST
+def override_request(request, pk: int):
+    """Dedicated Admin-only endpoint to set or clear Net +/- and # on LRC overrides."""
+    req_obj = get_object_or_404(DriverChangeRequest, pk=pk)
+    clear_override = bool(request.POST.get("clear_override"))
+    raw_net = (request.POST.get("net_change_override") or "").strip()
+    raw_lrc = (request.POST.get("lrc_count_override") or "").strip()
+    override_reason = (request.POST.get("override_reason") or "").strip()[:200]
+
+    net_override = None
+    lrc_override = None
+    if not clear_override:
+        if raw_net != "":
+            try:
+                net_override = int(raw_net)
+            except ValueError:
+                return HttpResponse("Net +/- Override must be an integer.", status=400)
+        if raw_lrc != "":
+            try:
+                lrc_override = int(raw_lrc)
+                if lrc_override < 0:
+                    return HttpResponse("# on LRC Override cannot be negative.", status=400)
+            except ValueError:
+                return HttpResponse("# on LRC Override must be a non-negative integer.", status=400)
+
+    with transaction.atomic():
+        if clear_override:
+            req_obj.net_change_override = None
+            req_obj.lrc_count_override = None
+            req_obj.override_reason = ""
+            req_obj.overridden_by = None
+            req_obj.overridden_at = None
+        else:
+            req_obj.net_change_override = net_override
+            req_obj.lrc_count_override = lrc_override
+            req_obj.override_reason = override_reason
+            if req_obj.has_admin_override:
+                req_obj.overridden_by = request.user
+                req_obj.overridden_at = timezone.now()
+            else:
+                req_obj.overridden_by = None
+                req_obj.overridden_at = None
+        req_obj.save(
+            update_fields=[
+                "net_change_override",
+                "lrc_count_override",
+                "override_reason",
+                "overridden_by",
+                "overridden_at",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action="DRIVER_REQUEST_OVERRIDDEN",
+            diff_json={
+                "medallion_no": req_obj.medallion_no,
+                "net_change_override": req_obj.net_change_override,
+                "lrc_count_override": req_obj.lrc_count_override,
+                "override_reason": req_obj.override_reason,
+            },
+        )
+
+    messages.success(request, f"Updated Admin overrides for medallion {req_obj.medallion_no}.")
+    return redirect("driver_requests:edit", pk=req_obj.pk)
+
+
+@admin_required
+@require_POST
+def delete_request(request, pk: int):
+    """Admin-only permanent deletion of a completed or cancelled request."""
+    req_obj = get_object_or_404(DriverChangeRequest.objects.prefetch_related("items"), pk=pk)
+    if req_obj.is_open:
+        return HttpResponse(
+            "Only completed or cancelled requests can be permanently deleted.",
+            status=400,
+        )
+
+    med = req_obj.medallion_no
+    target_tab = "cancelled" if req_obj.is_cancelled else "completed"
+    snapshot = {
+        "record_id": req_obj.pk,
+        "medallion_no": req_obj.medallion_no,
+        "request_type": req_obj.request_type,
+        "is_cancelled": req_obj.is_cancelled,
+        "items": [
+            {
+                "action": item.action,
+                "hack_license": item.hack_license,
+                "driver_name_snapshot": item.driver_name_snapshot,
+            }
+            for item in req_obj.items.all()
+        ],
+    }
+
+    with transaction.atomic():
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=str(req_obj.pk),
+            action="DRIVER_REQUEST_DELETED",
+            diff_json=snapshot,
+        )
+        req_obj.delete()
+
+    if request.headers.get("HX-Request"):
+        return HttpResponse("")
+
+    messages.success(request, f"Deleted request for medallion {med}.")
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={target_tab}")
+
+
+@require_module_access("driver_requests")
+@require_GET
+def lookup_medallion(request):
+    """Live HTMX / JSON lookup of current active Bekman's drivers on a medallion."""
+    med = (request.GET.get("medallion") or request.GET.get("medallion_no") or "").strip()
+    data = lookup_medallion_drivers(med)
+
+    wants_json = (
+        request.GET.get("format") == "json"
+        or "application/json" in (request.headers.get("Accept") or "")
+    )
+    if wants_json:
+        return JsonResponse(data)
+
+    return render(
+        request,
+        "driver_requests/_medallion_lookup_result.html",
+        {"data": data},
+    )
+
+
+@require_module_access("driver_requests")
+@require_GET
+def lookup_driver(request):
+    """Live HTMX / JSON lookup of a driver profile in Bekman's by Hack License."""
+    hack = (
+        request.GET.get("hack")
+        or request.GET.get("hack_license")
+        or request.GET.get("add_hack_license")
+        or request.GET.get("remove_hack_license")
+        or ""
+    ).strip()
+    data = lookup_driver_profile(hack)
+
+    wants_json = (
+        request.GET.get("format") == "json"
+        or "application/json" in (request.headers.get("Accept") or "")
+    )
+    if wants_json:
+        return JsonResponse(data)
+
+    return render(
+        request,
+        "driver_requests/_driver_lookup_result.html",
+        {"data": data, "query": hack},
+    )
+
+
+@require_module_access("driver_requests")
+@require_GET
+def export_csv(request):
+    """Export filtered Add / Remove Drivers requests to CSV."""
+    filters = _parse_board_filters(request)
+    rows = list(_build_filtered_queryset(filters))
+    enrich_requests_with_live_bekmans(rows)
+
+    today_str = timezone.localdate().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = (
+        f'attachment; filename="add_remove_drivers_{filters["tab"]}_{today_str}.csv"'
+    )
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Submitted At",
+            "Submitted By",
+            "Medallion",
+            "Type",
+            "Drivers Added",
+            "Drivers Removed",
+            "Bekman's Before",
+            "Net +/-",
+            "# on LRC",
+            "Admin Override",
+            "Live Bekman's Now",
+            "Add Timing",
+            "Remove Timing",
+            "MVR Paid",
+            "Bekman's Done",
+            "Curb Done",
+            "Charged Done",
+            "HIC Done",
+            "Status",
+            "Notes",
+        ]
+    )
+
+    for req in rows:
+        adds_str = "; ".join(
+            f"{i.hack_license} ({i.driver_name_snapshot})" if i.driver_name_snapshot else i.hack_license
+            for i in req.ordered_items
+            if i.action == DriverChangeItem.Action.ADD
+        )
+        removes_str = "; ".join(
+            f"{i.hack_license} ({i.driver_name_snapshot})" if i.driver_name_snapshot else i.hack_license
+            for i in req.ordered_items
+            if i.action == DriverChangeItem.Action.REMOVE
+        )
+        status_label = (
+            "Cancelled" if req.is_cancelled else ("Completed" if req.is_completed else "Open")
+        )
+        writer.writerow(
+            [
+                sanitize_csv_cell(req.created_at.strftime("%Y-%m-%d %H:%M")),
+                sanitize_csv_cell(req.submitted_by.username if req.submitted_by else ""),
+                sanitize_csv_cell(req.medallion_no),
+                sanitize_csv_cell(req.get_request_type_display()),
+                sanitize_csv_cell(adds_str),
+                sanitize_csv_cell(removes_str),
+                sanitize_csv_cell(req.bekmans_active_before),
+                sanitize_csv_cell(req.effective_net_change_display),
+                sanitize_csv_cell(req.effective_lrc_count),
+                sanitize_csv_cell("Yes" if req.has_admin_override else "No"),
+                sanitize_csv_cell(req.live_bekmans_driver_count),
+                sanitize_csv_cell(req.get_add_timing_display() if req.add_timing else ""),
+                sanitize_csv_cell(req.get_remove_timing_display() if req.remove_timing else ""),
+                sanitize_csv_cell(req.mvr_display),
+                sanitize_csv_cell("Yes" if req.bekmans_done else "No"),
+                sanitize_csv_cell("Yes" if req.curb_done else "No"),
+                sanitize_csv_cell("Yes" if req.charged_done else "No"),
+                sanitize_csv_cell("Yes" if req.hic_done else "No"),
+                sanitize_csv_cell(status_label),
+                sanitize_csv_cell(req.notes),
+            ]
+        )
+    return response

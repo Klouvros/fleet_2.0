@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+
+{% block title %}Add / Remove Drivers · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-5">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Add / Remove Drivers</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Driver addition and removal queue with live Bekman's driver counts, MVR tracking, and 4-step fulfillment checkoffs.
+            </p>
+        </div>
+
+        <div class="flex items-center gap-2">
+            {% if can_write %}
+                <a href="{% url 'driver_requests:new' %}"
+                   class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition shadow-sm">
+                    + New Request
+                </a>
+            {% endif %}
+            <a href="{{ export_url }}"
+               class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                Download CSV
+            </a>
+        </div>
+    </div>
+
+    <!-- 3 Tabs -->
+    <div class="border-b border-slate-200">
+        <nav aria-label="Add / Remove Drivers tabs" class="flex flex-wrap items-center gap-1 -mb-px">
+            <a href="{% url 'driver_requests:dashboard' %}?tab=open"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'open' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Live Queue</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold {% if kpis.open_count > 0 %}bg-amber-100 text-amber-900{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ kpis.open_count }}
+                </span>
+            </a>
+
+            <a href="{% url 'driver_requests:dashboard' %}?tab=completed"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'completed' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Completed</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                    {{ kpis.completed_count }}
+                </span>
+            </a>
+
+            <a href="{% url 'driver_requests:dashboard' %}?tab=cancelled"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'cancelled' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Cancelled</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                    {{ kpis.cancelled_count }}
+                </span>
+            </a>
+        </nav>
+    </div>
+
+    <!-- Filter Bar -->
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <form method="get" action="{% url 'driver_requests:dashboard' %}" class="flex flex-wrap items-end gap-2.5">
+            <input type="hidden" name="tab" value="{{ active_tab }}">
+
+            <div>
+                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Search</label>
+                <input type="text"
+                       name="q"
+                       value="{{ filters.q }}"
+                       placeholder="Medallion, Hack, Driver, Notes..."
+                       class="w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+
+            <div>
+                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Request Type</label>
+                <select name="request_type"
+                        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    <option value="">All</option>
+                    <option value="ADD" {% if filters.request_type == 'ADD' %}selected{% endif %}>Add</option>
+                    <option value="REMOVE" {% if filters.request_type == 'REMOVE' %}selected{% endif %}>Remove</option>
+                    <option value="ADD_REMOVE" {% if filters.request_type == 'ADD_REMOVE' %}selected{% endif %}>Add &amp; Remove</option>
+                </select>
+            </div>
+
+            <div>
+                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Urgency</label>
+                <select name="urgency"
+                        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    <option value="">All</option>
+                    <option value="urgent" {% if filters.urgency == 'urgent' %}selected{% endif %}>Urgent Only</option>
+                    <option value="next_week" {% if filters.urgency == 'next_week' %}selected{% endif %}>Next Week</option>
+                </select>
+            </div>
+
+            <div>
+                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Missing Step</label>
+                <select name="missing_step"
+                        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    <option value="">All</option>
+                    <option value="bekmans" {% if filters.missing_step == 'bekmans' %}selected{% endif %}>Missing Bekman's</option>
+                    <option value="curb" {% if filters.missing_step == 'curb' %}selected{% endif %}>Missing Curb</option>
+                    <option value="charged" {% if filters.missing_step == 'charged' %}selected{% endif %}>Missing Charged</option>
+                    <option value="hic" {% if filters.missing_step == 'hic' %}selected{% endif %}>Missing HIC</option>
+                </select>
+            </div>
+
+            <div>
+                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">MVR Status</label>
+                <select name="mvr"
+                        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    <option value="">All</option>
+                    <option value="pending" {% if filters.mvr == 'pending' %}selected{% endif %}>Pending</option>
+                    {% for val, label in mvr_choices %}
+                        {% if val %}
+                            <option value="{{ val }}" {% if filters.mvr == val %}selected{% endif %}>{{ label }}</option>
+                        {% endif %}
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="flex items-center gap-2 ml-auto">
+                <button type="submit"
+                        class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Filter
+                </button>
+                <a href="{% url 'driver_requests:dashboard' %}?tab={{ active_tab }}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Reset
+                </a>
+            </div>
+        </form>
+    </div>
+
+    <!-- KPI Strip + Table Panel -->
+    {% include "driver_requests/_queue_panel.html" %}
+</div>
+
+{% if active_tab == 'open' %}
+<script>
+    // Pause 30s HTMX auto-refresh while user is focused inside a dropdown or input in the queue
+    document.body.addEventListener("htmx:beforeRequest", function (event) {
+        var target = event.detail && event.detail.elt;
+        if (!target || target.id !== "dr-queue-panel") return;
+        var active = document.activeElement;
+        if (active && target.contains(active) && (active.tagName === "SELECT" || active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+            event.preventDefault();
+        }
+    });
+</script>
+{% endif %}
+{% endblock %}
