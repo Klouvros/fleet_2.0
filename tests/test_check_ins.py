@@ -8,6 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.check_ins.models import (
+    REDUNDANT_REASON_RELATIONSHIPS,
     CheckInAssignee,
     CheckInRecord,
     CheckInSlackLog,
@@ -18,6 +19,7 @@ from apps.check_ins.services import (
     lookup_driver_by_hack,
 )
 from apps.core.models import AuditLog, StaffModuleAccess, User
+from apps.core.modules import MODULE_BY_KEY
 
 
 def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
@@ -113,7 +115,7 @@ def test_seeded_defaults_and_webhook_encryption_round_trip(client):
         reverse("check_ins_settings:slack_settings"),
         {
             "is_enabled": "on",
-            "channel_label": "#front-desk-check-in",
+            "channel_label": "#check-in-alerts",
             "webhook_url": secret_url,
         },
     )
@@ -470,7 +472,7 @@ def test_check_ins_rbac_owners_history_and_csv_export(client):
 
 
 @pytest.mark.django_db
-def test_ops_scorecard_front_desk_check_in_card_visibility_and_severity(client):
+def test_ops_scorecard_check_in_card_visibility_and_severity(client):
     ops_ci = _make_user("ops_ci_scorecard", "Operations", modules=["check_ins"])
     assert client.login(username=ops_ci.username, password="StrongPass#2026!")
     renu = CheckInAssignee.objects.get(name="Renu")
@@ -478,12 +480,12 @@ def test_ops_scorecard_front_desk_check_in_card_visibility_and_severity(client):
     # 1. No waiting visitors -> card hidden (All Clear)
     resp_none = client.get("/ops/")
     assert resp_none.status_code == 200
-    assert "front_desk_check_in" not in {
+    assert "check_in" not in {
         c["key"] for c in resp_none.context["attention_cards"]
     }
     assert 'data-dashboard-state="all-clear"' in resp_none.content.decode()
 
-    # 2. Assigned visitor waiting < 20m -> AMBER card
+    # 2. Assigned visitor waiting < 20m -> AMBER card with title "Check-In"
     rec = CheckInRecord.objects.create(
         checked_in_at=timezone.now() - timedelta(minutes=5),
         relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
@@ -493,17 +495,18 @@ def test_ops_scorecard_front_desk_check_in_card_visibility_and_severity(client):
     )
     resp_amber = client.get("/ops/")
     cards_amber = {c["key"]: c for c in resp_amber.context["attention_cards"]}
-    assert cards_amber["front_desk_check_in"]["severity"] == "amber"
-    assert cards_amber["front_desk_check_in"]["count"] == 1
-    assert cards_amber["front_desk_check_in"]["url"] == reverse("check_ins:dashboard") + "?tab=live"
+    assert cards_amber["check_in"]["title"] == "Check-In"
+    assert cards_amber["check_in"]["severity"] == "amber"
+    assert cards_amber["check_in"]["count"] == 1
+    assert cards_amber["check_in"]["url"] == reverse("check_ins:dashboard") + "?tab=live"
 
     # 3. Visitor unassigned -> RED card
     rec.assigned_to = None
     rec.save(update_fields=["assigned_to"])
     resp_red_unassigned = client.get("/ops/")
     cards_red = {c["key"]: c for c in resp_red_unassigned.context["attention_cards"]}
-    assert cards_red["front_desk_check_in"]["severity"] == "red"
-    assert any("1 unassigned" in d for d in cards_red["front_desk_check_in"]["details"])
+    assert cards_red["check_in"]["severity"] == "red"
+    assert any("1 unassigned" in d for d in cards_red["check_in"]["details"])
 
     # 4. Assigned visitor waiting >= 20m -> RED card
     rec.assigned_to = renu
@@ -511,14 +514,173 @@ def test_ops_scorecard_front_desk_check_in_card_visibility_and_severity(client):
     rec.save(update_fields=["assigned_to", "checked_in_at"])
     resp_red_wait = client.get("/ops/")
     cards_wait = {c["key"]: c for c in resp_red_wait.context["attention_cards"]}
-    assert cards_wait["front_desk_check_in"]["severity"] == "red"
+    assert cards_wait["check_in"]["severity"] == "red"
 
     # 5. Mark completed -> card disappears completely (All Clear)
     rec.serviced = True
     rec.serviced_at = timezone.now()
     rec.save(update_fields=["serviced", "serviced_at"])
     resp_clear = client.get("/ops/")
-    assert "front_desk_check_in" not in {
+    assert "check_in" not in {
         c["key"] for c in resp_clear.context["attention_cards"]
     }
     assert 'data-dashboard-state="all-clear"' in resp_clear.content.decode()
+
+
+@pytest.mark.django_db
+def test_admin_only_delete_on_historical_check_in_preserves_slack_logs_and_blocks_live(client):
+    admin = _make_user("admin_ci_del", "Admin")
+    ops_user = _make_user("ops_ci_del", "Operations", modules=["check_ins"])
+    ro_user = _make_user("ro_ci_del", "Read-Only", modules=["check_ins"])
+
+    live_rec = CheckInRecord.objects.create(
+        relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
+        visitor_name="Still Waiting",
+        hack_license="7700111",
+        medallion_no="7A11",
+        serviced=False,
+    )
+    hist_rec = CheckInRecord.objects.create(
+        relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
+        visitor_name="Completed Visitor",
+        hack_license="7700222",
+        medallion_no="7A22",
+        serviced=True,
+        serviced_at=timezone.now(),
+        serviced_by=ops_user,
+    )
+    slack_log = CheckInSlackLog.objects.create(
+        check_in=hist_rec,
+        assignee_name="Renu",
+        status=CheckInSlackLog.Status.SENT,
+        payload_preview="Test preview",
+    )
+
+    delete_hist_url = reverse("check_ins:delete_record", kwargs={"pk": hist_rec.pk})
+    delete_live_url = reverse("check_ins:delete_record", kwargs={"pk": live_rec.pk})
+
+    # 1. Operations & Read-Only get 403 on delete and do NOT see Delete button on ?tab=history
+    for user in (ops_user, ro_user):
+        client.logout()
+        assert client.login(username=user.username, password="StrongPass#2026!")
+        hist_html = client.get(reverse("check_ins:dashboard") + "?tab=history").content.decode()
+        assert delete_hist_url not in hist_html
+        assert client.post(delete_hist_url).status_code == 403
+
+    # 2. Admin sees Delete button on ?tab=history
+    client.logout()
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+    admin_hist_html = client.get(reverse("check_ins:dashboard") + "?tab=history").content.decode()
+    assert delete_hist_url in admin_hist_html
+
+    # 3. Attempting to delete an active unserviced record is rejected cleanly (400)
+    resp_live = client.post(delete_live_url)
+    assert resp_live.status_code == 400
+    assert CheckInRecord.objects.filter(pk=live_rec.pk).exists()
+
+    # 4. Deleting a completed historical record succeeds, preserves CheckInSlackLog, writes AuditLog
+    hist_pk = hist_rec.pk
+    resp_del = client.post(delete_hist_url, {"return_qs": "tab=history&q=Completed"})
+    assert resp_del.status_code == 302
+    assert resp_del["Location"].endswith("?tab=history&q=Completed")
+    assert not CheckInRecord.objects.filter(pk=hist_pk).exists()
+
+    slack_log.refresh_from_db()
+    assert slack_log.check_in is None
+
+    audit = AuditLog.objects.get(
+        module="check_ins",
+        record_id=str(hist_pk),
+        action="CHECK_IN_DELETED",
+    )
+    assert audit.actor == admin
+    assert audit.diff_json["visitor_name"] == "Completed Visitor"
+    assert audit.diff_json["hack_license"] == "7700222"
+    assert audit.diff_json["medallion_no"] == "7A22"
+    assert audit.diff_json["relationship"] == CheckInRecord.Relationship.CURRENT_QML_DRIVER
+    assert audit.diff_json["checked_in_at"]
+
+
+@pytest.mark.django_db
+def test_redundant_reason_relationships_clear_form_omit_slack_line_and_auto_lookup(client):
+    ops_user = _make_user("ops_ci_reason", "Operations", modules=["check_ins"])
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
+    # 1. New Check-In form has auto-trigger input lookup with spinner and NO manual Lookup button
+    new_html = client.get(reverse("check_ins:new")).content.decode()
+    assert 'hx-trigger="input changed delay:350ms"' in new_html
+    assert 'id="hack-lookup-spinner"' in new_html
+    assert ">Lookup<" not in new_html
+
+    renu = CheckInAssignee.objects.get(name="Renu")
+    cfg = SlackCheckInSettings.get_solo()
+    cfg.is_enabled = False
+    cfg.save()
+
+    # 2. All 4 REDUNDANT_REASON_RELATIONSHIPS strip stale reason_for_visit & omit REASON FOR VISIT line in Slack
+    assert len(REDUNDANT_REASON_RELATIONSHIPS) == 4
+    for idx, rel in enumerate(sorted(REDUNDANT_REASON_RELATIONSHIPS)):
+        resp = client.post(
+            reverse("check_ins:new"),
+            {
+                "relationship": rel,
+                "visitor_name": f"Redundant Visitor {idx}",
+                "owner_medallions_or_corp": f"9R0{idx}",
+                "reason_for_visit": "Stale reason text that must be cleared",
+                "assigned_to": renu.pk,
+            },
+        )
+        assert resp.status_code == 302
+        rec = CheckInRecord.objects.get(visitor_name=f"Redundant Visitor {idx}")
+        assert rec.reason_for_visit == ""
+        slack_msg = format_check_in_slack_message(rec)
+        assert "REASON FOR VISIT:" not in slack_msg
+        assert f"RELATIONSHIP TO QML: {rel}" in slack_msg
+
+    # 3. Non-redundant relationships preserve reason_for_visit & include REASON FOR VISIT line in Slack
+    for rel, reason in (
+        (CheckInRecord.Relationship.CURRENT_QML_DRIVER, "Switch Car"),
+        (CheckInRecord.Relationship.SPEAK_TO_REP_OTHER, "Speak with Renu"),
+    ):
+        resp = client.post(
+            reverse("check_ins:new"),
+            {
+                "relationship": rel,
+                "visitor_name": f"Keep Reason {reason}",
+                "reason_for_visit": reason,
+                "assigned_to": renu.pk,
+            },
+        )
+        assert resp.status_code == 302
+        rec = CheckInRecord.objects.get(visitor_name=f"Keep Reason {reason}")
+        assert rec.reason_for_visit == reason
+        slack_msg = format_check_in_slack_message(rec)
+        assert f"REASON FOR VISIT: {reason}" in slack_msg
+
+
+@pytest.mark.django_db
+def test_no_front_desk_wording_in_check_in_ui_and_registry(client):
+    admin = _make_user("admin_ci_copy", "Admin")
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    CheckInRecord.objects.create(
+        relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
+        visitor_name="Copy Check Visitor",
+        serviced=False,
+    )
+
+    mod = MODULE_BY_KEY["check_ins"]
+    assert "front desk" not in mod["label"].lower()
+    assert "front-desk" not in mod["label"].lower()
+    assert "front desk" not in mod["description"].lower()
+    assert "front-desk" not in mod["description"].lower()
+
+    for url in (
+        "/ops/",
+        reverse("check_ins:dashboard"),
+        reverse("check_ins:new"),
+        reverse("check_ins_settings:slack_settings"),
+    ):
+        body = client.get(url).content.decode().lower()
+        assert "front desk" not in body, f"Found 'front desk' in {url}"
+        assert "front-desk" not in body, f"Found 'front-desk' in {url}"

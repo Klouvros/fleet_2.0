@@ -41,7 +41,7 @@ MODULE_REGISTRY = (
     {
         "key": "check_ins",
         "label": "Check-In",
-        "description": "Front-desk visitor check-in, live Bekman's hack lookup, rep/group assignment with Slack alerts, and service completion queue.",
+        "description": "Visitor check-in, live Bekman's hack lookup, rep/group assignment with Slack alerts, and service completion queue.",
         "url_name": "check_ins:dashboard",
         "is_live": True,
     },

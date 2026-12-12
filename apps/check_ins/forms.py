@@ -2,7 +2,11 @@ import re
 
 from django import forms
 
-from apps.check_ins.models import CheckInAssignee, CheckInRecord
+from apps.check_ins.models import (
+    REDUNDANT_REASON_RELATIONSHIPS,
+    CheckInAssignee,
+    CheckInRecord,
+)
 
 BUY_OR_SELL_CHOICES = (
     ("", "Select..."),
@@ -63,6 +67,8 @@ class CheckInCreateForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
+        if cleaned.get("relationship") in REDUNDANT_REASON_RELATIONSHIPS:
+            cleaned["reason_for_visit"] = ""
         visitor_name = (cleaned.get("visitor_name") or "").strip()
         hack_license = (cleaned.get("hack_license") or "").strip()
         owner_corp = (cleaned.get("owner_medallions_or_corp") or "").strip()

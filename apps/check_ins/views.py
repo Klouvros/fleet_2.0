@@ -118,7 +118,7 @@ def _new_form_context(form: CheckInCreateForm) -> dict:
 @require_module_access("check_ins")
 @require_GET
 def check_ins_dashboard(request):
-    """Main Front Desk Check-In screen with 4 tabs: Live Service, New Check-In, Medallion Owners, History."""
+    """Main Check-In screen with 4 tabs: Live Service, New Check-In, Medallion Owners, History."""
     tab = (request.GET.get("tab") or "live").strip().lower()
     if tab not in ("live", "new", "owners", "history"):
         tab = "live"
@@ -224,7 +224,7 @@ def check_ins_dashboard(request):
 
 @check_ins_write_required
 def new_check_in(request):
-    """Create a new Front Desk Check-In record; fires Slack immediately if assigned_to is chosen."""
+    """Create a new Check-In record; fires Slack immediately if assigned_to is chosen."""
     if request.method == "GET":
         initial_rel = (
             request.GET.get("relationship") or CheckInRecord.Relationship.CURRENT_QML_DRIVER
@@ -497,6 +497,49 @@ def complete_check_in(request, pk: int):
         f"Marked {record.visitor_name or record.hack_license or 'visit'} as completed.",
     )
     return redirect(reverse("check_ins:dashboard") + "?tab=live")
+
+
+@admin_required
+@require_POST
+def delete_check_in(request, pk: int):
+    """Admin-only permanent deletion of a completed historical CheckInRecord."""
+    record = get_object_or_404(CheckInRecord, pk=pk)
+    if not record.serviced:
+        return HttpResponse(
+            "Only completed historical check-in records can be deleted.",
+            status=400,
+        )
+
+    visitor_label = (
+        record.visitor_name or record.hack_license or record.owner_medallions_or_corp or f"#{record.pk}"
+    )
+    snapshot = {
+        "record_id": record.pk,
+        "visitor_name": record.visitor_name,
+        "hack_license": record.hack_license,
+        "medallion_no": record.medallion_no,
+        "relationship": record.relationship,
+        "checked_in_at": record.checked_in_at.isoformat() if record.checked_in_at else None,
+    }
+
+    with transaction.atomic():
+        AuditLog.objects.create(
+            actor=request.user,
+            module="check_ins",
+            record_id=str(record.pk),
+            action="CHECK_IN_DELETED",
+            diff_json=snapshot,
+        )
+        record.delete()
+
+    if request.headers.get("HX-Request"):
+        return HttpResponse("")
+
+    messages.success(request, f"Deleted historical check-in record for {visitor_label}.")
+    return_qs = (request.POST.get("return_qs") or "").strip().lstrip("?")
+    if return_qs and "tab=history" in return_qs:
+        return redirect(f"{reverse('check_ins:dashboard')}?{return_qs}")
+    return redirect(reverse("check_ins:dashboard") + "?tab=history")
 
 
 @require_module_access("check_ins")
