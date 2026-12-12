@@ -16,4 +16,5 @@ urlpatterns = [
     path("driver-audit/", include("apps.driver_audit.urls")),
     path("savings/", include("apps.savings.urls")),
     path("hack-ups/", include("apps.hack_ups.urls")),
+    path("balances/", include("apps.balances.urls")),
 ]

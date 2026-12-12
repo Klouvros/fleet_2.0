@@ -186,6 +186,30 @@ CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_driver_id
 CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_transaction_date
     ON pos_mirror.pos_savings_transactions (transaction_date);
 
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_balances (
+    id BIGSERIAL PRIMARY KEY,
+    balance_date DATE NOT NULL,
+    medallion_no VARCHAR(20),
+    driver_name VARCHAR(150),
+    hack_license VARCHAR(40),
+    balance NUMERIC(12, 2) NOT NULL,
+    lease_type VARCHAR(30),
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pos_driver_balances_hack_license
+    ON pos_mirror.pos_driver_balances (hack_license);
+CREATE INDEX IF NOT EXISTS idx_pos_driver_balances_medallion_no
+    ON pos_mirror.pos_driver_balances (medallion_no);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_live_metrics (
+    hack_license VARCHAR(40) PRIMARY KEY,
+    medallion_no VARCHAR(20),
+    cc_unsettled_7d NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    installments_remaining NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS pos_mirror.pos_sync_heartbeat (
     id SERIAL PRIMARY KEY,
     job_name VARCHAR(100) NOT NULL UNIQUE,

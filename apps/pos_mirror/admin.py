@@ -2,6 +2,8 @@ from django.contrib import admin
 
 from apps.pos_mirror.models import (
     PosDriver,
+    PosDriverBalance,
+    PosDriverLiveMetric,
     PosDriverPreset,
     PosMedallion,
     PosOwner,
@@ -116,6 +118,32 @@ class PosSavingsTransactionAdmin(ReadOnlyPosAdmin):
         "synced_at",
     )
     search_fields = ("driver_name", "hack_license", "receipt_id")
+
+
+@admin.register(PosDriverBalance)
+class PosDriverBalanceAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "balance_date",
+        "medallion_no",
+        "driver_name",
+        "hack_license",
+        "balance",
+        "lease_type",
+        "synced_at",
+    )
+    search_fields = ("medallion_no", "driver_name", "hack_license")
+
+
+@admin.register(PosDriverLiveMetric)
+class PosDriverLiveMetricAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "hack_license",
+        "medallion_no",
+        "cc_unsettled_7d",
+        "installments_remaining",
+        "synced_at",
+    )
+    search_fields = ("hack_license", "medallion_no")
 
 
 @admin.register(PosSyncHeartbeat)

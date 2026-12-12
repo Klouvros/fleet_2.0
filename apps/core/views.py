@@ -12,6 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.balances.services import get_latest_sheet_ops_summary
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.services import get_bekmans_roster_audit
 from apps.core.forms import (
@@ -61,6 +62,7 @@ def ops_dashboard(request):
     can_access_driver_audit = has_module_access(request.user, "driver_audit")
     can_access_savings = has_module_access(request.user, "savings")
     can_access_hack_ups = has_module_access(request.user, "hack_ups")
+    can_access_balances = has_module_access(request.user, "balances")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -242,6 +244,36 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_balances:
+        try:
+            bal_summary = get_latest_sheet_ops_summary()
+        except DatabaseError:
+            bal_summary = None
+        if bal_summary is not None:
+            bal_kpis = bal_summary["kpis"]
+            unpaid_count = bal_kpis["unpaid_count"]
+            if unpaid_count > 0:
+                not_covered = bal_kpis["unpaid_not_covered_count"]
+                bal_details = [
+                    f"{bal_summary['sheet'].title}: {unpaid_count} unpaid ({bal_kpis['open_balance_total_formatted']})",
+                ]
+                if not_covered > 0:
+                    bal_details.append(f"{not_covered} not covered by 7d CC")
+                else:
+                    bal_details.append("All unpaid drivers covered by 7d CC")
+                attention_cards.append(
+                    {
+                        "key": "driver_balances",
+                        "module_label": "Driver Balances",
+                        "title": "Driver Balances",
+                        "count": unpaid_count,
+                        "severity": "red" if not_covered > 0 else "amber",
+                        "details": bal_details,
+                        "url": reverse("balances:dashboard"),
+                        "cta_label": "Review",
+                    }
+                )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -249,6 +281,7 @@ def ops_dashboard(request):
         "can_access_driver_audit": can_access_driver_audit,
         "can_access_savings": can_access_savings,
         "can_access_hack_ups": can_access_hack_ups,
+        "can_access_balances": can_access_balances,
     }
     return render(request, "ops/dashboard.html", context)
 

@@ -31,6 +31,13 @@ MODULE_REGISTRY = (
         "url_name": "hack_ups:dashboard",
         "is_live": True,
     },
+    {
+        "key": "balances",
+        "label": "Driver Balances",
+        "description": "Weekly Monday 8 AM driver balance collections tracker enriched with live 5-minute CC, installments, and savings.",
+        "url_name": "balances:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

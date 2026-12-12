@@ -1,0 +1,217 @@
+{% extends "base.html" %}
+
+{% block title %}Driver Balances &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <!-- Top Bar: Header, Week Selector, Start New Sheet, CSV Export -->
+    <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Driver Balances</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Frozen weekly Monday collections tracker enriched with live 5-minute Bekman's 7-day CC, installments, and savings.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+            {% if sheets %}
+                <form method="get" action="{% url 'balances:dashboard' %}" class="flex items-center gap-1.5">
+                    <label for="id_week_select" class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Week
+                    </label>
+                    <select name="week"
+                            id="id_week_select"
+                            onchange="this.form.submit()"
+                            class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for s in sheets %}
+                            <option value="{{ s.week_date|date:'Y-m-d' }}" {% if selected_sheet and s.pk == selected_sheet.pk %}selected{% endif %}>
+                                {{ s.title }} ({{ s.week_date|date:"Y-m-d" }})
+                            </option>
+                        {% endfor %}
+                    </select>
+                </form>
+            {% endif %}
+
+            {% if can_write %}
+                <button type="button"
+                        id="open-new-sheet-btn"
+                        onclick="document.getElementById('new-sheet-panel').classList.toggle('hidden')"
+                        class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+                    + Start New Weekly Sheet
+                </button>
+            {% endif %}
+
+            {% if selected_sheet %}
+                <a href="{% url 'balances:export' %}?{{ export_query_string }}"
+                   class="inline-flex items-center justify-center px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                    Download CSV
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Collapsible Start New Weekly Sheet Bar (Admin/Operations) -->
+    {% if can_write %}
+        <section id="new-sheet-panel"
+                 class="{% if sheets %}hidden {% endif %}w-full bg-blue-50/70 rounded-xl border border-blue-200 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+                <h2 class="text-sm font-semibold text-slate-900">Snapshot Current Bekman's Negative Balances</h2>
+                <p class="text-xs text-slate-600 mt-0.5">
+                    Freezes all currently active drivers with negative balances in Bekman's into a new weekly collection sheet. Existing sheets for the same date are never overwritten.
+                </p>
+            </div>
+            <form method="post"
+                  action="{% url 'balances:create_sheet' %}"
+                  onsubmit="return confirm('Create a frozen weekly balance snapshot for the selected date from live Bekman\'s balances?');"
+                  class="flex flex-wrap items-center gap-2 shrink-0">
+                {% csrf_token %}
+                <input type="date"
+                       name="week_date"
+                       value="{{ today_iso }}"
+                       required
+                       class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit"
+                        class="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition whitespace-nowrap">
+                    Pull Snapshot
+                </button>
+            </form>
+        </section>
+    {% endif %}
+
+    {% if not selected_sheet %}
+        <section class="w-full bg-white rounded-xl border border-slate-200 p-10 text-center shadow-sm">
+            <h2 class="text-lg font-semibold text-slate-900">No Weekly Balance Sheets Yet</h2>
+            <p class="text-sm text-slate-600 mt-1">
+                Start your first weekly sheet above (or wait for the automated Monday 8:00 AM snapshot) to begin tracking driver balance collections.
+            </p>
+        </section>
+    {% else %}
+        <!-- Top 4 KPI Cards (OOB-updated on inline edits) -->
+        {% include "balances/_kpi_strip.html" %}
+
+        <!-- Collections Table Container -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <!-- Sheet Metadata + Status Pills + Filters -->
+            <div class="px-5 pt-4 pb-3 border-b border-slate-200 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-sm font-semibold text-slate-900">{{ selected_sheet.title }}</span>
+                        <span class="text-xs text-slate-500">
+                            Pulled {{ selected_sheet.pulled_at|date:"Y-m-d H:i" }} UTC
+                            {% if selected_sheet.is_auto_created %}&middot; Automated Monday Snapshot{% elif selected_sheet.created_by %}&middot; by {{ selected_sheet.created_by.username }}{% endif %}
+                        </span>
+                    </div>
+
+                    <div class="flex items-center gap-3">
+                        <span class="text-xs text-slate-500">
+                            Showing {{ filtered_count }} of {{ total_sheet_rows }} driver{{ total_sheet_rows|pluralize }}
+                        </span>
+                        {% if is_admin %}
+                            <form method="post"
+                                  action="{% url 'balances:delete_sheet' selected_sheet.pk %}"
+                                  onsubmit="return confirm('Permanently delete {{ selected_sheet.title|escapejs }} and all its entries?');">
+                                {% csrf_token %}
+                                <button type="submit"
+                                        class="px-2.5 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-600 hover:text-white text-xs font-medium text-red-700 transition">
+                                    Delete Sheet
+                                </button>
+                            </form>
+                        {% endif %}
+                    </div>
+                </div>
+
+                <!-- Status Filter Pills -->
+                <div class="flex flex-wrap items-center gap-2">
+                    {% with wk=selected_sheet.week_date|date:'Y-m-d' %}
+                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=all{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                        All ({{ total_sheet_rows }})
+                    </a>
+                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=open{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'open' %}bg-red-700 text-white border-red-700{% else %}bg-red-50 text-red-700 border-red-200 hover:bg-red-100{% endif %}">
+                        Unpaid / Open
+                    </a>
+                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=paid_full{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'paid_full' %}bg-amber-600 text-white border-amber-600{% else %}bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100{% endif %}">
+                        Paid Full
+                    </a>
+                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=cc_covering{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'cc_covering' %}bg-emerald-700 text-white border-emerald-700{% else %}bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100{% endif %}">
+                        CC Covering
+                    </a>
+                    <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=not_covered{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+                       class="px-3 py-1 rounded-full text-xs font-medium border transition {% if filters.status == 'not_covered' %}bg-slate-800 text-white border-slate-800{% else %}bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200{% endif %}">
+                        Not Covered by CC
+                    </a>
+                    {% endwith %}
+                </div>
+
+                <!-- Search & Lease Type Bar -->
+                <form method="get"
+                      action="{% url 'balances:dashboard' %}"
+                      class="flex flex-wrap items-center gap-2">
+                    <input type="hidden" name="week" value="{{ selected_sheet.week_date|date:'Y-m-d' }}">
+                    <input type="hidden" name="status" value="{{ filters.status }}">
+
+                    <input type="search"
+                           name="q"
+                           value="{{ filters.query }}"
+                           placeholder="Search medallion, driver name, hack license, or notes..."
+                           class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+
+                    <select name="lease_type"
+                            onchange="this.form.submit()"
+                            class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <option value="">All Lease Types</option>
+                        {% for lt in lease_type_choices %}
+                            <option value="{{ lt }}" {% if filters.lease_type == lt %}selected{% endif %}>{{ lt }}</option>
+                        {% endfor %}
+                    </select>
+
+                    <button type="submit"
+                            class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 transition">
+                        Filter
+                    </button>
+
+                    {% if filters.query or filters.lease_type or filters.status != 'all' %}
+                        <a href="{% url 'balances:dashboard' %}?week={{ selected_sheet.week_date|date:'Y-m-d' }}"
+                           class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-900">
+                            Clear
+                        </a>
+                    {% endif %}
+                </form>
+            </div>
+
+            {% if rows %}
+                <div class="w-full overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-3 py-3">Medallion</th>
+                                <th class="px-3 py-3">Driver Name</th>
+                                <th class="px-3 py-3">Hack License</th>
+                                <th class="px-2.5 py-3">Lease Type</th>
+                                <th class="px-3 py-3 text-right">Monday Balance</th>
+                                <th class="px-3 py-3">Payment Status &amp; Amount Paid</th>
+                                <th class="px-3 py-3">Notes</th>
+                                <th class="px-3 py-3 text-right">7d CC (Live)</th>
+                                <th class="px-3 py-3 text-right">Installments (Live)</th>
+                                <th class="px-3 py-3 text-right">Savings (Live)</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            {% for row in rows %}
+                                {% include "balances/_entry_row.html" %}
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-6 py-10 text-center text-slate-500 text-sm">
+                    No balance entries match your current filter criteria.
+                </div>
+            {% endif %}
+        </section>
+    {% endif %}
+</div>
+{% endblock %}

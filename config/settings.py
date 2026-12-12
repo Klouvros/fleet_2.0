@@ -71,6 +71,7 @@ INSTALLED_APPS = [
     "apps.driver_audit.apps.DriverAuditConfig",
     "apps.savings.apps.SavingsConfig",
     "apps.hack_ups.apps.HackUpsConfig",
+    "apps.balances.apps.BalancesConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 
