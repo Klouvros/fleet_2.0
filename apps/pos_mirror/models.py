@@ -242,6 +242,27 @@ class PosDriverPreset(models.Model):
         return f"{self.driver_preset_id} - Driver {self.driver_id} ({self.expense_type})"
 
 
+class PosSavingsTransaction(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    driver_id = models.IntegerField(db_index=True)
+    transaction_date = models.DateTimeField(db_index=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    receipt_id = models.CharField(max_length=50, null=True, blank=True)
+    driver_name = models.CharField(max_length=100, null=True, blank=True)
+    hack_license = models.CharField(max_length=20, null=True, blank=True, db_index=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_savings_transactions"
+        ordering = ["transaction_date", "id"]
+        verbose_name = "POS Savings Transaction"
+        verbose_name_plural = "POS Savings Transactions"
+
+    def __str__(self) -> str:
+        return f"{self.hack_license or self.driver_id} | {self.transaction_date} | {self.amount}"
+
+
 class PosSyncHeartbeat(models.Model):
     id = models.AutoField(primary_key=True)
     job_name = models.CharField(max_length=100, unique=True)

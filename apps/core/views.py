@@ -36,7 +36,9 @@ from apps.core.modules import (
 )
 from apps.core.permissions import admin_required, staff_required
 from apps.driver_audit.services import get_driver_lease_audit
+from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
+from apps.savings.services import get_driver_savings_summary
 
 
 @require_GET
@@ -57,6 +59,8 @@ def ops_dashboard(request):
     """Exception-only Operations Dashboard displaying only open items requiring attention."""
     can_access_contracts = has_module_access(request.user, "contracts")
     can_access_driver_audit = has_module_access(request.user, "driver_audit")
+    can_access_savings = has_module_access(request.user, "savings")
+    can_access_hack_ups = has_module_access(request.user, "hack_ups")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -182,11 +186,62 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_savings:
+        savings_summary = get_driver_savings_summary()
+        neg_count = savings_summary["negative_count"]
+        if neg_count > 0:
+            driver_word = "driver" if neg_count == 1 else "drivers"
+            attention_cards.append(
+                {
+                    "key": "negative_driver_savings",
+                    "module_label": "Driver Savings",
+                    "title": "Negative Driver Savings",
+                    "count": neg_count,
+                    "severity": "red",
+                    "details": [
+                        f"{neg_count} {driver_word} with negative balance",
+                        f"Total negative exposure: {savings_summary['negative_exposure_formatted']}",
+                    ],
+                    "url": reverse("savings:dashboard") + "?tab=negative",
+                    "cta_label": "Review",
+                }
+            )
+
+    if can_access_hack_ups:
+        hack_kpis = get_hack_ups_kpis()
+        overdue_appts = hack_kpis["overdue_appt_count"]
+        onsite_unreserved = hack_kpis["onsite_unreserved_count"]
+        hack_total = overdue_appts + onsite_unreserved
+        if hack_total > 0:
+            hack_details = []
+            if overdue_appts > 0:
+                hack_details.append(
+                    f"{overdue_appts} Overdue TLC Appt{'s' if overdue_appts != 1 else ''}"
+                )
+            if onsite_unreserved > 0:
+                hack_details.append(
+                    f"{onsite_unreserved} On-Site Ready & Unreserved"
+                )
+            attention_cards.append(
+                {
+                    "key": "hack_ups",
+                    "module_label": "Hack Ups",
+                    "title": "Hack Ups",
+                    "count": hack_total,
+                    "severity": "red" if overdue_appts > 0 else "amber",
+                    "details": hack_details,
+                    "url": reverse("hack_ups:dashboard") + "?tab=active",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
         "can_access_contracts": can_access_contracts,
         "can_access_driver_audit": can_access_driver_audit,
+        "can_access_savings": can_access_savings,
+        "can_access_hack_ups": can_access_hack_ups,
     }
     return render(request, "ops/dashboard.html", context)
 

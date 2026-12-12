@@ -11,6 +11,7 @@ from sync_worker.sync_pos import (
     normalize_medallion_row,
     normalize_owner_row,
     normalize_preset_row,
+    normalize_savings_transaction_row,
     record_sync_error,
     upsert_pos_mirror,
 )
@@ -36,6 +37,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_medallions",
         "pos_drivers",
         "pos_driver_presets",
+        "pos_savings_transactions",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -56,6 +58,8 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         )
 
     assert "WHERE DEL = 0" in ALL_SYNC_QUERIES["pos_driver_presets"]
+    assert "exptype = 1101" in ALL_SYNC_QUERIES["pos_savings_transactions"]
+    assert "GETDATE() - 2190" in ALL_SYNC_QUERIES["pos_savings_transactions"]
 
 
 def test_row_normalization_trims_whitespace_and_coerces_types():
@@ -131,6 +135,25 @@ def test_row_normalization_trims_whitespace_and_coerces_types():
     assert preset[4] == Decimal("825.00")
     assert preset[13] is False
     assert preset[14] is False
+
+    savings_tx = normalize_savings_transaction_row(
+        (
+            "7001",
+            datetime(2026, 3, 15, 10, 30),
+            "-150.5",
+            99123,
+            "  Marcus   Alvarez  ",
+            " 5499999 ",
+        )
+    )
+    assert savings_tx == (
+        7001,
+        datetime(2026, 3, 15, 10, 30),
+        Decimal("-150.50"),
+        "99123",
+        "Marcus Alvarez",
+        "5499999",
+    )
 
 
 @pytest.mark.django_db
@@ -272,20 +295,32 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
             Decimal("0.00"), Decimal("0.00"), False, False, "Unchanged preset",
         )
     )
+    savings_row = normalize_savings_transaction_row(
+        (
+            8101,
+            datetime(2026, 2, 10, 9, 0),
+            Decimal("100.00"),
+            "RCP-8101",
+            "Idem I Driver",
+            "5481001",
+        )
+    )
 
     try:
-        # Pass 1: inserts all 4 rows
+        # Pass 1: inserts all 5 tables
         pass1 = upsert_pos_mirror(
             sync_writer_conn,
             owners=[owner_row],
             medallions=[medallion_row],
             drivers=[driver_row],
             presets=[preset_row],
+            savings_transactions=[savings_row],
         )
         assert pass1["owners_modified"] == 1
         assert pass1["medallions_modified"] == 1
         assert pass1["drivers_modified"] == 1
         assert pass1["presets_modified"] == 1
+        assert pass1["savings_transactions_modified"] == 1
 
         with sync_writer_conn.cursor() as cur:
             cur.execute("SELECT synced_at FROM pos_mirror.pos_owners WHERE owner_id = 811;")
@@ -309,12 +344,14 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
             medallions=[medallion_row],
             drivers=[driver_row],
             presets=[preset_row],
+            savings_transactions=[savings_row],
         )
         assert pass2["owners_modified"] == 0
         assert pass2["medallions_modified"] == 0
         assert pass2["drivers_modified"] == 0
         assert pass2["presets_modified"] == 0
         assert pass2["soft_deleted_presets"] == 0
+        assert pass2["savings_transactions_modified"] == 0
         assert pass2["total_modified"] == 0
 
         with sync_writer_conn.cursor() as cur:
@@ -356,6 +393,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
         assert pass3["total_modified"] == 1
     finally:
         with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_savings_transactions WHERE driver_id = 8101;")
             cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id = 9811;")
             cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 8101;")
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 8111;")

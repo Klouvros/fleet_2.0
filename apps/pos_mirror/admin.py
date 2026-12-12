@@ -5,6 +5,7 @@ from apps.pos_mirror.models import (
     PosDriverPreset,
     PosMedallion,
     PosOwner,
+    PosSavingsTransaction,
     PosSyncHeartbeat,
 )
 
@@ -101,6 +102,20 @@ class PosDriverPresetAdmin(ReadOnlyPosAdmin):
     )
     list_filter = ("expense_type", "per_type", "pause", "deleted")
     search_fields = ("expense_type", "per_type", "note")
+
+
+@admin.register(PosSavingsTransaction)
+class PosSavingsTransactionAdmin(ReadOnlyPosAdmin):
+    list_display = (
+        "id",
+        "transaction_date",
+        "driver_name",
+        "hack_license",
+        "amount",
+        "receipt_id",
+        "synced_at",
+    )
+    search_fields = ("driver_name", "hack_license", "receipt_id")
 
 
 @admin.register(PosSyncHeartbeat)

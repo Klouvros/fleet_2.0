@@ -69,6 +69,8 @@ INSTALLED_APPS = [
     "apps.pos_mirror.apps.PosMirrorConfig",
     "apps.contracts.apps.ContractsConfig",
     "apps.driver_audit.apps.DriverAuditConfig",
+    "apps.savings.apps.SavingsConfig",
+    "apps.hack_ups.apps.HackUpsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

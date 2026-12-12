@@ -1,0 +1,14 @@
+from django.urls import path
+
+from apps.hack_ups import views
+
+app_name = "hack_ups"
+
+urlpatterns = [
+    path("", views.hack_ups_dashboard, name="dashboard"),
+    path("create/", views.hack_up_create, name="create"),
+    path("export/", views.export_hack_ups_csv, name="export"),
+    path("<int:pk>/edit/", views.hack_up_edit, name="edit"),
+    path("<int:pk>/toggle/<str:milestone>/", views.toggle_milestone, name="toggle_milestone"),
+    path("<int:pk>/delete/", views.hack_up_delete, name="delete"),
+]

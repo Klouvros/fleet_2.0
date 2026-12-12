@@ -1,0 +1,281 @@
+{% extends "base.html" %}
+
+{% block title %}{% if is_edit %}Edit Vehicle{% else %}Add Vehicle{% endif %} &middot; Hack Ups &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+            <div class="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                <a href="{% url 'hack_ups:dashboard' %}" class="hover:text-slate-900 hover:underline">Hack Ups</a>
+                <span>/</span>
+                <span>{% if is_edit %}Edit {{ vehicle.medallion_no|default:"Unassigned" }}{% else %}Add Vehicle{% endif %}</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">
+                {% if is_edit %}
+                    Edit Hack Up Vehicle
+                {% else %}
+                    Add Hack Up Vehicle
+                {% endif %}
+            </h1>
+        </div>
+
+        <a href="{% url 'hack_ups:dashboard' %}"
+           class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+            &larr; Back to Board
+        </a>
+    </div>
+
+    <form method="post" class="w-full space-y-6">
+        {% csrf_token %}
+
+        {% if form.non_field_errors %}
+            <div class="rounded-lg bg-red-50 border border-red-200 p-4 text-sm text-red-700">
+                {% for err in form.non_field_errors %}
+                    <div>{{ err }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+
+        <!-- Core Vehicle & Assignment Fields -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-5">
+            <h2 class="text-base font-semibold text-slate-900 border-b border-slate-200 pb-3">
+                Vehicle &amp; Assignment Details
+            </h2>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
+                    <label for="id_agent" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Agent *
+                    </label>
+                    <select name="agent" id="id_agent"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in form.fields.agent.choices %}
+                            <option value="{{ val }}" {% if form.agent.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    {% for err in form.agent.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Medallion #
+                    </label>
+                    <input type="text"
+                           name="medallion_no"
+                           id="id_medallion_no"
+                           value="{{ form.medallion_no.value|default:'' }}"
+                           placeholder="Leave blank if unassigned"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.medallion_no.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_hack_type" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Hack Type *
+                    </label>
+                    <select name="hack_type" id="id_hack_type"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in form.fields.hack_type.choices %}
+                            <option value="{{ val }}" {% if form.hack_type.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    {% for err in form.hack_type.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_old_med" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Old Medallion
+                    </label>
+                    <input type="text"
+                           name="old_med"
+                           id="id_old_med"
+                           value="{{ form.old_med.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.old_med.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_vehicle_type" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Vehicle Type *
+                    </label>
+                    <select name="vehicle_type" id="id_vehicle_type"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in form.fields.vehicle_type.choices %}
+                            <option value="{{ val }}" {% if form.vehicle_type.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    {% for err in form.vehicle_type.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_vehicle_year" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Year
+                    </label>
+                    <input type="number"
+                           name="vehicle_year"
+                           id="id_vehicle_year"
+                           min="2000"
+                           max="2100"
+                           value="{{ form.vehicle_year.value|default:'' }}"
+                           placeholder="2025"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.vehicle_year.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_vehicle_model" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Model
+                    </label>
+                    <select name="vehicle_model" id="id_vehicle_model"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in form.fields.vehicle_model.choices %}
+                            <option value="{{ val }}" {% if form.vehicle_model.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    {% for err in form.vehicle_model.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_vin" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        VIN #
+                    </label>
+                    <input type="text"
+                           name="vin"
+                           id="id_vin"
+                           value="{{ form.vin.value|default:'' }}"
+                           placeholder="17-character VIN"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.vin.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_tlc_appt_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        TLC Appointment Date
+                    </label>
+                    <input type="date"
+                           name="tlc_appt_date"
+                           id="id_tlc_appt_date"
+                           value="{{ form.tlc_appt_date.value|date:'Y-m-d'|default:form.tlc_appt_date.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.tlc_appt_date.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div class="sm:col-span-2 lg:col-span-3">
+                    <label for="id_reserved_tlc_license" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Reserved TLC License / Driver
+                    </label>
+                    <input type="text"
+                           name="reserved_tlc_license"
+                           id="id_reserved_tlc_license"
+                           value="{{ form.reserved_tlc_license.value|default:'' }}"
+                           placeholder="Hack license or driver name holding reservation"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% for err in form.reserved_tlc_license.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+            </div>
+
+            <div>
+                <label for="id_notes" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Notes
+                </label>
+                <textarea name="notes"
+                          id="id_notes"
+                          rows="3"
+                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">{{ form.notes.value|default:'' }}</textarea>
+                {% for err in form.notes.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+            </div>
+        </section>
+
+        <!-- 10 Workflow Milestones + Editable Date Overrides -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+            <div class="border-b border-slate-200 pb-3">
+                <h2 class="text-base font-semibold text-slate-900">Workflow Milestones &amp; Dates</h2>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    Checking a milestone stamps today's date automatically if blank. You may override or backdate any milestone date directly.
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {% for pair in form.milestone_field_pairs %}
+                    <div class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3">
+                        <label for="{{ pair.bool_field.id_for_label }}" class="flex items-center gap-2.5 cursor-pointer">
+                            <input type="checkbox"
+                                   name="{{ pair.bool_field.html_name }}"
+                                   id="{{ pair.bool_field.id_for_label }}"
+                                   data-milestone-date="{{ pair.date_field.id_for_label }}"
+                                   {% if pair.bool_field.value %}checked{% endif %}
+                                   class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                            <span class="text-sm font-medium text-slate-900">{{ pair.label }}</span>
+                        </label>
+
+                        <input type="date"
+                               name="{{ pair.date_field.html_name }}"
+                               id="{{ pair.date_field.id_for_label }}"
+                               value="{{ pair.date_field.value|date:'Y-m-d'|default:pair.date_field.value|default:'' }}"
+                               class="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    </div>
+                {% endfor %}
+            </div>
+        </section>
+
+        <div class="flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+                <button type="submit"
+                        class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
+                    {% if is_edit %}Save Changes{% else %}Create Vehicle{% endif %}
+                </button>
+                <a href="{% url 'hack_ups:dashboard' %}"
+                   class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium transition">
+                    Cancel
+                </a>
+            </div>
+        </div>
+    </form>
+
+    {% if is_edit and is_admin %}
+        <section class="w-full bg-red-50/50 rounded-xl border border-red-200 p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+                <h2 class="text-sm font-semibold text-red-800">Delete Hack Up Record (Admin Only)</h2>
+                <p class="text-xs text-red-700 mt-0.5">
+                    Permanently deletes this vehicle record from Hack Ups after capturing a full JSON snapshot in the Audit Log.
+                </p>
+            </div>
+            <form method="post"
+                  action="{% url 'hack_ups:delete' vehicle.pk %}"
+                  onsubmit="return confirm('Permanently delete {{ vehicle.medallion_no|default:'Unassigned'|escapejs }} ({{ vehicle.vehicle_summary|escapejs }})?');">
+                {% csrf_token %}
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition whitespace-nowrap">
+                    Delete Vehicle
+                </button>
+            </form>
+        </section>
+    {% endif %}
+</div>
+
+<script>
+(function () {
+    const checkboxes = document.querySelectorAll("input[data-milestone-date]");
+    function todayISO() {
+        const d = new Date();
+        const yyyy = d.getFullYear();
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        return yyyy + "-" + mm + "-" + dd;
+    }
+    checkboxes.forEach(function (cb) {
+        cb.addEventListener("change", function () {
+            const dateInput = document.getElementById(cb.getAttribute("data-milestone-date"));
+            if (!dateInput) return;
+            if (cb.checked && !dateInput.value) {
+                dateInput.value = todayISO();
+            } else if (!cb.checked) {
+                dateInput.value = "";
+            }
+        });
+    });
+})();
+</script>
+{% endblock %}

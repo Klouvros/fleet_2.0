@@ -168,6 +168,24 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_presets (
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_savings_transactions (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id INTEGER NOT NULL,
+    transaction_date TIMESTAMP NOT NULL,
+    amount NUMERIC(12, 2) NOT NULL,
+    receipt_id VARCHAR(50),
+    driver_name VARCHAR(100),
+    hack_license VARCHAR(20),
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_hack_license
+    ON pos_mirror.pos_savings_transactions (hack_license);
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_driver_id
+    ON pos_mirror.pos_savings_transactions (driver_id);
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_transaction_date
+    ON pos_mirror.pos_savings_transactions (transaction_date);
+
 CREATE TABLE IF NOT EXISTS pos_mirror.pos_sync_heartbeat (
     id SERIAL PRIMARY KEY,
     job_name VARCHAR(100) NOT NULL UNIQUE,

@@ -285,6 +285,12 @@ def get_sync_writer_connection(dbname: str | None = None) -> psycopg.Connection:
     )
 
 
+try:
+    from sync_worker.sync_pos import ensure_pos_savings_transactions_table
+except ImportError:
+    from sync_pos import ensure_pos_savings_transactions_table
+
+
 def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
     """Upsert mock owners, medallions, drivers, presets, and a fresh heartbeat as sync_writer."""
     owners = _build_mock_owners()
@@ -293,6 +299,7 @@ def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
     presets = _build_mock_presets()
 
     with conn.cursor() as cur:
+        ensure_pos_savings_transactions_table(cur)
         cur.executemany(
             """
             INSERT INTO pos_mirror.pos_owners (

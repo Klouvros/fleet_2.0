@@ -17,6 +17,20 @@ MODULE_REGISTRY = (
         "url_name": "driver_audit:dashboard",
         "is_live": True,
     },
+    {
+        "key": "savings",
+        "label": "Driver Savings",
+        "description": "Driver savings balances, negative balance alerts, active savings presets, and printable hack license statements.",
+        "url_name": "savings:dashboard",
+        "is_live": True,
+    },
+    {
+        "key": "hack_ups",
+        "label": "Hack Ups",
+        "description": "Tracks new car and re-hack build stages, TLC appointments, reservations, and lease handoffs.",
+        "url_name": "hack_ups:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

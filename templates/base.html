@@ -113,6 +113,38 @@
             </a>
             {% endif %}
 
+            {% if 'savings' in allowed_modules %}
+            <a href="{% url 'savings:dashboard' %}"
+               title="Driver Savings"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/savings/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Driver Savings</span>
+                </span>
+                {% if '/ops/savings/' in path %}
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
+            {% if 'hack_ups' in allowed_modules %}
+            <a href="{% url 'hack_ups:dashboard' %}"
+               title="Hack Ups"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/hack-ups/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M8 17h.01M16 17h.01M3 13l1.5-4.5A2 2 0 016.4 7h11.2a2 2 0 011.9 1.5L21 13m-18 0v4a1 1 0 001 1h1a2 2 0 004 0h6a2 2 0 004 0h1a1 1 0 001-1v-4m-18 0h18" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Hack Ups</span>
+                </span>
+                {% if '/ops/hack-ups/' in path %}
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
             {% if is_admin_staff %}
             <a href="{% url 'notifications:email_settings' %}"
                title="Settings"

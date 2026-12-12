@@ -1,0 +1,239 @@
+{% extends "base.html" %}
+
+{% block title %}Savings Ledger &middot; {{ ledger.hack_license }} &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-6">
+    <!-- Top Breadcrumb + Quick Hack License Jump-Search -->
+    <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div>
+            <div class="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                <a href="{% url 'savings:dashboard' %}" class="hover:text-slate-900 hover:underline">Driver Savings</a>
+                <span>/</span>
+                <span class="font-mono text-slate-700">{{ ledger.hack_license }}</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">
+                {% if ledger.found %}{{ ledger.driver_name }}{% else %}Hack License {{ ledger.hack_license }}{% endif %}
+            </h1>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get"
+                  action="{% url 'savings:ledger_lookup' %}"
+                  class="flex items-center gap-1.5">
+                <input type="text"
+                       name="hack"
+                       placeholder="Look up another Hack..."
+                       aria-label="Look up another Hack License"
+                       class="w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit"
+                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition">
+                    Go
+                </button>
+            </form>
+
+            {% if ledger.found %}
+                <a href="{% url 'savings:ledger_export' ledger.hack_license %}{% if filter_query_string %}?{{ filter_query_string }}{% endif %}"
+                   class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                    Export Ledger CSV
+                </a>
+                <a href="{% url 'savings:ledger_print' ledger.hack_license %}{% if filter_query_string %}?{{ filter_query_string }}{% endif %}"
+                   target="_blank"
+                   class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+                    Print / Save PDF Statement
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if not ledger.found %}
+        <section class="w-full bg-white rounded-xl border border-slate-200 p-8 shadow-sm text-center">
+            <h2 class="text-lg font-semibold text-slate-900">No Savings Record Found</h2>
+            <p class="text-sm text-slate-600 mt-1">
+                No Bekman's driver profile or savings transactions were found for hack license
+                <span class="font-mono font-semibold text-slate-900">{{ ledger.hack_license }}</span>.
+            </p>
+            <a href="{% url 'savings:dashboard' %}"
+               class="mt-4 inline-flex items-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
+                &larr; Back to Driver Savings
+            </a>
+        </section>
+    {% else %}
+        <!-- Driver Summary Header Card -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Driver Name</div>
+                    <div class="mt-1 text-base font-semibold text-slate-900">{{ ledger.driver_name }}</div>
+                    <span class="mt-1 inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium border {% if ledger.status_code == 'primary' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif ledger.status_code == 'secondary' %}bg-blue-50 text-blue-700 border-blue-200{% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                        {{ ledger.status_label }}
+                    </span>
+                </div>
+
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Hack License</div>
+                    <div class="mt-1 text-base font-mono font-semibold text-slate-900">{{ ledger.hack_license }}</div>
+                </div>
+
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Medallion</div>
+                    <div class="mt-1">
+                        {% if ledger.medallion_no %}
+                            <span class="inline-flex px-2.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-sm font-semibold text-slate-900">
+                                {{ ledger.medallion_no }}
+                            </span>
+                        {% else %}
+                            <span class="text-sm text-slate-400">None assigned</span>
+                        {% endif %}
+                    </div>
+                </div>
+
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Weekly Preset</div>
+                    <div class="mt-1 text-base font-mono font-semibold text-slate-900">
+                        {% if ledger.active_preset %}
+                            {{ ledger.active_preset.weekly_amount_formatted }} / wk
+                        {% else %}
+                            <span class="text-sm font-sans font-normal text-slate-400">None</span>
+                        {% endif %}
+                    </div>
+                    {% if ledger.active_preset and ledger.active_preset.note %}
+                        <div class="text-xs text-slate-500 mt-0.5">{{ ledger.active_preset.note }}</div>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Current Balance</div>
+                    <div class="mt-1 text-2xl font-mono font-bold {% if ledger.current_balance < 0 %}text-red-700{% elif ledger.current_balance > 0 %}text-emerald-700{% else %}text-slate-900{% endif %}">
+                        {{ ledger.current_balance_formatted }}
+                    </div>
+                    <div class="text-xs text-slate-500 mt-0.5">
+                        {{ ledger.total_tx_count }} total transaction{{ ledger.total_tx_count|pluralize }}
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Date Range Filter + Chronological Ledger Table -->
+        <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">Savings Transaction Ledger</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">
+                        Chronological deposits (+) and withdrawals (-) synced from Bekman's.
+                    </p>
+                </div>
+
+                <form method="get"
+                      action="{% url 'savings:ledger' ledger.hack_license %}"
+                      class="flex flex-wrap items-center gap-2 text-sm">
+                    <label class="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                        <span>From</span>
+                        <input type="date"
+                               name="date_from"
+                               value="{{ date_from_str }}"
+                               class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    </label>
+                    <label class="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                        <span>To</span>
+                        <input type="date"
+                               name="date_to"
+                               value="{{ date_to_str }}"
+                               class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    </label>
+                    <button type="submit"
+                            class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition">
+                        Apply
+                    </button>
+                    {% if ledger.is_date_filtered %}
+                        <a href="{% url 'savings:ledger' ledger.hack_license %}"
+                           class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100">
+                            Clear
+                        </a>
+                    {% endif %}
+                </form>
+            </div>
+
+            {% if ledger.is_date_filtered %}
+                <div class="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-6 text-xs">
+                    <span>
+                        <strong class="text-slate-600">Opening Balance:</strong>
+                        <span class="font-mono font-semibold text-slate-900">{{ ledger.opening_balance_formatted }}</span>
+                    </span>
+                    <span>
+                        <strong class="text-slate-600">Period Deposits:</strong>
+                        <span class="font-mono font-semibold text-emerald-700">{{ ledger.period_deposits_formatted }}</span>
+                    </span>
+                    <span>
+                        <strong class="text-slate-600">Period Withdrawals:</strong>
+                        <span class="font-mono font-semibold text-red-700">{{ ledger.period_withdrawals_formatted }}</span>
+                    </span>
+                    <span>
+                        <strong class="text-slate-600">Closing Balance:</strong>
+                        <span class="font-mono font-semibold {% if ledger.closing_balance < 0 %}text-red-700{% else %}text-slate-900{% endif %}">{{ ledger.closing_balance_formatted }}</span>
+                    </span>
+                </div>
+            {% endif %}
+
+            {% if ledger.transactions %}
+                <div class="w-full overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-5 py-3">Date</th>
+                                <th class="px-5 py-3">Receipt ID</th>
+                                <th class="px-5 py-3">Type</th>
+                                <th class="px-5 py-3 text-right">Amount</th>
+                                <th class="px-5 py-3 text-right">Running Balance</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            {% for tx in ledger.transactions %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-5 py-3 font-mono text-xs text-slate-700 whitespace-nowrap">
+                                        {{ tx.transaction_date|date:"Y-m-d" }}
+                                    </td>
+                                    <td class="px-5 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">
+                                        {{ tx.receipt_id|default:"-" }}
+                                    </td>
+                                    <td class="px-5 py-3 whitespace-nowrap">
+                                        {% if tx.is_withdrawal %}
+                                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
+                                                Withdrawal
+                                            </span>
+                                        {% else %}
+                                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                Deposit
+                                            </span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-5 py-3 text-right font-mono font-semibold whitespace-nowrap {% if tx.is_withdrawal %}text-red-700{% else %}text-emerald-700{% endif %}">
+                                        {{ tx.amount_formatted }}
+                                    </td>
+                                    <td class="px-5 py-3 text-right font-mono font-semibold whitespace-nowrap {% if tx.running_balance < 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                                        {{ tx.running_balance_formatted }}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                        <tfoot class="bg-slate-50 border-t-2 border-slate-200">
+                            <tr>
+                                <td colspan="4" class="px-5 py-3 text-right text-xs font-semibold uppercase tracking-wider text-slate-600">
+                                    Closing Balance
+                                </td>
+                                <td class="px-5 py-3 text-right font-mono text-sm font-bold {% if ledger.closing_balance < 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                                    {{ ledger.closing_balance_formatted }}
+                                </td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-5 py-8 text-center text-slate-500 text-sm">
+                    No savings transactions found for the selected date range.
+                </div>
+            {% endif %}
+        </section>
+    {% endif %}
+</div>
+{% endblock %}

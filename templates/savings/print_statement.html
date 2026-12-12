@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Driver Savings Statement &middot; {{ ledger.hack_license }} &middot; QML</title>
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            color: #0f172a;
+            background: #f8fafc;
+            margin: 0;
+            padding: 24px;
+            line-height: 1.45;
+        }
+        .toolbar {
+            max-width: 820px;
+            margin: 0 auto 16px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            color: #0f172a;
+        }
+        .btn-primary {
+            background: #0f172a;
+            border-color: #0f172a;
+            color: #ffffff;
+        }
+        .sheet {
+            max-width: 820px;
+            margin: 0 auto;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            padding: 32px 36px;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            border-bottom: 2px solid #0f172a;
+            padding-bottom: 16px;
+            margin-bottom: 20px;
+            gap: 16px;
+        }
+        .brand {
+            font-size: 20px;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+            margin: 0;
+        }
+        .subtitle {
+            font-size: 12px;
+            color: #475569;
+            margin: 4px 0 0;
+        }
+        .meta {
+            text-align: right;
+            font-size: 12px;
+            color: #334155;
+        }
+        .meta strong {
+            color: #0f172a;
+        }
+        .info-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+            margin-bottom: 22px;
+        }
+        .box {
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+            padding: 14px 16px;
+            background: #f8fafc;
+        }
+        .box-title {
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: #64748b;
+            margin: 0 0 8px;
+        }
+        .kv {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12.5px;
+            margin-bottom: 4px;
+            gap: 12px;
+        }
+        .kv:last-child {
+            margin-bottom: 0;
+        }
+        .kv-label {
+            color: #475569;
+        }
+        .kv-val {
+            font-weight: 600;
+            color: #0f172a;
+            text-align: right;
+        }
+        .mono {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
+        .closing-row {
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px solid #cbd5e1;
+            font-size: 14px;
+        }
+        .neg {
+            color: #b91c1c;
+        }
+        .pos {
+            color: #047857;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+        thead th {
+            text-align: left;
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #475569;
+            background: #f1f5f9;
+            padding: 8px 10px;
+            border-top: 1px solid #cbd5e1;
+            border-bottom: 1px solid #cbd5e1;
+        }
+        tbody td {
+            padding: 7px 10px;
+            border-bottom: 1px solid #e2e8f0;
+        }
+        tfoot td {
+            padding: 9px 10px;
+            border-top: 2px solid #0f172a;
+            font-weight: 700;
+            background: #f8fafc;
+        }
+        .right {
+            text-align: right;
+        }
+        .empty {
+            padding: 24px;
+            text-align: center;
+            color: #64748b;
+            font-size: 13px;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+        }
+        .footer {
+            margin-top: 24px;
+            padding-top: 12px;
+            border-top: 1px solid #e2e8f0;
+            font-size: 11px;
+            color: #64748b;
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        @page {
+            margin: 0.55in;
+        }
+        @media print {
+            body {
+                background: #ffffff;
+                padding: 0;
+            }
+            .no-print {
+                display: none !important;
+            }
+            .sheet {
+                border: none;
+                border-radius: 0;
+                padding: 0;
+                max-width: none;
+            }
+            tr {
+                page-break-inside: avoid;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="toolbar no-print">
+        <a href="{% url 'savings:ledger' ledger.hack_license %}{% if filter_query_string %}?{{ filter_query_string }}{% endif %}"
+           class="btn">
+            &larr; Back to Ledger
+        </a>
+        <button type="button" onclick="window.print()" class="btn btn-primary">
+            Print / Save PDF
+        </button>
+    </div>
+
+    <div class="sheet">
+        <header class="header">
+            <div>
+                <h1 class="brand">QML Fleet Management</h1>
+                <p class="subtitle">Driver Savings Account Statement</p>
+            </div>
+            <div class="meta">
+                <div><strong>Statement Date:</strong> {{ statement_date|date:"Y-m-d" }}</div>
+                <div>
+                    <strong>Period:</strong>
+                    {% if ledger.is_date_filtered %}
+                        {% if ledger.date_from %}{{ ledger.date_from|date:"Y-m-d" }}{% else %}Start{% endif %}
+                        &ndash;
+                        {% if ledger.date_to %}{{ ledger.date_to|date:"Y-m-d" }}{% else %}Present{% endif %}
+                    {% else %}
+                        All Transactions (6-Year Ledger)
+                    {% endif %}
+                </div>
+            </div>
+        </header>
+
+        <section class="info-grid">
+            <div class="box">
+                <h2 class="box-title">Driver Details</h2>
+                <div class="kv">
+                    <span class="kv-label">Driver Name</span>
+                    <span class="kv-val">{{ ledger.driver_name }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Hack License</span>
+                    <span class="kv-val mono">{{ ledger.hack_license }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Medallion</span>
+                    <span class="kv-val mono">{{ ledger.medallion_no|default:"-" }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Status</span>
+                    <span class="kv-val">{{ ledger.status_label }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Active Weekly Preset</span>
+                    <span class="kv-val mono">
+                        {% if ledger.active_preset %}{{ ledger.active_preset.weekly_amount_formatted }} / wk{% else %}None{% endif %}
+                    </span>
+                </div>
+            </div>
+
+            <div class="box">
+                <h2 class="box-title">Balance Summary</h2>
+                {% if ledger.is_date_filtered %}
+                    <div class="kv">
+                        <span class="kv-label">Opening Balance</span>
+                        <span class="kv-val mono">{{ ledger.opening_balance_formatted }}</span>
+                    </div>
+                {% endif %}
+                <div class="kv">
+                    <span class="kv-label">Total Deposits</span>
+                    <span class="kv-val mono pos">{{ ledger.period_deposits_formatted }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Total Withdrawals</span>
+                    <span class="kv-val mono neg">{{ ledger.period_withdrawals_formatted }}</span>
+                </div>
+                <div class="kv">
+                    <span class="kv-label">Transactions Listed</span>
+                    <span class="kv-val">{{ ledger.filtered_tx_count }}</span>
+                </div>
+                <div class="kv closing-row">
+                    <span class="kv-label"><strong>Closing Balance</strong></span>
+                    <span class="kv-val mono {% if ledger.closing_balance < 0 %}neg{% else %}pos{% endif %}">
+                        {{ ledger.closing_balance_formatted }}
+                    </span>
+                </div>
+            </div>
+        </section>
+
+        {% if ledger.transactions %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Receipt ID</th>
+                        <th>Type</th>
+                        <th class="right">Amount</th>
+                        <th class="right">Running Balance</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for tx in ledger.transactions %}
+                        <tr>
+                            <td class="mono">{{ tx.transaction_date|date:"Y-m-d" }}</td>
+                            <td class="mono">{{ tx.receipt_id|default:"-" }}</td>
+                            <td>{{ tx.tx_type }}</td>
+                            <td class="right mono {% if tx.is_withdrawal %}neg{% else %}pos{% endif %}">
+                                {{ tx.amount_formatted }}
+                            </td>
+                            <td class="right mono {% if tx.running_balance < 0 %}neg{% endif %}">
+                                {{ tx.running_balance_formatted }}
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+                <tfoot>
+                    <tr>
+                        <td colspan="4" class="right">Closing Balance</td>
+                        <td class="right mono {% if ledger.closing_balance < 0 %}neg{% endif %}">
+                            {{ ledger.closing_balance_formatted }}
+                        </td>
+                    </tr>
+                </tfoot>
+            </table>
+        {% else %}
+            <div class="empty">
+                No savings transactions recorded for this period.
+            </div>
+        {% endif %}
+
+        <footer class="footer">
+            <span>QML Fleet 2.0 &middot; Read-Only Bekman's Ledger Statement</span>
+            <span>Generated {{ generated_at|date:"Y-m-d H:i" }} UTC</span>
+        </footer>
+    </div>
+</body>
+</html>

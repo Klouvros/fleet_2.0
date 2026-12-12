@@ -156,12 +156,51 @@ FROM dbo.V_DRIVER_PRESET WITH (NOLOCK)
 WHERE DEL = 0
 """.strip()
 
+SQL_SAVINGS_TRANSACTIONS = """
+SELECT
+    p.driverid AS driver_id,
+    p.drpaymentdate AS transaction_date,
+    CASE
+        WHEN p.credit > 0 THEN -p.credit
+        WHEN p.debit > 0 THEN p.debit
+    END AS amount,
+    p.receiptid AS receipt_id,
+    LTRIM(RTRIM(CONCAT(d.drfirstname, ' ', COALESCE(d.drmi, ''), ' ', d.drlastname))) AS driver_name,
+    d.prof_lic AS hack_license
+FROM dbo.driverpayment p WITH (NOLOCK)
+JOIN dbo.V_DRIVER_EXPORT d WITH (NOLOCK) ON p.driverid = d.driverid
+WHERE p.exptype = 1101
+  AND p.drpaymentdate > GETDATE() - 2190
+  AND (p.credit > 0 OR p.debit > 0)
+ORDER BY p.drpaymentdate ASC
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
     "pos_drivers": SQL_DRIVERS,
     "pos_driver_presets": SQL_DRIVER_PRESETS,
+    "pos_savings_transactions": SQL_SAVINGS_TRANSACTIONS,
 }
+
+DDL_ENSURE_SAVINGS_TRANSACTIONS = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_savings_transactions (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id INTEGER NOT NULL,
+    transaction_date TIMESTAMP NOT NULL,
+    amount NUMERIC(12, 2) NOT NULL,
+    receipt_id VARCHAR(50),
+    driver_name VARCHAR(100),
+    hack_license VARCHAR(20),
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_hack_license
+    ON pos_mirror.pos_savings_transactions (hack_license);
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_driver_id
+    ON pos_mirror.pos_savings_transactions (driver_id);
+CREATE INDEX IF NOT EXISTS idx_pos_savings_tx_transaction_date
+    ON pos_mirror.pos_savings_transactions (transaction_date);
+"""
 
 
 # ============================================================================
@@ -338,6 +377,31 @@ def normalize_preset_row(row: Iterable[Any]) -> tuple:
     )
 
 
+def normalize_savings_transaction_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    raw_name = _clean_str(vals[4], 100)
+    collapsed_name = " ".join(raw_name.split())[:100] if raw_name else None
+    amount = _clean_decimal(vals[2], default=Decimal("0.00"))
+    if amount is not None:
+        amount = amount.quantize(Decimal("0.01"))
+    return (
+        _clean_int(vals[0], default=0),                        # driver_id
+        vals[1],                                               # transaction_date
+        amount,                                                # amount (debit +, credit -)
+        _clean_str(vals[3], 50),                               # receipt_id
+        collapsed_name,                                        # driver_name
+        _clean_str(vals[5], 20),                               # hack_license
+    )
+
+
+def ensure_pos_savings_transactions_table(cur) -> None:
+    """Auto-create pos_mirror.pos_savings_transactions and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_SAVINGS_TRANSACTIONS.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
 # ============================================================================
 # Database Connections
 # ============================================================================
@@ -390,7 +454,7 @@ def get_postgres_sync_connection(dbname: str | None = None) -> psycopg.Connectio
 
 
 def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
-    """Fetch and normalize all 4 allowlisted datasets from SQL Server."""
+    """Fetch and normalize all 5 allowlisted datasets from SQL Server."""
     cur = sql_conn.cursor()
     cur.execute(SQL_OWNERS)
     owners = [normalize_owner_row(r) for r in cur.fetchall()]
@@ -404,18 +468,33 @@ def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
     cur.execute(SQL_DRIVER_PRESETS)
     presets = [normalize_preset_row(r) for r in cur.fetchall()]
 
+    cur.execute(SQL_SAVINGS_TRANSACTIONS)
+    savings_transactions = [normalize_savings_transaction_row(r) for r in cur.fetchall()]
+
     cur.close()
     return {
         "owners": owners,
         "medallions": medallions,
         "drivers": drivers,
         "presets": presets,
+        "savings_transactions": savings_transactions,
     }
 
 
 # ============================================================================
 # PostgreSQL Transactional Upsert & Error Heartbeat Recording
 # ============================================================================
+
+def _savings_sort_key(row: tuple) -> tuple:
+    return (
+        row[1],                # transaction_date
+        row[0] or 0,           # driver_id
+        row[3] or "",          # receipt_id
+        row[2] or Decimal("0.00"),  # amount
+        row[4] or "",          # driver_name
+        row[5] or "",          # hack_license
+    )
+
 
 def upsert_pos_mirror(
     pg_conn: psycopg.Connection,
@@ -424,19 +503,24 @@ def upsert_pos_mirror(
     medallions: list[tuple],
     drivers: list[tuple],
     presets: list[tuple],
+    savings_transactions: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
-    Batch-upsert all 4 pos_mirror tables (skipping unchanged tuples via
+    Batch-upsert all pos_mirror tables (skipping unchanged tuples via
     IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
-    missing from the active POS list, and update pos_sync_heartbeat in one transaction.
+    missing from the active POS list, refresh pos_savings_transactions only when
+    changed, and update pos_sync_heartbeat in one transaction.
     """
     owners_modified = 0
     medallions_modified = 0
     drivers_modified = 0
     presets_modified = 0
     soft_deleted_presets = 0
+    savings_modified = 0
+    savings_count = len(savings_transactions) if savings_transactions else 0
 
     with pg_conn.cursor() as cur:
+        ensure_pos_savings_transactions_table(cur)
         if owners:
             cur.executemany(
                 """
@@ -850,13 +934,37 @@ def upsert_pos_mirror(
                 )
                 soft_deleted_presets = max(0, cur.rowcount)
 
-        total_rows = len(owners) + len(medallions) + len(drivers) + len(presets)
+        if savings_transactions:
+            incoming_sorted = sorted(savings_transactions, key=_savings_sort_key)
+            cur.execute(
+                """
+                SELECT driver_id, transaction_date, amount, receipt_id, driver_name, hack_license
+                FROM pos_mirror.pos_savings_transactions;
+                """
+            )
+            existing_sorted = sorted(cur.fetchall(), key=_savings_sort_key)
+            if existing_sorted != incoming_sorted:
+                cur.execute("DELETE FROM pos_mirror.pos_savings_transactions;")
+                cur.executemany(
+                    """
+                    INSERT INTO pos_mirror.pos_savings_transactions (
+                        driver_id, transaction_date, amount, receipt_id,
+                        driver_name, hack_license, synced_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW());
+                    """,
+                    incoming_sorted,
+                )
+                savings_modified = len(incoming_sorted)
+
+        total_rows = len(owners) + len(medallions) + len(drivers) + len(presets) + savings_count
         total_modified = (
             owners_modified
             + medallions_modified
             + drivers_modified
             + presets_modified
             + soft_deleted_presets
+            + savings_modified
         )
         cur.execute(
             """
@@ -883,11 +991,13 @@ def upsert_pos_mirror(
         "medallions": len(medallions),
         "drivers": len(drivers),
         "presets": len(presets),
+        "savings_transactions": savings_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
         "presets_modified": presets_modified,
         "soft_deleted_presets": soft_deleted_presets,
+        "savings_transactions_modified": savings_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -935,13 +1045,15 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 + len(data["medallions"])
                 + len(data["drivers"])
                 + len(data["presets"])
+                + len(data["savings_transactions"])
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
                 f"owners={len(data['owners'])}, "
                 f"medallions={len(data['medallions'])}, "
                 f"drivers={len(data['drivers'])}, "
-                f"presets={len(data['presets'])} (total={total}). "
+                f"presets={len(data['presets'])}, "
+                f"savings_transactions={len(data['savings_transactions'])} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
@@ -954,6 +1066,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             medallions=data["medallions"],
             drivers=data["drivers"],
             presets=data["presets"],
+            savings_transactions=data["savings_transactions"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -963,11 +1076,13 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             f"(fetch={fetch_elapsed:.2f}s, upsert={upsert_elapsed:.2f}s): "
             f"fetched={counts['total_rows']} "
             f"[owners={counts['owners']}, medallions={counts['medallions']}, "
-            f"drivers={counts['drivers']}, presets={counts['presets']}], "
+            f"drivers={counts['drivers']}, presets={counts['presets']}, "
+            f"savings_transactions={counts['savings_transactions']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
-            f"soft_deleted_presets={counts['soft_deleted_presets']}]."
+            f"soft_deleted_presets={counts['soft_deleted_presets']}, "
+            f"savings_transactions={counts['savings_transactions_modified']}]."
         )
         return 0
 
