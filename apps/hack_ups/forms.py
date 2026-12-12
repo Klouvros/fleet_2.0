@@ -3,8 +3,8 @@ from django.utils import timezone
 
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
-    VEHICLE_MODEL_CHOICES,
     HackUpVehicle,
+    VehicleModel,
 )
 
 
@@ -14,7 +14,6 @@ class HackUpVehicleForm(forms.ModelForm):
     class Meta:
         model = HackUpVehicle
         fields = [
-            "agent",
             "medallion_no",
             "hack_type",
             "old_med",
@@ -23,7 +22,6 @@ class HackUpVehicleForm(forms.ModelForm):
             "vehicle_year",
             "vehicle_model",
             "tlc_appt_date",
-            "reserved_tlc_license",
             "notes",
             "ordered",
             "ordered_date",
@@ -63,22 +61,20 @@ class HackUpVehicleForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        active_names = list(
+            VehicleModel.objects.filter(is_active=True)
+            .order_by("sort_order", "name")
+            .values_list("name", flat=True)
+        )
         model_choices = [("", "— Select Model —")] + [
-            (m, m) for m in VEHICLE_MODEL_CHOICES
+            (name, name) for name in active_names
         ]
         existing_model = ""
         if self.instance and self.instance.pk and self.instance.vehicle_model:
             existing_model = self.instance.vehicle_model.strip().upper()
-        if existing_model and existing_model not in VEHICLE_MODEL_CHOICES:
-            model_choices.append((existing_model, existing_model))
+        if existing_model and existing_model not in active_names:
+            model_choices.append((existing_model, f"{existing_model} (Inactive)"))
         self.fields["vehicle_model"].choices = model_choices
-
-        # Allow any historical or custom vehicle_model submitted on edit if already on instance
-        if self.data:
-            submitted = (self.data.get("vehicle_model") or "").strip().upper()
-            if submitted and submitted not in {c[0] for c in model_choices}:
-                model_choices.append((submitted, submitted))
-                self.fields["vehicle_model"].choices = model_choices
 
     def clean_medallion_no(self):
         return (self.cleaned_data.get("medallion_no") or "").strip().upper()
@@ -114,3 +110,26 @@ class HackUpVehicleForm(forms.ModelForm):
                 }
             )
         return pairs
+
+
+class VehicleModelForm(forms.ModelForm):
+    sort_order = forms.IntegerField(min_value=0, max_value=32767, required=False, initial=0)
+
+    class Meta:
+        model = VehicleModel
+        fields = ["name", "sort_order"]
+
+    def clean_name(self):
+        name = (self.cleaned_data.get("name") or "").strip().upper()
+        if not name:
+            raise forms.ValidationError("Vehicle model name is required.")
+        qs = VehicleModel.objects.filter(name__iexact=name)
+        if self.instance and self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise forms.ValidationError(f"Vehicle model '{name}' already exists.")
+        return name
+
+    def clean_sort_order(self):
+        val = self.cleaned_data.get("sort_order")
+        return 0 if val is None else int(val)

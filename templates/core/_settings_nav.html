@@ -13,6 +13,10 @@
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/staff/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Staff &amp; Access
         </a>
+        <a href="{% url 'hack_ups_settings:list' %}"
+           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/vehicle-models/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Vehicle Models
+        </a>
     </nav>
 </div>
 {% endwith %}

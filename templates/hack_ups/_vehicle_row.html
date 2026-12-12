@@ -1,5 +1,5 @@
-<tr id="hack-up-row-{{ row.vehicle.pk }}"
-    class="{% if just_leased %}bg-slate-100/90{% elif row.stage_color == 'red' %}bg-red-50/40 hover:bg-red-50/70{% elif row.stage_color == 'emerald' %}bg-emerald-50/30 hover:bg-emerald-50/60{% else %}hover:bg-slate-50{% endif %} transition">
+<tr id="hackup-row-{{ row.vehicle.pk }}"
+    class="{% if row.stage_color == 'red' %}bg-red-50/40 hover:bg-red-50/70{% elif row.stage_color == 'emerald' %}bg-emerald-50/30 hover:bg-emerald-50/60{% else %}hover:bg-slate-50{% endif %} transition">
     <!-- Stage + Duplicate Flag -->
     <td class="px-3 py-2.5 whitespace-nowrap align-top">
         <div class="flex flex-col items-start gap-1">
@@ -19,19 +19,7 @@
                     Duplicate
                 </span>
             {% endif %}
-            {% if just_leased %}
-                <span class="text-[10px] font-medium text-emerald-700">
-                    Moved to Leased History
-                </span>
-            {% endif %}
         </div>
-    </td>
-
-    <!-- Agent -->
-    <td class="px-2.5 py-2.5 whitespace-nowrap align-top">
-        <span class="inline-flex px-2 py-0.5 rounded text-[11px] font-bold border {% if row.vehicle.agent == 'QML' %}bg-slate-900 text-white border-slate-900{% else %}bg-indigo-50 text-indigo-800 border-indigo-200{% endif %}">
-            {{ row.vehicle.agent }}
-        </span>
     </td>
 
     <!-- Medallion + Old Med -->
@@ -51,7 +39,7 @@
     </td>
 
     <!-- Vehicle Details + VIN -->
-    <td class="px-3 py-2.5 align-top min-w-[170px]">
+    <td class="px-3 py-2.5 align-top min-w-[175px]">
         <div class="flex items-center gap-1.5 flex-wrap">
             <span class="font-semibold text-slate-900 text-xs">{{ row.vehicle.vehicle_summary }}</span>
             <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-bold border
@@ -93,23 +81,31 @@
         {% endif %}
     </td>
 
-    <!-- 10 Workflow Milestone Columns -->
+    <!-- 10 Workflow Milestone Cells (Server-Driven HTMX Buttons) -->
     {% for m in row.milestones %}
         <td class="px-1.5 py-2.5 text-center align-top"
             title="{{ m.label }}{% if m.date_str %}: {{ m.date_str }}{% endif %}">
             {% if can_write %}
-                <input type="checkbox"
-                       aria-label="{{ m.label }} for {{ row.vehicle.medallion_no|default:'Unassigned' }}"
-                       {% if m.checked %}checked{% endif %}
-                       hx-post="{% url 'hack_ups:toggle_milestone' row.vehicle.pk m.field %}"
-                       hx-target="#hack-up-row-{{ row.vehicle.pk }}"
-                       hx-swap="outerHTML"
-                       hx-vals='js:{"value": this.checked ? "1" : "0", "tab": "{{ tab }}"}'
-                       {% if m.field == 'leased' and not m.checked %}hx-confirm="Mark this vehicle as Leased?"{% endif %}
-                       class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer">
+                <button type="button"
+                        aria-label="{{ m.label }} for {{ row.vehicle.medallion_no|default:'Unassigned' }}"
+                        aria-pressed="{% if m.checked %}true{% else %}false{% endif %}"
+                        data-milestone-btn="{{ m.field }}"
+                        hx-post="{% url 'hack_ups:toggle_milestone' row.vehicle.pk m.field %}"
+                        hx-target="#hackup-row-{{ row.vehicle.pk }}"
+                        hx-swap="outerHTML"
+                        hx-disabled-elt="this"
+                        hx-vals='{"value": "{% if m.checked %}0{% else %}1{% endif %}", "tab": "{{ tab }}"}'
+                        {% if m.field == 'leased' and not m.checked %}hx-confirm="Mark this vehicle as Leased? It will move out of Active Hack Ups into Leased History."{% endif %}
+                        class="inline-flex items-center justify-center h-5 w-5 rounded border transition cursor-pointer disabled:opacity-50 {% if m.checked %}bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700{% else %}bg-white border-slate-300 text-transparent hover:border-slate-500{% endif %}">
+                    {% if m.checked %}
+                        <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                    {% endif %}
+                </button>
             {% else %}
                 {% if m.checked %}
-                    <span class="inline-flex items-center justify-center h-5 w-5 rounded-full bg-emerald-100 text-emerald-700">
+                    <span class="inline-flex items-center justify-center h-5 w-5 rounded bg-emerald-100 text-emerald-700 border border-emerald-200">
                         <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
                         </svg>
@@ -133,19 +129,13 @@
         {% endif %}
     </td>
 
-    <!-- Reserved TLC License / Notes -->
+    <!-- Notes -->
     <td class="px-3 py-2.5 align-top max-w-[220px]">
-        {% if row.vehicle.reserved_tlc_license %}
-            <div class="font-mono text-xs font-semibold text-slate-900 truncate" title="{{ row.vehicle.reserved_tlc_license }}">
-                {{ row.vehicle.reserved_tlc_license }}
-            </div>
-        {% endif %}
         {% if row.vehicle.notes %}
-            <div class="text-xs text-slate-500 truncate" title="{{ row.vehicle.notes }}">
+            <div class="text-xs text-slate-600 truncate" title="{{ row.vehicle.notes }}">
                 {{ row.vehicle.notes }}
             </div>
-        {% endif %}
-        {% if not row.vehicle.reserved_tlc_license and not row.vehicle.notes %}
+        {% else %}
             <span class="text-xs text-slate-400">-</span>
         {% endif %}
     </td>

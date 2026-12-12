@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <title>{% block title %}Fleet 2.0 Ops{% endblock %}</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/htmx.org@2.0.4"></script>
@@ -44,7 +45,8 @@
         })();
     </script>
 </head>
-<body class="bg-slate-50 text-slate-900 min-h-screen flex">
+<body class="bg-slate-50 text-slate-900 min-h-screen flex"
+      hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
     <!-- Mobile Sidebar Backdrop -->
     <div id="mobile-sidebar-backdrop"
          class="fixed inset-0 bg-slate-950/50 z-30 hidden md:hidden"></div>
@@ -293,6 +295,25 @@
 
     <script>
         (function () {
+            // Ensure every HTMX non-GET request carries Django's CSRF token cleanly
+            function getCookie(name) {
+                const cookies = document.cookie ? document.cookie.split(";") : [];
+                for (let i = 0; i < cookies.length; i++) {
+                    const part = cookies[i].trim();
+                    if (part.startsWith(name + "=")) {
+                        return decodeURIComponent(part.substring(name.length + 1));
+                    }
+                }
+                return "";
+            }
+            document.body.addEventListener("htmx:configRequest", function (event) {
+                const metaEl = document.querySelector('meta[name="csrf-token"]');
+                const token = getCookie("csrftoken") || (metaEl ? metaEl.getAttribute("content") : "");
+                if (token) {
+                    event.detail.headers["X-CSRFToken"] = token;
+                }
+            });
+
             const STORAGE_KEY = "fleet2_sidebar_collapsed";
             const desktopBtn = document.getElementById("sidebar-toggle-btn");
             const mobileBtn = document.getElementById("mobile-sidebar-btn");

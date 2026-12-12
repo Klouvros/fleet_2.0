@@ -4,14 +4,14 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-VEHICLE_MODEL_CHOICES = (
-    "SIENNA",
-    "RAV 4",
-    "TRANSIT",
-    "ESCAPE",
-    "NV200",
-    "CAMRY",
-    "PRIUS",
+DEFAULT_VEHICLE_MODELS = (
+    ("SIENNA", 10),
+    ("RAV 4", 20),
+    ("TRANSIT", 30),
+    ("ESCAPE", 40),
+    ("NV200", 50),
+    ("CAMRY", 60),
+    ("PRIUS", 70),
 )
 
 # (bool_field, date_field, short_label, full_label)
@@ -34,12 +34,30 @@ MILESTONE_MAP = {
 }
 
 
+class VehicleModel(models.Model):
+    """Admin-managed catalog of vehicle models available in Hack Ups dropdowns."""
+
+    name = models.CharField(max_length=50, unique=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+        verbose_name = "Vehicle Model"
+        verbose_name_plural = "Vehicle Models"
+
+    def save(self, *args, **kwargs):
+        self.name = (self.name or "").strip().upper()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class HackUpVehicle(models.Model):
     """Tracks new car and re-hack vehicle build milestones, TLC appointments, and lease handoffs."""
-
-    class Agent(models.TextChoices):
-        QML = "QML", "QML"
-        SEP = "SEP", "SEP"
 
     class HackType(models.TextChoices):
         NEW_CAR = "New Car", "New Car"
@@ -51,12 +69,6 @@ class HackUpVehicle(models.Model):
         TBD = "TBD", "TBD"
 
     # Core Vehicle & Assignment Fields
-    agent = models.CharField(
-        max_length=10,
-        choices=Agent.choices,
-        default=Agent.QML,
-        db_index=True,
-    )
     medallion_no = models.CharField(
         max_length=20,
         blank=True,
@@ -83,7 +95,6 @@ class HackUpVehicle(models.Model):
     vehicle_year = models.PositiveSmallIntegerField(null=True, blank=True)
     vehicle_model = models.CharField(max_length=40, blank=True, default="")
     tlc_appt_date = models.DateField(null=True, blank=True, db_index=True)
-    reserved_tlc_license = models.CharField(max_length=100, blank=True, default="")
     notes = models.TextField(blank=True, default="")
 
     # 10 Workflow Milestones (Boolean + Auto-Stamped Date Pair Each)
@@ -145,7 +156,6 @@ class HackUpVehicle(models.Model):
         self.vin = (self.vin or "").strip().upper()
         self.old_med = (self.old_med or "").strip()
         self.vehicle_model = (self.vehicle_model or "").strip().upper()
-        self.reserved_tlc_license = (self.reserved_tlc_license or "").strip()
         super().save(*args, **kwargs)
 
     def get_time_to_tlc(self, as_of: date | None = None) -> int | None:
@@ -272,4 +282,4 @@ class HackUpVehicle(models.Model):
 
     def __str__(self) -> str:
         label = self.medallion_no or "Unassigned"
-        return f"{self.agent} · {label} ({self.vehicle_summary})"
+        return f"{label} ({self.vehicle_summary})"

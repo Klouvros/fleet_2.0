@@ -1,0 +1,14 @@
+{% if not remove_row and row %}
+{% include "hack_ups/_vehicle_row.html" %}
+{% endif %}
+{% include "hack_ups/_kpi_strip.html" with oob=True %}
+<span id="hackups-active-count"
+      hx-swap-oob="true"
+      class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'active' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
+    {{ kpis.active_pipeline_count }}
+</span>
+<span id="hackups-leased-count"
+      hx-swap-oob="true"
+      class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {% if tab == 'leased' %}bg-slate-700 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
+    {{ kpis.leased_count }}
+</span>
