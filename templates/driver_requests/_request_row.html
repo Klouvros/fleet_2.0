@@ -1,0 +1,212 @@
+<tr id="dr-row-{{ req.pk }}"
+    class="{% if req.is_urgent and req.is_open %}bg-red-50/40 hover:bg-red-50/70{% elif req.is_cancelled %}bg-slate-50/70 opacity-75{% else %}hover:bg-slate-50/80{% endif %} transition border-b border-slate-200">
+    <!-- Submitted -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top text-xs text-slate-600">
+        <div class="font-medium text-slate-900">{{ req.created_at|date:"M j, Y" }}</div>
+        <div>{{ req.created_at|date:"g:i A" }}</div>
+        {% if req.submitted_by %}
+            <div class="text-[11px] text-slate-500 mt-0.5">{{ req.submitted_by.username }}</div>
+        {% endif %}
+    </td>
+
+    <!-- Medallion + Badges -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top">
+        <div class="flex flex-col items-start gap-1">
+            <span class="inline-flex px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-slate-900">
+                {{ req.medallion_no }}
+            </span>
+            {% if req.is_urgent %}
+                <span class="inline-flex px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 text-[10px] font-bold uppercase tracking-wider">
+                    Urgent
+                </span>
+            {% endif %}
+            {% if req.is_next_week %}
+                <span class="inline-flex px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-semibold">
+                    Next Week
+                </span>
+            {% endif %}
+        </div>
+    </td>
+
+    <!-- Type & Drivers -->
+    <td class="px-3 py-2.5 align-top min-w-[240px]">
+        <div class="flex items-center gap-1.5 flex-wrap mb-1.5">
+            <span class="inline-flex px-2 py-0.5 rounded text-[11px] font-semibold border {% if req.request_type == 'ADD' %}bg-emerald-50 text-emerald-800 border-emerald-200{% elif req.request_type == 'REMOVE' %}bg-red-50 text-red-800 border-red-200{% else %}bg-indigo-50 text-indigo-800 border-indigo-200{% endif %}">
+                {{ req.get_request_type_display }}
+            </span>
+            {% if req.all_items_synced_in_bekmans %}
+                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>
+                    Synced in Bekman's
+                </span>
+            {% else %}
+                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900">
+                    <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                    Pending in Bekman's
+                </span>
+            {% endif %}
+        </div>
+
+        <div class="space-y-1">
+            {% for item in req.ordered_items %}
+                <div class="flex items-center flex-wrap gap-1.5 text-xs">
+                    {% if item.action == 'ADD' %}
+                        <span class="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[11px] bg-emerald-100 text-emerald-900 border border-emerald-200">
+                            + ADD {{ item.hack_license }}{% if item.driver_name_snapshot %} ({{ item.driver_name_snapshot }}){% endif %}
+                        </span>
+                        {% if item.has_bekmans_profile_snapshot %}
+                            <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                                In Bekman's
+                            </span>
+                        {% else %}
+                            <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">
+                                New Profile
+                            </span>
+                        {% endif %}
+                    {% else %}
+                        <span class="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[11px] bg-red-100 text-red-900 border border-red-200">
+                            - REM {{ item.hack_license }}{% if item.driver_name_snapshot %} ({{ item.driver_name_snapshot }}){% endif %}
+                        </span>
+                    {% endif %}
+                </div>
+            {% endfor %}
+        </div>
+    </td>
+
+    <!-- Net +/- & # on LRC -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top text-xs">
+        <div class="flex items-center gap-1.5">
+            <span class="font-mono font-bold {% if req.effective_net_change > 0 %}text-emerald-700{% elif req.effective_net_change < 0 %}text-red-700{% else %}text-slate-700{% endif %}">
+                {{ req.effective_net_change_display }}
+            </span>
+            <span class="text-slate-400">/</span>
+            <span class="font-semibold text-slate-900">
+                {{ req.effective_lrc_count }} on LRC
+            </span>
+        </div>
+        <div class="mt-0.5 text-[11px] text-slate-500">
+            Bekman's Now: <span class="font-mono font-semibold text-slate-700">{{ req.live_bekmans_driver_count }}</span>
+        </div>
+        {% if req.has_admin_override %}
+            <span title="{{ req.override_reason|default:'Admin override applied' }}"
+                  class="inline-flex mt-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                Override
+            </span>
+        {% endif %}
+    </td>
+
+    <!-- Timing -->
+    <td class="px-3 py-2.5 align-top text-xs text-slate-700 max-w-[180px] space-y-1">
+        {% if req.add_timing %}
+            <div>
+                <span class="font-semibold text-emerald-800">Add:</span>
+                <span>{{ req.get_add_timing_display }}</span>
+            </div>
+        {% endif %}
+        {% if req.remove_timing %}
+            <div>
+                <span class="font-semibold text-red-800">Rem:</span>
+                <span>{{ req.get_remove_timing_display }}</span>
+            </div>
+        {% endif %}
+        {% if not req.add_timing and not req.remove_timing %}
+            <span class="text-slate-400">-</span>
+        {% endif %}
+    </td>
+
+    <!-- MVR Paid (Inline HTMX Select) -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top">
+        {% if can_write and not req.is_cancelled %}
+            <select name="mvr_payment_status"
+                    aria-label="MVR Paid for {{ req.medallion_no }}"
+                    hx-post="{% url 'driver_requests:update_mvr' req.pk %}"
+                    hx-trigger="change"
+                    hx-target="#dr-row-{{ req.pk }}"
+                    hx-swap="outerHTML"
+                    hx-vals='{"tab": "{{ active_tab }}"}'
+                    class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% for val, label in mvr_choices %}
+                    <option value="{{ val }}" {% if req.mvr_payment_status == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        {% else %}
+            <span class="inline-flex px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs font-medium">
+                {{ req.mvr_display }}
+            </span>
+        {% endif %}
+    </td>
+
+    <!-- 4 Inline 1-Click Server-Driven Fulfillment Toggles -->
+    {% for st in req.step_states %}
+        <td class="px-2 py-2.5 text-center align-top"
+            title="{{ st.label }}{% if st.done_at %}: {{ st.done_at|date:'Y-m-d g:i A' }}{% if st.done_by %} by {{ st.done_by.username }}{% endif %}{% endif %}">
+            {% if can_write and not req.is_cancelled %}
+                <button type="button"
+                        aria-label="{{ st.label }} for {{ req.medallion_no }}"
+                        aria-pressed="{% if st.checked %}true{% else %}false{% endif %}"
+                        data-step-btn="{{ st.key }}"
+                        hx-post="{% url 'driver_requests:toggle_step' req.pk st.key %}"
+                        hx-target="#dr-row-{{ req.pk }}"
+                        hx-swap="outerHTML"
+                        hx-disabled-elt="this"
+                        hx-vals='{"value": "{% if st.checked %}0{% else %}1{% endif %}", "tab": "{{ active_tab }}"}'
+                        class="inline-flex items-center justify-center h-5 w-5 rounded border transition cursor-pointer disabled:opacity-50 {% if st.checked %}bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700{% else %}bg-white border-slate-300 text-transparent hover:border-slate-500{% endif %}">
+                    {% if st.checked %}
+                        <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                    {% endif %}
+                </button>
+            {% else %}
+                {% if st.checked %}
+                    <span class="inline-flex items-center justify-center h-5 w-5 rounded bg-emerald-100 text-emerald-700 border border-emerald-200">
+                        <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                    </span>
+                {% else %}
+                    <span class="text-slate-300 text-xs">&ndash;</span>
+                {% endif %}
+            {% endif %}
+            {% if st.done_at %}
+                <div class="text-[9px] font-mono text-slate-400 leading-none mt-0.5">{{ st.done_at|date:"m/d" }}</div>
+            {% endif %}
+        </td>
+    {% endfor %}
+
+    <!-- Notes -->
+    <td class="px-3 py-2.5 align-top max-w-[190px]">
+        {% if req.notes %}
+            <div class="text-xs text-slate-600 truncate" title="{{ req.notes }}">
+                {{ req.notes }}
+            </div>
+        {% else %}
+            <span class="text-xs text-slate-400">-</span>
+        {% endif %}
+    </td>
+
+    <!-- Actions -->
+    <td class="px-3 py-2.5 text-right whitespace-nowrap align-top space-x-1">
+        {% if can_write %}
+            <a href="{% url 'driver_requests:edit' req.pk %}"
+               class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-xs font-medium text-slate-800 transition">
+                Edit
+            </a>
+        {% endif %}
+        {% if is_admin and not req.is_open %}
+            <form method="post"
+                  action="{% url 'driver_requests:delete' req.pk %}"
+                  onsubmit="return confirm('Permanently delete this request for medallion {{ req.medallion_no|escapejs }}?');"
+                  class="inline">
+                {% csrf_token %}
+                <button type="submit"
+                        class="inline-flex items-center px-2.5 py-1 rounded-md border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 text-xs font-semibold transition">
+                    Delete
+                </button>
+            </form>
+        {% endif %}
+        {% if not can_write and not is_admin %}
+            <span class="text-xs text-slate-400">View Only</span>
+        {% endif %}
+    </td>
+</tr>

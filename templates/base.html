@@ -179,6 +179,22 @@
             </a>
             {% endif %}
 
+            {% if 'driver_requests' in allowed_modules %}
+            <a href="{% url 'driver_requests:dashboard' %}"
+               title="Add / Remove Drivers"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/add-remove-drivers/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">Add / Remove Drivers</span>
+                </span>
+                {% if '/ops/add-remove-drivers/' in path %}
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
             {% if is_admin_staff %}
             <a href="{% url 'notifications:email_settings' %}"
                title="Settings"

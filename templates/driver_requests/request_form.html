@@ -1,0 +1,518 @@
+{% extends "base.html" %}
+
+{% block title %}{% if is_edit %}Edit Request · {{ req_obj.medallion_no }}{% else %}New Add / Remove Driver Request{% endif %} · Fleet 2.0{% endblock %}
+
+{% block content %}
+<style>
+    .htmx-indicator { display: none; }
+    .htmx-request.htmx-indicator,
+    .htmx-request .htmx-indicator { display: inline-flex; }
+</style>
+
+<div class="w-full max-w-none space-y-5">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'driver_requests:dashboard' %}" class="hover:text-slate-900 font-medium">Add / Remove Drivers</a>
+                <span class="mx-1">/</span>
+                <span>{% if is_edit %}Edit {{ req_obj.medallion_no }}{% else %}New Request{% endif %}</span>
+            </div>
+            <h1 class="mt-1 text-2xl font-bold text-slate-900">
+                {% if is_edit %}
+                    Edit Request &mdash; Medallion {{ req_obj.medallion_no }}
+                {% else %}
+                    New Add / Remove Driver Request
+                {% endif %}
+            </h1>
+        </div>
+
+        <a href="{% url 'driver_requests:dashboard' %}"
+           class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+            &larr; Back to Queue
+        </a>
+    </div>
+
+    {% if errors %}
+        <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 space-y-1">
+            {% for err in errors %}
+                <div>&bull; {{ err }}</div>
+            {% endfor %}
+        </div>
+    {% endif %}
+
+    <form method="post" id="driver-request-form" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {% csrf_token %}
+
+        <!-- Left Main Column -->
+        <div class="lg:col-span-8 space-y-5">
+            <!-- 1. Medallion + Live Bekman's Current Drivers -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                    1. Medallion Number
+                </label>
+                <div class="mt-1.5 flex items-center gap-2.5">
+                    <input type="text"
+                           name="medallion_no"
+                           id="id_medallion_no"
+                           required
+                           value="{{ form_values.medallion_no }}"
+                           placeholder="e.g. 4D97"
+                           autocomplete="off"
+                           hx-get="{% url 'driver_requests:lookup_medallion' %}"
+                           hx-trigger="input changed delay:350ms"
+                           hx-target="#medallion-lookup-result"
+                           hx-include="#id_medallion_no"
+                           hx-indicator="#med-lookup-spinner"
+                           class="w-full max-w-xs rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <span id="med-lookup-spinner" class="htmx-indicator items-center gap-1.5 text-xs text-slate-500">
+                        <svg class="h-4 w-4 animate-spin text-slate-600" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                        </svg>
+                        Checking Bekman's...
+                    </span>
+                </div>
+
+                <div id="medallion-lookup-result">
+                    {% if med_lookup %}
+                        {% include "driver_requests/_medallion_lookup_result.html" with data=med_lookup %}
+                    {% endif %}
+                </div>
+            </div>
+
+            <!-- 2. Drivers to ADD -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                    <div>
+                        <h2 class="text-sm font-semibold text-emerald-900">2. Drivers to ADD</h2>
+                        <p class="text-xs text-slate-500">Enter one or more Hack Licenses to add. Bekman's profile status loads automatically.</p>
+                    </div>
+                    <button type="button"
+                            id="btn-add-more-add"
+                            class="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition">
+                        + Add Another Driver
+                    </button>
+                </div>
+
+                <div id="add-drivers-container" class="space-y-3">
+                    {% for hack, name in form_values.adds %}
+                        <div class="driver-item-row rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-1.5" data-row-action="ADD">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <input type="text"
+                                       name="add_hack_license"
+                                       value="{{ hack }}"
+                                       placeholder="Hack License to ADD (e.g. 6016706)"
+                                       autocomplete="off"
+                                       hx-get="{% url 'driver_requests:lookup_driver' %}"
+                                       hx-trigger="input changed delay:350ms"
+                                       hx-target="next .driver-lookup-slot"
+                                       class="add-hack-input w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700">
+                                <input type="text"
+                                       name="add_driver_name"
+                                       value="{{ name }}"
+                                       placeholder="Driver Name (optional if new)"
+                                       class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                                <button type="button"
+                                        onclick="window.removeDriverRow(this)"
+                                        class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-600 hover:bg-slate-100">
+                                    Clear
+                                </button>
+                            </div>
+                            <div class="driver-lookup-slot"></div>
+                        </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <!-- 3. Drivers to REMOVE -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                    <div>
+                        <h2 class="text-sm font-semibold text-red-900">3. Drivers to REMOVE</h2>
+                        <p class="text-xs text-slate-500">Click "Mark for Removal" on a current driver above or enter Hack License(s) directly.</p>
+                    </div>
+                    <button type="button"
+                            id="btn-add-more-remove"
+                            class="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-800 text-xs font-semibold hover:bg-red-100 transition">
+                        + Remove Another Driver
+                    </button>
+                </div>
+
+                <div id="remove-drivers-container" class="space-y-3">
+                    {% for hack, name in form_values.removes %}
+                        <div class="driver-item-row rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-1.5" data-row-action="REMOVE">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <input type="text"
+                                       name="remove_hack_license"
+                                       value="{{ hack }}"
+                                       placeholder="Hack License to REMOVE (e.g. 5261583)"
+                                       autocomplete="off"
+                                       hx-get="{% url 'driver_requests:lookup_driver' %}"
+                                       hx-trigger="input changed delay:350ms"
+                                       hx-target="next .driver-lookup-slot"
+                                       class="remove-hack-input w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-700">
+                                <input type="text"
+                                       name="remove_driver_name"
+                                       value="{{ name }}"
+                                       placeholder="Driver Name (optional)"
+                                       class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                                <button type="button"
+                                        onclick="window.removeDriverRow(this)"
+                                        class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-600 hover:bg-slate-100">
+                                    Clear
+                                </button>
+                            </div>
+                            <div class="driver-lookup-slot"></div>
+                        </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <!-- 4. Timing, MVR & Notes -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <h2 class="text-sm font-semibold text-slate-900">4. Timing, MVR &amp; Notes</h2>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div id="section-add-timing">
+                        <label for="id_add_timing" class="block text-xs font-semibold text-emerald-900 mb-1">
+                            When to Add
+                        </label>
+                        <select name="add_timing"
+                                id="id_add_timing"
+                                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for val, label in add_timing_choices %}
+                                <option value="{{ val }}" {% if form_values.add_timing == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+
+                    <div id="section-remove-timing">
+                        <label for="id_remove_timing" class="block text-xs font-semibold text-red-900 mb-1">
+                            When to Remove
+                        </label>
+                        <select name="remove_timing"
+                                id="id_remove_timing"
+                                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for val, label in remove_timing_choices %}
+                                <option value="{{ val }}" {% if form_values.remove_timing == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="id_mvr_payment_status" class="block text-xs font-semibold text-slate-700 mb-1">
+                        MVR Payment Status (Optional)
+                    </label>
+                    <select name="mvr_payment_status"
+                            id="id_mvr_payment_status"
+                            class="w-full max-w-sm rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        {% for val, label in mvr_choices %}
+                            <option value="{{ val }}" {% if form_values.mvr_payment_status == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <p class="mt-1 text-[11px] text-slate-500">
+                        Remove-only requests default to <strong>No Charge</strong> if left blank; Adds default to <strong>Pending</strong>.
+                    </p>
+                </div>
+
+                <div>
+                    <label for="id_notes" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Notes
+                    </label>
+                    <textarea name="notes"
+                              id="id_notes"
+                              rows="3"
+                              placeholder="Any special instructions (e.g. lease switch date, paperwork follow-up)..."
+                              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ form_values.notes }}</textarea>
+                </div>
+            </div>
+
+            {% if is_edit and is_admin %}
+                <!-- Admin-Only Overrides Panel -->
+                <div class="bg-amber-50/60 rounded-xl border border-amber-300 p-5 shadow-sm space-y-4">
+                    <div class="flex items-center justify-between gap-2">
+                        <div>
+                            <h2 class="text-sm font-semibold text-amber-950">Admin Overrides</h2>
+                            <p class="text-xs text-amber-800">
+                                Override auto-calculated Net +/- or # on LRC if an edge case requires manual correction.
+                            </p>
+                        </div>
+                        <span class="px-2 py-0.5 rounded bg-amber-200 text-amber-950 text-[11px] font-bold">Admin Only</span>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label for="id_net_change_override" class="block text-xs font-semibold text-slate-700 mb-1">
+                                Net +/- Override (Auto: {{ req_obj.auto_net_change }})
+                            </label>
+                            <input type="number"
+                                   name="net_change_override"
+                                   id="id_net_change_override"
+                                   value="{{ form_values.net_change_override|default:'' }}"
+                                   placeholder="Leave blank for auto"
+                                   class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-mono">
+                        </div>
+                        <div>
+                            <label for="id_lrc_count_override" class="block text-xs font-semibold text-slate-700 mb-1">
+                                # on LRC Override (Auto: {{ req_obj.auto_lrc_count }})
+                            </label>
+                            <input type="number"
+                                   name="lrc_count_override"
+                                   id="id_lrc_count_override"
+                                   min="0"
+                                   value="{{ form_values.lrc_count_override|default:'' }}"
+                                   placeholder="Leave blank for auto"
+                                   class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-mono">
+                        </div>
+                    </div>
+
+                    <div>
+                        <label for="id_override_reason" class="block text-xs font-semibold text-slate-700 mb-1">
+                            Override Reason
+                        </label>
+                        <input type="text"
+                               name="override_reason"
+                               id="id_override_reason"
+                               value="{{ form_values.override_reason|default:'' }}"
+                               placeholder="Brief reason for manual override..."
+                               class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm">
+                    </div>
+
+                    {% if req_obj.has_admin_override %}
+                        <label class="inline-flex items-center gap-2 text-xs font-semibold text-red-800 cursor-pointer">
+                            <input type="checkbox" name="clear_override" value="1" class="rounded border-red-300">
+                            Clear Admin Override (revert to Bekman's auto-calculation)
+                        </label>
+                    {% endif %}
+                </div>
+            {% endif %}
+        </div>
+
+        <!-- Right Sticky Summary Column -->
+        <div class="lg:col-span-4 space-y-4">
+            <!-- Live Auto-Preview Box -->
+            <div class="bg-slate-900 text-white rounded-xl p-5 shadow-sm space-y-3">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-sm font-semibold">Live LRC Preview</h2>
+                    <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                        Auto-calculated from Bekman's
+                    </span>
+                </div>
+
+                <div class="grid grid-cols-3 gap-2 text-center pt-1">
+                    <div class="rounded-lg bg-slate-800/80 p-3">
+                        <div class="text-[10px] uppercase tracking-wider text-slate-400">In Bekman's</div>
+                        <div id="preview-before" class="mt-1 text-2xl font-bold font-mono">
+                            {% if is_edit %}{{ req_obj.bekmans_active_before }}{% elif med_lookup %}{{ med_lookup.active_count }}{% else %}0{% endif %}
+                        </div>
+                    </div>
+                    <div class="rounded-lg bg-slate-800/80 p-3">
+                        <div class="text-[10px] uppercase tracking-wider text-slate-400">Net +/-</div>
+                        <div id="preview-net" class="mt-1 text-2xl font-bold font-mono">0</div>
+                    </div>
+                    <div class="rounded-lg bg-slate-800/80 p-3">
+                        <div class="text-[10px] uppercase tracking-wider text-slate-400">Projected LRC</div>
+                        <div id="preview-lrc" class="mt-1 text-2xl font-bold font-mono text-emerald-400">0</div>
+                    </div>
+                </div>
+
+                <div class="text-xs text-slate-300 pt-1">
+                    Request Type: <strong id="preview-type" class="text-white">-</strong>
+                </div>
+            </div>
+
+            <!-- Submit Card -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <button type="submit"
+                        class="w-full px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    {% if is_edit %}Save Request Changes{% else %}Submit Request{% endif %}
+                </button>
+                <a href="{% url 'driver_requests:dashboard' %}"
+                   class="block w-full text-center px-4 py-2 rounded-lg border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
+                    Cancel &amp; Return
+                </a>
+            </div>
+        </div>
+    </form>
+
+    {% if is_edit %}
+        <!-- Cancel / Reopen Request Action -->
+        <div class="max-w-2xl bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            {% if req_obj.is_cancelled %}
+                <div class="text-xs text-slate-600">
+                    This request is currently <strong>Cancelled</strong>. You can reopen it to move it back into the Live Queue.
+                </div>
+                <form method="post" action="{% url 'driver_requests:cancel' req_obj.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="reopen">
+                    <button type="submit"
+                            class="px-3.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition">
+                        Reopen Request
+                    </button>
+                </form>
+            {% else %}
+                <div class="text-xs text-slate-600">
+                    Cancel this request if the driver changed their mind so it drops out of the Live Queue and Operations Scorecard.
+                </div>
+                <form method="post"
+                      action="{% url 'driver_requests:cancel' req_obj.pk %}"
+                      onsubmit="return confirm('Cancel this request for medallion {{ req_obj.medallion_no|escapejs }}?');">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="cancel">
+                    <button type="submit"
+                            class="px-3.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 transition">
+                        Cancel Request
+                    </button>
+                </form>
+            {% endif %}
+        </div>
+    {% endif %}
+</div>
+
+<script>
+    (function () {
+        let bekmansActiveBefore = {% if is_edit %}{{ req_obj.bekmans_active_before }}{% elif med_lookup %}{{ med_lookup.active_count }}{% else %}0{% endif %};
+        const lookupDriverUrl = "{% url 'driver_requests:lookup_driver' %}";
+
+        function countFilled(selector) {
+            const seen = new Set();
+            document.querySelectorAll(selector).forEach(function (el) {
+                const val = (el.value || "").trim().toUpperCase();
+                if (val) seen.add(val);
+            });
+            return seen.size;
+        }
+
+        function updateLivePreview() {
+            const addCount = countFilled(".add-hack-input");
+            const removeCount = countFilled(".remove-hack-input");
+            const net = addCount - removeCount;
+            const projected = Math.max(0, bekmansActiveBefore + net);
+
+            const beforeEl = document.getElementById("preview-before");
+            const netEl = document.getElementById("preview-net");
+            const lrcEl = document.getElementById("preview-lrc");
+            const typeEl = document.getElementById("preview-type");
+
+            if (beforeEl) beforeEl.textContent = String(bekmansActiveBefore);
+            if (netEl) netEl.textContent = net > 0 ? "+" + net : String(net);
+            if (lrcEl) lrcEl.textContent = String(projected);
+            if (typeEl) {
+                if (addCount > 0 && removeCount > 0) typeEl.textContent = "Add & Remove";
+                else if (addCount > 0) typeEl.textContent = "Add";
+                else if (removeCount > 0) typeEl.textContent = "Remove";
+                else typeEl.textContent = "-";
+            }
+
+            const addTimingSec = document.getElementById("section-add-timing");
+            const remTimingSec = document.getElementById("section-remove-timing");
+            if (addTimingSec) addTimingSec.classList.toggle("opacity-45", addCount === 0);
+            if (remTimingSec) remTimingSec.classList.toggle("opacity-45", removeCount === 0);
+        }
+
+        function createDriverRow(action, hackVal, nameVal) {
+            const isAdd = action === "ADD";
+            const row = document.createElement("div");
+            row.className = "driver-item-row rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-1.5";
+            row.dataset.rowAction = action;
+            row.innerHTML =
+                '<div class="flex flex-wrap items-center gap-2">' +
+                    '<input type="text" ' +
+                           'name="' + (isAdd ? "add_hack_license" : "remove_hack_license") + '" ' +
+                           'placeholder="' + (isAdd ? "Hack License to ADD" : "Hack License to REMOVE") + '" ' +
+                           'autocomplete="off" ' +
+                           'hx-get="' + lookupDriverUrl + '" ' +
+                           'hx-trigger="input changed delay:350ms" ' +
+                           'hx-target="next .driver-lookup-slot" ' +
+                           'class="' + (isAdd ? "add-hack-input" : "remove-hack-input") + ' w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono uppercase text-slate-900">' +
+                    '<input type="text" ' +
+                           'name="' + (isAdd ? "add_driver_name" : "remove_driver_name") + '" ' +
+                           'placeholder="Driver Name (optional)" ' +
+                           'class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">' +
+                    '<button type="button" onclick="window.removeDriverRow(this)" class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-600 hover:bg-slate-100">Clear</button>' +
+                '</div>' +
+                '<div class="driver-lookup-slot"></div>';
+
+            const hackInput = row.querySelector('input[type="text"]');
+            const nameInput = row.querySelectorAll('input[type="text"]')[1];
+            if (hackInput && hackVal) hackInput.value = hackVal;
+            if (nameInput && nameVal) nameInput.value = nameVal;
+            if (window.htmx) window.htmx.process(row);
+            return row;
+        }
+
+        window.setBekmansActiveBefore = function (count) {
+            bekmansActiveBefore = Number(count) || 0;
+            updateLivePreview();
+        };
+
+        window.removeDriverRow = function (btn) {
+            const row = btn.closest(".driver-item-row");
+            if (!row) return;
+            const container = row.parentElement;
+            if (container && container.querySelectorAll(".driver-item-row").length > 1) {
+                row.remove();
+            } else {
+                row.querySelectorAll("input").forEach(function (inp) { inp.value = ""; });
+                const slot = row.querySelector(".driver-lookup-slot");
+                if (slot) slot.innerHTML = "";
+            }
+            updateLivePreview();
+        };
+
+        window.markDriverForRemoval = function (hackLicense, fullName) {
+            const normalized = (hackLicense || "").trim().toUpperCase();
+            if (!normalized) return;
+            const container = document.getElementById("remove-drivers-container");
+            if (!container) return;
+
+            const existingInputs = Array.from(container.querySelectorAll(".remove-hack-input"));
+            for (const inp of existingInputs) {
+                if ((inp.value || "").trim().toUpperCase() === normalized) {
+                    updateLivePreview();
+                    return;
+                }
+            }
+
+            const emptyInput = existingInputs.find(function (inp) { return !(inp.value || "").trim(); });
+            if (emptyInput) {
+                emptyInput.value = normalized;
+                const nameInp = emptyInput.parentElement.querySelector('input[name="remove_driver_name"]');
+                if (nameInp && fullName) nameInp.value = fullName;
+            } else {
+                container.appendChild(createDriverRow("REMOVE", normalized, fullName || ""));
+            }
+            updateLivePreview();
+        };
+
+        const addMoreBtn = document.getElementById("btn-add-more-add");
+        if (addMoreBtn) {
+            addMoreBtn.addEventListener("click", function () {
+                const container = document.getElementById("add-drivers-container");
+                if (container) container.appendChild(createDriverRow("ADD", "", ""));
+            });
+        }
+
+        const remMoreBtn = document.getElementById("btn-add-more-remove");
+        if (remMoreBtn) {
+            remMoreBtn.addEventListener("click", function () {
+                const container = document.getElementById("remove-drivers-container");
+                if (container) container.appendChild(createDriverRow("REMOVE", "", ""));
+            });
+        }
+
+        const form = document.getElementById("driver-request-form");
+        if (form) {
+            form.addEventListener("input", function (evt) {
+                if (evt.target && (evt.target.classList.contains("add-hack-input") || evt.target.classList.contains("remove-hack-input"))) {
+                    updateLivePreview();
+                }
+            });
+        }
+
+        updateLivePreview();
+    })();
+</script>
+{% endblock %}

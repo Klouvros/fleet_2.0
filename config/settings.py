@@ -73,6 +73,7 @@ INSTALLED_APPS = [
     "apps.hack_ups.apps.HackUpsConfig",
     "apps.balances.apps.BalancesConfig",
     "apps.check_ins.apps.CheckInsConfig",
+    "apps.driver_requests.apps.DriverRequestsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 
