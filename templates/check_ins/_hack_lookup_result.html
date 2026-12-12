@@ -1,0 +1,40 @@
+{% if result %}
+    <div id="hack-lookup-banner"
+         data-found="true"
+         data-full-name="{{ result.full_name }}"
+         data-medallion-no="{{ result.medallion_no }}"
+         data-phone="{{ result.phone }}"
+         data-email="{{ result.email }}"
+         data-role-snapshot="{{ result.role_snapshot }}"
+         data-lease-type="{{ result.lease_type }}"
+         class="mt-2 rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 {% if result.is_active %}bg-emerald-50 border-emerald-200 text-emerald-900{% else %}bg-amber-50 border-amber-200 text-amber-900{% endif %}">
+        <div class="font-medium">
+            <span class="font-bold">{{ result.status_label }}</span>
+            {% if result.lease_type %} &bull; {{ result.lease_type }}{% endif %}
+            {% if result.medallion_no %} &bull; Med {{ result.medallion_no }}{% endif %}
+            {% if result.phone %} &bull; {{ result.phone }}{% endif %}
+            {% if result.hire_date %} &bull; Hired {{ result.hire_date }}{% endif %}
+        </div>
+        <span class="text-[11px] opacity-80">Pre-filled from Bekman's</span>
+    </div>
+    <script>
+        (function () {
+            var el = document.getElementById("hack-lookup-banner");
+            if (!el || typeof window.applyCheckInHackLookup !== "function") return;
+            window.applyCheckInHackLookup({
+                full_name: el.dataset.fullName || "",
+                medallion_no: el.dataset.medallionNo || "",
+                phone: el.dataset.phone || "",
+                email: el.dataset.email || "",
+                role_snapshot: el.dataset.roleSnapshot || "",
+                lease_type: el.dataset.leaseType || ""
+            });
+        })();
+    </script>
+{% elif query %}
+    <div id="hack-lookup-banner"
+         data-found="false"
+         class="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+        No Bekman's driver record found for Hack <span class="font-mono font-semibold">{{ query }}</span>. You can enter visitor details manually below.
+    </div>
+{% endif %}

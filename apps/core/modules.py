@@ -38,6 +38,13 @@ MODULE_REGISTRY = (
         "url_name": "balances:dashboard",
         "is_live": True,
     },
+    {
+        "key": "check_ins",
+        "label": "Check-In",
+        "description": "Front-desk visitor check-in, live Bekman's hack lookup, rep/group assignment with Slack alerts, and service completion queue.",
+        "url_name": "check_ins:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

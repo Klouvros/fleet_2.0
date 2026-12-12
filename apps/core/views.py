@@ -13,6 +13,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.balances.services import get_latest_sheet_ops_summary
+from apps.check_ins.services import get_live_queue_kpis
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.services import get_bekmans_roster_audit
 from apps.core.forms import (
@@ -63,6 +64,7 @@ def ops_dashboard(request):
     can_access_savings = has_module_access(request.user, "savings")
     can_access_hack_ups = has_module_access(request.user, "hack_ups")
     can_access_balances = has_module_access(request.user, "balances")
+    can_access_check_ins = has_module_access(request.user, "check_ins")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -274,6 +276,33 @@ def ops_dashboard(request):
                     }
                 )
 
+    if can_access_check_ins:
+        try:
+            ci_kpis = get_live_queue_kpis()
+        except DatabaseError:
+            ci_kpis = None
+        if ci_kpis is not None and ci_kpis["waiting_count"] > 0:
+            waiting_count = ci_kpis["waiting_count"]
+            unassigned_count = ci_kpis["unassigned_count"]
+            max_wait_minutes = ci_kpis["max_wait_minutes"]
+            ci_details = [f"{waiting_count} waiting in lobby"]
+            if unassigned_count > 0:
+                ci_details.append(f"{unassigned_count} unassigned")
+            if max_wait_minutes > 0:
+                ci_details.append(f"Longest wait: {ci_kpis['max_wait_display']}")
+            attention_cards.append(
+                {
+                    "key": "front_desk_check_in",
+                    "module_label": "Check-In",
+                    "title": "Front Desk Check-In",
+                    "count": waiting_count,
+                    "severity": "red" if (unassigned_count > 0 or max_wait_minutes >= 20) else "amber",
+                    "details": ci_details,
+                    "url": reverse("check_ins:dashboard") + "?tab=live",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -282,6 +311,7 @@ def ops_dashboard(request):
         "can_access_savings": can_access_savings,
         "can_access_hack_ups": can_access_hack_ups,
         "can_access_balances": can_access_balances,
+        "can_access_check_ins": can_access_check_ins,
     }
     return render(request, "ops/dashboard.html", context)
 

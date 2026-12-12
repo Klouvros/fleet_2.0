@@ -1,0 +1,339 @@
+{% extends "base.html" %}
+
+{% block title %}Front Desk Check-In · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-5">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Front Desk Check-In</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Visitor intake with live Bekman's hack lookup, rep/group Slack dispatch, and service completion queue.
+            </p>
+        </div>
+
+        <div class="flex items-center gap-2">
+            {% if can_write and active_tab != 'new' %}
+                <a href="{% url 'check_ins:new' %}"
+                   class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition shadow-sm">
+                    + New Check-In
+                </a>
+            {% endif %}
+            {% if is_admin_staff %}
+                <a href="{% url 'check_ins_settings:slack_settings' %}"
+                   class="inline-flex items-center px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Slack &amp; Reps Settings
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 4 Navigation Tabs -->
+    <div class="border-b border-slate-200">
+        <nav aria-label="Check-In tabs" class="flex flex-wrap items-center gap-1 -mb-px">
+            <a href="{% url 'check_ins:dashboard' %}?tab=live"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'live' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Live Service</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold {% if kpis.waiting_count > 0 %}bg-amber-100 text-amber-900{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ kpis.waiting_count }}
+                </span>
+            </a>
+
+            {% if can_write %}
+                <a href="{% url 'check_ins:new' %}"
+                   class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'new' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                    + New Check-In
+                </a>
+            {% endif %}
+
+            <a href="{% url 'check_ins:dashboard' %}?tab=owners"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'owners' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Medallion Owners</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                    {{ owners_count }}
+                </span>
+            </a>
+
+            <a href="{% url 'check_ins:dashboard' %}?tab=history"
+               class="px-4 py-2.5 text-sm font-medium border-b-2 transition flex items-center gap-2 {% if active_tab == 'history' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>Historical Service</span>
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                    {{ history_count }}
+                </span>
+            </a>
+        </nav>
+    </div>
+
+    <!-- Tab Content -->
+    {% if active_tab == 'new' %}
+        {% include "check_ins/_new_form.html" %}
+
+    {% elif active_tab == 'live' %}
+        {% include "check_ins/_live_queue_panel.html" %}
+        <script>
+            // Pause 20s HTMX auto-refresh while a user is focused inside a dropdown or input in the live table
+            document.body.addEventListener("htmx:beforeRequest", function (event) {
+                var target = event.detail && event.detail.elt;
+                if (!target || target.id !== "live-queue-panel") return;
+                var active = document.activeElement;
+                if (active && target.contains(active) && (active.tagName === "SELECT" || active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+                    event.preventDefault();
+                }
+            });
+        </script>
+
+    {% elif active_tab == 'owners' %}
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+                <form method="get" action="{% url 'check_ins:dashboard' %}" class="flex flex-wrap items-center gap-2">
+                    <input type="hidden" name="tab" value="owners">
+                    <input type="text"
+                           name="q"
+                           value="{{ owner_q }}"
+                           placeholder="Search owner name, medallion/corp, phone..."
+                           class="w-64 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <select name="owner_status"
+                            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                        <option value="all" {% if owner_status == 'all' %}selected{% endif %}>All Statuses</option>
+                        <option value="open" {% if owner_status == 'open' %}selected{% endif %}>Waiting</option>
+                        <option value="completed" {% if owner_status == 'completed' %}selected{% endif %}>Completed</option>
+                    </select>
+                    <button type="submit"
+                            class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        Filter
+                    </button>
+                </form>
+
+                <a href="{{ owners_export_url }}"
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Download CSV
+                </a>
+            </div>
+
+            {% if owner_records %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
+                        <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-3 py-2.5">Checked In</th>
+                                <th class="px-3 py-2.5">Relationship</th>
+                                <th class="px-3 py-2.5">Name / Phone</th>
+                                <th class="px-3 py-2.5">Medallion / Corp</th>
+                                <th class="px-3 py-2.5">Loan / Payoff</th>
+                                <th class="px-3 py-2.5">Reason</th>
+                                <th class="px-3 py-2.5">Assigned Rep</th>
+                                <th class="px-3 py-2.5">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-200 bg-white">
+                            {% for rec in owner_records %}
+                                <tr class="hover:bg-slate-50/70">
+                                    <td class="px-3 py-3 whitespace-nowrap text-xs text-slate-600">
+                                        <div class="font-medium text-slate-900">{{ rec.checked_in_at|date:"M j, Y" }}</div>
+                                        <div>{{ rec.checked_in_at|date:"g:i A" }}</div>
+                                    </td>
+                                    <td class="px-3 py-3 text-xs">
+                                        <span class="inline-flex px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-medium">
+                                            {{ rec.relationship }}
+                                        </span>
+                                        {% if rec.buy_or_sell %}
+                                            <div class="mt-1 font-semibold text-indigo-700">{{ rec.buy_or_sell }}</div>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-3 py-3">
+                                        <div class="font-semibold text-slate-900">{{ rec.visitor_name|default:"-" }}</div>
+                                        {% if rec.phone %}<div class="text-xs text-slate-600">{{ rec.phone }}</div>{% endif %}
+                                        {% if rec.email %}<div class="text-xs text-slate-500">{{ rec.email }}</div>{% endif %}
+                                    </td>
+                                    <td class="px-3 py-3 font-mono text-xs text-slate-800">
+                                        {{ rec.owner_medallions_or_corp|default:rec.medallion_no|default:"-" }}
+                                    </td>
+                                    <td class="px-3 py-3 text-xs text-slate-700">
+                                        {% if rec.has_medallion_loan is True %}
+                                            <span class="font-semibold text-amber-800">Yes</span>
+                                            {% if rec.loan_payoff_estimate %}
+                                                <div class="text-slate-600">Est: {{ rec.loan_payoff_estimate }}</div>
+                                            {% endif %}
+                                        {% elif rec.has_medallion_loan is False %}
+                                            <span class="text-emerald-700 font-medium">No Loan</span>
+                                        {% else %}
+                                            -
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-3 py-3 text-xs text-slate-700 max-w-xs">{{ rec.reason_for_visit|default:"-" }}</td>
+                                    <td class="px-3 py-3 text-xs font-medium text-slate-800">
+                                        {{ rec.assigned_to.name|default:"Unassigned" }}
+                                    </td>
+                                    <td class="px-3 py-3 whitespace-nowrap text-xs">
+                                        {% if rec.serviced %}
+                                            <span class="inline-flex px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">Completed</span>
+                                        {% else %}
+                                            <span class="inline-flex px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-semibold">Waiting ({{ rec.wait_display }})</span>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-6 py-10 text-center text-sm text-slate-500">
+                    No Medallion Owner check-in records match the selected filters.
+                </div>
+            {% endif %}
+        </div>
+
+    {% elif active_tab == 'history' %}
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="p-4 border-b border-slate-200 bg-slate-50/70 space-y-3">
+                <form method="get" action="{% url 'check_ins:dashboard' %}" class="flex flex-wrap items-end gap-2.5">
+                    <input type="hidden" name="tab" value="history">
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Search</label>
+                        <input type="text"
+                               name="q"
+                               value="{{ history_filters.q }}"
+                               placeholder="Name, Hack, Med, Reason..."
+                               class="w-52 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">From</label>
+                        <input type="date"
+                               name="date_from"
+                               value="{{ history_filters.date_from }}"
+                               class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">To</label>
+                        <input type="date"
+                               name="date_to"
+                               value="{{ history_filters.date_to }}"
+                               class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Relationship</label>
+                        <select name="relationship"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 max-w-[200px]">
+                            <option value="">All</option>
+                            {% for val, label in relationship_choices %}
+                                <option value="{{ val }}" {% if history_filters.relationship == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Assigned Rep</label>
+                        <select name="assignee"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            {% for a in all_assignees %}
+                                <option value="{{ a.pk }}" {% if history_filters.assignee == a.pk|stringformat:"s" %}selected{% endif %}>{{ a.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Serviced By</label>
+                        <select name="serviced_by"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            {% for u in serviced_staff %}
+                                <option value="{{ u.pk }}" {% if history_filters.serviced_by == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="flex items-center gap-2 ml-auto">
+                        <button type="submit"
+                                class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            Filter
+                        </button>
+                        <a href="{% url 'check_ins:dashboard' %}?tab=history"
+                           class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                            Reset
+                        </a>
+                        <a href="{{ history_export_url }}"
+                           class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                            Download CSV
+                        </a>
+                    </div>
+                </form>
+            </div>
+
+            {% if page_obj.object_list %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
+                        <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-3 py-2.5">Checked In</th>
+                                <th class="px-3 py-2.5">Completed</th>
+                                <th class="px-3 py-2.5">Wait</th>
+                                <th class="px-3 py-2.5">Relationship</th>
+                                <th class="px-3 py-2.5">Visitor / Hack / Med</th>
+                                <th class="px-3 py-2.5">Reason for Visit</th>
+                                <th class="px-3 py-2.5">Assigned Rep</th>
+                                <th class="px-3 py-2.5">Serviced By</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-200 bg-white">
+                            {% for rec in page_obj %}
+                                <tr class="hover:bg-slate-50/70">
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
+                                        <div class="font-medium text-slate-900">{{ rec.checked_in_at|date:"M j, Y" }}</div>
+                                        <div>{{ rec.checked_in_at|date:"g:i A" }}</div>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
+                                        {% if rec.serviced_at %}
+                                            <div>{{ rec.serviced_at|date:"M j, Y" }}</div>
+                                            <div>{{ rec.serviced_at|date:"g:i A" }}</div>
+                                        {% else %}-{% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap font-mono text-xs font-semibold text-slate-700">
+                                        {{ rec.wait_display }}
+                                    </td>
+                                    <td class="px-3 py-2.5 text-xs text-slate-700">{{ rec.relationship }}</td>
+                                    <td class="px-3 py-2.5">
+                                        <div class="font-semibold text-slate-900">{{ rec.visitor_name|default:"-" }}</div>
+                                        <div class="text-xs text-slate-600 font-mono">
+                                            {% if rec.hack_license %}Hack {{ rec.hack_license }}{% endif %}
+                                            {% if rec.hack_license and rec.display_medallion %} &middot; {% endif %}
+                                            {% if rec.display_medallion %}Med {{ rec.display_medallion }}{% endif %}
+                                        </div>
+                                    </td>
+                                    <td class="px-3 py-2.5 text-xs text-slate-700 max-w-xs">{{ rec.reason_for_visit|default:"-" }}</td>
+                                    <td class="px-3 py-2.5 text-xs font-medium text-slate-800">{{ rec.assigned_to.name|default:"Unassigned" }}</td>
+                                    <td class="px-3 py-2.5 text-xs text-slate-600">{{ rec.serviced_by.username|default:"-" }}</td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                {% if page_obj.paginator.num_pages > 1 %}
+                    <div class="px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600 bg-slate-50/70">
+                        <div>
+                            Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} completed)
+                        </div>
+                        <div class="flex items-center gap-2">
+                            {% if page_obj.has_previous %}
+                                <a href="?{{ pagination_qs }}&page={{ page_obj.previous_page_number }}"
+                                   class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                                    Previous
+                                </a>
+                            {% endif %}
+                            {% if page_obj.has_next %}
+                                <a href="?{{ pagination_qs }}&page={{ page_obj.next_page_number }}"
+                                   class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                                    Next
+                                </a>
+                            {% endif %}
+                        </div>
+                    </div>
+                {% endif %}
+            {% else %}
+                <div class="px-6 py-10 text-center text-sm text-slate-500">
+                    No completed check-in records match the selected filters.
+                </div>
+            {% endif %}
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

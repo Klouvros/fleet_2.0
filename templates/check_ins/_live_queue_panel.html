@@ -1,0 +1,60 @@
+<div id="live-queue-panel"
+     hx-get="{% url 'check_ins:live_table' %}"
+     hx-trigger="every 20s"
+     hx-swap="outerHTML"
+     class="space-y-4">
+    {% include "check_ins/_live_kpi_strip.html" with oob=False %}
+
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+            <div class="flex items-center gap-2">
+                <h2 class="text-sm font-semibold text-slate-900">Lobby Waiting Queue</h2>
+                <span class="text-xs text-slate-500">Auto-refreshes every 20s</span>
+            </div>
+            <div class="text-xs text-slate-500">
+                Oldest waiting visitors shown first
+            </div>
+        </div>
+
+        {% if live_records %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-left">
+                    <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-3 py-2.5">Wait Time</th>
+                            <th class="px-3 py-2.5">Checked In</th>
+                            <th class="px-3 py-2.5">Relationship</th>
+                            <th class="px-3 py-2.5">Visitor / Hack / Med</th>
+                            <th class="px-3 py-2.5">Reason for Visit</th>
+                            <th class="px-3 py-2.5">Assigned Rep / Group</th>
+                            <th class="px-3 py-2.5 text-right">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-200 bg-white">
+                        {% for record in live_records %}
+                            {% include "check_ins/_live_row.html" %}
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <div class="px-6 py-12 text-center">
+                <div class="inline-flex h-10 w-10 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 mb-3">
+                    <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                </div>
+                <p class="text-sm font-semibold text-slate-900">Lobby Queue Clear</p>
+                <p class="mt-1 text-xs text-slate-500">No visitors are currently waiting for service.</p>
+                {% if can_write %}
+                    <div class="mt-4">
+                        <a href="{% url 'check_ins:new' %}"
+                           class="inline-flex items-center px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            + New Check-In
+                        </a>
+                    </div>
+                {% endif %}
+            </div>
+        {% endif %}
+    </div>
+</div>

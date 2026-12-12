@@ -11,10 +11,12 @@ urlpatterns = [
     path("staff/<int:user_id>/toggle-active/", views.staff_toggle_active, name="staff_toggle_active"),
     path("account/password/", views.account_password_change, name="account_password_change"),
     path("settings/vehicle-models/", include("apps.hack_ups.settings_urls")),
+    path("settings/slack/", include("apps.check_ins.settings_urls")),
     path("settings/", include("apps.notifications.urls")),
     path("contracts/", include("apps.contracts.urls")),
     path("driver-audit/", include("apps.driver_audit.urls")),
     path("savings/", include("apps.savings.urls")),
     path("hack-ups/", include("apps.hack_ups.urls")),
     path("balances/", include("apps.balances.urls")),
+    path("check-ins/", include("apps.check_ins.urls")),
 ]
