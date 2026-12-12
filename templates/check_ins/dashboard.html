@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 
-{% block title %}Front Desk Check-In · Fleet 2.0{% endblock %}
+{% block title %}Check-In · Fleet 2.0{% endblock %}
 
 {% block content %}
 <div class="w-full max-w-none space-y-5">
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
         <div>
-            <h1 class="text-2xl font-bold text-slate-900">Front Desk Check-In</h1>
+            <h1 class="text-2xl font-bold text-slate-900">Check-In</h1>
             <p class="mt-0.5 text-sm text-slate-500">
                 Visitor intake with live Bekman's hack lookup, rep/group Slack dispatch, and service completion queue.
             </p>
@@ -271,11 +271,14 @@
                                 <th class="px-3 py-2.5">Reason for Visit</th>
                                 <th class="px-3 py-2.5">Assigned Rep</th>
                                 <th class="px-3 py-2.5">Serviced By</th>
+                                {% if is_admin_staff %}
+                                    <th class="px-3 py-2.5 text-right">Actions</th>
+                                {% endif %}
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-200 bg-white">
                             {% for rec in page_obj %}
-                                <tr class="hover:bg-slate-50/70">
+                                <tr id="history-row-{{ rec.pk }}" class="hover:bg-slate-50/70">
                                     <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
                                         <div class="font-medium text-slate-900">{{ rec.checked_in_at|date:"M j, Y" }}</div>
                                         <div>{{ rec.checked_in_at|date:"g:i A" }}</div>
@@ -301,6 +304,23 @@
                                     <td class="px-3 py-2.5 text-xs text-slate-700 max-w-xs">{{ rec.reason_for_visit|default:"-" }}</td>
                                     <td class="px-3 py-2.5 text-xs font-medium text-slate-800">{{ rec.assigned_to.name|default:"Unassigned" }}</td>
                                     <td class="px-3 py-2.5 text-xs text-slate-600">{{ rec.serviced_by.username|default:"-" }}</td>
+                                    {% if is_admin_staff %}
+                                        <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                                            <form method="post"
+                                                  action="{% url 'check_ins:delete_record' rec.pk %}"
+                                                  onsubmit="return confirm('Permanently delete this historical check-in record?');"
+                                                  class="inline">
+                                                {% csrf_token %}
+                                                <input type="hidden"
+                                                       name="return_qs"
+                                                       value="{{ pagination_qs }}{% if page_obj.number > 1 %}&page={{ page_obj.number }}{% endif %}">
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded-md border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 transition">
+                                                    Delete
+                                                </button>
+                                            </form>
+                                        </td>
+                                    {% endif %}
                                 </tr>
                             {% endfor %}
                         </tbody>

@@ -6,6 +6,15 @@ from django.utils import timezone
 
 from apps.notifications.crypto import decrypt_secret, encrypt_secret
 
+REDUNDANT_REASON_RELATIONSHIPS = frozenset(
+    {
+        "Looking to Buy/Sell a Medallion",
+        "Driver Looking to Lease",
+        "Current Medallion Owner Leasing to QML",
+        "New Medallion Owner Looking to Lease to QML",
+    }
+)
+
 
 class SlackCheckInSettings(models.Model):
     """Singleton (pk=1) storing Admin-managed Slack Incoming Webhook configuration."""
@@ -61,7 +70,7 @@ class SlackCheckInSettings(models.Model):
 
 
 class CheckInAssignee(models.Model):
-    """Assignable Front Desk Reps and Groups with Slack Member ID tagging."""
+    """Assignable Check-In Reps and Groups with Slack Member ID tagging."""
 
     name = models.CharField(max_length=80, unique=True)
     is_group = models.BooleanField(default=False)
@@ -100,7 +109,7 @@ class CheckInAssignee(models.Model):
 
 
 class CheckInRecord(models.Model):
-    """Front-desk visitor check-in, rep assignment, and service completion record."""
+    """Visitor check-in, rep assignment, and service completion record."""
 
     class Relationship(models.TextChoices):
         CURRENT_QML_DRIVER = "Current QML Driver", "Current QML Driver"

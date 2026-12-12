@@ -13,4 +13,5 @@ urlpatterns = [
     path("<int:pk>/assign/", views.assign_check_in, name="assign"),
     path("<int:pk>/resend-slack/", views.resend_slack, name="resend_slack"),
     path("<int:pk>/complete/", views.complete_check_in, name="complete"),
+    path("<int:pk>/delete/", views.delete_check_in, name="delete_record"),
 ]

@@ -292,9 +292,9 @@ def ops_dashboard(request):
                 ci_details.append(f"Longest wait: {ci_kpis['max_wait_display']}")
             attention_cards.append(
                 {
-                    "key": "front_desk_check_in",
+                    "key": "check_in",
                     "module_label": "Check-In",
-                    "title": "Front Desk Check-In",
+                    "title": "Check-In",
                     "count": waiting_count,
                     "severity": "red" if (unassigned_count > 0 or max_wait_minutes >= 20) else "amber",
                     "details": ci_details,

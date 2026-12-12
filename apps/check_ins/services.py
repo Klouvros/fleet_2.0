@@ -7,6 +7,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.check_ins.models import (
+    REDUNDANT_REASON_RELATIONSHIPS,
     CheckInRecord,
     CheckInSlackLog,
     SlackCheckInSettings,
@@ -182,13 +183,14 @@ def _format_ny_timestamp(dt: datetime | None) -> str:
 
 def format_check_in_slack_message(check_in: CheckInRecord) -> str:
     """
-    Format the operational Front Desk Check-In Slack alert in America/New_York time.
+    Format the operational Check-In Slack alert in America/New_York time.
     """
     mentions = check_in.assigned_to.format_slack_mentions() if check_in.assigned_to else ""
     time_str = _format_ny_timestamp(check_in.checked_in_at)
     med_value = (check_in.medallion_no or "").strip() or (
         check_in.owner_medallions_or_corp or ""
     ).strip()
+    reason_text = (check_in.reason_for_visit or "").strip()
 
     lines = [
         f"CSR REP ASSIGNED: {mentions}",
@@ -197,8 +199,9 @@ def format_check_in_slack_message(check_in: CheckInRecord) -> str:
         f"HACK: {(check_in.hack_license or '').strip()}",
         f"MED: {med_value}",
         f"NAME: {(check_in.visitor_name or '').strip()}",
-        f"REASON FOR VISIT: {(check_in.reason_for_visit or '').strip()}",
     ]
+    if not (check_in.relationship in REDUNDANT_REASON_RELATIONSHIPS and not reason_text):
+        lines.append(f"REASON FOR VISIT: {reason_text}")
     return "\n".join(lines)
 
 
@@ -213,7 +216,7 @@ def _redact_url(text: str, secret_url: str) -> str:
 def send_check_in_assignment_slack(check_in: CheckInRecord) -> CheckInSlackLog | None:
     """
     Send Slack Incoming Webhook alert when a CheckInRecord is assigned to a rep/group.
-    Never raises an exception that would block front-desk saving.
+    Never raises an exception that would block check-in saving.
     """
     if check_in.assigned_to is None:
         return None
@@ -280,7 +283,7 @@ def send_check_in_assignment_slack(check_in: CheckInRecord) -> CheckInSlackLog |
         check_in.last_slack_status = CheckInSlackLog.Status.FAILED
         check_in.save(update_fields=["last_slack_status"])
         return log
-    except Exception as exc:  # noqa: BLE001 — never block front-desk workflow on Slack error
+    except Exception as exc:  # noqa: BLE001 — never block check-in workflow on Slack error
         safe_err = _redact_url(str(exc), webhook_url)[:300]
         log = CheckInSlackLog.objects.create(
             check_in=check_in,
@@ -301,7 +304,7 @@ def send_test_slack_message(actor) -> tuple[bool, str]:
     actor_label = getattr(actor, "username", "admin")
     channel_hint = settings_obj.channel_label or "#check-in"
     preview_text = (
-        f"[Fleet 2.0 Front Desk Check-In] Test Slack message sent by {actor_label} "
+        f"[Fleet 2.0 Check-In] Test Slack message sent by {actor_label} "
         f"({channel_hint}) at {now_str}."
     )
 
@@ -360,7 +363,7 @@ def send_test_slack_message(actor) -> tuple[bool, str]:
 
 
 def get_live_queue_kpis() -> dict:
-    """Compute live front-desk queue KPIs for /ops/check-ins/ and /ops/ scorecard."""
+    """Compute live check-in queue KPIs for /ops/check-ins/ and /ops/ scorecard."""
     now = timezone.now()
     waiting_records = list(
         CheckInRecord.objects.filter(serviced=False).only(
