@@ -286,9 +286,15 @@ def get_sync_writer_connection(dbname: str | None = None) -> psycopg.Connection:
 
 
 try:
-    from sync_worker.sync_pos import ensure_pos_savings_transactions_table
+    from sync_worker.sync_pos import (
+        ensure_pos_balance_tables,
+        ensure_pos_savings_transactions_table,
+    )
 except ImportError:
-    from sync_pos import ensure_pos_savings_transactions_table
+    from sync_pos import (
+        ensure_pos_balance_tables,
+        ensure_pos_savings_transactions_table,
+    )
 
 
 def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
@@ -300,6 +306,7 @@ def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
 
     with conn.cursor() as cur:
         ensure_pos_savings_transactions_table(cur)
+        ensure_pos_balance_tables(cur)
         cur.executemany(
             """
             INSERT INTO pos_mirror.pos_owners (

@@ -263,6 +263,45 @@ class PosSavingsTransaction(models.Model):
         return f"{self.hack_license or self.driver_id} | {self.transaction_date} | {self.amount}"
 
 
+class PosDriverBalance(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    balance_date = models.DateField()
+    medallion_no = models.CharField(max_length=20, null=True, blank=True, db_index=True)
+    driver_name = models.CharField(max_length=150, null=True, blank=True)
+    hack_license = models.CharField(max_length=40, null=True, blank=True, db_index=True)
+    balance = models.DecimalField(max_digits=12, decimal_places=2)
+    lease_type = models.CharField(max_length=30, null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_driver_balances"
+        ordering = ["balance", "medallion_no"]
+        verbose_name = "POS Driver Balance"
+        verbose_name_plural = "POS Driver Balances"
+
+    def __str__(self) -> str:
+        return f"{self.medallion_no or '-'} | {self.driver_name or self.hack_license} | {self.balance}"
+
+
+class PosDriverLiveMetric(models.Model):
+    hack_license = models.CharField(max_length=40, primary_key=True)
+    medallion_no = models.CharField(max_length=20, null=True, blank=True)
+    cc_unsettled_7d = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    installments_remaining = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_driver_live_metrics"
+        ordering = ["hack_license"]
+        verbose_name = "POS Driver Live Metric"
+        verbose_name_plural = "POS Driver Live Metrics"
+
+    def __str__(self) -> str:
+        return f"{self.hack_license} | CC: {self.cc_unsettled_7d} | Inst: {self.installments_remaining}"
+
+
 class PosSyncHeartbeat(models.Model):
     id = models.AutoField(primary_key=True)
     job_name = models.CharField(max_length=100, unique=True)
