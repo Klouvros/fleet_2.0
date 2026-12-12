@@ -203,15 +203,23 @@ ORDER BY cte.balance ASC
 """.strip()
 
 SQL_DRIVER_LIVE_METRICS = """
-WITH cc AS (
-    SELECT prof_lic, SUM(amount) AS open_cc
-    FROM dbo.v_cc_transaction WITH (NOLOCK)
-    WHERE drpaymentid = 0
-    GROUP BY prof_lic
+WITH active_drivers AS (
+    SELECT DISTINCT prof_lic
+    FROM dbo.v_driver_export WITH (NOLOCK)
+    WHERE statusid = 0
+      AND prof_lic IS NOT NULL
+), cc AS (
+    SELECT c.prof_lic, SUM(c.amount) AS open_cc
+    FROM dbo.v_cc_transaction c WITH (NOLOCK)
+    JOIN active_drivers a ON c.prof_lic = a.prof_lic
+    WHERE c.drpaymentid = 0
+      AND c.trdate >= GETDATE() - 30
+    GROUP BY c.prof_lic
 ), inst AS (
     SELECT PROF_LIC AS prof_lic, SUM(AMOUNT_LEFT) AS installments_remaining
     FROM dbo.V_MAN_PRESET WITH (NOLOCK)
-    WHERE expensetypeid IN (1094, 1095, 1097) AND amount_left > 0
+    WHERE expensetypeid IN (1094, 1095, 1097)
+      AND amount_left > 0
     GROUP BY PROF_LIC
 )
 SELECT
