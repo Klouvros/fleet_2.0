@@ -1,0 +1,384 @@
+from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator
+from django.db import models
+
+from apps.notifications.crypto import decrypt_secret, encrypt_secret
+
+MAX_SMS_LENGTH = 1600
+
+
+class JustCallSettings(models.Model):
+    """Singleton (pk=1) Admin-managed JustCall SMS v2.1 configuration stored in ops schema."""
+
+    is_enabled = models.BooleanField(default=True)
+    encrypted_api_key = models.TextField(blank=True, default="")
+    encrypted_api_secret = models.TextField(blank=True, default="")
+    from_number = models.CharField(max_length=25, blank=True, default="")
+    pacing_ms = models.PositiveIntegerField(
+        default=1100,
+        validators=[MinValueValidator(500), MaxValueValidator(5000)],
+    )
+    daily_automation_enabled = models.BooleanField(default=False)
+    daily_trigger_hour = models.PositiveSmallIntegerField(
+        default=9,
+        validators=[MinValueValidator(0), MaxValueValidator(23)],
+    )
+    last_auto_run_at = models.DateTimeField(null=True, blank=True)
+    last_auto_run_date = models.DateField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_justcall_settings",
+    )
+
+    class Meta:
+        verbose_name = "JustCall Settings"
+        verbose_name_plural = "JustCall Settings"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        self.from_number = (self.from_number or "").strip()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls) -> "JustCallSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def set_api_key(self, raw_key: str) -> None:
+        cleaned = (raw_key or "").strip()
+        if not cleaned:
+            return
+        self.encrypted_api_key = encrypt_secret(cleaned)
+
+    def get_api_key(self) -> str:
+        if not self.encrypted_api_key:
+            return ""
+        return decrypt_secret(self.encrypted_api_key)
+
+    def set_api_secret(self, raw_secret: str) -> None:
+        cleaned = (raw_secret or "").strip()
+        if not cleaned:
+            return
+        self.encrypted_api_secret = encrypt_secret(cleaned)
+
+    def get_api_secret(self) -> str:
+        if not self.encrypted_api_secret:
+            return ""
+        return decrypt_secret(self.encrypted_api_secret)
+
+    @property
+    def has_api_key(self) -> bool:
+        return bool((self.encrypted_api_key or "").strip())
+
+    @property
+    def has_api_secret(self) -> bool:
+        return bool((self.encrypted_api_secret or "").strip())
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(
+            (self.encrypted_api_key or "").strip()
+            and (self.encrypted_api_secret or "").strip()
+            and (self.from_number or "").strip()
+        )
+
+    @property
+    def trigger_hour_display(self) -> str:
+        hour = int(self.daily_trigger_hour or 0) % 24
+        suffix = "AM" if hour < 12 else "PM"
+        hour_12 = hour % 12 or 12
+        return f"{hour_12}:00 {suffix} ET"
+
+    def __str__(self) -> str:
+        return f"JustCall Settings ({self.from_number or 'Not Configured'})"
+
+
+class SmsTemplate(models.Model):
+    """Reusable SMS message template supporting merge tags."""
+
+    title = models.CharField(max_length=120, unique=True)
+    body = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["title"]
+        verbose_name = "SMS Template"
+        verbose_name_plural = "SMS Templates"
+
+    def save(self, *args, **kwargs):
+        self.title = (self.title or "").strip()[:120]
+        self.body = (self.body or "").strip()[:MAX_SMS_LENGTH]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return self.title
+
+
+class SmsAutomationRule(models.Model):
+    """Daily automated reminder rule triggered N days before an inspection / mile run date."""
+
+    class RuleType(models.TextChoices):
+        TLC_INSPECTION = "TLC_INSPECTION", "TLC Inspection Date"
+        MILE_RUN = "MILE_RUN", "Mile Run Date"
+        STATE_INSPECTION = "STATE_INSPECTION", "State Inspection Date"
+
+    title = models.CharField(max_length=120)
+    rule_type = models.CharField(
+        max_length=30,
+        choices=RuleType.choices,
+        db_index=True,
+    )
+    days_before = models.PositiveSmallIntegerField(
+        default=3,
+        validators=[MinValueValidator(0), MaxValueValidator(90)],
+    )
+    template_body = models.TextField()
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["rule_type", "days_before", "title"]
+        verbose_name = "SMS Automation Rule"
+        verbose_name_plural = "SMS Automation Rules"
+
+    def save(self, *args, **kwargs):
+        self.title = (self.title or "").strip()[:120]
+        self.template_body = (self.template_body or "").strip()[:MAX_SMS_LENGTH]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.title} ({self.days_before}d before {self.get_rule_type_display()})"
+
+
+class SmsOptOut(models.Model):
+    """Do-Not-Text opt-out protection list keyed by normalized E.164 phone number."""
+
+    phone = models.CharField(max_length=25, unique=True)
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    hack_license = models.CharField(max_length=40, blank=True, default="")
+    medallion_no = models.CharField(max_length=20, blank=True, default="")
+    reason = models.CharField(max_length=200, blank=True, default="Driver opted out")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-created_at", "phone"]
+        verbose_name = "SMS Opt-Out"
+        verbose_name_plural = "SMS Opt-Outs"
+
+    def save(self, *args, **kwargs):
+        self.phone = (self.phone or "").strip()
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        self.hack_license = (self.hack_license or "").strip().upper()[:40]
+        self.medallion_no = (self.medallion_no or "").strip().upper()[:20]
+        self.reason = (self.reason or "").strip()[:200] or "Driver opted out"
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.phone} ({self.driver_name or 'Opted Out'})"
+
+
+class SmsBatchJob(models.Model):
+    """Queued / running / completed SMS batch dispatch job."""
+
+    class Source(models.TextChoices):
+        BATCH = "BATCH", "Batch"
+        AUTO = "AUTO", "Automated"
+
+    class Status(models.TextChoices):
+        QUEUED = "QUEUED", "Queued"
+        RUNNING = "RUNNING", "Running"
+        COMPLETED = "COMPLETED", "Completed"
+        CANCELLED = "CANCELLED", "Cancelled"
+        FAILED = "FAILED", "Failed"
+
+    label = models.CharField(max_length=150, default="Custom Batch")
+    source = models.CharField(
+        max_length=20,
+        choices=Source.choices,
+        default=Source.BATCH,
+        db_index=True,
+    )
+    message_template = models.TextField()
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.QUEUED,
+        db_index=True,
+    )
+    cancel_requested = models.BooleanField(default=False)
+    total_count = models.PositiveIntegerField(default=0)
+    sent_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    skipped_count = models.PositiveIntegerField(default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="sms_batch_jobs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "SMS Batch Job"
+        verbose_name_plural = "SMS Batch Jobs"
+
+    @property
+    def processed_count(self) -> int:
+        return self.sent_count + self.failed_count + self.skipped_count
+
+    @property
+    def progress_percent(self) -> int:
+        if self.total_count <= 0:
+            return 100
+        return min(100, int((self.processed_count / self.total_count) * 100))
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in (self.Status.QUEUED, self.Status.RUNNING)
+
+    def __str__(self) -> str:
+        return f"#{self.pk} {self.label} ({self.status})"
+
+
+class SmsBatchRecipient(models.Model):
+    """Individual queued recipient belonging to an SmsBatchJob."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    job = models.ForeignKey(
+        SmsBatchJob,
+        on_delete=models.CASCADE,
+        related_name="recipients",
+    )
+    medallion_no = models.CharField(max_length=20, blank=True, default="")
+    hack_license = models.CharField(max_length=40, blank=True, default="")
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    phone = models.CharField(max_length=25)
+    rendered_body = models.TextField()
+    dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    provider_message_id = models.CharField(max_length=80, blank=True, default="")
+    error_message = models.CharField(max_length=350, blank=True, default="")
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["id"]
+        verbose_name = "SMS Batch Recipient"
+        verbose_name_plural = "SMS Batch Recipients"
+
+    def __str__(self) -> str:
+        return f"Job #{self.job_id} -> {self.phone} ({self.status})"
+
+
+class SmsMessageLog(models.Model):
+    """Permanent searchable SMS delivery audit log."""
+
+    class Source(models.TextChoices):
+        AUTO = "AUTO", "Automated"
+        BATCH = "BATCH", "Batch"
+        DIRECT = "DIRECT", "Direct / Test"
+
+    class Status(models.TextChoices):
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED_OPT_OUT = "SKIPPED_OPT_OUT", "Skipped (Opt-Out)"
+        SKIPPED_DUPLICATE = "SKIPPED_DUPLICATE", "Skipped (Duplicate)"
+        SKIPPED_DISABLED = "SKIPPED_DISABLED", "Skipped (Disabled)"
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    source = models.CharField(
+        max_length=20,
+        choices=Source.choices,
+        db_index=True,
+    )
+    label = models.CharField(max_length=150, blank=True, default="")
+    batch_job = models.ForeignKey(
+        SmsBatchJob,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="logs",
+    )
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    hack_license = models.CharField(max_length=40, blank=True, default="")
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    phone = models.CharField(max_length=25, blank=True, default="", db_index=True)
+    status = models.CharField(
+        max_length=25,
+        choices=Status.choices,
+        db_index=True,
+    )
+    provider_message_id = models.CharField(max_length=80, blank=True, default="")
+    error_details = models.CharField(max_length=350, blank=True, default="")
+    dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    message_body = models.TextField(blank=True, default="")
+    sent_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "SMS Message Log"
+        verbose_name_plural = "SMS Message Logs"
+
+    def __str__(self) -> str:
+        return f"{self.source} | {self.phone or self.medallion_no} | {self.status}"

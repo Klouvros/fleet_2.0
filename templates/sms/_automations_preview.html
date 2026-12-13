@@ -1,0 +1,59 @@
+<div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h3 class="text-sm font-semibold text-slate-900">
+                Dry-Run Preview for {{ today_ny|date:"M j, Y" }} (ET)
+            </h3>
+            <p class="text-xs text-slate-500">
+                No texts were sent. {{ matches|length }} total match{{ matches|length|pluralize:"es" }} ·
+                <span class="font-semibold text-emerald-700">{{ sendable_count }} ready to send</span>.
+            </p>
+        </div>
+    </div>
+
+    {% if matches %}
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                    <tr>
+                        <th class="px-4 py-2.5 text-left font-semibold">Rule</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Driver</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Status</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Rendered SMS</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for m in matches %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2.5 font-semibold text-slate-900 whitespace-nowrap">{{ m.rule_title }}</td>
+                            <td class="px-4 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">{{ m.medallion }}</td>
+                            <td class="px-4 py-2.5 text-slate-700 whitespace-nowrap">
+                                {{ m.driver_name }}
+                                <span class="text-slate-400">({{ m.role_label }})</span>
+                            </td>
+                            <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ m.phone|default:"—" }}</td>
+                            <td class="px-4 py-2.5 whitespace-nowrap">
+                                {% if m.already_sent %}
+                                    <span class="px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-700 border border-slate-200">Already Sent</span>
+                                {% elif m.is_opted_out %}
+                                    <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">Opted Out</span>
+                                {% elif m.missing_phone %}
+                                    <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Missing Phone</span>
+                                {% else %}
+                                    <span class="px-2 py-0.5 rounded-full font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Will Send</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-slate-700 max-w-md">{{ m.rendered_body }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <div class="px-5 py-6 text-center text-sm text-slate-500">
+            No active drivers match any enabled automation rule for {{ today_ny|date:"M j, Y" }} (ET).
+        </div>
+    {% endif %}
+</div>

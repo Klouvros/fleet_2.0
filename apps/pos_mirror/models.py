@@ -105,6 +105,9 @@ class PosMedallion(models.Model):
     wcomp_policy = models.CharField(max_length=30, null=True, blank=True)
     wcomp_policy_to = models.DateTimeField(null=True, blank=True)
     pos_note = models.CharField(max_length=2000, null=True, blank=True)
+    tlc_inspection = models.DateTimeField(null=True, blank=True)
+    mile_run = models.DateField(null=True, blank=True)
+    state_inspection = models.DateField(null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
 
     objects = PosActiveQuerySet.as_manager()

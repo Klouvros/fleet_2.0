@@ -1,0 +1,986 @@
+"""JustCall SMS v2.1 API client, audience resolver, batch worker, and daily automations."""
+
+import math
+import re
+import time
+from datetime import date, datetime, timedelta
+
+import requests
+from django.db import DatabaseError
+from django.utils import timezone
+
+from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
+from apps.balances.services import normalize_lease_type
+from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
+from apps.pos_mirror.models import PosDriver, PosMedallion
+from apps.sms.models import (
+    MAX_SMS_LENGTH,
+    JustCallSettings,
+    SmsAutomationRule,
+    SmsBatchJob,
+    SmsBatchRecipient,
+    SmsMessageLog,
+    SmsOptOut,
+)
+
+JUSTCALL_SEND_URL = "https://api.justcall.io/v2.1/texts/new"
+MERGE_TAG_PATTERN = re.compile(
+    r"\{(NAME|MEDALLION|INSPECTION|MILERUN|STATE_INSPECTION)\}",
+    re.IGNORECASE,
+)
+
+
+def sanitize_csv_cell(value) -> str:
+    """Prevent spreadsheet formula injection on CSV exports."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def clean_phone(raw) -> str:
+    """
+    Normalize US phone numbers to E.164 (+1XXXXXXXXXX).
+    - 10 digits -> "+1" + digits
+    - 11 digits starting with "1" -> "+" + digits
+    - Otherwise -> ""
+    """
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) == 10:
+        return f"+1{digits}"
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"+{digits}"
+    return ""
+
+
+def format_inspection_display(dt: datetime | date | None) -> str:
+    """
+    Format TLC inspection appointment datetime in America/New_York as:
+    "MM/DD/YYYY at h:mm AM/PM" (e.g., "12/18/2026 at 9:30 AM").
+    Returns "" if dt is None.
+    """
+    if dt is None:
+        return ""
+    if isinstance(dt, date) and not isinstance(dt, datetime):
+        return dt.strftime("%m/%d/%Y")
+    eastern_dt = to_eastern(dt)
+    if eastern_dt is None:
+        return ""
+    hour_12 = eastern_dt.hour % 12 or 12
+    return f"{eastern_dt.strftime('%m/%d/%Y')} at {hour_12}:{eastern_dt.strftime('%M %p')}"
+
+
+def format_date_mmddyyyy(val: date | datetime | None) -> str:
+    """Format a Mile Run or State Inspection date as MM/DD/YYYY."""
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        converted = to_eastern(val)
+        return converted.strftime("%m/%d/%Y") if converted else ""
+    return val.strftime("%m/%d/%Y")
+
+
+def resolve_sms_template(template: str, driver: dict) -> str:
+    """
+    Case-insensitive merge tag replacement:
+    {NAME}, {MEDALLION}, {INSPECTION}, {MILERUN}, {STATE_INSPECTION}.
+    Missing name falls back to "Driver"; missing dates fall back to "[No Date]".
+    """
+    name = (driver.get("name") or driver.get("first_name") or "").strip() or "Driver"
+    medallion = (driver.get("medallion") or driver.get("medallion_no") or "").strip()
+    inspection = (driver.get("inspection") or "").strip() or "[No Date]"
+    milerun = (driver.get("milerun") or "").strip() or "[No Date]"
+    state_insp = (driver.get("state_inspection") or "").strip() or "[No Date]"
+
+    mapping = {
+        "NAME": name,
+        "MEDALLION": medallion,
+        "INSPECTION": inspection,
+        "MILERUN": milerun,
+        "STATE_INSPECTION": state_insp,
+    }
+
+    def _replace(match: re.Match) -> str:
+        return mapping[match.group(1).upper()]
+
+    return MERGE_TAG_PATTERN.sub(_replace, template or "")
+
+
+def _parse_429_wait_seconds(headers, retry_count: int) -> int:
+    """Header-aware 429 backoff: checks X-Rate-Limit-Burst-Reset then Retry-After."""
+    lower_headers = {str(k).lower(): str(v).strip() for k, v in (headers or {}).items()}
+    for header_name in ("x-rate-limit-burst-reset", "retry-after"):
+        raw = lower_headers.get(header_name)
+        if not raw:
+            continue
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        return max(5, min(65, math.ceil(val) + 1))
+    return 15 if retry_count == 0 else 45
+
+
+def call_justcall_api(
+    to_phone: str,
+    message: str,
+    settings_obj: JustCallSettings | None = None,
+    retry_count: int = 0,
+    sleep_fn=time.sleep,
+) -> dict:
+    """
+    Send an SMS via JustCall v2.1 API with header-aware 429 backoff (up to 2 retries).
+    Never logs or returns API keys or secrets.
+    Returns {"success": bool, "id": str, "error": str}.
+    """
+    config = settings_obj if settings_obj is not None else JustCallSettings.get_solo()
+    if not config.is_enabled:
+        return {
+            "success": False,
+            "id": "",
+            "error": "JustCall SMS dispatch is disabled in Admin Settings.",
+        }
+    if not config.is_configured:
+        return {
+            "success": False,
+            "id": "",
+            "error": "JustCall API credentials or From Number are not configured.",
+        }
+
+    cleaned_to = clean_phone(to_phone)
+    if not cleaned_to:
+        return {"success": False, "id": "", "error": "Invalid recipient phone number."}
+
+    cleaned_from = clean_phone(config.from_number)
+    if not cleaned_from:
+        return {"success": False, "id": "", "error": "Invalid configured JustCall From Number."}
+
+    body = (message or "").strip()
+    if not body:
+        return {"success": False, "id": "", "error": "SMS message body cannot be empty."}
+    if len(body) > MAX_SMS_LENGTH:
+        return {
+            "success": False,
+            "id": "",
+            "error": f"SMS message exceeds {MAX_SMS_LENGTH} character limit.",
+        }
+
+    try:
+        api_key = config.get_api_key()
+        api_secret = config.get_api_secret()
+    except ValueError:
+        return {
+            "success": False,
+            "id": "",
+            "error": "Unable to decrypt stored JustCall API credentials.",
+        }
+
+    headers = {
+        "Authorization": f"{api_key}:{api_secret}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {
+        "justcall_number": cleaned_from,
+        "contact_number": cleaned_to,
+        "body": body,
+    }
+
+    try:
+        response = requests.post(
+            JUSTCALL_SEND_URL,
+            json=payload,
+            headers=headers,
+            timeout=15,
+        )
+    except requests.Timeout:
+        return {"success": False, "id": "", "error": "JustCall API request timed out (15s)."}
+    except requests.RequestException as exc:
+        return {
+            "success": False,
+            "id": "",
+            "error": f"JustCall API network error: {exc.__class__.__name__}",
+        }
+
+    if response.status_code == 429:
+        if retry_count < 2:
+            wait_sec = _parse_429_wait_seconds(response.headers, retry_count)
+            sleep_fn(wait_sec)
+            return call_justcall_api(
+                cleaned_to,
+                body,
+                settings_obj=config,
+                retry_count=retry_count + 1,
+                sleep_fn=sleep_fn,
+            )
+        return {
+            "success": False,
+            "id": "",
+            "error": "JustCall rate limit exceeded (HTTP 429 after 2 retries).",
+        }
+
+    if response.status_code in (200, 201):
+        msg_id = ""
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                data_obj = parsed.get("data")
+                if isinstance(data_obj, dict) and data_obj.get("id") is not None:
+                    msg_id = str(data_obj.get("id"))
+                elif parsed.get("id") is not None:
+                    msg_id = str(parsed.get("id"))
+        except ValueError:
+            pass
+        return {"success": True, "id": msg_id[:80], "error": ""}
+
+    err_detail = f"JustCall API HTTP {response.status_code}"
+    try:
+        parsed_err = response.json()
+        if isinstance(parsed_err, dict):
+            msg = parsed_err.get("message") or parsed_err.get("error") or ""
+            if msg:
+                err_detail = f"{err_detail}: {str(msg).strip()}"
+    except ValueError:
+        snippet = (response.text or "").strip()[:150]
+        if snippet:
+            err_detail = f"{err_detail}: {snippet}"
+    return {"success": False, "id": "", "error": err_detail[:350]}
+
+
+def parse_pasted_tokens(raw: str) -> list[str]:
+    """Split comma/newline/whitespace-separated medallion or hack tokens into unique uppercase list."""
+    tokens = re.split(r"[\s,;]+", (raw or "").strip())
+    seen: set[str] = set()
+    result: list[str] = []
+    for tok in tokens:
+        cleaned = tok.strip().upper()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def _load_active_medallion_and_driver_rows() -> list[dict]:
+    """
+    Join active PosMedallion (status='ACTIVE' / status_id=0) with active PosDriver (status_id IN (0, 1)).
+    Never exposes raw driver_id or owner_id.
+    """
+    active_meds: dict[str, PosMedallion] = {}
+    for med in PosMedallion.objects.active().order_by("medallion_no", "-taxi_id"):
+        med_key = (med.medallion_no or "").strip().upper()
+        if med_key and med_key not in active_meds:
+            active_meds[med_key] = med
+
+    if not active_meds:
+        return []
+
+    rows: list[dict] = []
+    drivers = (
+        PosDriver.objects.filter(status_id__in=[0, 1])
+        .order_by("medallion_no", "status_id", "last_name", "first_name")
+    )
+    for drv in drivers:
+        med_key = (drv.medallion_no or "").strip().upper()
+        med = active_meds.get(med_key)
+        if med is None:
+            continue
+
+        first_name = (drv.first_name or "").strip()
+        full_name = (drv.full_name or "").strip() or (drv.nickname or "").strip() or "Driver"
+        name_for_merge = first_name or full_name.split()[0] or "Driver"
+        hack_clean = (drv.hack_license or "").strip().upper()
+        phone_clean = clean_phone(drv.cell_phone)
+        tlc_insp_dt = med.tlc_inspection
+        tlc_insp_date = to_eastern(tlc_insp_dt).date() if tlc_insp_dt else None
+
+        rows.append(
+            {
+                "medallion": med_key,
+                "medallion_no": med_key,
+                "hack_license": hack_clean,
+                "name": name_for_merge,
+                "first_name": first_name,
+                "full_name": full_name,
+                "phone": phone_clean,
+                "raw_phone": (drv.cell_phone or "").strip(),
+                "status_id": drv.status_id,
+                "role_label": "Primary" if drv.status_id == 0 else "Secondary",
+                "lease_type": normalize_lease_type(drv.lease_type_txt),
+                "lease_type_txt": (drv.lease_type_txt or "").strip(),
+                "tlc_inspection_dt": tlc_insp_dt,
+                "tlc_inspection_date": tlc_insp_date,
+                "mile_run_date": med.mile_run,
+                "state_inspection_date": med.state_inspection,
+                "inspection": format_inspection_display(tlc_insp_dt),
+                "milerun": format_date_mmddyyyy(med.mile_run),
+                "state_inspection": format_date_mmddyyyy(med.state_inspection),
+            }
+        )
+    return rows
+
+
+def _get_latest_unpaid_hacks() -> set[str]:
+    """Return normalized hack_license set of unpaid drivers on the latest WeeklyBalanceSheet."""
+    try:
+        latest_sheet = WeeklyBalanceSheet.objects.order_by("-week_date").first()
+        if latest_sheet is None:
+            return set()
+        return {
+            (h or "").strip().upper()
+            for h in WeeklyBalanceEntry.objects.filter(sheet=latest_sheet)
+            .exclude(payment_status=WeeklyBalanceEntry.PaymentStatus.PAID_FULL)
+            .values_list("hack_license", flat=True)
+            if (h or "").strip()
+        }
+    except DatabaseError:
+        return set()
+
+
+def get_active_fleet_sms_drivers(
+    *,
+    medallions: list[str] | set[str] | None = None,
+    hacks: list[str] | set[str] | None = None,
+    tokens: list[str] | None = None,
+    role: str = "ALL",
+    lease_type: str = "",
+    due_filter: str = "",
+    unpaid_only: bool = False,
+    today: date | None = None,
+) -> dict:
+    """
+    Resolve active fleet SMS recipients from pos_mirror joined with SmsOptOut.
+    Splits results cleanly into matched, unmatched, missing_phone, and opted_out.
+    """
+    all_rows = _load_active_medallion_and_driver_rows()
+    today_ny = today or eastern_today()
+
+    role_norm = (role or "ALL").strip().upper()
+    lease_norm = (lease_type or "").strip().upper()
+    due_norm = (due_filter or "").strip().upper()
+
+    med_filter = {(m or "").strip().upper() for m in (medallions or []) if (m or "").strip()}
+    hack_filter = {(h or "").strip().upper() for h in (hacks or []) if (h or "").strip()}
+    combined_tokens = [(t or "").strip().upper() for t in (tokens or []) if (t or "").strip()]
+
+    unpaid_hacks = _get_latest_unpaid_hacks() if unpaid_only else set()
+
+    filtered: list[dict] = []
+    matched_med_tokens: set[str] = set()
+    matched_hack_tokens: set[str] = set()
+    matched_combined_tokens: set[str] = set()
+
+    for row in all_rows:
+        if med_filter and row["medallion"] not in med_filter:
+            continue
+        if hack_filter and row["hack_license"] not in hack_filter:
+            continue
+        if combined_tokens:
+            if row["medallion"] in combined_tokens:
+                matched_combined_tokens.add(row["medallion"])
+            elif row["hack_license"] and row["hack_license"] in combined_tokens:
+                matched_combined_tokens.add(row["hack_license"])
+            else:
+                continue
+
+        if med_filter:
+            matched_med_tokens.add(row["medallion"])
+        if hack_filter and row["hack_license"]:
+            matched_hack_tokens.add(row["hack_license"])
+
+        if role_norm == "PRIMARY" and row["status_id"] != 0:
+            continue
+        if role_norm == "SECONDARY" and row["status_id"] != 1:
+            continue
+        if lease_norm and row["lease_type"] != lease_norm:
+            continue
+        if unpaid_only and row["hack_license"] not in unpaid_hacks:
+            continue
+
+        if due_norm == "TLC_7D":
+            d = row["tlc_inspection_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 7):
+                continue
+        elif due_norm == "MILE_14D":
+            d = row["mile_run_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 14):
+                continue
+        elif due_norm == "STATE_30D":
+            d = row["state_inspection_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 30):
+                continue
+        elif due_norm == "OVERDUE":
+            dates = [
+                d
+                for d in (
+                    row["tlc_inspection_date"],
+                    row["mile_run_date"],
+                    row["state_inspection_date"],
+                )
+                if d is not None
+            ]
+            if not any(d < today_ny for d in dates):
+                continue
+
+        filtered.append(row)
+
+    unmatched: list[str] = []
+    if med_filter:
+        unmatched.extend(sorted(med_filter - matched_med_tokens))
+    if hack_filter:
+        unmatched.extend(sorted(hack_filter - matched_hack_tokens))
+    if combined_tokens:
+        unmatched.extend([t for t in combined_tokens if t not in matched_combined_tokens])
+    unmatched = list(dict.fromkeys(unmatched))
+
+    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
+
+    matched: list[dict] = []
+    missing_phone: list[dict] = []
+    opted_out: list[dict] = []
+
+    for row in filtered:
+        if not row["phone"]:
+            missing_phone.append(row)
+        elif row["phone"] in opted_out_phones:
+            opted_out.append(row)
+        else:
+            matched.append(row)
+
+    return {
+        "matched": matched,
+        "unmatched": unmatched,
+        "missing_phone": missing_phone,
+        "opted_out": opted_out,
+    }
+
+
+def get_upcoming_due_drivers(
+    *,
+    window_days: int = 14,
+    due_type: str = "ALL",
+    overdue_only: bool = False,
+    today: date | None = None,
+) -> list[dict]:
+    """
+    Build the Upcoming Inspection Radar list for active drivers on active medallions.
+    """
+    today_ny = today or eastern_today()
+    all_rows = _load_active_medallion_and_driver_rows()
+    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
+    due_type_norm = (due_type or "ALL").strip().upper()
+
+    results: list[dict] = []
+    checks = (
+        ("TLC_INSPECTION", "TLC Inspection", "tlc_inspection_date", "inspection"),
+        ("MILE_RUN", "Mile Run", "mile_run_date", "milerun"),
+        ("STATE_INSPECTION", "State Inspection", "state_inspection_date", "state_inspection"),
+    )
+
+    for row in all_rows:
+        for type_key, type_label, date_key, display_key in checks:
+            if due_type_norm != "ALL" and due_type_norm != type_key:
+                continue
+            target_date = row[date_key]
+            if target_date is None:
+                continue
+            days_until = (target_date - today_ny).days
+            if overdue_only:
+                if days_until >= 0:
+                    continue
+            else:
+                if not (0 <= days_until <= window_days):
+                    continue
+
+            results.append(
+                {
+                    "medallion": row["medallion"],
+                    "hack_license": row["hack_license"],
+                    "full_name": row["full_name"],
+                    "role_label": row["role_label"],
+                    "phone": row["phone"],
+                    "is_opted_out": bool(row["phone"] and row["phone"] in opted_out_phones),
+                    "due_type": type_key,
+                    "due_type_label": type_label,
+                    "target_date": target_date,
+                    "due_display": row[display_key],
+                    "days_until": days_until,
+                }
+            )
+
+    results.sort(key=lambda item: (item["days_until"], item["medallion"], item["full_name"]))
+    return results
+
+
+def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
+    """
+    Drain QUEUED or interrupted RUNNING SmsBatchJob rows oldest-first.
+    Respects cancel_requested mid-batch, re-checks SmsOptOut and AUTO dedup keys,
+    writes SmsMessageLog per recipient, updates counters live, and paces sends.
+    """
+    config = JustCallSettings.get_solo()
+
+    qs = SmsBatchJob.objects.filter(
+        status__in=[SmsBatchJob.Status.QUEUED, SmsBatchJob.Status.RUNNING]
+    ).order_by("created_at", "id")
+    if job_id is not None:
+        qs = qs.filter(pk=job_id)
+
+    jobs = list(qs)
+    jobs_processed = 0
+    total_sent = 0
+    total_failed = 0
+    total_skipped = 0
+    total_cancelled = 0
+
+    pacing_seconds = max(0.0, float(config.pacing_ms or 1100) / 1000.0)
+
+    for job in jobs:
+        jobs_processed += 1
+        now = timezone.now()
+        if job.status == SmsBatchJob.Status.QUEUED:
+            job.status = SmsBatchJob.Status.RUNNING
+            job.started_at = job.started_at or now
+            job.save(update_fields=["status", "started_at"])
+
+        pending_recipients = list(
+            job.recipients.filter(status=SmsBatchRecipient.Status.PENDING).order_by("id")
+        )
+        log_source = (
+            SmsMessageLog.Source.AUTO
+            if job.source == SmsBatchJob.Source.AUTO
+            else SmsMessageLog.Source.BATCH
+        )
+
+        cancelled_mid_job = False
+        for idx, rec in enumerate(pending_recipients):
+            # Re-check cancellation flag from DB before every recipient
+            cancel_flag = (
+                SmsBatchJob.objects.filter(pk=job.pk)
+                .values_list("cancel_requested", flat=True)
+                .first()
+            )
+            if cancel_flag:
+                remaining_ids = [r.pk for r in pending_recipients[idx:]]
+                if remaining_ids:
+                    SmsBatchRecipient.objects.filter(pk__in=remaining_ids).update(
+                        status=SmsBatchRecipient.Status.CANCELLED,
+                        processed_at=timezone.now(),
+                    )
+                    total_cancelled += len(remaining_ids)
+                job.status = SmsBatchJob.Status.CANCELLED
+                job.finished_at = timezone.now()
+                job.save(update_fields=["status", "finished_at"])
+                cancelled_mid_job = True
+                break
+
+            step_now = timezone.now()
+
+            # 1. Re-check Opt-Out protection before calling JustCall
+            if rec.phone and SmsOptOut.objects.filter(phone=rec.phone).exists():
+                rec.status = SmsBatchRecipient.Status.SKIPPED
+                rec.error_message = "Recipient phone is on Opt-Out list."
+                rec.processed_at = step_now
+                rec.save(update_fields=["status", "error_message", "processed_at"])
+
+                SmsMessageLog.objects.create(
+                    source=log_source,
+                    label=job.label,
+                    batch_job=job,
+                    medallion_no=rec.medallion_no,
+                    hack_license=rec.hack_license,
+                    driver_name=rec.driver_name,
+                    phone=rec.phone,
+                    status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
+                    error_details="Opted out",
+                    dedup_key=rec.dedup_key,
+                    message_body=rec.rendered_body,
+                    sent_by=job.created_by,
+                )
+                job.skipped_count += 1
+                total_skipped += 1
+                job.save(update_fields=["skipped_count"])
+                continue
+
+            # 2. Re-check dedup key (AUTO jobs or any keyed recipient) so retries never double-text
+            if rec.dedup_key and SmsMessageLog.objects.filter(
+                dedup_key=rec.dedup_key,
+                status=SmsMessageLog.Status.SENT,
+            ).exists():
+                rec.status = SmsBatchRecipient.Status.SKIPPED
+                rec.error_message = "Already sent (duplicate dedup key)."
+                rec.processed_at = step_now
+                rec.save(update_fields=["status", "error_message", "processed_at"])
+
+                SmsMessageLog.objects.create(
+                    source=log_source,
+                    label=job.label,
+                    batch_job=job,
+                    medallion_no=rec.medallion_no,
+                    hack_license=rec.hack_license,
+                    driver_name=rec.driver_name,
+                    phone=rec.phone,
+                    status=SmsMessageLog.Status.SKIPPED_DUPLICATE,
+                    error_details="Duplicate dedup key already SENT",
+                    dedup_key=rec.dedup_key,
+                    message_body=rec.rendered_body,
+                    sent_by=job.created_by,
+                )
+                job.skipped_count += 1
+                total_skipped += 1
+                job.save(update_fields=["skipped_count"])
+                continue
+
+            # 3. Check master JustCall toggle
+            if not config.is_enabled:
+                rec.status = SmsBatchRecipient.Status.SKIPPED
+                rec.error_message = "JustCall SMS dispatch is disabled in Settings."
+                rec.processed_at = step_now
+                rec.save(update_fields=["status", "error_message", "processed_at"])
+
+                SmsMessageLog.objects.create(
+                    source=log_source,
+                    label=job.label,
+                    batch_job=job,
+                    medallion_no=rec.medallion_no,
+                    hack_license=rec.hack_license,
+                    driver_name=rec.driver_name,
+                    phone=rec.phone,
+                    status=SmsMessageLog.Status.SKIPPED_DISABLED,
+                    error_details="SMS dispatch disabled in Admin Settings",
+                    dedup_key=rec.dedup_key,
+                    message_body=rec.rendered_body,
+                    sent_by=job.created_by,
+                )
+                job.skipped_count += 1
+                total_skipped += 1
+                job.save(update_fields=["skipped_count"])
+                continue
+
+            # 4. Call JustCall v2.1 API
+            api_res = call_justcall_api(
+                rec.phone,
+                rec.rendered_body,
+                settings_obj=config,
+                sleep_fn=sleep_fn,
+            )
+            if api_res["success"]:
+                rec.status = SmsBatchRecipient.Status.SENT
+                rec.provider_message_id = api_res["id"]
+                rec.error_message = ""
+                rec.processed_at = timezone.now()
+                rec.save(
+                    update_fields=[
+                        "status",
+                        "provider_message_id",
+                        "error_message",
+                        "processed_at",
+                    ]
+                )
+                SmsMessageLog.objects.create(
+                    source=log_source,
+                    label=job.label,
+                    batch_job=job,
+                    medallion_no=rec.medallion_no,
+                    hack_license=rec.hack_license,
+                    driver_name=rec.driver_name,
+                    phone=rec.phone,
+                    status=SmsMessageLog.Status.SENT,
+                    provider_message_id=api_res["id"],
+                    dedup_key=rec.dedup_key,
+                    message_body=rec.rendered_body,
+                    sent_by=job.created_by,
+                )
+                job.sent_count += 1
+                total_sent += 1
+                job.save(update_fields=["sent_count"])
+            else:
+                rec.status = SmsBatchRecipient.Status.FAILED
+                rec.error_message = (api_res["error"] or "Delivery failed")[:350]
+                rec.processed_at = timezone.now()
+                rec.save(update_fields=["status", "error_message", "processed_at"])
+
+                SmsMessageLog.objects.create(
+                    source=log_source,
+                    label=job.label,
+                    batch_job=job,
+                    medallion_no=rec.medallion_no,
+                    hack_license=rec.hack_license,
+                    driver_name=rec.driver_name,
+                    phone=rec.phone,
+                    status=SmsMessageLog.Status.FAILED,
+                    error_details=rec.error_message,
+                    dedup_key=rec.dedup_key,
+                    message_body=rec.rendered_body,
+                    sent_by=job.created_by,
+                )
+                job.failed_count += 1
+                total_failed += 1
+                job.save(update_fields=["failed_count"])
+
+            # Pace between sends when more recipients remain
+            if idx < len(pending_recipients) - 1 and pacing_seconds > 0:
+                sleep_fn(pacing_seconds)
+
+        if not cancelled_mid_job:
+            job.status = SmsBatchJob.Status.COMPLETED
+            job.finished_at = timezone.now()
+            job.save(update_fields=["status", "finished_at"])
+
+    return {
+        "jobs_processed": jobs_processed,
+        "sent": total_sent,
+        "failed": total_failed,
+        "skipped": total_skipped,
+        "cancelled": total_cancelled,
+    }
+
+
+def preview_daily_automations(today: date | None = None) -> list[dict]:
+    """
+    Evaluate all active SmsAutomationRules against active Bekman's drivers
+    using America/New_York calendar date math without sending anything.
+    """
+    today_ny = today or eastern_today()
+    today_key = today_ny.isoformat()
+
+    rules = list(SmsAutomationRule.objects.filter(is_active=True))
+    if not rules:
+        return []
+
+    all_rows = _load_active_medallion_and_driver_rows()
+    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
+    sent_dedup_keys = set(
+        SmsMessageLog.objects.filter(
+            dedup_key__startswith=f"{today_key}|",
+            status=SmsMessageLog.Status.SENT,
+        ).values_list("dedup_key", flat=True)
+    )
+
+    matches: list[dict] = []
+    for rule in rules:
+        for row in all_rows:
+            if rule.rule_type == SmsAutomationRule.RuleType.TLC_INSPECTION:
+                target_date = row["tlc_inspection_date"]
+            elif rule.rule_type == SmsAutomationRule.RuleType.MILE_RUN:
+                target_date = row["mile_run_date"]
+            else:
+                target_date = row["state_inspection_date"]
+
+            if target_date is None:
+                continue
+            if (target_date - today_ny).days != rule.days_before:
+                continue
+
+            phone = row["phone"]
+            dedup_key = f"{today_key}|{row['medallion']}|{phone or 'NO_PHONE'}|{rule.id}"
+            rendered_body = resolve_sms_template(rule.template_body, row)
+            matches.append(
+                {
+                    "rule_id": rule.id,
+                    "rule_title": rule.title,
+                    "rule_type": rule.rule_type,
+                    "days_before": rule.days_before,
+                    "medallion": row["medallion"],
+                    "hack_license": row["hack_license"],
+                    "driver_name": row["full_name"],
+                    "role_label": row["role_label"],
+                    "phone": phone,
+                    "missing_phone": not bool(phone),
+                    "is_opted_out": bool(phone and phone in opted_out_phones),
+                    "already_sent": dedup_key in sent_dedup_keys,
+                    "dedup_key": dedup_key,
+                    "rendered_body": rendered_body,
+                    "target_date": target_date,
+                }
+            )
+    return matches
+
+
+def run_daily_automations(
+    *,
+    actor=None,
+    force: bool = False,
+    today: date | None = None,
+    sleep_fn=time.sleep,
+) -> dict:
+    """
+    Execute daily automated SMS reminders cleanly with full idempotency via dedup keys.
+    Without force=True, enforces daily_automation_enabled and current NY hour == daily_trigger_hour.
+    """
+    config = JustCallSettings.get_solo()
+    now_ny = to_eastern(timezone.now())
+    today_ny = today or now_ny.date()
+
+    if not config.is_enabled:
+        return {
+            "skipped": True,
+            "reason": "JustCall SMS dispatch is disabled in Settings.",
+            "matched": 0,
+            "sent": 0,
+            "failed": 0,
+            "skipped_count": 0,
+        }
+    if not config.is_configured:
+        return {
+            "skipped": True,
+            "reason": "JustCall API credentials are not configured.",
+            "matched": 0,
+            "sent": 0,
+            "failed": 0,
+            "skipped_count": 0,
+        }
+    if not force:
+        if not config.daily_automation_enabled:
+            return {
+                "skipped": True,
+                "reason": "Daily SMS automations are disabled in Admin Settings.",
+                "matched": 0,
+                "sent": 0,
+                "failed": 0,
+                "skipped_count": 0,
+            }
+        if now_ny.hour != config.daily_trigger_hour:
+            return {
+                "skipped": True,
+                "reason": (
+                    f"Current Eastern hour ({now_ny.hour}:00) does not match "
+                    f"configured trigger hour ({config.trigger_hour_display})."
+                ),
+                "matched": 0,
+                "sent": 0,
+                "failed": 0,
+                "skipped_count": 0,
+            }
+
+    matches = preview_daily_automations(today=today_ny)
+    today_key = today_ny.isoformat()
+    existing_log_keys = set(
+        SmsMessageLog.objects.filter(
+            dedup_key__startswith=f"{today_key}|"
+        ).values_list("dedup_key", flat=True)
+    )
+
+    sendable: list[dict] = []
+    skipped_count = 0
+    failed_missing_phone = 0
+
+    for m in matches:
+        if m["already_sent"]:
+            skipped_count += 1
+            continue
+        if m["missing_phone"]:
+            failed_missing_phone += 1
+            if m["dedup_key"] not in existing_log_keys:
+                SmsMessageLog.objects.create(
+                    source=SmsMessageLog.Source.AUTO,
+                    label=m["rule_title"],
+                    medallion_no=m["medallion"],
+                    hack_license=m["hack_license"],
+                    driver_name=m["driver_name"],
+                    phone="",
+                    status=SmsMessageLog.Status.FAILED,
+                    error_details="Missing or invalid cell phone number in Bekman's",
+                    dedup_key=m["dedup_key"],
+                    message_body=m["rendered_body"],
+                    sent_by=actor,
+                )
+                existing_log_keys.add(m["dedup_key"])
+            continue
+        if m["is_opted_out"]:
+            skipped_count += 1
+            if m["dedup_key"] not in existing_log_keys:
+                SmsMessageLog.objects.create(
+                    source=SmsMessageLog.Source.AUTO,
+                    label=m["rule_title"],
+                    medallion_no=m["medallion"],
+                    hack_license=m["hack_license"],
+                    driver_name=m["driver_name"],
+                    phone=m["phone"],
+                    status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
+                    error_details="Opted out",
+                    dedup_key=m["dedup_key"],
+                    message_body=m["rendered_body"],
+                    sent_by=actor,
+                )
+                existing_log_keys.add(m["dedup_key"])
+            continue
+        sendable.append(m)
+
+    sent_count = 0
+    failed_count = failed_missing_phone
+
+    if sendable:
+        # Group into 1 AUTO SmsBatchJob per rule so log labels match each rule cleanly
+        by_rule: dict[str, list[dict]] = {}
+        for item in sendable:
+            by_rule.setdefault(item["rule_title"], []).append(item)
+
+        for rule_title, rule_items in by_rule.items():
+            job = SmsBatchJob.objects.create(
+                label=rule_title,
+                source=SmsBatchJob.Source.AUTO,
+                message_template=rule_items[0]["rendered_body"],
+                status=SmsBatchJob.Status.QUEUED,
+                total_count=len(rule_items),
+                created_by=actor,
+            )
+            SmsBatchRecipient.objects.bulk_create(
+                [
+                    SmsBatchRecipient(
+                        job=job,
+                        medallion_no=item["medallion"],
+                        hack_license=item["hack_license"],
+                        driver_name=item["driver_name"],
+                        phone=item["phone"],
+                        rendered_body=item["rendered_body"],
+                        dedup_key=item["dedup_key"],
+                    )
+                    for item in rule_items
+                ]
+            )
+            res = process_sms_queue(job_id=job.pk, sleep_fn=sleep_fn)
+            sent_count += res["sent"]
+            failed_count += res["failed"]
+            skipped_count += res["skipped"]
+
+    config.last_auto_run_at = timezone.now()
+    config.last_auto_run_date = today_ny
+    config.save(update_fields=["last_auto_run_at", "last_auto_run_date", "updated_at"])
+
+    return {
+        "skipped": False,
+        "reason": "",
+        "matched": len(matches),
+        "sent": sent_count,
+        "failed": failed_count,
+        "skipped_count": skipped_count,
+    }
+
+
+def get_sms_failed_today_count() -> int:
+    """
+    Defensively count today's (Eastern date) FAILED SmsMessageLog entries (and FAILED batch jobs)
+    for the /ops/ Operations Scorecard.
+    """
+    try:
+        today_ny = eastern_today()
+        start_of_today = datetime(
+            today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ
+        )
+        end_of_today = start_of_today + timedelta(days=1)
+        failed_logs = SmsMessageLog.objects.filter(
+            status=SmsMessageLog.Status.FAILED,
+            created_at__gte=start_of_today,
+            created_at__lt=end_of_today,
+        ).count()
+        if failed_logs > 0:
+            return failed_logs
+        return SmsBatchJob.objects.filter(
+            status=SmsBatchJob.Status.FAILED,
+            created_at__gte=start_of_today,
+            created_at__lt=end_of_today,
+        ).count()
+    except DatabaseError:
+        return 0
