@@ -1,8 +1,11 @@
 import re
 from collections import defaultdict
 
+from django.db import DatabaseError
 from django.db.models import Q
+from django.utils import timezone
 
+from apps.core.models import AuditLog
 from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
 from apps.pos_mirror.models import PosDriver, PosMedallion
 
@@ -23,7 +26,7 @@ def open_requests_q() -> Q:
         Q(bekmans_done=False)
         | Q(curb_done=False)
         | Q(charged_done=False)
-        | Q(hic_done=False)
+        | Q(ins_done=False)
     )
 
 
@@ -34,7 +37,7 @@ def completed_requests_q() -> Q:
         bekmans_done=True,
         curb_done=True,
         charged_done=True,
-        hic_done=True,
+        ins_done=True,
     )
 
 
@@ -171,21 +174,15 @@ def build_item_snapshot_kwargs(
     }
 
 
-def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) -> list[DriverChangeRequest]:
+def _bulk_active_drivers_by_medallion(medallions: set[str]) -> tuple[dict[str, set[str]], dict[str, int]]:
     """
-    Bulk-load active PosDriver rows (status_id IN (0, 1)) for all medallions and hack licenses
-    in requests_list (zero N+1 queries) and attach live Bekman's reconciliation flags.
+    Bulk-load active PosDriver rows (status_id IN (0, 1)) for all medallions in a single query.
+    Returns (active_hacks_by_med, active_count_by_med).
     """
-    if not requests_list:
-        return requests_list
-
-    medallions = {
-        (req.medallion_no or "").strip().upper()
-        for req in requests_list
-        if (req.medallion_no or "").strip()
-    }
+    active_hacks_by_med: dict[str, set[str]] = defaultdict(set)
+    active_count_by_med: dict[str, int] = defaultdict(int)
     if not medallions:
-        return requests_list
+        return active_hacks_by_med, active_count_by_med
 
     med_q = Q()
     for med in medallions:
@@ -196,9 +193,6 @@ def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) 
         .filter(med_q)
         .only("medallion_no", "hack_license", "status_id")
     )
-
-    active_hacks_by_med: dict[str, set[str]] = defaultdict(set)
-    active_count_by_med: dict[str, int] = defaultdict(int)
     for drv in active_rows:
         med_key = (drv.medallion_no or "").strip().upper()
         if not med_key:
@@ -208,21 +202,194 @@ def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) 
         if hack_key:
             active_hacks_by_med[med_key].add(hack_key)
 
+    return active_hacks_by_med, active_count_by_med
+
+
+def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict:
+    """
+    Auto-reconcile open (non-cancelled, completed_at IS NULL) DriverChangeRequest rows
+    against live pos_mirror.pos_drivers (status_id IN (0, 1)):
+    - Aborts safely with {"skipped": True} if pos_drivers has 0 active rows (empty mirror guard).
+    - Reconciles auto_lrc_count from live_count + pending_adds - pending_removes.
+    - Reconciles bekmans_done ONLY when bekmans_override is None.
+    - Auto-stamps completed_at when all 4 steps are True.
+    - Completed requests (completed_at IS NOT NULL) are frozen and never modified.
+    """
+    if not PosDriver.objects.filter(status_id__in=[0, 1]).exists():
+        return {"skipped": True, "checked": 0, "updated": 0, "auto_completed": 0}
+
+    open_qs = DriverChangeRequest.objects.filter(
+        is_cancelled=False,
+        completed_at__isnull=True,
+    ).prefetch_related("items")
+    if request_ids is not None:
+        open_qs = open_qs.filter(pk__in=request_ids)
+
+    open_requests = list(open_qs)
+    if not open_requests:
+        return {"skipped": False, "checked": 0, "updated": 0, "auto_completed": 0}
+
+    medallions = {
+        (req.medallion_no or "").strip().upper()
+        for req in open_requests
+        if (req.medallion_no or "").strip()
+    }
+    active_hacks_by_med, _ = _bulk_active_drivers_by_medallion(medallions)
+
+    now = timezone.now()
+    updated_count = 0
+    auto_completed_count = 0
+
+    for req in open_requests:
+        med_key = (req.medallion_no or "").strip().upper()
+        active_hacks = active_hacks_by_med.get(med_key, set())
+        items = list(req.items.all())
+
+        synced_flags = []
+        pending_adds = 0
+        pending_removes = 0
+        for item in items:
+            hack = (item.hack_license or "").strip().upper()
+            if item.action == DriverChangeItem.Action.ADD:
+                is_synced = bool(hack and hack in active_hacks)
+                if not is_synced:
+                    pending_adds += 1
+            else:
+                is_synced = bool(hack and hack not in active_hacks)
+                if not is_synced:
+                    pending_removes += 1
+            synced_flags.append(is_synced)
+
+        all_items_synced = bool(items) and all(synced_flags)
+        live_count = len(active_hacks)
+        reconciled_lrc = max(0, live_count + pending_adds - pending_removes)
+
+        dirty_fields: list[str] = []
+        audit_entries: list[tuple[str, dict]] = []
+
+        if req.auto_lrc_count != reconciled_lrc:
+            req.auto_lrc_count = reconciled_lrc
+            dirty_fields.append("auto_lrc_count")
+
+        if req.bekmans_override is None:
+            if all_items_synced and not req.bekmans_done:
+                req.bekmans_done = True
+                req.bekmans_done_at = now
+                req.bekmans_done_by = None
+                dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
+                audit_entries.append(
+                    (
+                        "DRIVER_REQUEST_BEKMANS_AUTO_RECONCILED",
+                        {
+                            "medallion_no": req.medallion_no,
+                            "live_bekmans_count": live_count,
+                            "auto_lrc_count": req.auto_lrc_count,
+                        },
+                    )
+                )
+            elif not all_items_synced and req.bekmans_done:
+                req.bekmans_done = False
+                req.bekmans_done_at = None
+                req.bekmans_done_by = None
+                dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
+                audit_entries.append(
+                    (
+                        "DRIVER_REQUEST_BEKMANS_RECONCILE_REVERTED",
+                        {
+                            "medallion_no": req.medallion_no,
+                            "live_bekmans_count": live_count,
+                            "auto_lrc_count": req.auto_lrc_count,
+                        },
+                    )
+                )
+
+        if req.is_completed and req.completed_at is None:
+            req.completed_at = now
+            dirty_fields.append("completed_at")
+            auto_completed_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_AUTO_COMPLETED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "bekmans_status_mode": req.bekmans_status_mode,
+                    },
+                )
+            )
+
+        if dirty_fields:
+            dirty_fields.append("updated_at")
+            req.save(update_fields=list(dict.fromkeys(dirty_fields)))
+            updated_count += 1
+            for action_name, diff_payload in audit_entries:
+                AuditLog.objects.create(
+                    actor=None,
+                    module="driver_requests",
+                    record_id=str(req.pk),
+                    action=action_name,
+                    diff_json=diff_payload,
+                )
+
+    return {
+        "skipped": False,
+        "checked": len(open_requests),
+        "updated": updated_count,
+        "auto_completed": auto_completed_count,
+    }
+
+
+def safe_reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict:
+    """Safely run Bekman's reconciliation without throwing 500 if mirror table is unavailable."""
+    try:
+        return reconcile_open_driver_requests(request_ids=request_ids)
+    except DatabaseError:
+        return {"skipped": True, "checked": 0, "updated": 0, "auto_completed": 0}
+
+
+def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) -> list[DriverChangeRequest]:
+    """
+    Bulk-load active PosDriver rows (status_id IN (0, 1)) for all medallions in requests_list
+    (zero N+1 queries) and attach live Bekman's reconciliation attributes for UI display.
+    """
+    if not requests_list:
+        return requests_list
+
+    medallions = {
+        (req.medallion_no or "").strip().upper()
+        for req in requests_list
+        if (req.medallion_no or "").strip()
+    }
+    try:
+        active_hacks_by_med, active_count_by_med = _bulk_active_drivers_by_medallion(medallions)
+    except DatabaseError:
+        active_hacks_by_med, active_count_by_med = {}, {}
+
     for req in requests_list:
         med_key = (req.medallion_no or "").strip().upper()
         med_hacks = active_hacks_by_med.get(med_key, set())
         req.live_bekmans_driver_count = active_count_by_med.get(med_key, 0)
 
         items = list(req.items.all())
+        pending_descriptions: list[str] = []
         for item in items:
             item_hack = (item.hack_license or "").strip().upper()
             if item.action == DriverChangeItem.Action.ADD:
                 item.live_bekmans_synced = bool(item_hack and item_hack in med_hacks)
+                if not item.live_bekmans_synced and item_hack:
+                    pending_descriptions.append(f"+ADD {item_hack}")
             else:
                 item.live_bekmans_synced = bool(item_hack and item_hack not in med_hacks)
+                if not item.live_bekmans_synced and item_hack:
+                    pending_descriptions.append(f"-REM {item_hack}")
+
         req.ordered_items = items
         req.all_items_synced_in_bekmans = bool(items) and all(
             item.live_bekmans_synced for item in items
+        )
+        req.pending_bekmans_summary = (
+            "Pending in Bekman's: " + ", ".join(pending_descriptions)
+            if pending_descriptions
+            else "All requested drivers match Bekman's"
         )
 
     return requests_list
@@ -238,8 +405,8 @@ def get_driver_requests_kpis() -> dict:
     pending_bekmans_curb_count = open_qs.filter(
         Q(bekmans_done=False) | Q(curb_done=False)
     ).count()
-    pending_hic_charged_count = open_qs.filter(
-        Q(hic_done=False) | Q(charged_done=False)
+    pending_ins_charged_count = open_qs.filter(
+        Q(ins_done=False) | Q(charged_done=False)
     ).count()
     completed_count = DriverChangeRequest.objects.filter(completed_requests_q()).count()
     cancelled_count = DriverChangeRequest.objects.filter(is_cancelled=True).count()
@@ -248,7 +415,7 @@ def get_driver_requests_kpis() -> dict:
         "open_count": open_count,
         "urgent_open_count": urgent_open_count,
         "pending_bekmans_curb_count": pending_bekmans_curb_count,
-        "pending_hic_charged_count": pending_hic_charged_count,
+        "pending_ins_charged_count": pending_ins_charged_count,
         "completed_count": completed_count,
         "cancelled_count": cancelled_count,
     }

@@ -18,18 +18,21 @@ class DriverChangeRequestAdmin(admin.ModelAdmin):
         "remove_timing",
         "mvr_payment_status",
         "bekmans_done",
+        "bekmans_override",
         "curb_done",
         "charged_done",
-        "hic_done",
+        "ins_done",
+        "completed_at",
         "is_cancelled",
     )
     list_filter = (
         "request_type",
         "is_cancelled",
         "bekmans_done",
+        "bekmans_override",
         "curb_done",
         "charged_done",
-        "hic_done",
+        "ins_done",
     )
     search_fields = ("medallion_no", "notes", "items__hack_license", "items__driver_name_snapshot")
     inlines = [DriverChangeItemInline]

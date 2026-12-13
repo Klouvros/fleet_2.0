@@ -17,11 +17,13 @@ from apps.core.permissions import admin_required, require_module_access
 from apps.driver_requests.forms import (
     VALID_MVR_STATUSES,
     parse_and_validate_driver_request,
+    parse_bekmans_override_value,
     post_contains_override_fields,
 )
 from apps.driver_requests.models import (
     FULFILLMENT_STEPS,
     VALID_FULFILLMENT_STEP_KEYS,
+    VALID_MANUAL_STEP_KEYS,
     DriverChangeItem,
     DriverChangeRequest,
 )
@@ -37,6 +39,7 @@ from apps.driver_requests.services import (
     lookup_driver_profile,
     lookup_medallion_drivers,
     open_requests_q,
+    safe_reconcile_open_driver_requests,
     sanitize_csv_cell,
 )
 
@@ -82,7 +85,7 @@ def _build_filtered_queryset(filters: dict):
             "bekmans_done_by",
             "curb_done_by",
             "charged_done_by",
-            "hic_done_by",
+            "ins_done_by",
             "cancelled_by",
         )
         .prefetch_related("items")
@@ -132,7 +135,7 @@ def _build_filtered_queryset(filters: dict):
             )
         ).order_by("urgent_rank", "created_at", "id")
     elif tab == "completed":
-        qs = qs.order_by("-updated_at", "-id")
+        qs = qs.order_by("-completed_at", "-updated_at", "-id")
     else:
         qs = qs.order_by("-cancelled_at", "-updated_at", "-id")
 
@@ -147,10 +150,92 @@ def _filters_to_querystring(filters: dict) -> str:
     return urlencode(params)
 
 
+def _bekmans_override_form_value(val: bool | None) -> str:
+    if val is True:
+        return "done"
+    if val is False:
+        return "pending"
+    return "auto"
+
+
+def _apply_admin_overrides(
+    req_obj: DriverChangeRequest,
+    *,
+    actor,
+    clear_override: bool,
+    bekmans_override: bool | None,
+    net_change_override: int | None,
+    lrc_count_override: int | None,
+    override_reason: str,
+) -> tuple[bool, bool]:
+    """
+    Mutate Admin override fields on req_obj in place (caller saves inside transaction).
+    Returns (override_changed, should_reconcile_bekmans).
+    """
+    old_ov = (
+        req_obj.bekmans_override,
+        req_obj.net_change_override,
+        req_obj.lrc_count_override,
+        req_obj.override_reason,
+    )
+    now = timezone.now()
+    should_reconcile = False
+
+    if clear_override:
+        if req_obj.bekmans_override is not None:
+            should_reconcile = True
+            req_obj.completed_at = None
+        req_obj.bekmans_override = None
+        req_obj.net_change_override = None
+        req_obj.lrc_count_override = None
+        req_obj.override_reason = ""
+        req_obj.overridden_by = None
+        req_obj.overridden_at = None
+    else:
+        old_bekmans_ov = req_obj.bekmans_override
+        req_obj.bekmans_override = bekmans_override
+        req_obj.net_change_override = net_change_override
+        req_obj.lrc_count_override = lrc_count_override
+        req_obj.override_reason = override_reason
+
+        if bekmans_override is True:
+            req_obj.bekmans_done = True
+            req_obj.bekmans_done_at = now
+            req_obj.bekmans_done_by = actor
+            if req_obj.is_completed and req_obj.completed_at is None:
+                req_obj.completed_at = now
+        elif bekmans_override is False:
+            req_obj.bekmans_done = False
+            req_obj.bekmans_done_at = None
+            req_obj.bekmans_done_by = None
+            req_obj.completed_at = None
+        elif old_bekmans_ov is not None:
+            # Returned to Auto from an explicit override -> re-open completed_at so reconciliation evaluates fresh
+            req_obj.completed_at = None
+            should_reconcile = True
+
+        if req_obj.has_admin_override:
+            req_obj.overridden_by = actor
+            req_obj.overridden_at = now
+        else:
+            req_obj.overridden_by = None
+            req_obj.overridden_at = None
+
+    new_ov = (
+        req_obj.bekmans_override,
+        req_obj.net_change_override,
+        req_obj.lrc_count_override,
+        req_obj.override_reason,
+    )
+    return old_ov != new_ov, should_reconcile
+
+
 @require_module_access("driver_requests")
 @require_GET
 def dashboard(request):
     """Main Add / Remove Drivers board with Live Queue, Completed, and Cancelled tabs."""
+    safe_reconcile_open_driver_requests()
+
     filters = _parse_board_filters(request)
     tab = filters["tab"]
     qs = _build_filtered_queryset(filters)
@@ -187,6 +272,8 @@ def dashboard(request):
 @require_GET
 def live_queue_partial(request):
     """HTMX 30-second auto-refresh partial for the Live Queue tab."""
+    safe_reconcile_open_driver_requests()
+
     filters = _parse_board_filters(request)
     filters["tab"] = "open"
     rows = list(_build_filtered_queryset(filters))
@@ -355,6 +442,9 @@ def new_request(request):
             },
         )
 
+    # Immediately reconcile against live Bekman's so already-reflected requests show Auto-Synced
+    safe_reconcile_open_driver_requests([req_obj.pk])
+
     messages.success(
         request,
         f"Created {req_obj.get_request_type_display()} request for medallion {req_obj.medallion_no}.",
@@ -364,7 +454,7 @@ def new_request(request):
 
 @driver_requests_write_required
 def edit_request(request, pk: int):
-    """Edit request items/timing/MVR/notes; Admin-only panel for Net +/- & LRC overrides."""
+    """Edit request items/timing/MVR/notes; Admin-only panel for Bekman's, Net +/- & LRC overrides."""
     req_obj = get_object_or_404(
         DriverChangeRequest.objects.prefetch_related("items").select_related("overridden_by"),
         pk=pk,
@@ -390,6 +480,7 @@ def edit_request(request, pk: int):
             "remove_timing": req_obj.remove_timing,
             "mvr_payment_status": req_obj.mvr_payment_status,
             "notes": req_obj.notes,
+            "bekmans_override": _bekmans_override_form_value(req_obj.bekmans_override),
             "net_change_override": (
                 "" if req_obj.net_change_override is None else str(req_obj.net_change_override)
             ),
@@ -440,6 +531,7 @@ def edit_request(request, pk: int):
             "remove_timing": (request.POST.get("remove_timing") or "").strip(),
             "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
             "notes": (request.POST.get("notes") or "").strip(),
+            "bekmans_override": (request.POST.get("bekmans_override") or "auto").strip(),
             "net_change_override": (request.POST.get("net_change_override") or "").strip(),
             "lrc_count_override": (request.POST.get("lrc_count_override") or "").strip(),
             "override_reason": (request.POST.get("override_reason") or "").strip(),
@@ -490,33 +582,15 @@ def edit_request(request, pk: int):
 
         override_changed = False
         if is_admin:
-            old_ov = (
-                req_obj.net_change_override,
-                req_obj.lrc_count_override,
-                req_obj.override_reason,
+            override_changed, _ = _apply_admin_overrides(
+                req_obj,
+                actor=request.user,
+                clear_override=cleaned["clear_override"],
+                bekmans_override=cleaned["bekmans_override"],
+                net_change_override=cleaned["net_change_override"],
+                lrc_count_override=cleaned["lrc_count_override"],
+                override_reason=cleaned["override_reason"],
             )
-            if cleaned["clear_override"]:
-                req_obj.net_change_override = None
-                req_obj.lrc_count_override = None
-                req_obj.override_reason = ""
-                req_obj.overridden_by = None
-                req_obj.overridden_at = None
-            else:
-                req_obj.net_change_override = cleaned["net_change_override"]
-                req_obj.lrc_count_override = cleaned["lrc_count_override"]
-                req_obj.override_reason = cleaned["override_reason"]
-                if req_obj.has_admin_override:
-                    req_obj.overridden_by = request.user
-                    req_obj.overridden_at = timezone.now()
-                else:
-                    req_obj.overridden_by = None
-                    req_obj.overridden_at = None
-            new_ov = (
-                req_obj.net_change_override,
-                req_obj.lrc_count_override,
-                req_obj.override_reason,
-            )
-            override_changed = old_ov != new_ov
 
         req_obj.save()
         req_obj.items.all().delete()
@@ -546,11 +620,15 @@ def edit_request(request, pk: int):
                 record_id=str(req_obj.pk),
                 action="DRIVER_REQUEST_OVERRIDDEN",
                 diff_json={
+                    "bekmans_override": req_obj.bekmans_override,
                     "net_change_override": req_obj.net_change_override,
                     "lrc_count_override": req_obj.lrc_count_override,
                     "override_reason": req_obj.override_reason,
                 },
             )
+
+    safe_reconcile_open_driver_requests([req_obj.pk])
+    req_obj.refresh_from_db()
 
     messages.success(request, f"Updated request for medallion {req_obj.medallion_no}.")
     target_tab = "cancelled" if req_obj.is_cancelled else ("completed" if req_obj.is_completed else "open")
@@ -560,9 +638,17 @@ def edit_request(request, pk: int):
 @driver_requests_write_required
 @require_POST
 def toggle_step(request, pk: int, step: str):
-    """Server-driven HTMX button toggle for one of the 4 fulfillment steps."""
+    """
+    Server-driven HTMX button toggle for the 3 manual fulfillment steps (curb, charged, ins).
+    Bekman's is reconciled automatically (rejected here; Admins override on Edit page).
+    """
     step_key = (step or "").strip().lower()
-    if step_key not in VALID_FULFILLMENT_STEP_KEYS:
+    if step_key == "bekmans":
+        return HttpResponse(
+            "Bekman's status is reconciled automatically; Admins can override it on the Edit page.",
+            status=403,
+        )
+    if step_key not in VALID_MANUAL_STEP_KEYS:
         return HttpResponse("Invalid fulfillment step.", status=400)
 
     req_obj = get_object_or_404(
@@ -572,7 +658,7 @@ def toggle_step(request, pk: int, step: str):
             "bekmans_done_by",
             "curb_done_by",
             "charged_done_by",
-            "hic_done_by",
+            "ins_done_by",
         ),
         pk=pk,
     )
@@ -590,11 +676,26 @@ def toggle_step(request, pk: int, step: str):
     else:
         new_val = not old_val
 
+    was_completed = req_obj.completed_at is not None
+    reopened = False
+
     with transaction.atomic():
+        now = timezone.now()
         setattr(req_obj, done_field, new_val)
-        setattr(req_obj, at_field, timezone.now() if new_val else None)
+        setattr(req_obj, at_field, now if new_val else None)
         setattr(req_obj, by_field, request.user if new_val else None)
-        req_obj.save(update_fields=[done_field, at_field, by_field, "updated_at"])
+
+        if req_obj.is_completed:
+            if req_obj.completed_at is None:
+                req_obj.completed_at = now
+        else:
+            if req_obj.completed_at is not None:
+                req_obj.completed_at = None
+                reopened = True
+
+        req_obj.save(
+            update_fields=[done_field, at_field, by_field, "completed_at", "updated_at"]
+        )
 
         AuditLog.objects.create(
             actor=request.user,
@@ -607,19 +708,22 @@ def toggle_step(request, pk: int, step: str):
                 "old": old_val,
                 "new": new_val,
                 "is_completed": req_obj.is_completed,
+                "reopened": reopened,
             },
         )
 
+    if reopened or (was_completed and not req_obj.is_completed):
+        safe_reconcile_open_driver_requests([req_obj.pk])
+        req_obj.refresh_from_db()
+
     if request.headers.get("HX-Request"):
         kpis = get_driver_requests_kpis()
-        # Checking the 4th step while on Live Queue removes the row cleanly & updates OOB KPIs
         if tab == "open" and req_obj.is_completed:
             return render(
                 request,
                 "driver_requests/_kpi_strip.html",
                 {"kpis": kpis, "oob": True},
             )
-        # Unchecking a step while on Completed removes it from Completed back to Live Queue
         if tab == "completed" and not req_obj.is_completed:
             return render(
                 request,
@@ -655,7 +759,7 @@ def update_mvr(request, pk: int):
             "bekmans_done_by",
             "curb_done_by",
             "charged_done_by",
-            "hic_done_by",
+            "ins_done_by",
         ),
         pk=pk,
     )
@@ -732,6 +836,7 @@ def cancel_request(request, pk: int):
         )
 
     if reopen:
+        safe_reconcile_open_driver_requests([req_obj.pk])
         messages.success(request, f"Reopened request for medallion {req_obj.medallion_no}.")
         return redirect(reverse("driver_requests:dashboard") + "?tab=open")
 
@@ -742,16 +847,21 @@ def cancel_request(request, pk: int):
 @admin_required
 @require_POST
 def override_request(request, pk: int):
-    """Dedicated Admin-only endpoint to set or clear Net +/- and # on LRC overrides."""
+    """Dedicated Admin-only endpoint to set or clear Bekman's, Net +/-, and # on LRC overrides."""
     req_obj = get_object_or_404(DriverChangeRequest, pk=pk)
     clear_override = bool(request.POST.get("clear_override"))
+    raw_bekmans = request.POST.get("bekmans_override")
     raw_net = (request.POST.get("net_change_override") or "").strip()
     raw_lrc = (request.POST.get("lrc_count_override") or "").strip()
     override_reason = (request.POST.get("override_reason") or "").strip()[:200]
 
+    bekmans_override = None
     net_override = None
     lrc_override = None
     if not clear_override:
+        bekmans_override, bekmans_err = parse_bekmans_override_value(raw_bekmans)
+        if bekmans_err:
+            return HttpResponse(bekmans_err, status=400)
         if raw_net != "":
             try:
                 net_override = int(raw_net)
@@ -766,24 +876,22 @@ def override_request(request, pk: int):
                 return HttpResponse("# on LRC Override must be a non-negative integer.", status=400)
 
     with transaction.atomic():
-        if clear_override:
-            req_obj.net_change_override = None
-            req_obj.lrc_count_override = None
-            req_obj.override_reason = ""
-            req_obj.overridden_by = None
-            req_obj.overridden_at = None
-        else:
-            req_obj.net_change_override = net_override
-            req_obj.lrc_count_override = lrc_override
-            req_obj.override_reason = override_reason
-            if req_obj.has_admin_override:
-                req_obj.overridden_by = request.user
-                req_obj.overridden_at = timezone.now()
-            else:
-                req_obj.overridden_by = None
-                req_obj.overridden_at = None
+        _apply_admin_overrides(
+            req_obj,
+            actor=request.user,
+            clear_override=clear_override,
+            bekmans_override=bekmans_override,
+            net_change_override=net_override,
+            lrc_count_override=lrc_override,
+            override_reason=override_reason,
+        )
         req_obj.save(
             update_fields=[
+                "bekmans_override",
+                "bekmans_done",
+                "bekmans_done_at",
+                "bekmans_done_by",
+                "completed_at",
                 "net_change_override",
                 "lrc_count_override",
                 "override_reason",
@@ -799,11 +907,14 @@ def override_request(request, pk: int):
             action="DRIVER_REQUEST_OVERRIDDEN",
             diff_json={
                 "medallion_no": req_obj.medallion_no,
+                "bekmans_override": req_obj.bekmans_override,
                 "net_change_override": req_obj.net_change_override,
                 "lrc_count_override": req_obj.lrc_count_override,
                 "override_reason": req_obj.override_reason,
             },
         )
+
+    safe_reconcile_open_driver_requests([req_obj.pk])
 
     messages.success(request, f"Updated Admin overrides for medallion {req_obj.medallion_no}.")
     return redirect("driver_requests:edit", pk=req_obj.pk)
@@ -906,6 +1017,8 @@ def lookup_driver(request):
 @require_GET
 def export_csv(request):
     """Export filtered Add / Remove Drivers requests to CSV."""
+    safe_reconcile_open_driver_requests()
+
     filters = _parse_board_filters(request)
     rows = list(_build_filtered_queryset(filters))
     enrich_requests_with_live_bekmans(rows)
@@ -932,10 +1045,10 @@ def export_csv(request):
             "Add Timing",
             "Remove Timing",
             "MVR Paid",
-            "Bekman's Done",
+            "Bekman's Status",
             "Curb Done",
             "Charged Done",
-            "HIC Done",
+            "INS",
             "Status",
             "Notes",
         ]
@@ -971,10 +1084,10 @@ def export_csv(request):
                 sanitize_csv_cell(req.get_add_timing_display() if req.add_timing else ""),
                 sanitize_csv_cell(req.get_remove_timing_display() if req.remove_timing else ""),
                 sanitize_csv_cell(req.mvr_display),
-                sanitize_csv_cell("Yes" if req.bekmans_done else "No"),
+                sanitize_csv_cell(req.bekmans_status_mode),
                 sanitize_csv_cell("Yes" if req.curb_done else "No"),
                 sanitize_csv_cell("Yes" if req.charged_done else "No"),
-                sanitize_csv_cell("Yes" if req.hic_done else "No"),
+                sanitize_csv_cell("Yes" if req.ins_done else "No"),
                 sanitize_csv_cell(status_label),
                 sanitize_csv_cell(req.notes),
             ]

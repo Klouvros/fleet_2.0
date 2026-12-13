@@ -5,6 +5,7 @@ VALID_REMOVE_TIMINGS = {choice[0] for choice in DriverChangeRequest.RemoveTiming
 VALID_MVR_STATUSES = {choice[0] for choice in DriverChangeRequest.MvrPaymentStatus.choices}
 
 ADMIN_OVERRIDE_POST_KEYS = (
+    "bekmans_override",
     "net_change_override",
     "lrc_count_override",
     "override_reason",
@@ -12,11 +13,27 @@ ADMIN_OVERRIDE_POST_KEYS = (
 )
 
 
+def parse_bekmans_override_value(raw) -> tuple[bool | None, str | None]:
+    """
+    Parse Admin Bekman's override form value into (None | True | False, error_message).
+    """
+    if raw is None:
+        return None, None
+    cleaned = str(raw).strip().lower()
+    if cleaned in ("", "auto", "none"):
+        return None, None
+    if cleaned in ("done", "true", "1", "force_done"):
+        return True, None
+    if cleaned in ("pending", "false", "0", "force_pending"):
+        return False, None
+    return None, "Invalid Bekman's Override selection."
+
+
 def post_contains_override_fields(post_data) -> bool:
     """Return True if POST payload attempts to set or clear any Admin override field."""
     if post_data.get("clear_override"):
         return True
-    for key in ("net_change_override", "lrc_count_override", "override_reason"):
+    for key in ("bekmans_override", "net_change_override", "lrc_count_override", "override_reason"):
         raw = post_data.get(key)
         if raw is not None and str(raw).strip() != "":
             return True
@@ -108,13 +125,18 @@ def parse_and_validate_driver_request(
 
     if allow_admin_overrides:
         clear_override = bool(post_data.get("clear_override"))
+        raw_bekmans = post_data.get("bekmans_override")
         raw_net = (post_data.get("net_change_override") or "").strip()
         raw_lrc = (post_data.get("lrc_count_override") or "").strip()
         override_reason = (post_data.get("override_reason") or "").strip()[:200]
 
+        bekmans_override = None
         net_override = None
         lrc_override = None
         if not clear_override:
+            bekmans_override, bekmans_err = parse_bekmans_override_value(raw_bekmans)
+            if bekmans_err:
+                errors.append(bekmans_err)
             if raw_net != "":
                 try:
                     net_override = int(raw_net)
@@ -131,6 +153,7 @@ def parse_and_validate_driver_request(
         cleaned.update(
             {
                 "clear_override": clear_override,
+                "bekmans_override": bekmans_override,
                 "net_change_override": net_override,
                 "lrc_count_override": lrc_override,
                 "override_reason": "" if clear_override else override_reason,

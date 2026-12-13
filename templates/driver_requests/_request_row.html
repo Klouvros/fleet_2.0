@@ -136,8 +136,42 @@
         {% endif %}
     </td>
 
-    <!-- 4 Inline 1-Click Server-Driven Fulfillment Toggles -->
-    {% for st in req.step_states %}
+    <!-- Bekman's Status Pill (Auto-Reconciled; Read-Only on Table) -->
+    <td class="px-2 py-2.5 text-center align-top whitespace-nowrap">
+        {% if req.bekmans_status_mode == 'AUTO_SYNCED' %}
+            <span title="Auto-synced from Bekman's{% if req.bekmans_done_at %}: {{ req.bekmans_done_at|date:'Y-m-d g:i A' }}{% endif %}"
+                  data-bekmans-status="AUTO_SYNCED"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>
+                Auto-Synced
+            </span>
+        {% elif req.bekmans_status_mode == 'OVERRIDE_DONE' %}
+            <span title="Admin Override Done{% if req.override_reason %}: {{ req.override_reason }}{% endif %}"
+                  data-bekmans-status="OVERRIDE_DONE"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                Override: Done
+            </span>
+        {% elif req.bekmans_status_mode == 'OVERRIDE_PENDING' %}
+            <span title="Admin Override Pending{% if req.override_reason %}: {{ req.override_reason }}{% endif %}"
+                  data-bekmans-status="OVERRIDE_PENDING"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-200">
+                Override: Pending
+            </span>
+        {% else %}
+            <span title="{{ req.pending_bekmans_summary|default:'Waiting for Bekman\'s sync' }}"
+                  data-bekmans-status="AUTO_WAITING"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+                <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                Waiting
+            </span>
+        {% endif %}
+        {% if req.bekmans_done_at %}
+            <div class="text-[9px] font-mono text-slate-400 leading-none mt-0.5">{{ req.bekmans_done_at|date:"m/d" }}</div>
+        {% endif %}
+    </td>
+
+    <!-- 3 Inline 1-Click Server-Driven Fulfillment Toggles (Curb, Charged, INS) -->
+    {% for st in req.manual_step_states %}
         <td class="px-2 py-2.5 text-center align-top"
             title="{{ st.label }}{% if st.done_at %}: {{ st.done_at|date:'Y-m-d g:i A' }}{% if st.done_by %} by {{ st.done_by.username }}{% endif %}{% endif %}">
             {% if can_write and not req.is_cancelled %}

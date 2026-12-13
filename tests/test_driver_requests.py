@@ -10,7 +10,9 @@ from apps.driver_requests.services import (
     enrich_requests_with_live_bekmans,
     lookup_driver_profile,
     lookup_medallion_drivers,
+    reconcile_open_driver_requests,
 )
+from sync_worker.seed_mock_pos import seed_mock_pos
 
 
 def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
@@ -283,7 +285,7 @@ def test_live_bekmans_lookup_endpoints_omit_internal_ids_and_reconcile(
 
 
 @pytest.mark.django_db
-def test_htmx_fulfillment_toggles_mvr_update_and_transition_to_completed(client):
+def test_htmx_fulfillment_toggles_mvr_update_ins_and_transition_to_completed(client):
     ops_user = _make_user("ops_dr_toggle", "Operations", modules=["driver_requests"])
     assert client.login(username=ops_user.username, password="StrongPass#2026!")
 
@@ -294,11 +296,32 @@ def test_htmx_fulfillment_toggles_mvr_update_and_transition_to_completed(client)
         bekmans_active_before=1,
         auto_net_change=1,
         auto_lrc_count=2,
+        bekmans_done=True,
+        bekmans_override=True,
         submitted_by=ops_user,
     )
     DriverChangeItem.objects.create(
         request=req, action=DriverChangeItem.Action.ADD, hack_license="6100100"
     )
+
+    # 0. Manual Bekman's toggle & legacy HIC toggle are rejected cleanly
+    assert client.post(
+        reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": "bekmans"}),
+        {"value": "0", "tab": "open"},
+    ).status_code == 403
+    assert client.post(
+        reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": "hic"}),
+        {"value": "1", "tab": "open"},
+    ).status_code == 400
+
+    # Zero HIC references on dashboard HTML or CSV export
+    dash_html = client.get(reverse("driver_requests:dashboard") + "?tab=open").content.decode()
+    assert "HIC" not in dash_html
+    assert "Pending INS / Charged" in dash_html
+    assert "Missing INS" in dash_html
+    csv_text = client.get(reverse("driver_requests:export") + "?tab=open").content.decode()
+    assert "HIC" not in csv_text
+    assert ",INS," in csv_text
 
     # 1. Inline MVR Paid HTMX update persists and writes AuditLog
     resp_mvr = client.post(
@@ -315,8 +338,8 @@ def test_htmx_fulfillment_toggles_mvr_update_and_transition_to_completed(client)
         action="DRIVER_REQUEST_MVR_UPDATED",
     ).exists()
 
-    # 2. First 3 fulfillment toggles return updated <tr> + OOB KPI strip and stay in Open Queue
-    for step in ("bekmans", "curb", "charged"):
+    # 2. Curb & Charged toggles return updated <tr> + OOB KPI strip and stay in Open Queue
+    for step in ("curb", "charged"):
         resp_step = client.post(
             reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": step}),
             {"value": "1", "tab": "open"},
@@ -329,39 +352,52 @@ def test_htmx_fulfillment_toggles_mvr_update_and_transition_to_completed(client)
         assert 'hx-swap-oob="true"' in html
 
     req.refresh_from_db()
-    assert req.bekmans_done is True
-    assert req.bekmans_done_by == ops_user
-    assert req.bekmans_done_at is not None
     assert req.curb_done is True
+    assert req.curb_done_by == ops_user
+    assert req.curb_done_at is not None
     assert req.charged_done is True
-    assert req.hic_done is False
+    assert req.ins_done is False
+    assert req.completed_at is None
     assert req.is_open is True
 
-    # 3. 4th fulfillment toggle transitions request to Completed and removes <tr> from Live Queue
-    resp_4th = client.post(
-        reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": "hic"}),
+    # 3. INS toggle completes the 4th step, stamps completed_at, and removes <tr> from Live Queue
+    resp_ins = client.post(
+        reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": "ins"}),
         {"value": "1", "tab": "open"},
         HTTP_HX_REQUEST="true",
     )
-    assert resp_4th.status_code == 200
-    html_4th = resp_4th.content.decode()
-    assert f'id="dr-row-{req.pk}"' not in html_4th
-    assert 'id="dr-kpi-strip"' in html_4th
+    assert resp_ins.status_code == 200
+    html_ins = resp_ins.content.decode()
+    assert f'id="dr-row-{req.pk}"' not in html_ins
+    assert 'id="dr-kpi-strip"' in html_ins
 
     req.refresh_from_db()
+    assert req.ins_done is True
     assert req.is_completed is True
+    assert req.completed_at is not None
     assert req.is_open is False
     assert AuditLog.objects.filter(
         module="driver_requests",
         record_id=str(req.pk),
         action="DRIVER_REQUEST_STEP_TOGGLED",
-    ).count() == 4
+    ).count() == 3
 
     # Verify it disappeared from ?tab=open and appears on ?tab=completed
     open_html = client.get(reverse("driver_requests:dashboard") + "?tab=open").content.decode()
     comp_html = client.get(reverse("driver_requests:dashboard") + "?tab=completed").content.decode()
     assert f'id="dr-row-{req.pk}"' not in open_html
     assert f'id="dr-row-{req.pk}"' in comp_html
+
+    # Unchecking INS on Completed tab clears completed_at and moves it back to Open Queue
+    resp_reopen = client.post(
+        reverse("driver_requests:toggle_step", kwargs={"pk": req.pk, "step": "ins"}),
+        {"value": "0", "tab": "completed"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert resp_reopen.status_code == 200
+    req.refresh_from_db()
+    assert req.completed_at is None
+    assert req.is_open is True
 
 
 @pytest.mark.django_db
@@ -430,6 +466,15 @@ def test_admin_overrides_rbac_cancel_delete_and_csv_sanitization(client):
             "net_change_override": "5",
         },
     ).status_code == 403
+    assert client.post(
+        reverse("driver_requests:edit", kwargs={"pk": req.pk}),
+        {
+            "medallion_no": "6M33",
+            "add_hack_license": ["6200200"],
+            "add_timing": "EARLIEST",
+            "bekmans_override": "done",
+        },
+    ).status_code == 403
     assert client.post(reverse("driver_requests:delete", kwargs={"pk": req.pk})).status_code == 403
 
     # 4. Admin sets & clears overrides cleanly
@@ -439,7 +484,7 @@ def test_admin_overrides_rbac_cancel_delete_and_csv_sanitization(client):
         reverse("driver_requests:override", kwargs={"pk": req.pk}),
         {
             "net_change_override": "0",
-            "lrc_count_override": "1",
+            "lrc_count_override": "4",
             "override_reason": "Driver already left prior week",
         },
     )
@@ -447,13 +492,13 @@ def test_admin_overrides_rbac_cancel_delete_and_csv_sanitization(client):
     req.refresh_from_db()
     assert req.has_admin_override is True
     assert req.effective_net_change == 0
-    assert req.effective_lrc_count == 1
+    assert req.effective_lrc_count == 4
     assert req.overridden_by == admin
     assert AuditLog.objects.filter(
         module="driver_requests", record_id=str(req.pk), action="DRIVER_REQUEST_OVERRIDDEN"
     ).exists()
 
-    # Clear override reverts to auto values
+    # Clear override reverts to auto values (reconciled live LRC = 0 active on 6M33 + 1 pending add = 1)
     resp_clear = client.post(
         reverse("driver_requests:override", kwargs={"pk": req.pk}),
         {"clear_override": "1"},
@@ -462,7 +507,8 @@ def test_admin_overrides_rbac_cancel_delete_and_csv_sanitization(client):
     req.refresh_from_db()
     assert req.has_admin_override is False
     assert req.effective_net_change == 1
-    assert req.effective_lrc_count == 2
+    assert req.effective_lrc_count == req.auto_lrc_count
+    assert req.effective_lrc_count == 1
 
     # 5. Admin cannot delete an open request (400), but can cancel then delete it
     assert client.post(reverse("driver_requests:delete", kwargs={"pk": req.pk})).status_code == 400
@@ -521,3 +567,233 @@ def test_ops_scorecard_driver_requests_card_visibility_severity_and_cancel(clien
         c["key"] for c in resp_cancelled.context["attention_cards"]
     }
     assert 'data-dashboard-state="all-clear"' in resp_cancelled.content.decode()
+
+
+@pytest.mark.django_db
+def test_auto_reconciliation_add_remove_revert_and_auto_complete(seeded_pos_mirror):
+    _seed_driver_requests_mirror(seeded_pos_mirror)
+    try:
+        # 1. Open ADD request (6016706 onto 4D97) starts bekmans_done=False; Curb/Charged/INS already done
+        req_add = DriverChangeRequest.objects.create(
+            medallion_no="4D97",
+            request_type=DriverChangeRequest.RequestType.ADD,
+            add_timing=DriverChangeRequest.AddTiming.EARLIEST,
+            bekmans_active_before=2,
+            auto_net_change=1,
+            auto_lrc_count=3,
+            curb_done=True,
+            charged_done=True,
+            ins_done=True,
+        )
+        DriverChangeItem.objects.create(
+            request=req_add, action=DriverChangeItem.Action.ADD, hack_license="6016706"
+        )
+
+        # Open REMOVE request (5261583 off 4D97) starts bekmans_done=False (not yet complete on other steps)
+        req_rem = DriverChangeRequest.objects.create(
+            medallion_no="4D97",
+            request_type=DriverChangeRequest.RequestType.REMOVE,
+            remove_timing=DriverChangeRequest.RemoveTiming.IMMEDIATE,
+            bekmans_active_before=2,
+            auto_net_change=-1,
+            auto_lrc_count=1,
+        )
+        DriverChangeItem.objects.create(
+            request=req_rem, action=DriverChangeItem.Action.REMOVE, hack_license="5261583"
+        )
+
+        # Before Bekman's changes: both stay bekmans_done=False
+        reconcile_open_driver_requests()
+        req_add.refresh_from_db()
+        req_rem.refresh_from_db()
+        assert req_add.bekmans_done is False
+        assert req_add.completed_at is None
+        assert req_rem.bekmans_done is False
+
+        # 2. Simulate Bekman's adding 6016706 to 4D97 (status_id=1) & archiving 5261583 (status_id=2)
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET medallion_no = '4D97', status_id = 1 WHERE driver_id = 9603;"
+            )
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET status_id = 2 WHERE driver_id = 9601;"
+            )
+        seeded_pos_mirror.commit()
+
+        res = reconcile_open_driver_requests()
+        assert res["skipped"] is False
+        assert res["auto_completed"] == 1
+
+        req_add.refresh_from_db()
+        req_rem.refresh_from_db()
+        # req_add had Curb/Charged/INS already done -> auto-reconciles AND auto-completes!
+        assert req_add.bekmans_done is True
+        assert req_add.bekmans_done_at is not None
+        assert req_add.completed_at is not None
+        assert req_add.is_completed is True
+        assert AuditLog.objects.filter(
+            module="driver_requests",
+            record_id=str(req_add.pk),
+            action="DRIVER_REQUEST_BEKMANS_AUTO_RECONCILED",
+        ).exists()
+        assert AuditLog.objects.filter(
+            module="driver_requests",
+            record_id=str(req_add.pk),
+            action="DRIVER_REQUEST_AUTO_COMPLETED",
+        ).exists()
+
+        # req_rem auto-reconciled Bekman's, still open waiting for Curb/Charged/INS
+        assert req_rem.bekmans_done is True
+        assert req_rem.completed_at is None
+
+        # 3. Revert 5261583 back to active on 4D97 before req_rem is completed -> bekmans_done reverts to False
+        #    Meanwhile remove 6016706 from 4D97 -> req_add is FROZEN (completed_at set) and MUST stay completed!
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET status_id = 0 WHERE driver_id = 9601;"
+            )
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET status_id = 2 WHERE driver_id = 9603;"
+            )
+        seeded_pos_mirror.commit()
+
+        reconcile_open_driver_requests()
+        req_rem.refresh_from_db()
+        req_add.refresh_from_db()
+
+        assert req_rem.bekmans_done is False
+        assert req_rem.bekmans_done_at is None
+        assert AuditLog.objects.filter(
+            module="driver_requests",
+            record_id=str(req_rem.pk),
+            action="DRIVER_REQUEST_BEKMANS_RECONCILE_REVERTED",
+        ).exists()
+
+        # Frozen completed request MUST remain untouched
+        assert req_add.bekmans_done is True
+        assert req_add.completed_at is not None
+        assert req_add.is_completed is True
+    finally:
+        _cleanup_driver_requests_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_empty_mirror_safety_guard_prevents_false_remove_reconciliation(seeded_pos_mirror):
+    # Temporarily clear all active drivers from pos_drivers (simulating empty/uninitialized mirror)
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE status_id IN (0, 1);")
+    seeded_pos_mirror.commit()
+
+    try:
+        req_rem = DriverChangeRequest.objects.create(
+            medallion_no="4D97",
+            request_type=DriverChangeRequest.RequestType.REMOVE,
+            remove_timing=DriverChangeRequest.RemoveTiming.IMMEDIATE,
+            bekmans_active_before=2,
+            auto_net_change=-1,
+            auto_lrc_count=1,
+        )
+        DriverChangeItem.objects.create(
+            request=req_rem, action=DriverChangeItem.Action.REMOVE, hack_license="5261583"
+        )
+
+        res = reconcile_open_driver_requests()
+        assert res["skipped"] is True
+        req_rem.refresh_from_db()
+        assert req_rem.bekmans_done is False
+        assert req_rem.auto_lrc_count == 1
+    finally:
+        seed_mock_pos(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_live_lrc_reconciliation_and_admin_bekmans_override_protection(
+    client, seeded_pos_mirror
+):
+    _seed_driver_requests_mirror(seeded_pos_mirror)
+    admin = _make_user("admin_dr_bek_ov", "Admin")
+    assert client.login(username=admin.username, password="StrongPass#2026!")
+
+    try:
+        # 4D97 has 2 active drivers (5261583, 5261584); request adds 6016706 -> projected LRC = 3
+        req = DriverChangeRequest.objects.create(
+            medallion_no="4D97",
+            request_type=DriverChangeRequest.RequestType.ADD,
+            add_timing=DriverChangeRequest.AddTiming.EARLIEST,
+            bekmans_active_before=2,
+            auto_net_change=1,
+            auto_lrc_count=3,
+        )
+        DriverChangeItem.objects.create(
+            request=req, action=DriverChangeItem.Action.ADD, hack_license="6016706"
+        )
+
+        # Another driver (5261584) leaves 4D97 directly in Bekman's -> live_count=1, pending_adds=1 -> auto_lrc_count=2
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("UPDATE pos_mirror.pos_drivers SET status_id = 2 WHERE driver_id = 9602;")
+        seeded_pos_mirror.commit()
+
+        reconcile_open_driver_requests()
+        req.refresh_from_db()
+        assert req.auto_lrc_count == 2
+        assert req.effective_lrc_count == 2
+        assert req.bekmans_done is False
+
+        # Once 6016706 lands on 4D97 -> live_count=2, pending_adds=0 -> auto_lrc_count stays 2 (no double-count!)
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET medallion_no = '4D97', status_id = 1 WHERE driver_id = 9603;"
+            )
+        seeded_pos_mirror.commit()
+
+        reconcile_open_driver_requests()
+        req.refresh_from_db()
+        assert req.auto_lrc_count == 2
+        assert req.bekmans_done is True
+
+        # Now move 6016706 off 4D97, then have Admin set bekmans_override=Force Done + lrc_count_override=5
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET medallion_no = '8K10' WHERE driver_id = 9603;"
+            )
+        seeded_pos_mirror.commit()
+
+        resp_force = client.post(
+            reverse("driver_requests:override", kwargs={"pk": req.pk}),
+            {
+                "bekmans_override": "done",
+                "lrc_count_override": "5",
+                "override_reason": "Manual exception verified",
+            },
+        )
+        assert resp_force.status_code == 302
+        req.refresh_from_db()
+        assert req.bekmans_override is True
+        assert req.bekmans_done is True
+        assert req.bekmans_status_mode == "OVERRIDE_DONE"
+        assert req.effective_lrc_count == 5
+
+        # Running reconciliation MUST NOT overwrite Admin's Force Done back to False or lose lrc_count_override
+        reconcile_open_driver_requests()
+        req.refresh_from_db()
+        assert req.bekmans_override is True
+        assert req.bekmans_done is True
+        assert req.effective_lrc_count == 5
+
+        # Admin resets bekmans_override to Auto (None) -> reconciliation immediately flips bekmans_done to False
+        resp_auto = client.post(
+            reverse("driver_requests:override", kwargs={"pk": req.pk}),
+            {
+                "bekmans_override": "auto",
+                "lrc_count_override": "",
+                "override_reason": "",
+            },
+        )
+        assert resp_auto.status_code == 302
+        req.refresh_from_db()
+        assert req.bekmans_override is None
+        assert req.bekmans_done is False
+        assert req.bekmans_status_mode == "AUTO_WAITING"
+        assert req.effective_lrc_count == 2
+    finally:
+        _cleanup_driver_requests_mirror(seeded_pos_mirror)
