@@ -74,6 +74,9 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert "GETDATE() - 7" not in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "1094, 1095, 1097" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "V_DRIVER_LEASE_CARD" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
+    assert "DRIVER_LEASE_CARD" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
+    assert "rc.lease_cardid = dlc.lease_cardid" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
+    assert "dlc.active = 1" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
     assert "LEASE_CARD_STATUS = 'SE'" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
 
 
@@ -489,6 +492,21 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
         assert pass3["drivers_modified"] == 0
         assert pass3["presets_modified"] == 0
         assert pass3["total_modified"] == 1
+
+        # Pass 4: omitting previously synced lease card prunes the stale row cleanly
+        pass4 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[tuple(updated_owner_row)],
+            medallions=[medallion_row],
+            drivers=[driver_row],
+            presets=[preset_row],
+            driver_lease_cards=[],
+        )
+        assert pass4["driver_lease_cards"] == 0
+        assert pass4["driver_lease_cards_modified"] >= 1
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = '5481001';")
+            assert cur.fetchone()[0] == 0
     finally:
         with sync_writer_conn.cursor() as cur:
             cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = '5481001';")

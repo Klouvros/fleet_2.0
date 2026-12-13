@@ -10,6 +10,7 @@ from apps.driver_requests.models import CurbApiSettings
 
 CURB_SOAP_NAMESPACE = "https://www.taxitronic.org/VTS_SERVICE/"
 CURB_READ_CAB_DRIVERS_SOAP_ACTION = '"https://www.taxitronic.org/VTS_SERVICE/Read_CabDrivers"'
+CURB_IGNORED_DRIVER_IDS = frozenset({"111333"})
 
 
 def normalize_curb_hack(hack: str) -> str:
@@ -52,7 +53,7 @@ def parse_read_cab_drivers_result(raw_result: str) -> tuple[bool, set[str], str]
     drivers: set[str] = set()
     for token in payload.split(","):
         cleaned = normalize_curb_hack(token)
-        if cleaned:
+        if cleaned and cleaned not in CURB_IGNORED_DRIVER_IDS:
             drivers.add(cleaned)
     return True, drivers, ""
 
