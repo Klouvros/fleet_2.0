@@ -1,9 +1,11 @@
 """JustCall SMS v2.1 API client, audience resolver, batch worker, and daily automations."""
 
 import math
+import os
 import re
 import time
 from datetime import date, datetime, timedelta
+from urllib.parse import urlparse
 
 import requests
 from django.db import DatabaseError
@@ -14,20 +16,122 @@ from apps.balances.services import normalize_lease_type
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
 from apps.pos_mirror.models import PosDriver, PosMedallion
 from apps.sms.models import (
+    ALLOWED_MMS_CONTENT_TYPES,
     MAX_SMS_LENGTH,
     JustCallSettings,
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
+    SmsMediaAsset,
     SmsMessageLog,
     SmsOptOut,
 )
 
 JUSTCALL_SEND_URL = "https://api.justcall.io/v2.1/texts/new"
+ALLOWED_MMS_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif"})
+MAX_MMS_FILES = 10
+MAX_MMS_TOTAL_BYTES = 5 * 1024 * 1024
 MERGE_TAG_PATTERN = re.compile(
     r"\{(NAME|MEDALLION|INSPECTION|MILERUN|STATE_INSPECTION)\}",
     re.IGNORECASE,
 )
+
+
+def detect_image_content_type(header_bytes: bytes) -> str:
+    """Strictly detect JPEG, PNG, or GIF from magic bytes (rejects SVG, HTML, text, executables)."""
+    if not header_bytes:
+        return ""
+    if header_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return ""
+
+
+def parse_and_validate_media_urls(raw: str) -> list[str]:
+    """Parse optional comma/newline-separated public HTTPS image URLs."""
+    tokens = [tok.strip() for tok in re.split(r"[\r\n,]+", raw or "") if tok.strip()]
+    urls: list[str] = []
+    seen: set[str] = set()
+    for url in tokens:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(
+                f"Invalid media URL '{url[:80]}'. Only public https:// image URLs are allowed."
+            )
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    if len(urls) > MAX_MMS_FILES:
+        raise ValueError(f"At most {MAX_MMS_FILES} MMS images can be attached per message.")
+    return urls
+
+
+def save_uploaded_mms_files(
+    uploaded_files,
+    *,
+    uploaded_by=None,
+    existing_media_urls: str = "",
+    base_url: str | None = None,
+) -> str:
+    """
+    Validate uploaded MMS images (JPG/PNG/GIF magic bytes + extension, max 10 total, <= 5 MB total),
+    persist SmsMediaAsset rows, and return combined comma-separated public HTTPS URLs.
+    """
+    urls = parse_and_validate_media_urls(existing_media_urls)
+    files = [f for f in (uploaded_files or []) if f]
+    if not files:
+        return ",".join(urls)
+
+    if len(urls) + len(files) > MAX_MMS_FILES:
+        raise ValueError(f"At most {MAX_MMS_FILES} MMS images can be attached per message.")
+
+    validated: list[tuple[object, str, str, int]] = []
+    cumulative_bytes = 0
+    for f in files:
+        orig_name = os.path.basename(getattr(f, "name", "") or "image")[:200]
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in ALLOWED_MMS_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported file '{orig_name}'. Only JPG, PNG, and GIF images are allowed for MMS."
+            )
+
+        size = int(getattr(f, "size", 0) or 0)
+        if size <= 0:
+            raise ValueError(f"Uploaded file '{orig_name}' is empty.")
+        cumulative_bytes += size
+        if cumulative_bytes > MAX_MMS_TOTAL_BYTES:
+            raise ValueError("Total MMS attachment size cannot exceed 5 MB.")
+
+        pos = f.tell() if hasattr(f, "tell") else 0
+        header = f.read(16)
+        if hasattr(f, "seek"):
+            f.seek(pos)
+
+        detected_ct = detect_image_content_type(header)
+        if detected_ct not in ALLOWED_MMS_CONTENT_TYPES:
+            raise ValueError(
+                f"File '{orig_name}' is not a valid JPG, PNG, or GIF image."
+            )
+
+        validated.append((f, orig_name, detected_ct, size))
+
+    for f, orig_name, detected_ct, size in validated:
+        asset = SmsMediaAsset(
+            original_filename=orig_name,
+            content_type=detected_ct,
+            size_bytes=size,
+            uploaded_by=uploaded_by,
+        )
+        asset.file.save(orig_name, f, save=False)
+        asset.save()
+        pub_url = asset.get_public_url(base_url=base_url)
+        if pub_url not in urls:
+            urls.append(pub_url)
+
+    return ",".join(urls)
 
 
 def sanitize_csv_cell(value) -> str:
@@ -129,6 +233,7 @@ def call_justcall_api(
     settings_obj: JustCallSettings | None = None,
     retry_count: int = 0,
     sleep_fn=time.sleep,
+    media_urls: str = "",
 ) -> dict:
     """
     Send an SMS via JustCall v2.1 API with header-aware 429 backoff (up to 2 retries).
@@ -177,6 +282,10 @@ def call_justcall_api(
             "error": "Unable to decrypt stored JustCall API credentials.",
         }
 
+    cleaned_media_urls = ",".join(
+        u.strip() for u in (media_urls or "").split(",") if u.strip()
+    )
+
     headers = {
         "Authorization": f"{api_key}:{api_secret}",
         "Content-Type": "application/json",
@@ -187,6 +296,8 @@ def call_justcall_api(
         "contact_number": cleaned_to,
         "body": body,
     }
+    if cleaned_media_urls:
+        payload["media_url"] = cleaned_media_urls
 
     try:
         response = requests.post(
@@ -214,6 +325,7 @@ def call_justcall_api(
                 settings_obj=config,
                 retry_count=retry_count + 1,
                 sleep_fn=sleep_fn,
+                media_urls=cleaned_media_urls,
             )
         return {
             "success": False,
@@ -596,6 +708,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                     error_details="Opted out",
                     dedup_key=rec.dedup_key,
                     message_body=rec.rendered_body,
+                    media_urls=rec.media_urls,
                     sent_by=job.created_by,
                 )
                 job.skipped_count += 1
@@ -625,6 +738,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                     error_details="Duplicate dedup key already SENT",
                     dedup_key=rec.dedup_key,
                     message_body=rec.rendered_body,
+                    media_urls=rec.media_urls,
                     sent_by=job.created_by,
                 )
                 job.skipped_count += 1
@@ -651,6 +765,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                     error_details="SMS dispatch disabled in Admin Settings",
                     dedup_key=rec.dedup_key,
                     message_body=rec.rendered_body,
+                    media_urls=rec.media_urls,
                     sent_by=job.created_by,
                 )
                 job.skipped_count += 1
@@ -664,6 +779,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                 rec.rendered_body,
                 settings_obj=config,
                 sleep_fn=sleep_fn,
+                media_urls=rec.media_urls,
             )
             if api_res["success"]:
                 rec.status = SmsBatchRecipient.Status.SENT
@@ -690,6 +806,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                     provider_message_id=api_res["id"],
                     dedup_key=rec.dedup_key,
                     message_body=rec.rendered_body,
+                    media_urls=rec.media_urls,
                     sent_by=job.created_by,
                 )
                 job.sent_count += 1
@@ -713,6 +830,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
                     error_details=rec.error_message,
                     dedup_key=rec.dedup_key,
                     message_body=rec.rendered_body,
+                    media_urls=rec.media_urls,
                     sent_by=job.created_by,
                 )
                 job.failed_count += 1
@@ -792,6 +910,7 @@ def preview_daily_automations(today: date | None = None) -> list[dict]:
                     "already_sent": dedup_key in sent_dedup_keys,
                     "dedup_key": dedup_key,
                     "rendered_body": rendered_body,
+                    "media_urls": (rule.media_urls or "").strip(),
                     "target_date": target_date,
                 }
             )
@@ -884,6 +1003,7 @@ def run_daily_automations(
                     error_details="Missing or invalid cell phone number in Bekman's",
                     dedup_key=m["dedup_key"],
                     message_body=m["rendered_body"],
+                    media_urls=m.get("media_urls", ""),
                     sent_by=actor,
                 )
                 existing_log_keys.add(m["dedup_key"])
@@ -902,6 +1022,7 @@ def run_daily_automations(
                     error_details="Opted out",
                     dedup_key=m["dedup_key"],
                     message_body=m["rendered_body"],
+                    media_urls=m.get("media_urls", ""),
                     sent_by=actor,
                 )
                 existing_log_keys.add(m["dedup_key"])
@@ -918,10 +1039,12 @@ def run_daily_automations(
             by_rule.setdefault(item["rule_title"], []).append(item)
 
         for rule_title, rule_items in by_rule.items():
+            rule_media_urls = rule_items[0].get("media_urls", "")
             job = SmsBatchJob.objects.create(
                 label=rule_title,
                 source=SmsBatchJob.Source.AUTO,
                 message_template=rule_items[0]["rendered_body"],
+                media_urls=rule_media_urls,
                 status=SmsBatchJob.Status.QUEUED,
                 total_count=len(rule_items),
                 created_by=actor,
@@ -935,6 +1058,7 @@ def run_daily_automations(
                         driver_name=item["driver_name"],
                         phone=item["phone"],
                         rendered_body=item["rendered_body"],
+                        media_urls=item.get("media_urls", ""),
                         dedup_key=item["dedup_key"],
                     )
                     for item in rule_items

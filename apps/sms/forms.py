@@ -7,9 +7,12 @@ from apps.sms.services import clean_phone
 def _hour_choices() -> list[tuple[int, str]]:
     choices = []
     for h in range(24):
-        suffix = "AM" if h < 12 else "PM"
+        next_h = (h + 1) % 24
+        s_suffix = "AM" if h < 12 else "PM"
+        e_suffix = "AM" if next_h < 12 else "PM"
         h12 = h % 12 or 12
-        choices.append((h, f"{h12}:00 {suffix} ET"))
+        nh12 = next_h % 12 or 12
+        choices.append((h, f"{h12}:00 {s_suffix} – {nh12}:00 {e_suffix} ET"))
     return choices
 
 
@@ -33,7 +36,7 @@ class JustCallSettingsForm(forms.Form):
     daily_trigger_hour = forms.TypedChoiceField(
         choices=_hour_choices(),
         coerce=int,
-        initial=9,
+        initial=8,
     )
 
     def clean_from_number(self) -> str:

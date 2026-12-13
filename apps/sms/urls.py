@@ -17,6 +17,7 @@ urlpatterns = [
     path("templates/<int:pk>/delete/", views.template_delete, name="template_delete"),
     path("automations/preview/", views.automations_preview, name="automations_preview"),
     path("automations/run/", views.automations_run, name="automations_run"),
+    path("automations/schedule/", views.automations_schedule_update, name="automations_schedule"),
     path("automations/create/", views.rule_create, name="rule_create"),
     path("automations/<int:pk>/edit/", views.rule_edit, name="rule_edit"),
     path("automations/<int:pk>/toggle/", views.rule_toggle, name="rule_toggle"),

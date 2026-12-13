@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -5,6 +7,45 @@ from django.db import models
 from apps.notifications.crypto import decrypt_secret, encrypt_secret
 
 MAX_SMS_LENGTH = 1600
+ALLOWED_MMS_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/gif"})
+
+
+def _split_media_urls(raw: str) -> list[str]:
+    return [u.strip() for u in (raw or "").split(",") if u.strip()]
+
+
+class SmsMediaAsset(models.Model):
+    """Uploaded MMS image asset served publicly via unguessable UUID token."""
+
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    file = models.FileField(upload_to="sms_media/%Y/%m/")
+    original_filename = models.CharField(max_length=200)
+    content_type = models.CharField(max_length=60)
+    size_bytes = models.PositiveIntegerField()
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "SMS Media Asset"
+        verbose_name_plural = "SMS Media Assets"
+
+    def get_public_url(self, base_url: str | None = None) -> str:
+        base = (
+            base_url
+            if base_url is not None
+            else getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com")
+        ).rstrip("/")
+        return f"{base}/sms-media/{self.token}/"
+
+    def __str__(self) -> str:
+        return f"{self.original_filename} ({self.token})"
 
 
 class JustCallSettings(models.Model):
@@ -20,7 +61,7 @@ class JustCallSettings(models.Model):
     )
     daily_automation_enabled = models.BooleanField(default=False)
     daily_trigger_hour = models.PositiveSmallIntegerField(
-        default=9,
+        default=8,
         validators=[MinValueValidator(0), MaxValueValidator(23)],
     )
     last_auto_run_at = models.DateTimeField(null=True, blank=True)
@@ -93,6 +134,16 @@ class JustCallSettings(models.Model):
         hour_12 = hour % 12 or 12
         return f"{hour_12}:00 {suffix} ET"
 
+    @property
+    def trigger_window_display(self) -> str:
+        start_h = int(self.daily_trigger_hour or 0) % 24
+        end_h = (start_h + 1) % 24
+        start_suffix = "AM" if start_h < 12 else "PM"
+        end_suffix = "AM" if end_h < 12 else "PM"
+        start_12 = start_h % 12 or 12
+        end_12 = end_h % 12 or 12
+        return f"{start_12}:00 {start_suffix} – {end_12}:00 {end_suffix} ET"
+
     def __str__(self) -> str:
         return f"JustCall Settings ({self.from_number or 'Not Configured'})"
 
@@ -102,6 +153,7 @@ class SmsTemplate(models.Model):
 
     title = models.CharField(max_length=120, unique=True)
     body = models.TextField()
+    media_urls = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     created_by = models.ForeignKey(
@@ -129,6 +181,10 @@ class SmsTemplate(models.Model):
         self.body = (self.body or "").strip()[:MAX_SMS_LENGTH]
         super().save(*args, **kwargs)
 
+    @property
+    def media_url_list(self) -> list[str]:
+        return _split_media_urls(self.media_urls)
+
     def __str__(self) -> str:
         return self.title
 
@@ -152,6 +208,7 @@ class SmsAutomationRule(models.Model):
         validators=[MinValueValidator(0), MaxValueValidator(90)],
     )
     template_body = models.TextField()
+    media_urls = models.TextField(blank=True, default="")
     is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -179,6 +236,10 @@ class SmsAutomationRule(models.Model):
         self.title = (self.title or "").strip()[:120]
         self.template_body = (self.template_body or "").strip()[:MAX_SMS_LENGTH]
         super().save(*args, **kwargs)
+
+    @property
+    def media_url_list(self) -> list[str]:
+        return _split_media_urls(self.media_urls)
 
     def __str__(self) -> str:
         return f"{self.title} ({self.days_before}d before {self.get_rule_type_display()})"
@@ -240,6 +301,7 @@ class SmsBatchJob(models.Model):
         db_index=True,
     )
     message_template = models.TextField()
+    media_urls = models.TextField(blank=True, default="")
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -281,6 +343,10 @@ class SmsBatchJob(models.Model):
     def is_active(self) -> bool:
         return self.status in (self.Status.QUEUED, self.Status.RUNNING)
 
+    @property
+    def media_url_list(self) -> list[str]:
+        return _split_media_urls(self.media_urls)
+
     def __str__(self) -> str:
         return f"#{self.pk} {self.label} ({self.status})"
 
@@ -305,6 +371,7 @@ class SmsBatchRecipient(models.Model):
     driver_name = models.CharField(max_length=150, blank=True, default="")
     phone = models.CharField(max_length=25)
     rendered_body = models.TextField()
+    media_urls = models.TextField(blank=True, default="")
     dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
     status = models.CharField(
         max_length=20,
@@ -367,6 +434,7 @@ class SmsMessageLog(models.Model):
     error_details = models.CharField(max_length=350, blank=True, default="")
     dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
     message_body = models.TextField(blank=True, default="")
+    media_urls = models.TextField(blank=True, default="")
     sent_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -379,6 +447,10 @@ class SmsMessageLog(models.Model):
         ordering = ["-created_at"]
         verbose_name = "SMS Message Log"
         verbose_name_plural = "SMS Message Logs"
+
+    @property
+    def media_url_list(self) -> list[str]:
+        return _split_media_urls(self.media_urls)
 
     def __str__(self) -> str:
         return f"{self.source} | {self.phone or self.medallion_no} | {self.status}"

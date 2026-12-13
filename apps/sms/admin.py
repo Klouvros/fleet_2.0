@@ -5,6 +5,7 @@ from apps.sms.models import (
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
+    SmsMediaAsset,
     SmsMessageLog,
     SmsOptOut,
     SmsTemplate,
@@ -72,3 +73,9 @@ class SmsMessageLogAdmin(admin.ModelAdmin):
     list_display = ("created_at", "source", "label", "medallion_no", "driver_name", "phone", "status")
     list_filter = ("source", "status")
     search_fields = ("medallion_no", "phone", "driver_name", "message_body")
+
+
+@admin.register(SmsMediaAsset)
+class SmsMediaAssetAdmin(admin.ModelAdmin):
+    list_display = ("token", "original_filename", "content_type", "size_bytes", "uploaded_by", "created_at")
+    search_fields = ("original_filename", "token")

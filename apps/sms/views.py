@@ -12,7 +12,7 @@ from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import HttpResponse, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
@@ -34,6 +34,7 @@ from apps.sms.models import (
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
+    SmsMediaAsset,
     SmsMessageLog,
     SmsOptOut,
     SmsTemplate,
@@ -49,10 +50,48 @@ from apps.sms.services import (
     resolve_sms_template,
     run_daily_automations,
     sanitize_csv_cell,
+    save_uploaded_mms_files,
 )
 
 VALID_SMS_TABS = ("batch", "direct", "upcoming", "templates", "automations", "logs", "optouts")
 MERGE_TAGS = ("{NAME}", "{MEDALLION}", "{INSPECTION}", "{MILERUN}", "{STATE_INSPECTION}")
+
+
+def _format_hour_window(hour: int) -> str:
+    start_h = int(hour) % 24
+    end_h = (start_h + 1) % 24
+    s_suffix = "AM" if start_h < 12 else "PM"
+    e_suffix = "AM" if end_h < 12 else "PM"
+    s12 = start_h % 12 or 12
+    e12 = end_h % 12 or 12
+    return f"{s12}:00 {s_suffix} – {e12}:00 {e_suffix} ET"
+
+
+def _automations_schedule_hour_choices(current_hour: int) -> list[tuple[int, str]]:
+    hours = list(range(6, 19))  # 6:00 AM – 7:00 AM ET through 6:00 PM – 7:00 PM ET
+    if current_hour not in hours and 0 <= current_hour <= 23:
+        hours.append(current_hour)
+        hours.sort()
+    return [(h, _format_hour_window(h)) for h in hours]
+
+
+@require_GET
+def sms_media_public_view(request, token):
+    """
+    Public unauthenticated read-only MMS image endpoint keyed by UUID token
+    so JustCall's servers can fetch attached images cleanly.
+    """
+    asset = get_object_or_404(SmsMediaAsset, token=token)
+    if not asset.file or not asset.file.name:
+        raise Http404("Media file not found.")
+    try:
+        file_handle = asset.file.open("rb")
+    except (FileNotFoundError, OSError):
+        raise Http404("Media file not found.")
+    response = FileResponse(file_handle, content_type=asset.content_type)
+    response["Cache-Control"] = "public, max-age=86400"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 def _spawn_background_sms_worker() -> None:
@@ -181,9 +220,15 @@ def dashboard(request):
         context.update(
             {
                 "templates_list": templates_list,
-                "templates_json": json.dumps(
-                    [{"id": t.pk, "title": t.title, "body": t.body} for t in templates_list]
-                ),
+                "templates_data": [
+                    {
+                        "id": t.pk,
+                        "title": t.title,
+                        "body": t.body,
+                        "media_urls": t.media_urls,
+                    }
+                    for t in templates_list
+                ],
                 "preload_medallions": preload_meds,
             }
         )
@@ -234,6 +279,9 @@ def dashboard(request):
             SmsAutomationRule.objects.select_related("updated_by").all()
         )
         context["rule_type_choices"] = SmsAutomationRule.RuleType.choices
+        context["schedule_hour_choices"] = _automations_schedule_hour_choices(
+            config.daily_trigger_hour
+        )
         edit_id = request.GET.get("edit")
         if edit_id and edit_id.isdigit():
             context["editing_rule"] = SmsAutomationRule.objects.filter(pk=int(edit_id)).first()
@@ -272,32 +320,63 @@ def dashboard(request):
 @require_module_access("sms")
 @require_GET
 def resolve_recipients(request):
-    """JSON endpoint powering Batch Composer audience resolution (pasted list, whole fleet, smart segments)."""
-    mode = (request.GET.get("mode") or "list").strip().lower()
-    raw_tokens = (request.GET.get("tokens") or "").strip()
-    role = (request.GET.get("role") or "ALL").strip().upper()
-    lease_type = (request.GET.get("lease_type") or "").strip().upper()
-    due_filter = (request.GET.get("due_filter") or "").strip().upper()
-    unpaid_only = (request.GET.get("unpaid_only") or "").strip().lower() in ("1", "true", "on", "yes")
+    """
+    JSON endpoint powering Batch Composer audience resolution.
+    - mode="all_fleet" (or "fleet"): explicitly ignores pasted medallions/filters and returns ALL active drivers.
+    - mode="lookup" (or "list"): filters by pasted medallions/hacks + Smart Segment filters, returning
+      an inline validation notice when both medallions and segment filters are blank.
+    """
+    raw_mode = (request.GET.get("mode") or "lookup").strip().lower()
+    is_all_fleet = raw_mode in ("all_fleet", "fleet")
 
-    tokens = parse_pasted_tokens(raw_tokens) if mode == "list" else None
-    if mode == "list" and not tokens:
-        return JsonResponse(
-            {
-                "matched": [],
-                "unmatched": [],
-                "missing_phone": [],
-                "opted_out": [],
-            }
+    if is_all_fleet:
+        res = get_active_fleet_sms_drivers()
+        resolved_mode = "all_fleet"
+    else:
+        resolved_mode = "lookup"
+        raw_tokens = (
+            request.GET.get("medallions")
+            or request.GET.get("tokens")
+            or ""
+        ).strip()
+        role = (request.GET.get("role") or "ALL").strip().upper()
+        if role not in ("ALL", "PRIMARY", "SECONDARY"):
+            role = "ALL"
+        lease_type = (request.GET.get("lease_type") or "").strip().upper()
+        due_filter = (request.GET.get("due_filter") or "").strip().upper()
+        unpaid_only = (request.GET.get("unpaid_only") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
         )
 
-    res = get_active_fleet_sms_drivers(
-        tokens=tokens,
-        role=role,
-        lease_type=lease_type,
-        due_filter=due_filter,
-        unpaid_only=unpaid_only,
-    )
+        tokens = parse_pasted_tokens(raw_tokens)
+        has_segment_filter = (
+            role != "ALL" or bool(lease_type) or bool(due_filter) or unpaid_only
+        )
+        if not tokens and not has_segment_filter:
+            return JsonResponse(
+                {
+                    "mode": "lookup",
+                    "validation_error": (
+                        "Enter one or more medallions/hacks, choose a segment filter, "
+                        "or click Message Entire Fleet."
+                    ),
+                    "matched": [],
+                    "unmatched": [],
+                    "missing_phone": [],
+                    "opted_out": [],
+                }
+            )
+
+        res = get_active_fleet_sms_drivers(
+            tokens=tokens or None,
+            role=role,
+            lease_type=lease_type,
+            due_filter=due_filter,
+            unpaid_only=unpaid_only,
+        )
 
     def _serialize(row: dict) -> dict:
         return {
@@ -316,6 +395,8 @@ def resolve_recipients(request):
 
     return JsonResponse(
         {
+            "mode": resolved_mode,
+            "validation_error": "",
             "matched": [_serialize(r) for r in res["matched"]],
             "unmatched": res["unmatched"],
             "missing_phone": [_serialize(r) for r in res["missing_phone"]],
@@ -349,6 +430,16 @@ def batch_create(request):
         messages.error(request, "Select at least one matched recipient before queueing a batch.")
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+
     recipient_objs: list[SmsBatchRecipient] = []
     seen_pairs: set[tuple[str, str]] = set()
     for item in parsed_recipients:
@@ -371,6 +462,7 @@ def batch_create(request):
                 driver_name=(item.get("full_name") or item.get("name") or "").strip()[:150],
                 phone=phone,
                 rendered_body=rendered,
+                media_urls=media_urls,
             )
         )
 
@@ -383,6 +475,7 @@ def batch_create(request):
             label=label,
             source=SmsBatchJob.Source.BATCH,
             message_template=message_template,
+            media_urls=media_urls,
             status=SmsBatchJob.Status.QUEUED,
             total_count=len(recipient_objs),
             created_by=request.user,
@@ -399,6 +492,7 @@ def batch_create(request):
             diff_json={
                 "label": job.label,
                 "total_count": job.total_count,
+                "has_mms": bool(media_urls),
             },
         )
 
@@ -470,6 +564,7 @@ def batch_retry_failed(request, pk: int):
             label=retry_label,
             source=orig_job.source,
             message_template=orig_job.message_template,
+            media_urls=orig_job.media_urls,
             status=SmsBatchJob.Status.QUEUED,
             total_count=len(failed_recipients),
             created_by=request.user,
@@ -483,6 +578,7 @@ def batch_retry_failed(request, pk: int):
                     driver_name=r.driver_name,
                     phone=r.phone,
                     rendered_body=r.rendered_body,
+                    media_urls=r.media_urls,
                     dedup_key=r.dedup_key,
                 )
                 for r in failed_recipients
@@ -522,6 +618,16 @@ def send_direct_sms(request):
     to_phone = form.cleaned_data["to_phone"]
     body = form.cleaned_data["message"]
 
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=direct")
+
     if SmsOptOut.objects.filter(phone=to_phone).exists():
         SmsMessageLog.objects.create(
             source=SmsMessageLog.Source.DIRECT,
@@ -530,12 +636,13 @@ def send_direct_sms(request):
             status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
             error_details="Phone is on Opt-Out list",
             message_body=body,
+            media_urls=media_urls,
             sent_by=request.user,
         )
         messages.error(request, f"Blocked: {to_phone} is on the SMS Opt-Out (Do-Not-Text) list.")
         return redirect(reverse("sms:dashboard") + "?tab=direct")
 
-    res = call_justcall_api(to_phone, body)
+    res = call_justcall_api(to_phone, body, media_urls=media_urls)
     status = SmsMessageLog.Status.SENT if res["success"] else SmsMessageLog.Status.FAILED
     log = SmsMessageLog.objects.create(
         source=SmsMessageLog.Source.DIRECT,
@@ -545,6 +652,7 @@ def send_direct_sms(request):
         provider_message_id=res["id"],
         error_details=res["error"][:350],
         message_body=body,
+        media_urls=media_urls,
         sent_by=request.user,
     )
     AuditLog.objects.create(
@@ -552,7 +660,7 @@ def send_direct_sms(request):
         module="sms",
         record_id=str(log.pk),
         action="SMS_DIRECT_SENT" if res["success"] else "SMS_DIRECT_FAILED",
-        diff_json={"phone": to_phone, "status": status},
+        diff_json={"phone": to_phone, "status": status, "has_mms": bool(media_urls)},
     )
 
     if res["success"]:
@@ -575,9 +683,20 @@ def template_create(request):
         return redirect(reverse("sms:dashboard") + "?tab=templates")
 
     try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+    try:
         tpl = SmsTemplate.objects.create(
             title=form.cleaned_data["title"],
             body=form.cleaned_data["body"],
+            media_urls=media_urls,
             created_by=request.user,
             updated_by=request.user,
         )
@@ -605,9 +724,20 @@ def template_edit(request, pk: int):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect(reverse("sms:dashboard") + f"?tab=templates&edit={tpl.pk}")
 
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + f"?tab=templates&edit={tpl.pk}")
+
     old_title = tpl.title
     tpl.title = form.cleaned_data["title"]
     tpl.body = form.cleaned_data["body"]
+    tpl.media_urls = media_urls
     tpl.updated_by = request.user
     try:
         tpl.save()
@@ -692,6 +822,68 @@ def automations_run(request):
     return redirect(reverse("sms:dashboard") + "?tab=automations")
 
 
+@admin_required
+@require_POST
+def automations_schedule_update(request):
+    """Admin-only inline schedule control on /ops/sms/?tab=automations."""
+    config = JustCallSettings.get_solo()
+    action = (request.POST.get("action") or "save").strip().lower()
+    old_enabled = config.daily_automation_enabled
+    old_hour = config.daily_trigger_hour
+
+    if action == "disable":
+        config.daily_automation_enabled = False
+        config.updated_by = request.user
+        config.save(update_fields=["daily_automation_enabled", "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id="justcall_settings",
+            action="SMS_AUTOMATION_SCHEDULE_UPDATED",
+            diff_json={
+                "daily_automation_enabled": {"old": old_enabled, "new": False},
+            },
+        )
+        messages.success(request, "Disabled daily automated SMS sending.")
+        return redirect(reverse("sms:dashboard") + "?tab=automations")
+
+    raw_hour = (request.POST.get("daily_trigger_hour") or "").strip()
+    try:
+        new_hour = int(raw_hour)
+        if not (0 <= new_hour <= 23):
+            raise ValueError("out of range")
+    except ValueError:
+        messages.error(request, "Select a valid Eastern Time schedule hour (0–23).")
+        return redirect(reverse("sms:dashboard") + "?tab=automations")
+
+    config.daily_automation_enabled = True
+    config.daily_trigger_hour = new_hour
+    config.updated_by = request.user
+    config.save(
+        update_fields=[
+            "daily_automation_enabled",
+            "daily_trigger_hour",
+            "updated_by",
+            "updated_at",
+        ]
+    )
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id="justcall_settings",
+        action="SMS_AUTOMATION_SCHEDULE_UPDATED",
+        diff_json={
+            "daily_automation_enabled": {"old": old_enabled, "new": True},
+            "daily_trigger_hour": {"old": old_hour, "new": new_hour},
+        },
+    )
+    messages.success(
+        request,
+        f"Saved & enabled daily automated SMS schedule ({config.trigger_window_display}).",
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=automations")
+
+
 @sms_write_required
 @require_POST
 def rule_create(request):
@@ -700,11 +892,22 @@ def rule_create(request):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect(reverse("sms:dashboard") + "?tab=automations")
 
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=automations")
+
     rule = SmsAutomationRule.objects.create(
         title=form.cleaned_data["title"],
         rule_type=form.cleaned_data["rule_type"],
         days_before=form.cleaned_data["days_before"],
         template_body=form.cleaned_data["template_body"],
+        media_urls=media_urls,
         is_active=bool(form.cleaned_data["is_active"]),
         created_by=request.user,
         updated_by=request.user,
@@ -733,10 +936,21 @@ def rule_edit(request, pk: int):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect(reverse("sms:dashboard") + f"?tab=automations&edit={rule.pk}")
 
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + f"?tab=automations&edit={rule.pk}")
+
     rule.title = form.cleaned_data["title"]
     rule.rule_type = form.cleaned_data["rule_type"]
     rule.days_before = form.cleaned_data["days_before"]
     rule.template_body = form.cleaned_data["template_body"]
+    rule.media_urls = media_urls
     rule.is_active = bool(form.cleaned_data["is_active"])
     rule.updated_by = request.user
     rule.save()
@@ -875,6 +1089,7 @@ def export_logs_csv(request):
             "Provider Message ID",
             "Error Details",
             "Message Body",
+            "Media URLs",
             "Sent By",
         ]
     )
@@ -892,6 +1107,7 @@ def export_logs_csv(request):
                 sanitize_csv_cell(log.provider_message_id),
                 sanitize_csv_cell(log.error_details),
                 sanitize_csv_cell(log.message_body),
+                sanitize_csv_cell(log.media_urls),
                 sanitize_csv_cell(log.sent_by.username if log.sent_by else ""),
             ]
         )
