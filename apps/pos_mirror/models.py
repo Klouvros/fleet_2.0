@@ -308,6 +308,35 @@ class PosDriverLiveMetric(models.Model):
         return f"{self.hack_license} | Open CC: {self.open_cc} | Inst: {self.installments_remaining}"
 
 
+class PosDriverLeaseCard(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    medallion_no = models.CharField(max_length=30, db_index=True)
+    hack_license = models.CharField(max_length=50, db_index=True)
+    driver_name = models.CharField(max_length=150, null=True, blank=True)
+    dr_lic = models.CharField(max_length=60, null=True, blank=True)
+    card_dated = models.DateTimeField(null=True, blank=True)
+    status_id = models.IntegerField(null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_driver_lease_cards"
+        ordering = ["medallion_no", "status_id", "driver_name"]
+        verbose_name = "POS Driver Lease Card"
+        verbose_name_plural = "POS Driver Lease Cards"
+
+    @property
+    def role_label(self) -> str:
+        if self.status_id == 0:
+            return "Primary"
+        if self.status_id == 1:
+            return "Secondary"
+        return f"Status {self.status_id}" if self.status_id is not None else "Driver"
+
+    def __str__(self) -> str:
+        return f"{self.medallion_no} | {self.hack_license} | {self.driver_name or ''}".strip(" |")
+
+
 class PosSyncHeartbeat(models.Model):
     id = models.AutoField(primary_key=True)
     job_name = models.CharField(max_length=100, unique=True)

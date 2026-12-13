@@ -12,6 +12,7 @@ urlpatterns = [
     path("account/password/", views.account_password_change, name="account_password_change"),
     path("settings/vehicle-models/", include("apps.hack_ups.settings_urls")),
     path("settings/slack/", include("apps.check_ins.settings_urls")),
+    path("settings/curb/", include("apps.driver_requests.settings_urls")),
     path("settings/", include("apps.notifications.urls")),
     path("contracts/", include("apps.contracts.urls")),
     path("driver-audit/", include("apps.driver_audit.urls")),

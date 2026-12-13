@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+
+{% block title %}Curb API Settings · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+            Configure Curb Taxitronic SOAP (<code class="font-mono text-xs">Read_CabDrivers</code>) credentials for automated Add / Remove Driver reconciliation.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- 1. Curb API Configuration Card -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Curb SOAP API Credentials</h2>
+                <p class="text-xs text-slate-500">
+                    Password is encrypted at rest with Fernet and never rendered back into HTML.
+                </p>
+            </div>
+            <div>
+                {% if config.is_configured %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        Configured
+                    </span>
+                {% else %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                        <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                        Not Configured
+                    </span>
+                {% endif %}
+            </div>
+        </div>
+
+        <form method="post" action="{% url 'driver_requests_settings:curb_settings' %}" class="space-y-4">
+            {% csrf_token %}
+
+            <label class="flex items-center gap-2.5 text-sm font-medium text-slate-900 cursor-pointer">
+                <input type="checkbox"
+                       name="is_enabled"
+                       {% if form.is_enabled.value %}checked{% endif %}
+                       class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                <span>Enable Curb SOAP auto-reconciliation for open Add / Remove Driver requests</span>
+            </label>
+
+            <div>
+                <label for="id_endpoint_url" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Endpoint URL
+                </label>
+                <input type="url"
+                       name="endpoint_url"
+                       id="id_endpoint_url"
+                       required
+                       value="{{ form.endpoint_url.value|default:'https://api.taxitronic.org/VTS_SERVICE/Taxi_Service.asmx' }}"
+                       placeholder="https://api.taxitronic.org/VTS_SERVICE/Taxi_Service.asmx"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                {% if form.endpoint_url.errors %}
+                    <p class="mt-1 text-xs text-red-600">{{ form.endpoint_url.errors.0 }}</p>
+                {% endif %}
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="id_user_id" class="block text-xs font-semibold text-slate-700 mb-1">
+                        User ID
+                    </label>
+                    <input type="text"
+                           name="user_id"
+                           id="id_user_id"
+                           value="{{ form.user_id.value|default:'' }}"
+                           placeholder="Curb SOAP UserId"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.user_id.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.user_id.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_merchant" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Merchant
+                    </label>
+                    <input type="text"
+                           name="merchant"
+                           id="id_merchant"
+                           value="{{ form.merchant.value|default:'' }}"
+                           placeholder="Curb Merchant"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.merchant.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.merchant.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_password" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Password {% if config.has_password %}<span class="text-emerald-700 font-normal">(Saved)</span>{% endif %}
+                    </label>
+                    <input type="password"
+                           name="password"
+                           id="id_password"
+                           value=""
+                           autocomplete="new-password"
+                           placeholder="Leave blank to keep saved password"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.password.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.password.errors.0 }}</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 pt-1">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Save Curb Settings
+                </button>
+                {% if config.updated_at %}
+                    <span class="text-xs text-slate-500">
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </form>
+    </div>
+
+    <!-- 2. Test Curb Lookup Card -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div>
+            <h2 class="text-base font-semibold text-slate-900">Test Curb Lookup</h2>
+            <p class="text-xs text-slate-500">
+                Enter any medallion number (e.g. <span class="font-mono font-semibold">8B71</span>) to run a live <code class="font-mono">Read_CabDrivers</code> lookup using your saved credentials.
+            </p>
+        </div>
+
+        <form method="post" action="{% url 'driver_requests_settings:curb_settings_test' %}" class="flex flex-wrap items-end gap-3">
+            {% csrf_token %}
+            <div>
+                <label for="id_test_medallion_no" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Medallion Number
+                </label>
+                <input type="text"
+                       name="medallion_no"
+                       id="id_test_medallion_no"
+                       required
+                       value="{{ test_medallion }}"
+                       placeholder="e.g. 8B71"
+                       class="w-48 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                Test Curb Lookup
+            </button>
+        </form>
+
+        {% if test_result %}
+            {% if test_result.ok %}
+                <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900 space-y-2">
+                    <div class="font-semibold">
+                        Curb Lookup Succeeded for <span class="font-mono">{{ test_result.medallion_no }}</span>
+                    </div>
+                    <div>
+                        <span class="font-semibold">Active Driver IDs:</span>
+                        {% if test_result.drivers %}
+                            <span class="ml-1 inline-flex flex-wrap gap-1.5">
+                                {% for drv_id in test_result.drivers %}
+                                    <span class="px-2 py-0.5 rounded bg-white border border-emerald-200 font-mono font-bold text-emerald-900">{{ drv_id }}</span>
+                                {% endfor %}
+                            </span>
+                        {% else %}
+                            <span class="italic text-emerald-800">None currently assigned (empty list)</span>
+                        {% endif %}
+                    </div>
+                    <div class="text-[11px] text-emerald-800">
+                        Raw response: <code class="font-mono bg-white/80 px-1.5 py-0.5 rounded border border-emerald-200">{{ test_result.raw }}</code>
+                    </div>
+                </div>
+            {% else %}
+                <div class="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900 space-y-1">
+                    <div class="font-semibold">
+                        Curb Lookup Failed for <span class="font-mono">{{ test_result.medallion_no }}</span>
+                    </div>
+                    <div class="font-mono">{{ test_result.error }}</div>
+                </div>
+            {% endif %}
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

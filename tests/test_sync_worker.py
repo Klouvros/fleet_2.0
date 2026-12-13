@@ -8,6 +8,7 @@ from sync_worker.sync_pos import (
     ALL_SYNC_QUERIES,
     HEARTBEAT_JOB_NAME,
     normalize_driver_balance_row,
+    normalize_driver_lease_card_row,
     normalize_driver_live_metric_row,
     normalize_driver_row,
     normalize_medallion_row,
@@ -42,6 +43,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_savings_transactions",
         "pos_driver_balances",
         "pos_driver_live_metrics",
+        "pos_driver_lease_cards",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -71,6 +73,8 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert "c.trdate >= GETDATE() - 30" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "GETDATE() - 7" not in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
     assert "1094, 1095, 1097" in ALL_SYNC_QUERIES["pos_driver_live_metrics"]
+    assert "V_DRIVER_LEASE_CARD" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
+    assert "LEASE_CARD_STATUS = 'SE'" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
 
 
 def test_row_normalization_trims_whitespace_and_coerces_types():
@@ -193,6 +197,25 @@ def test_row_normalization_trims_whitespace_and_coerces_types():
         "4V24",
         Decimal("2100.50"),
         Decimal("450.00"),
+    )
+
+    lease_card_row = normalize_driver_lease_card_row(
+        (
+            datetime(2026, 12, 10, 9, 15),
+            " 8b71 ",
+            " 5920173 c ",
+            "  Jane   Driver ",
+            "0",
+            " DMV998877 ",
+        )
+    )
+    assert lease_card_row == (
+        "8B71",
+        "5920173 C",
+        "Jane Driver",
+        "DMV998877",
+        datetime(2026, 12, 10, 9, 15),
+        0,
     )
 
 
@@ -358,9 +381,19 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
     metric_row = normalize_driver_live_metric_row(
         ("5481001", "8I11", Decimal("600.00"), Decimal("150.00"))
     )
+    lease_card_row = normalize_driver_lease_card_row(
+        (
+            datetime(2026, 12, 10, 9, 0),
+            "8I11",
+            "5481001",
+            "Idem I Driver",
+            0,
+            "NY8101",
+        )
+    )
 
     try:
-        # Pass 1: inserts all 7 tables
+        # Pass 1: inserts all 8 tables
         pass1 = upsert_pos_mirror(
             sync_writer_conn,
             owners=[owner_row],
@@ -370,6 +403,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
             savings_transactions=[savings_row],
             driver_balances=[balance_row],
             driver_live_metrics=[metric_row],
+            driver_lease_cards=[lease_card_row],
         )
         assert pass1["owners_modified"] == 1
         assert pass1["medallions_modified"] == 1
@@ -378,6 +412,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
         assert pass1["savings_transactions_modified"] == 1
         assert pass1["driver_balances_modified"] == 1
         assert pass1["driver_live_metrics_modified"] == 1
+        assert pass1["driver_lease_cards_modified"] == 1
 
         with sync_writer_conn.cursor() as cur:
             cur.execute("SELECT synced_at FROM pos_mirror.pos_owners WHERE owner_id = 811;")
@@ -404,6 +439,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
             savings_transactions=[savings_row],
             driver_balances=[balance_row],
             driver_live_metrics=[metric_row],
+            driver_lease_cards=[lease_card_row],
         )
         assert pass2["owners_modified"] == 0
         assert pass2["medallions_modified"] == 0
@@ -413,6 +449,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
         assert pass2["savings_transactions_modified"] == 0
         assert pass2["driver_balances_modified"] == 0
         assert pass2["driver_live_metrics_modified"] == 0
+        assert pass2["driver_lease_cards_modified"] == 0
         assert pass2["total_modified"] == 0
 
         with sync_writer_conn.cursor() as cur:
@@ -454,6 +491,7 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
         assert pass3["total_modified"] == 1
     finally:
         with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = '5481001';")
             cur.execute("DELETE FROM pos_mirror.pos_driver_balances WHERE hack_license = '5481001';")
             cur.execute("DELETE FROM pos_mirror.pos_driver_live_metrics WHERE hack_license = '5481001';")
             cur.execute("DELETE FROM pos_mirror.pos_savings_transactions WHERE driver_id = 8101;")

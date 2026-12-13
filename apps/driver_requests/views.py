@@ -14,16 +14,20 @@ from django.views.decorators.http import require_GET, require_POST
 from apps.core.models import AuditLog
 from apps.core.modules import is_admin_user
 from apps.core.permissions import admin_required, require_module_access
+from apps.driver_requests.curb import fetch_cab_drivers_from_curb
 from apps.driver_requests.forms import (
     VALID_MVR_STATUSES,
+    CurbApiSettingsForm,
     parse_and_validate_driver_request,
     parse_bekmans_override_value,
+    parse_curb_override_value,
     post_contains_override_fields,
 )
 from apps.driver_requests.models import (
     FULFILLMENT_STEPS,
     VALID_FULFILLMENT_STEP_KEYS,
     VALID_MANUAL_STEP_KEYS,
+    CurbApiSettings,
     DriverChangeItem,
     DriverChangeRequest,
 )
@@ -39,6 +43,7 @@ from apps.driver_requests.services import (
     lookup_driver_profile,
     lookup_medallion_drivers,
     open_requests_q,
+    reconcile_curb_for_open_requests,
     safe_reconcile_open_driver_requests,
     sanitize_csv_cell,
 )
@@ -150,7 +155,7 @@ def _filters_to_querystring(filters: dict) -> str:
     return urlencode(params)
 
 
-def _bekmans_override_form_value(val: bool | None) -> str:
+def _override_bool_form_value(val: bool | None) -> str:
     if val is True:
         return "done"
     if val is False:
@@ -164,8 +169,8 @@ def _apply_admin_overrides(
     actor,
     clear_override: bool,
     bekmans_override: bool | None,
+    curb_override: bool | None,
     net_change_override: int | None,
-    lrc_count_override: int | None,
     override_reason: str,
 ) -> tuple[bool, bool]:
     """
@@ -174,8 +179,8 @@ def _apply_admin_overrides(
     """
     old_ov = (
         req_obj.bekmans_override,
+        req_obj.curb_override,
         req_obj.net_change_override,
-        req_obj.lrc_count_override,
         req_obj.override_reason,
     )
     now = timezone.now()
@@ -185,25 +190,26 @@ def _apply_admin_overrides(
         if req_obj.bekmans_override is not None:
             should_reconcile = True
             req_obj.completed_at = None
+        if req_obj.curb_override is not None:
+            req_obj.completed_at = None
         req_obj.bekmans_override = None
+        req_obj.curb_override = None
         req_obj.net_change_override = None
-        req_obj.lrc_count_override = None
         req_obj.override_reason = ""
         req_obj.overridden_by = None
         req_obj.overridden_at = None
     else:
         old_bekmans_ov = req_obj.bekmans_override
+        old_curb_ov = req_obj.curb_override
         req_obj.bekmans_override = bekmans_override
+        req_obj.curb_override = curb_override
         req_obj.net_change_override = net_change_override
-        req_obj.lrc_count_override = lrc_count_override
         req_obj.override_reason = override_reason
 
         if bekmans_override is True:
             req_obj.bekmans_done = True
             req_obj.bekmans_done_at = now
             req_obj.bekmans_done_by = actor
-            if req_obj.is_completed and req_obj.completed_at is None:
-                req_obj.completed_at = now
         elif bekmans_override is False:
             req_obj.bekmans_done = False
             req_obj.bekmans_done_at = None
@@ -214,6 +220,22 @@ def _apply_admin_overrides(
             req_obj.completed_at = None
             should_reconcile = True
 
+        if curb_override is True:
+            req_obj.curb_done = True
+            req_obj.curb_done_at = now
+            req_obj.curb_done_by = actor
+            req_obj.curb_last_error = ""
+        elif curb_override is False:
+            req_obj.curb_done = False
+            req_obj.curb_done_at = None
+            req_obj.curb_done_by = None
+            req_obj.completed_at = None
+        elif old_curb_ov is not None:
+            req_obj.completed_at = None
+
+        if req_obj.is_completed and req_obj.completed_at is None:
+            req_obj.completed_at = now
+
         if req_obj.has_admin_override:
             req_obj.overridden_by = actor
             req_obj.overridden_at = now
@@ -223,8 +245,8 @@ def _apply_admin_overrides(
 
     new_ov = (
         req_obj.bekmans_override,
+        req_obj.curb_override,
         req_obj.net_change_override,
-        req_obj.lrc_count_override,
         req_obj.override_reason,
     )
     return old_ov != new_ov, should_reconcile
@@ -326,7 +348,7 @@ def _form_template_context(
 
 @driver_requests_write_required
 def new_request(request):
-    """Create a new Add / Remove Drivers request with live Bekman's driver snapshot."""
+    """Create a new Add / Remove Drivers request with live Bekman's Rate Card lookup."""
     is_admin = is_admin_user(request.user)
     if request.method == "GET":
         initial_med = (request.GET.get("medallion") or "").strip().upper()
@@ -360,13 +382,15 @@ def new_request(request):
         raw_adds = list(
             zip(
                 request.POST.getlist("add_hack_license"),
-                request.POST.getlist("add_driver_name") or [""] * len(request.POST.getlist("add_hack_license")),
+                request.POST.getlist("add_driver_name")
+                or [""] * len(request.POST.getlist("add_hack_license")),
             )
         ) or [("", "")]
         raw_removes = list(
             zip(
                 request.POST.getlist("remove_hack_license"),
-                request.POST.getlist("remove_driver_name") or [""] * len(request.POST.getlist("remove_hack_license")),
+                request.POST.getlist("remove_driver_name")
+                or [""] * len(request.POST.getlist("remove_hack_license")),
             )
         ) or [("", "")]
         form_values = {
@@ -391,7 +415,6 @@ def new_request(request):
             status=400,
         )
 
-    med_info = lookup_medallion_drivers(cleaned["medallion_no"])
     add_snapshots = [
         build_item_snapshot_kwargs(
             action=DriverChangeItem.Action.ADD,
@@ -418,7 +441,6 @@ def new_request(request):
             remove_timing=cleaned["remove_timing"],
             mvr_payment_status=cleaned["mvr_payment_status"],
             notes=cleaned["notes"],
-            bekmans_active_before=med_info["active_count"],
             submitted_by=request.user,
         )
         for item_kwargs in add_snapshots + remove_snapshots:
@@ -434,15 +456,13 @@ def new_request(request):
             diff_json={
                 "medallion_no": req_obj.medallion_no,
                 "request_type": req_obj.request_type,
-                "bekmans_active_before": req_obj.bekmans_active_before,
                 "auto_net_change": req_obj.auto_net_change,
-                "auto_lrc_count": req_obj.auto_lrc_count,
                 "adds": [i["hack_license"] for i in add_snapshots],
                 "removes": [i["hack_license"] for i in remove_snapshots],
             },
         )
 
-    # Immediately reconcile against live Bekman's so already-reflected requests show Auto-Synced
+    # Immediately reconcile against Bekman's Rate Card so already-reflected requests show Auto-Synced
     safe_reconcile_open_driver_requests([req_obj.pk])
 
     messages.success(
@@ -454,7 +474,7 @@ def new_request(request):
 
 @driver_requests_write_required
 def edit_request(request, pk: int):
-    """Edit request items/timing/MVR/notes; Admin-only panel for Bekman's, Net +/- & LRC overrides."""
+    """Edit request items/timing/MVR/notes; Admin-only panel for Rate Card, Curb & Net +/- overrides."""
     req_obj = get_object_or_404(
         DriverChangeRequest.objects.prefetch_related("items").select_related("overridden_by"),
         pk=pk,
@@ -480,12 +500,10 @@ def edit_request(request, pk: int):
             "remove_timing": req_obj.remove_timing,
             "mvr_payment_status": req_obj.mvr_payment_status,
             "notes": req_obj.notes,
-            "bekmans_override": _bekmans_override_form_value(req_obj.bekmans_override),
+            "bekmans_override": _override_bool_form_value(req_obj.bekmans_override),
+            "curb_override": _override_bool_form_value(req_obj.curb_override),
             "net_change_override": (
                 "" if req_obj.net_change_override is None else str(req_obj.net_change_override)
-            ),
-            "lrc_count_override": (
-                "" if req_obj.lrc_count_override is None else str(req_obj.lrc_count_override)
             ),
             "override_reason": req_obj.override_reason,
         }
@@ -514,13 +532,15 @@ def edit_request(request, pk: int):
         raw_adds = list(
             zip(
                 request.POST.getlist("add_hack_license"),
-                request.POST.getlist("add_driver_name") or [""] * len(request.POST.getlist("add_hack_license")),
+                request.POST.getlist("add_driver_name")
+                or [""] * len(request.POST.getlist("add_hack_license")),
             )
         ) or [("", "")]
         raw_removes = list(
             zip(
                 request.POST.getlist("remove_hack_license"),
-                request.POST.getlist("remove_driver_name") or [""] * len(request.POST.getlist("remove_hack_license")),
+                request.POST.getlist("remove_driver_name")
+                or [""] * len(request.POST.getlist("remove_hack_license")),
             )
         ) or [("", "")]
         form_values = {
@@ -532,8 +552,8 @@ def edit_request(request, pk: int):
             "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
             "notes": (request.POST.get("notes") or "").strip(),
             "bekmans_override": (request.POST.get("bekmans_override") or "auto").strip(),
+            "curb_override": (request.POST.get("curb_override") or "auto").strip(),
             "net_change_override": (request.POST.get("net_change_override") or "").strip(),
-            "lrc_count_override": (request.POST.get("lrc_count_override") or "").strip(),
             "override_reason": (request.POST.get("override_reason") or "").strip(),
         }
         return render(
@@ -569,12 +589,7 @@ def edit_request(request, pk: int):
     ]
 
     with transaction.atomic():
-        med_changed = req_obj.medallion_no != cleaned["medallion_no"]
         req_obj.medallion_no = cleaned["medallion_no"]
-        if med_changed:
-            req_obj.bekmans_active_before = lookup_medallion_drivers(
-                cleaned["medallion_no"]
-            )["active_count"]
         req_obj.add_timing = cleaned["add_timing"]
         req_obj.remove_timing = cleaned["remove_timing"]
         req_obj.mvr_payment_status = cleaned["mvr_payment_status"]
@@ -587,8 +602,8 @@ def edit_request(request, pk: int):
                 actor=request.user,
                 clear_override=cleaned["clear_override"],
                 bekmans_override=cleaned["bekmans_override"],
+                curb_override=cleaned["curb_override"],
                 net_change_override=cleaned["net_change_override"],
-                lrc_count_override=cleaned["lrc_count_override"],
                 override_reason=cleaned["override_reason"],
             )
 
@@ -621,8 +636,8 @@ def edit_request(request, pk: int):
                 action="DRIVER_REQUEST_OVERRIDDEN",
                 diff_json={
                     "bekmans_override": req_obj.bekmans_override,
+                    "curb_override": req_obj.curb_override,
                     "net_change_override": req_obj.net_change_override,
-                    "lrc_count_override": req_obj.lrc_count_override,
                     "override_reason": req_obj.override_reason,
                 },
             )
@@ -631,7 +646,11 @@ def edit_request(request, pk: int):
     req_obj.refresh_from_db()
 
     messages.success(request, f"Updated request for medallion {req_obj.medallion_no}.")
-    target_tab = "cancelled" if req_obj.is_cancelled else ("completed" if req_obj.is_completed else "open")
+    target_tab = (
+        "cancelled"
+        if req_obj.is_cancelled
+        else ("completed" if req_obj.is_completed else "open")
+    )
     return redirect(reverse("driver_requests:dashboard") + f"?tab={target_tab}")
 
 
@@ -639,13 +658,18 @@ def edit_request(request, pk: int):
 @require_POST
 def toggle_step(request, pk: int, step: str):
     """
-    Server-driven HTMX button toggle for the 3 manual fulfillment steps (curb, charged, ins).
-    Bekman's is reconciled automatically (rejected here; Admins override on Edit page).
+    Server-driven HTMX button toggle for the 2 manual fulfillment steps (charged, ins).
+    Bekman's Rate Card and Curb are reconciled automatically (rejected here; Admins override on Edit page).
     """
     step_key = (step or "").strip().lower()
     if step_key == "bekmans":
         return HttpResponse(
-            "Bekman's status is reconciled automatically; Admins can override it on the Edit page.",
+            "Bekman's Rate Card status is reconciled automatically; Admins can override it on the Edit page.",
+            status=403,
+        )
+    if step_key == "curb":
+        return HttpResponse(
+            "Curb status is reconciled automatically; Admins can override it on the Edit page.",
             status=403,
         )
     if step_key not in VALID_MANUAL_STEP_KEYS:
@@ -750,6 +774,86 @@ def toggle_step(request, pk: int, step: str):
 
 @driver_requests_write_required
 @require_POST
+def sync_curb_all(request):
+    """On-demand Sync Curb Now button for all open requests (Admin / Operations)."""
+    tab = (request.POST.get("tab") or "open").strip().lower()
+    if tab not in ("open", "completed", "cancelled"):
+        tab = "open"
+
+    res = reconcile_curb_for_open_requests(actor=request.user)
+    if res.get("skipped"):
+        messages.error(request, res.get("reason") or "Curb API sync skipped.")
+    else:
+        summary = (
+            f"Curb sync checked {res['checked_medallions']} medallion"
+            f"{'s' if res['checked_medallions'] != 1 else ''}: "
+            f"{res['synced']} synced, {res['reverted']} reverted, "
+            f"{res['errors']} error{'s' if res['errors'] != 1 else ''}, "
+            f"{res['auto_completed']} auto-completed."
+        )
+        if res["errors"] > 0:
+            messages.error(request, summary)
+        else:
+            messages.success(request, summary)
+
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={tab}")
+
+
+@driver_requests_write_required
+@require_POST
+def sync_curb_row(request, pk: int):
+    """Per-row Curb refresh button for a single open request (Admin / Operations)."""
+    req_obj = get_object_or_404(
+        DriverChangeRequest.objects.prefetch_related("items").select_related(
+            "submitted_by",
+            "overridden_by",
+            "bekmans_done_by",
+            "curb_done_by",
+            "charged_done_by",
+            "ins_done_by",
+        ),
+        pk=pk,
+    )
+    tab = (request.POST.get("tab") or "open").strip().lower()
+    res = reconcile_curb_for_open_requests(request_ids=[req_obj.pk], actor=request.user)
+    req_obj.refresh_from_db()
+
+    if request.headers.get("HX-Request"):
+        kpis = get_driver_requests_kpis()
+        if tab == "open" and req_obj.is_completed:
+            return render(
+                request,
+                "driver_requests/_kpi_strip.html",
+                {"kpis": kpis, "oob": True},
+            )
+        enrich_requests_with_live_bekmans([req_obj])
+        return render(
+            request,
+            "driver_requests/_request_row_with_kpis.html",
+            {
+                "req": req_obj,
+                "active_tab": tab,
+                "kpis": kpis,
+                "can_write": True,
+                "is_admin": is_admin_user(request.user),
+                "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
+            },
+        )
+
+    if res.get("skipped"):
+        messages.error(request, res.get("reason") or "Curb API sync skipped.")
+    elif req_obj.curb_last_error and not req_obj.curb_done:
+        messages.error(request, f"Curb error for {req_obj.medallion_no}: {req_obj.curb_last_error}")
+    else:
+        messages.success(
+            request,
+            f"Refreshed Curb for medallion {req_obj.medallion_no} ({req_obj.curb_status_mode}).",
+        )
+    return redirect(reverse("driver_requests:dashboard") + f"?tab={tab}")
+
+
+@driver_requests_write_required
+@require_POST
 def update_mvr(request, pk: int):
     """Inline HTMX update for MVR Payment Status."""
     req_obj = get_object_or_404(
@@ -847,33 +951,29 @@ def cancel_request(request, pk: int):
 @admin_required
 @require_POST
 def override_request(request, pk: int):
-    """Dedicated Admin-only endpoint to set or clear Bekman's, Net +/-, and # on LRC overrides."""
+    """Dedicated Admin-only endpoint to set or clear Rate Card, Curb, and Net +/- overrides."""
     req_obj = get_object_or_404(DriverChangeRequest, pk=pk)
     clear_override = bool(request.POST.get("clear_override"))
     raw_bekmans = request.POST.get("bekmans_override")
+    raw_curb = request.POST.get("curb_override")
     raw_net = (request.POST.get("net_change_override") or "").strip()
-    raw_lrc = (request.POST.get("lrc_count_override") or "").strip()
     override_reason = (request.POST.get("override_reason") or "").strip()[:200]
 
     bekmans_override = None
+    curb_override = None
     net_override = None
-    lrc_override = None
     if not clear_override:
         bekmans_override, bekmans_err = parse_bekmans_override_value(raw_bekmans)
         if bekmans_err:
             return HttpResponse(bekmans_err, status=400)
+        curb_override, curb_err = parse_curb_override_value(raw_curb)
+        if curb_err:
+            return HttpResponse(curb_err, status=400)
         if raw_net != "":
             try:
                 net_override = int(raw_net)
             except ValueError:
                 return HttpResponse("Net +/- Override must be an integer.", status=400)
-        if raw_lrc != "":
-            try:
-                lrc_override = int(raw_lrc)
-                if lrc_override < 0:
-                    return HttpResponse("# on LRC Override cannot be negative.", status=400)
-            except ValueError:
-                return HttpResponse("# on LRC Override must be a non-negative integer.", status=400)
 
     with transaction.atomic():
         _apply_admin_overrides(
@@ -881,8 +981,8 @@ def override_request(request, pk: int):
             actor=request.user,
             clear_override=clear_override,
             bekmans_override=bekmans_override,
+            curb_override=curb_override,
             net_change_override=net_override,
-            lrc_count_override=lrc_override,
             override_reason=override_reason,
         )
         req_obj.save(
@@ -891,9 +991,13 @@ def override_request(request, pk: int):
                 "bekmans_done",
                 "bekmans_done_at",
                 "bekmans_done_by",
+                "curb_override",
+                "curb_done",
+                "curb_done_at",
+                "curb_done_by",
+                "curb_last_error",
                 "completed_at",
                 "net_change_override",
-                "lrc_count_override",
                 "override_reason",
                 "overridden_by",
                 "overridden_at",
@@ -908,8 +1012,8 @@ def override_request(request, pk: int):
             diff_json={
                 "medallion_no": req_obj.medallion_no,
                 "bekmans_override": req_obj.bekmans_override,
+                "curb_override": req_obj.curb_override,
                 "net_change_override": req_obj.net_change_override,
-                "lrc_count_override": req_obj.lrc_count_override,
                 "override_reason": req_obj.override_reason,
             },
         )
@@ -968,7 +1072,7 @@ def delete_request(request, pk: int):
 @require_module_access("driver_requests")
 @require_GET
 def lookup_medallion(request):
-    """Live HTMX / JSON lookup of current active Bekman's drivers on a medallion."""
+    """Live HTMX / JSON lookup of drivers currently on Bekman's Rate Card for a medallion."""
     med = (request.GET.get("medallion") or request.GET.get("medallion_no") or "").strip()
     data = lookup_medallion_drivers(med)
 
@@ -1037,17 +1141,15 @@ def export_csv(request):
             "Type",
             "Drivers Added",
             "Drivers Removed",
-            "Bekman's Before",
             "Net +/-",
-            "# on LRC",
             "Admin Override",
-            "Live Bekman's Now",
             "Add Timing",
             "Remove Timing",
             "MVR Paid",
-            "Bekman's Status",
-            "Curb Done",
-            "Charged Done",
+            "Bekman's Rate Card",
+            "Curb",
+            "Curb Drivers",
+            "Charged",
             "INS",
             "Status",
             "Notes",
@@ -1076,16 +1178,14 @@ def export_csv(request):
                 sanitize_csv_cell(req.get_request_type_display()),
                 sanitize_csv_cell(adds_str),
                 sanitize_csv_cell(removes_str),
-                sanitize_csv_cell(req.bekmans_active_before),
                 sanitize_csv_cell(req.effective_net_change_display),
-                sanitize_csv_cell(req.effective_lrc_count),
                 sanitize_csv_cell("Yes" if req.has_admin_override else "No"),
-                sanitize_csv_cell(req.live_bekmans_driver_count),
                 sanitize_csv_cell(req.get_add_timing_display() if req.add_timing else ""),
                 sanitize_csv_cell(req.get_remove_timing_display() if req.remove_timing else ""),
                 sanitize_csv_cell(req.mvr_display),
                 sanitize_csv_cell(req.bekmans_status_mode),
-                sanitize_csv_cell("Yes" if req.curb_done else "No"),
+                sanitize_csv_cell(req.curb_status_mode),
+                sanitize_csv_cell(req.curb_last_drivers),
                 sanitize_csv_cell("Yes" if req.charged_done else "No"),
                 sanitize_csv_cell("Yes" if req.ins_done else "No"),
                 sanitize_csv_cell(status_label),
@@ -1093,3 +1193,116 @@ def export_csv(request):
             ]
         )
     return response
+
+
+# ============================================================================
+# Admin Settings -> Curb API (/ops/settings/curb/)
+# ============================================================================
+
+@admin_required
+def curb_settings(request):
+    """Admin-only configuration page for Curb Taxitronic SOAP API credentials."""
+    config = CurbApiSettings.get_solo()
+
+    if request.method == "POST":
+        form = CurbApiSettingsForm(request.POST)
+        if form.is_valid():
+            data = form.cleaned_data
+            raw_password = (data.get("password") or "").strip()
+            password_updated = bool(raw_password)
+
+            diff: dict = {}
+            for field_name in ("is_enabled", "endpoint_url", "user_id", "merchant"):
+                old_val = getattr(config, field_name)
+                new_val = bool(data[field_name]) if field_name == "is_enabled" else data[field_name]
+                if old_val != new_val:
+                    diff[field_name] = {"old": old_val, "new": new_val}
+
+            with transaction.atomic():
+                config.is_enabled = bool(data["is_enabled"])
+                config.endpoint_url = data["endpoint_url"]
+                config.user_id = data["user_id"]
+                config.merchant = data["merchant"]
+                if password_updated:
+                    config.set_password(raw_password)
+                    diff["password_updated"] = True
+                config.updated_by = request.user
+                config.save()
+
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="driver_requests",
+                    record_id="curb_api_settings",
+                    action="CURB_API_SETTINGS_UPDATED",
+                    diff_json=diff,
+                )
+
+            messages.success(
+                request,
+                "Saved Curb API settings."
+                + (" Password encrypted and updated." if password_updated else ""),
+            )
+            return redirect("driver_requests_settings:curb_settings")
+    else:
+        form = CurbApiSettingsForm(
+            initial={
+                "is_enabled": config.is_enabled,
+                "endpoint_url": config.endpoint_url,
+                "user_id": config.user_id,
+                "merchant": config.merchant,
+            }
+        )
+
+    return render(
+        request,
+        "driver_requests/curb_settings.html",
+        {
+            "config": config,
+            "form": form,
+            "test_medallion": "",
+            "test_result": None,
+        },
+    )
+
+
+@admin_required
+@require_POST
+def curb_settings_test(request):
+    """Admin-only Test Curb Lookup endpoint for verifying Taxitronic SOAP Read_CabDrivers."""
+    config = CurbApiSettings.get_solo()
+    medallion_no = (
+        request.POST.get("medallion_no") or request.POST.get("cab") or ""
+    ).strip().upper()
+
+    if not medallion_no:
+        messages.error(request, "Enter a medallion number to test Curb lookup.")
+        return redirect("driver_requests_settings:curb_settings")
+
+    result = fetch_cab_drivers_from_curb(medallion_no, settings_obj=config)
+    test_result = {
+        "medallion_no": medallion_no,
+        "ok": result["ok"],
+        "drivers": sorted(result["drivers"]),
+        "raw": result["raw"],
+        "error": result["error"],
+    }
+
+    form = CurbApiSettingsForm(
+        initial={
+            "is_enabled": config.is_enabled,
+            "endpoint_url": config.endpoint_url,
+            "user_id": config.user_id,
+            "merchant": config.merchant,
+        }
+    )
+
+    return render(
+        request,
+        "driver_requests/curb_settings.html",
+        {
+            "config": config,
+            "form": form,
+            "test_medallion": medallion_no,
+            "test_result": test_result,
+        },
+    )

@@ -1,3 +1,5 @@
+from django import forms
+
 from apps.driver_requests.models import DriverChangeRequest
 
 VALID_ADD_TIMINGS = {choice[0] for choice in DriverChangeRequest.AddTiming.choices}
@@ -6,16 +8,16 @@ VALID_MVR_STATUSES = {choice[0] for choice in DriverChangeRequest.MvrPaymentStat
 
 ADMIN_OVERRIDE_POST_KEYS = (
     "bekmans_override",
+    "curb_override",
     "net_change_override",
-    "lrc_count_override",
     "override_reason",
     "clear_override",
 )
 
 
-def parse_bekmans_override_value(raw) -> tuple[bool | None, str | None]:
+def parse_override_bool_value(raw, *, label: str) -> tuple[bool | None, str | None]:
     """
-    Parse Admin Bekman's override form value into (None | True | False, error_message).
+    Parse Admin boolean override form value into (None | True | False, error_message).
     """
     if raw is None:
         return None, None
@@ -26,14 +28,24 @@ def parse_bekmans_override_value(raw) -> tuple[bool | None, str | None]:
         return True, None
     if cleaned in ("pending", "false", "0", "force_pending"):
         return False, None
-    return None, "Invalid Bekman's Override selection."
+    return None, f"Invalid {label} selection."
+
+
+def parse_bekmans_override_value(raw) -> tuple[bool | None, str | None]:
+    """Parse Admin Bekman's Rate Card override form value."""
+    return parse_override_bool_value(raw, label="Bekman's Rate Card Override")
+
+
+def parse_curb_override_value(raw) -> tuple[bool | None, str | None]:
+    """Parse Admin Curb override form value."""
+    return parse_override_bool_value(raw, label="Curb Override")
 
 
 def post_contains_override_fields(post_data) -> bool:
     """Return True if POST payload attempts to set or clear any Admin override field."""
     if post_data.get("clear_override"):
         return True
-    for key in ("bekmans_override", "net_change_override", "lrc_count_override", "override_reason"):
+    for key in ("bekmans_override", "curb_override", "net_change_override", "override_reason"):
         raw = post_data.get(key)
         if raw is not None and str(raw).strip() != "":
             return True
@@ -126,36 +138,32 @@ def parse_and_validate_driver_request(
     if allow_admin_overrides:
         clear_override = bool(post_data.get("clear_override"))
         raw_bekmans = post_data.get("bekmans_override")
+        raw_curb = post_data.get("curb_override")
         raw_net = (post_data.get("net_change_override") or "").strip()
-        raw_lrc = (post_data.get("lrc_count_override") or "").strip()
         override_reason = (post_data.get("override_reason") or "").strip()[:200]
 
         bekmans_override = None
+        curb_override = None
         net_override = None
-        lrc_override = None
         if not clear_override:
             bekmans_override, bekmans_err = parse_bekmans_override_value(raw_bekmans)
             if bekmans_err:
                 errors.append(bekmans_err)
+            curb_override, curb_err = parse_curb_override_value(raw_curb)
+            if curb_err:
+                errors.append(curb_err)
             if raw_net != "":
                 try:
                     net_override = int(raw_net)
                 except ValueError:
                     errors.append("Net +/- Override must be a whole number (e.g. -1, 0, 1).")
-            if raw_lrc != "":
-                try:
-                    lrc_override = int(raw_lrc)
-                    if lrc_override < 0:
-                        errors.append("# on LRC Override cannot be negative.")
-                except ValueError:
-                    errors.append("# on LRC Override must be a non-negative whole number.")
 
         cleaned.update(
             {
                 "clear_override": clear_override,
                 "bekmans_override": bekmans_override,
+                "curb_override": curb_override,
                 "net_change_override": net_override,
-                "lrc_count_override": lrc_override,
                 "override_reason": "" if clear_override else override_reason,
             }
         )
@@ -163,3 +171,33 @@ def parse_and_validate_driver_request(
     if errors:
         return None, errors
     return cleaned, []
+
+
+class CurbApiSettingsForm(forms.Form):
+    """Admin-only configuration form for Curb Taxitronic SOAP API."""
+
+    is_enabled = forms.BooleanField(required=False)
+    endpoint_url = forms.URLField(
+        max_length=255,
+        required=True,
+        assume_scheme="https",
+    )
+    user_id = forms.CharField(max_length=120, required=False)
+    merchant = forms.CharField(max_length=120, required=False)
+    password = forms.CharField(
+        max_length=255,
+        required=False,
+        widget=forms.PasswordInput(render_value=False),
+    )
+
+    def clean_endpoint_url(self) -> str:
+        url = (self.cleaned_data.get("endpoint_url") or "").strip()
+        if not (url.startswith("https://") or url.startswith("http://")):
+            raise forms.ValidationError("Endpoint URL must start with https:// or http://.")
+        return url
+
+    def clean_user_id(self) -> str:
+        return (self.cleaned_data.get("user_id") or "").strip()
+
+    def clean_merchant(self) -> str:
+        return (self.cleaned_data.get("merchant") or "").strip()

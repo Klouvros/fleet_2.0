@@ -233,6 +233,49 @@ LEFT JOIN inst ON v.prof_lic = inst.prof_lic
 WHERE v.statusid = 0
 """.strip()
 
+SQL_DRIVER_LEASE_CARDS = """
+WITH driver_lic AS (
+    SELECT
+        UPPER(LTRIM(RTRIM(CAST(prof_lic AS NVARCHAR(50))))) AS prof_lic,
+        LTRIM(RTRIM(CAST(dr_lic AS NVARCHAR(60)))) AS dr_lic,
+        ROW_NUMBER() OVER (
+            PARTITION BY UPPER(LTRIM(RTRIM(CAST(prof_lic AS NVARCHAR(50)))))
+            ORDER BY CASE WHEN statusid IN (0, 1) THEN 0 ELSE 1 END, driverid DESC
+        ) AS rn
+    FROM dbo.v_driver_export WITH (NOLOCK)
+    WHERE prof_lic IS NOT NULL
+),
+rc_dedup AS (
+    SELECT
+        rc.dated AS card_dated,
+        UPPER(LTRIM(RTRIM(CAST(rc.MEDALLION AS NVARCHAR(30))))) AS medallion_no,
+        UPPER(LTRIM(RTRIM(CAST(rc.PROF_LIC AS NVARCHAR(50))))) AS hack_license,
+        LTRIM(RTRIM(CAST(rc.DRNAME AS NVARCHAR(150)))) AS driver_name,
+        rc.STATUSID AS status_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY UPPER(LTRIM(RTRIM(CAST(rc.MEDALLION AS NVARCHAR(30))))),
+                         UPPER(LTRIM(RTRIM(CAST(rc.PROF_LIC AS NVARCHAR(50)))))
+            ORDER BY rc.dated DESC
+        ) AS rn
+    FROM [dbo].[V_DRIVER_LEASE_CARD] rc WITH (NOLOCK)
+    WHERE rc.LEASE_CARD_STATUS = 'SE'
+      AND rc.STATUSID <> 2
+      AND rc.MEDALLION IS NOT NULL
+      AND rc.PROF_LIC IS NOT NULL
+)
+SELECT
+    rc.card_dated,
+    rc.medallion_no,
+    rc.hack_license,
+    rc.driver_name,
+    rc.status_id,
+    dl.dr_lic
+FROM rc_dedup rc
+LEFT JOIN driver_lic dl
+  ON rc.hack_license = dl.prof_lic AND dl.rn = 1
+WHERE rc.rn = 1
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -241,6 +284,7 @@ ALL_SYNC_QUERIES = {
     "pos_savings_transactions": SQL_SAVINGS_TRANSACTIONS,
     "pos_driver_balances": SQL_DRIVER_BALANCES,
     "pos_driver_live_metrics": SQL_DRIVER_LIVE_METRICS,
+    "pos_driver_lease_cards": SQL_DRIVER_LEASE_CARDS,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -287,6 +331,24 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_live_metrics (
     installments_remaining NUMERIC(12, 2) NOT NULL DEFAULT 0,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
+"""
+
+DDL_ENSURE_DRIVER_LEASE_CARDS = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_driver_lease_cards (
+    id BIGSERIAL PRIMARY KEY,
+    medallion_no VARCHAR(30) NOT NULL,
+    hack_license VARCHAR(50) NOT NULL,
+    driver_name VARCHAR(150),
+    dr_lic VARCHAR(60),
+    card_dated TIMESTAMP,
+    status_id INTEGER,
+    synced_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT uq_pos_driver_lease_cards_med_hack UNIQUE (medallion_no, hack_license)
+);
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_medallion_no
+    ON pos_mirror.pos_driver_lease_cards (medallion_no);
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_hack_license
+    ON pos_mirror.pos_driver_lease_cards (hack_license);
 """
 
 
@@ -534,6 +596,34 @@ def ensure_pos_balance_tables(cur) -> None:
                 cur.execute(cleaned + ";")
 
 
+def normalize_driver_lease_card_row(row: Iterable[Any]) -> tuple:
+    """Normalize a V_DRIVER_LEASE_CARD row into (medallion_no, hack_license, driver_name, dr_lic, card_dated, status_id)."""
+    vals = list(row)
+    card_dated = vals[0]
+    raw_med = _clean_str(vals[1], 30)
+    raw_hack = _clean_str(vals[2], 50)
+    raw_name = _clean_str(vals[3], 150)
+    collapsed_name = " ".join(raw_name.split())[:150] if raw_name else None
+    status_id = _clean_int(vals[4])
+    dr_lic = _clean_str(vals[5], 60)
+    return (
+        raw_med.upper() if raw_med else "",                    # medallion_no
+        raw_hack.upper() if raw_hack else "",                  # hack_license
+        collapsed_name,                                        # driver_name
+        dr_lic,                                                # dr_lic
+        card_dated,                                            # card_dated
+        status_id,                                             # status_id
+    )
+
+
+def ensure_pos_driver_lease_cards_table(cur) -> None:
+    """Auto-create pos_mirror.pos_driver_lease_cards and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_DRIVER_LEASE_CARDS.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
 # ============================================================================
 # Database Connections
 # ============================================================================
@@ -586,7 +676,7 @@ def get_postgres_sync_connection(dbname: str | None = None) -> psycopg.Connectio
 
 
 def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
-    """Fetch and normalize all 7 allowlisted datasets from SQL Server."""
+    """Fetch and normalize all 8 allowlisted datasets from SQL Server."""
     cur = sql_conn.cursor()
     cur.execute(SQL_OWNERS)
     owners = [normalize_owner_row(r) for r in cur.fetchall()]
@@ -613,6 +703,13 @@ def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
         if row[0]
     ]
 
+    cur.execute(SQL_DRIVER_LEASE_CARDS)
+    driver_lease_cards = [
+        row
+        for row in (normalize_driver_lease_card_row(r) for r in cur.fetchall())
+        if row[0] and row[1]
+    ]
+
     cur.close()
     return {
         "owners": owners,
@@ -622,6 +719,7 @@ def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
         "savings_transactions": savings_transactions,
         "driver_balances": driver_balances,
         "driver_live_metrics": driver_live_metrics,
+        "driver_lease_cards": driver_lease_cards,
     }
 
 
@@ -664,6 +762,26 @@ def _dedupe_live_metrics(rows: list[tuple]) -> list[tuple]:
     return sorted(by_hack.values(), key=lambda r: r[0])
 
 
+def _dedupe_driver_lease_cards(rows: list[tuple]) -> list[tuple]:
+    """Deduplicate lease card rows by (medallion_no, hack_license), keeping the newest card_dated."""
+    by_key: dict[tuple[str, str], tuple] = {}
+    for row in rows:
+        med = (row[0] or "").strip().upper()
+        hack = (row[1] or "").strip().upper()
+        if not med or not hack:
+            continue
+        key = (med, hack)
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = (med, hack, row[2], row[3], row[4], row[5])
+        else:
+            new_dt = row[4]
+            old_dt = existing[4]
+            if new_dt is not None and (old_dt is None or new_dt > old_dt):
+                by_key[key] = (med, hack, row[2], row[3], row[4], row[5])
+    return sorted(by_key.values(), key=lambda r: (r[0], r[1]))
+
+
 def upsert_pos_mirror(
     pg_conn: psycopg.Connection,
     *,
@@ -674,12 +792,13 @@ def upsert_pos_mirror(
     savings_transactions: list[tuple] | None = None,
     driver_balances: list[tuple] | None = None,
     driver_live_metrics: list[tuple] | None = None,
+    driver_lease_cards: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
     IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
-    missing from the active POS list, refresh savings/balance/live-metric mirror
-    tables only when changed, and update pos_sync_heartbeat in one transaction.
+    missing from the active POS list, refresh savings/balance/live-metric/lease-card
+    mirror tables only when changed, and update pos_sync_heartbeat in one transaction.
     """
     owners_modified = 0
     medallions_modified = 0
@@ -689,13 +808,16 @@ def upsert_pos_mirror(
     savings_modified = 0
     balances_modified = 0
     live_metrics_modified = 0
+    lease_cards_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
+    lease_cards_count = len(driver_lease_cards) if driver_lease_cards is not None else 0
 
     with pg_conn.cursor() as cur:
         ensure_pos_savings_transactions_table(cur)
         ensure_pos_balance_tables(cur)
+        ensure_pos_driver_lease_cards_table(cur)
         if owners:
             cur.executemany(
                 """
@@ -1181,6 +1303,32 @@ def upsert_pos_mirror(
                     )
                 live_metrics_modified = max(len(incoming_metrics), len(existing_metrics))
 
+        if driver_lease_cards is not None:
+            incoming_lease_cards = _dedupe_driver_lease_cards(driver_lease_cards)
+            lease_cards_count = len(incoming_lease_cards)
+            cur.execute(
+                """
+                SELECT medallion_no, hack_license, driver_name, dr_lic, card_dated, status_id
+                FROM pos_mirror.pos_driver_lease_cards
+                ORDER BY medallion_no ASC, hack_license ASC;
+                """
+            )
+            existing_lease_cards = cur.fetchall()
+            if existing_lease_cards != incoming_lease_cards:
+                cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards;")
+                if incoming_lease_cards:
+                    cur.executemany(
+                        """
+                        INSERT INTO pos_mirror.pos_driver_lease_cards (
+                            medallion_no, hack_license, driver_name,
+                            dr_lic, card_dated, status_id, synced_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW());
+                        """,
+                        incoming_lease_cards,
+                    )
+                lease_cards_modified = max(len(incoming_lease_cards), len(existing_lease_cards))
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -1189,6 +1337,7 @@ def upsert_pos_mirror(
             + savings_count
             + balances_count
             + live_metrics_count
+            + lease_cards_count
         )
         total_modified = (
             owners_modified
@@ -1199,6 +1348,7 @@ def upsert_pos_mirror(
             + savings_modified
             + balances_modified
             + live_metrics_modified
+            + lease_cards_modified
         )
         cur.execute(
             """
@@ -1228,6 +1378,7 @@ def upsert_pos_mirror(
         "savings_transactions": savings_count,
         "driver_balances": balances_count,
         "driver_live_metrics": live_metrics_count,
+        "driver_lease_cards": lease_cards_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -1236,6 +1387,7 @@ def upsert_pos_mirror(
         "savings_transactions_modified": savings_modified,
         "driver_balances_modified": balances_modified,
         "driver_live_metrics_modified": live_metrics_modified,
+        "driver_lease_cards_modified": lease_cards_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -1286,6 +1438,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 + len(data["savings_transactions"])
                 + len(data["driver_balances"])
                 + len(data["driver_live_metrics"])
+                + len(data["driver_lease_cards"])
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
@@ -1295,7 +1448,8 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 f"presets={len(data['presets'])}, "
                 f"savings_transactions={len(data['savings_transactions'])}, "
                 f"driver_balances={len(data['driver_balances'])}, "
-                f"driver_live_metrics={len(data['driver_live_metrics'])} (total={total}). "
+                f"driver_live_metrics={len(data['driver_live_metrics'])}, "
+                f"driver_lease_cards={len(data['driver_lease_cards'])} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
@@ -1311,6 +1465,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             savings_transactions=data["savings_transactions"],
             driver_balances=data["driver_balances"],
             driver_live_metrics=data["driver_live_metrics"],
+            driver_lease_cards=data["driver_lease_cards"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -1323,14 +1478,16 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             f"drivers={counts['drivers']}, presets={counts['presets']}, "
             f"savings_transactions={counts['savings_transactions']}, "
             f"driver_balances={counts['driver_balances']}, "
-            f"driver_live_metrics={counts['driver_live_metrics']}], "
+            f"driver_live_metrics={counts['driver_live_metrics']}, "
+            f"driver_lease_cards={counts['driver_lease_cards']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
             f"soft_deleted_presets={counts['soft_deleted_presets']}, "
             f"savings_transactions={counts['savings_transactions_modified']}, "
             f"driver_balances={counts['driver_balances_modified']}, "
-            f"driver_live_metrics={counts['driver_live_metrics_modified']}]."
+            f"driver_live_metrics={counts['driver_live_metrics_modified']}, "
+            f"driver_lease_cards={counts['driver_lease_cards_modified']}]."
         )
         return 0
 
