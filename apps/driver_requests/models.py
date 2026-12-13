@@ -5,9 +5,15 @@ FULFILLMENT_STEPS = (
     ("bekmans", "Bekman's"),
     ("curb", "Curb"),
     ("charged", "Charged"),
-    ("hic", "HIC"),
+    ("ins", "INS"),
+)
+MANUAL_FULFILLMENT_STEPS = (
+    ("curb", "Curb"),
+    ("charged", "Charged"),
+    ("ins", "INS"),
 )
 VALID_FULFILLMENT_STEP_KEYS = frozenset(key for key, _ in FULFILLMENT_STEPS)
+VALID_MANUAL_STEP_KEYS = frozenset(key for key, _ in MANUAL_FULFILLMENT_STEPS)
 
 
 class DriverChangeRequest(models.Model):
@@ -70,6 +76,7 @@ class DriverChangeRequest(models.Model):
     bekmans_active_before = models.PositiveSmallIntegerField(default=0)
     auto_net_change = models.SmallIntegerField(default=0)
     auto_lrc_count = models.PositiveSmallIntegerField(default=0)
+    bekmans_override = models.BooleanField(null=True, blank=True, default=None)
     net_change_override = models.SmallIntegerField(null=True, blank=True)
     lrc_count_override = models.PositiveSmallIntegerField(null=True, blank=True)
     override_reason = models.CharField(max_length=200, blank=True, default="")
@@ -113,9 +120,9 @@ class DriverChangeRequest(models.Model):
         related_name="+",
     )
 
-    hic_done = models.BooleanField(default=False, db_index=True)
-    hic_done_at = models.DateTimeField(null=True, blank=True)
-    hic_done_by = models.ForeignKey(
+    ins_done = models.BooleanField(default=False, db_index=True)
+    ins_done_at = models.DateTimeField(null=True, blank=True)
+    ins_done_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
         blank=True,
@@ -124,6 +131,7 @@ class DriverChangeRequest(models.Model):
     )
 
     # Lifecycle & audit
+    completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     is_cancelled = models.BooleanField(default=False, db_index=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_by = models.ForeignKey(
@@ -206,9 +214,18 @@ class DriverChangeRequest(models.Model):
     @property
     def has_admin_override(self) -> bool:
         return (
-            self.net_change_override is not None
+            self.bekmans_override is not None
+            or self.net_change_override is not None
             or self.lrc_count_override is not None
         )
+
+    @property
+    def bekmans_status_mode(self) -> str:
+        if self.bekmans_override is True:
+            return "OVERRIDE_DONE"
+        if self.bekmans_override is False:
+            return "OVERRIDE_PENDING"
+        return "AUTO_SYNCED" if self.bekmans_done else "AUTO_WAITING"
 
     @property
     def is_urgent(self) -> bool:
@@ -227,7 +244,7 @@ class DriverChangeRequest(models.Model):
             self.bekmans_done
             and self.curb_done
             and self.charged_done
-            and self.hic_done
+            and self.ins_done
         )
 
     @property
@@ -240,7 +257,7 @@ class DriverChangeRequest(models.Model):
             int(self.bekmans_done)
             + int(self.curb_done)
             + int(self.charged_done)
-            + int(self.hic_done)
+            + int(self.ins_done)
         )
 
     @property
@@ -250,6 +267,23 @@ class DriverChangeRequest(models.Model):
     def step_states(self) -> list[dict]:
         rows = []
         for key, label in FULFILLMENT_STEPS:
+            checked = bool(getattr(self, f"{key}_done"))
+            done_at = getattr(self, f"{key}_done_at")
+            done_by = getattr(self, f"{key}_done_by")
+            rows.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "checked": checked,
+                    "done_at": done_at,
+                    "done_by": done_by,
+                }
+            )
+        return rows
+
+    def manual_step_states(self) -> list[dict]:
+        rows = []
+        for key, label in MANUAL_FULFILLMENT_STEPS:
             checked = bool(getattr(self, f"{key}_done"))
             done_at = getattr(self, f"{key}_done_at")
             done_by = getattr(self, f"{key}_done_by")

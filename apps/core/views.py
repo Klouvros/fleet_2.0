@@ -38,7 +38,10 @@ from apps.core.modules import (
 )
 from apps.core.permissions import admin_required, staff_required
 from apps.driver_audit.services import get_driver_lease_audit
-from apps.driver_requests.services import get_driver_requests_kpis
+from apps.driver_requests.services import (
+    get_driver_requests_kpis,
+    safe_reconcile_open_driver_requests,
+)
 from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
@@ -306,6 +309,7 @@ def ops_dashboard(request):
             )
 
     if can_access_driver_requests:
+        safe_reconcile_open_driver_requests()
         try:
             dr_kpis = get_driver_requests_kpis()
         except DatabaseError:
