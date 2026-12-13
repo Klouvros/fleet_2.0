@@ -14,6 +14,7 @@ from django.views.decorators.http import require_GET, require_POST
 from apps.core.models import AuditLog
 from apps.core.modules import is_admin_user
 from apps.core.permissions import admin_required, require_module_access
+from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.driver_requests.curb import fetch_cab_drivers_from_curb
 from apps.driver_requests.forms import (
     VALID_MVR_STATUSES,
@@ -1250,7 +1251,7 @@ def export_csv(request):
     rows = list(_build_filtered_queryset(filters))
     enrich_requests_with_live_bekmans(rows)
 
-    today_str = timezone.localdate().isoformat()
+    today_str = eastern_today().isoformat()
     response = HttpResponse(content_type="text/csv")
     response["Content-Disposition"] = (
         f'attachment; filename="add_remove_drivers_{filters["tab"]}_{today_str}.csv"'
@@ -1295,7 +1296,7 @@ def export_csv(request):
         )
         writer.writerow(
             [
-                sanitize_csv_cell(req.created_at.strftime("%Y-%m-%d %H:%M")),
+                sanitize_csv_cell(format_est_csv_datetime(req.created_at)),
                 sanitize_csv_cell(req.submitted_by.username if req.submitted_by else ""),
                 sanitize_csv_cell(req.medallion_no),
                 sanitize_csv_cell(req.get_request_type_display()),
@@ -1505,7 +1506,7 @@ def export_reconciliation_csv(request):
         recon_summary["open_request_medallions"],
     )
 
-    today_str = timezone.localdate().isoformat()
+    today_str = eastern_today().isoformat()
     response = HttpResponse(content_type="text/csv")
     response["Content-Disposition"] = (
         f'attachment; filename="curb_vs_bekmans_{recon_filter}_{today_str}.csv"'
@@ -1541,16 +1542,8 @@ def export_reconciliation_csv(request):
                 sanitize_csv_cell(_format_driver_bucket(row.in_curb_only)),
                 sanitize_csv_cell(_format_driver_bucket(row.in_bekmans_only)),
                 sanitize_csv_cell(row.curb_error),
-                sanitize_csv_cell(
-                    row.first_mismatched_at.strftime("%Y-%m-%d %H:%M")
-                    if row.first_mismatched_at
-                    else ""
-                ),
-                sanitize_csv_cell(
-                    row.last_checked_at.strftime("%Y-%m-%d %H:%M")
-                    if row.last_checked_at
-                    else ""
-                ),
+                sanitize_csv_cell(format_est_csv_datetime(row.first_mismatched_at)),
+                sanitize_csv_cell(format_est_csv_datetime(row.last_checked_at)),
                 sanitize_csv_cell("Yes" if row.is_excluded else "No"),
                 sanitize_csv_cell(row.exclude_reason),
             ]

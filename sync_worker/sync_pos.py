@@ -15,12 +15,20 @@ import argparse
 import os
 import sys
 import time
+from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 import psycopg
 from dotenv import load_dotenv
+
+EASTERN_TZ = ZoneInfo("America/New_York")
+
+
+def _eastern_now_label() -> str:
+    return datetime.now(dt_timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -178,7 +186,7 @@ ORDER BY p.drpaymentdate ASC
 SQL_DRIVER_BALANCES = """
 WITH cte AS (
     SELECT
-        CAST(GETDATE() AS date) AS balance_date,
+        CAST(GETUTCDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date) AS balance_date,
         MEDALLION AS medallion_no,
         DRNAME AS driver_name,
         PROF_LIC AS hack_license,
@@ -1474,7 +1482,7 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
         total_elapsed = time.monotonic() - started_at
 
         print(
-            f"[OK] POS sync complete in {total_elapsed:.2f}s "
+            f"[OK] [{_eastern_now_label()}] POS sync complete in {total_elapsed:.2f}s "
             f"(fetch={fetch_elapsed:.2f}s, upsert={upsert_elapsed:.2f}s): "
             f"fetched={counts['total_rows']} "
             f"[owners={counts['owners']}, medallions={counts['medallions']}, "
@@ -1496,7 +1504,10 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
 
     except Exception as exc:  # noqa: BLE001
         total_elapsed = time.monotonic() - started_at
-        print(f"[ERROR] POS sync failed after {total_elapsed:.2f}s: {exc}", file=sys.stderr)
+        print(
+            f"[ERROR] [{_eastern_now_label()}] POS sync failed after {total_elapsed:.2f}s: {exc}",
+            file=sys.stderr,
+        )
         if not dry_run:
             try:
                 if pg_conn is None or pg_conn.closed:

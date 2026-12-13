@@ -1,6 +1,5 @@
 import re
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import requests
 from django.db.models import Q
@@ -12,9 +11,10 @@ from apps.check_ins.models import (
     CheckInSlackLog,
     SlackCheckInSettings,
 )
+from apps.core.time_utils import EASTERN_TZ, format_est_datetime, to_eastern
 from apps.pos_mirror.models import PosDriver
 
-NY_TZ = ZoneInfo("America/New_York")
+NY_TZ = EASTERN_TZ
 
 QUICK_REASON_CHIPS = (
     "Accident",
@@ -175,10 +175,7 @@ def lookup_driver_by_hack(hack_license: str) -> dict | None:
 
 def _format_ny_timestamp(dt: datetime | None) -> str:
     target = dt or timezone.now()
-    if timezone.is_naive(target):
-        target = timezone.make_aware(target, timezone.get_current_timezone())
-    ny_dt = target.astimezone(NY_TZ)
-    return ny_dt.strftime("%m/%d/%Y %I:%M:%S %p")
+    return format_est_datetime(target, include_tz=True, include_seconds=True)
 
 
 def format_check_in_slack_message(check_in: CheckInRecord) -> str:
@@ -380,7 +377,7 @@ def get_live_queue_kpis() -> dict:
             if mins > max_wait_minutes:
                 max_wait_minutes = mins
 
-    ny_now = now.astimezone(NY_TZ)
+    ny_now = to_eastern(now)
     start_of_today = ny_now.replace(hour=0, minute=0, second=0, microsecond=0)
     completed_today_count = CheckInRecord.objects.filter(
         serviced=True,

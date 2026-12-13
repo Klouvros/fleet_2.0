@@ -103,7 +103,7 @@
                 </div>
                 <div>
                     <dt class="text-xs text-slate-500">Last Updated</dt>
-                    <dd class="text-slate-900 mt-0.5">{{ contract.updated_at|date:"Y-m-d H:i" }} UTC by {{ contract.updated_by.username }}</dd>
+                    <dd class="text-slate-900 mt-0.5">{{ contract.updated_at|date:"M j, Y g:i A T" }} by {{ contract.updated_by.username }}</dd>
                 </div>
             </dl>
 
@@ -223,7 +223,7 @@
                             <td class="px-5 py-3 text-slate-700">{{ doc.doc_type }}</td>
                             <td class="px-5 py-3 text-slate-600">{{ doc.effective_date|date:"Y-m-d" }}</td>
                             <td class="px-5 py-3 text-slate-600">{{ doc.expiration_date|date:"Y-m-d" }}</td>
-                            <td class="px-5 py-3 text-slate-600">{{ doc.uploaded_by.username }} &middot; {{ doc.uploaded_at|date:"Y-m-d H:i" }}</td>
+                            <td class="px-5 py-3 text-slate-600">{{ doc.uploaded_by.username }} &middot; {{ doc.uploaded_at|date:"M j, Y g:i A T" }}</td>
                             <td class="px-5 py-3 text-right">
                                 <a href="{% url 'contracts_document_pdf' doc.id %}#navpanes=0&view=FitH"
                                    target="_blank"
@@ -262,7 +262,7 @@
                 <tbody class="divide-y divide-slate-100 bg-white">
                     {% for log in alert_logs %}
                         <tr>
-                            <td class="px-5 py-3 text-slate-600">{{ log.sent_at|date:"Y-m-d H:i" }} UTC</td>
+                            <td class="px-5 py-3 text-slate-600">{{ log.sent_at|date:"M j, Y g:i A T" }}</td>
                             <td class="px-5 py-3 font-mono text-slate-600">{{ log.cycle_expiration_date|date:"Y-m-d" }}</td>
                             <td class="px-5 py-3 font-medium text-slate-900">{{ log.milestone }}</td>
                             <td class="px-5 py-3 uppercase text-xs text-slate-600">{{ log.channel }}</td>

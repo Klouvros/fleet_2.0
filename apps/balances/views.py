@@ -11,6 +11,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
+from apps.core.time_utils import eastern_today, format_est_csv_datetime, to_eastern
 from apps.balances.permissions import (
     balances_admin_required,
     balances_write_required,
@@ -327,7 +328,8 @@ def export_balances_csv(request):
 
     if selected_sheet is None:
         rows = []
-        date_slug = timezone.localdate().isoformat()
+        date_slug = eastern_today().isoformat()
+        pulled_at_est = ""
     else:
         sheet_data = get_enriched_sheet_data(
             selected_sheet,
@@ -340,6 +342,7 @@ def export_balances_csv(request):
             lease_type=filters["lease_type"],
         )
         date_slug = selected_sheet.week_date.isoformat()
+        pulled_at_est = format_est_csv_datetime(selected_sheet.pulled_at)
 
     response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = (
@@ -365,6 +368,7 @@ def export_balances_csv(request):
             "CC Covering",
             "Installments (Live)",
             "Savings (Live)",
+            "Pulled At",
         ]
     )
 
@@ -396,6 +400,7 @@ def export_balances_csv(request):
                 "YES" if r["cc_is_covering"] else "NO",
                 f"{r['installments_remaining']:.2f}",
                 f"{r['savings_balance']:.2f}",
+                sanitize_csv_cell(pulled_at_est),
             ]
         )
 
@@ -448,6 +453,6 @@ def print_balances(request):
             "filters": filters,
             "active_filters_summary": active_filters_summary,
             "back_query_string": back_query_string,
-            "printed_at": timezone.localtime(),
+            "printed_at": to_eastern(timezone.now()),
         },
     )

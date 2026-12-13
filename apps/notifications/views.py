@@ -3,10 +3,12 @@ import html
 from django.contrib import messages
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required
+from apps.core.time_utils import format_est_datetime
 from apps.notifications.forms import (
     NotificationRuleRecipientsForm,
     SmtpSettingsForm,
@@ -117,6 +119,7 @@ def send_test_email(request):
     transport_summary = (
         f"Gmail API (HTTPS 443 · {smtp.service_account_client_email or 'Service Account'})"
     )
+    sent_at_est = format_est_datetime(timezone.now())
     subject = "[Fleet 2.0] Test Email — Gmail API Delivery Verified"
     text_body = (
         "This is a test email from Fleet 2.0 Operations confirming your Google Workspace "
@@ -124,13 +127,15 @@ def send_test_email(request):
         f"Transport: {transport_summary}\n"
         f"Sender: {smtp.from_email}\n"
         f"Triggered by: {request.user.username}\n"
+        f"Sent at: {sent_at_est}\n"
     )
     html_body = (
         "<!DOCTYPE html><html><body style='font-family:Segoe UI,Arial,sans-serif;color:#0f172a;padding:16px;'>"
         "<h2 style='margin:0 0 8px;font-size:18px;'>Fleet 2.0 &middot; Test Email</h2>"
         "<p style='font-size:13px;color:#334155;'>Your Google Workspace Gmail API email configuration is working cleanly.</p>"
         f"<p style='font-size:12px;color:#64748b;'>Transport: <strong>{html.escape(transport_summary)}</strong> &middot; "
-        f"Triggered by: <strong>{html.escape(request.user.username)}</strong></p>"
+        f"Triggered by: <strong>{html.escape(request.user.username)}</strong> &middot; "
+        f"Sent at: <strong>{html.escape(sent_at_est)}</strong></p>"
         "</body></html>"
     )
 

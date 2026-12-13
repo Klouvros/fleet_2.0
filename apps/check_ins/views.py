@@ -27,6 +27,7 @@ from apps.check_ins.permissions import (
     check_ins_write_required,
     user_can_write_check_ins,
 )
+from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.check_ins.services import (
     HOW_HEARD_PRESETS,
     NY_TZ,
@@ -504,7 +505,7 @@ def export_check_ins_csv(request):
     """Export Medallion Owner inquiries or Historical Service check-ins to CSV."""
     scope = (request.GET.get("scope") or "history").strip().lower()
     response = HttpResponse(content_type="text/csv")
-    today_str = timezone.localdate().isoformat()
+    today_str = eastern_today().isoformat()
 
     writer = csv.writer(response)
     if scope == "owners":
@@ -550,12 +551,8 @@ def export_check_ins_csv(request):
             ]
         )
         for rec in qs:
-            ny_in = rec.checked_in_at.astimezone(NY_TZ).strftime("%Y-%m-%d %I:%M %p")
-            ny_out = (
-                rec.serviced_at.astimezone(NY_TZ).strftime("%Y-%m-%d %I:%M %p")
-                if rec.serviced_at
-                else ""
-            )
+            ny_in = format_est_csv_datetime(rec.checked_in_at)
+            ny_out = format_est_csv_datetime(rec.serviced_at)
             has_loan_str = (
                 "Yes" if rec.has_medallion_loan is True else ("No" if rec.has_medallion_loan is False else "")
             )
@@ -605,12 +602,8 @@ def export_check_ins_csv(request):
         ]
     )
     for rec in filtered_qs:
-        ny_in = rec.checked_in_at.astimezone(NY_TZ).strftime("%Y-%m-%d %I:%M %p")
-        ny_out = (
-            rec.serviced_at.astimezone(NY_TZ).strftime("%Y-%m-%d %I:%M %p")
-            if rec.serviced_at
-            else ""
-        )
+        ny_in = format_est_csv_datetime(rec.checked_in_at)
+        ny_out = format_est_csv_datetime(rec.serviced_at)
         writer.writerow(
             [
                 sanitize_csv_cell(ny_in),

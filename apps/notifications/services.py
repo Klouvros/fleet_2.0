@@ -10,6 +10,7 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
 from apps.core.context_processors import SYNC_FRESHNESS_THRESHOLD_MINUTES
+from apps.core.time_utils import format_est_datetime
 from apps.notifications.models import (
     MedallionRosterSnapshot,
     NotificationDeliveryLog,
@@ -164,8 +165,9 @@ def _build_roster_change_email(
         subject_parts.append(f"-{len(removed_items)} Removed")
     subject = f"[Fleet 2.0] Medallion Roster Update: {', '.join(subject_parts)}"
 
+    detected_at_est = format_est_datetime(timezone.now())
     text_lines = [
-        "Fleet 2.0 detected changes to Bekman's active medallion roster:",
+        f"Fleet 2.0 detected changes to Bekman's active medallion roster ({detected_at_est}):",
         "",
     ]
     if added_items:
@@ -238,7 +240,7 @@ def _build_roster_change_email(
     html_body = (
         "<!DOCTYPE html><html><body style='font-family:Segoe UI,Arial,sans-serif;color:#0f172a;max-width:680px;margin:0 auto;padding:16px;'>"
         "<h2 style='margin:0 0 6px;font-size:18px;color:#0f172a;'>Fleet 2.0 &middot; Medallion Roster Update</h2>"
-        "<p style='margin:0 0 12px;font-size:13px;color:#475569;'>Changes were detected in Bekman's active medallion roster.</p>"
+        f"<p style='margin:0 0 12px;font-size:13px;color:#475569;'>Changes were detected in Bekman's active medallion roster ({html.escape(detected_at_est)}).</p>"
         + "".join(html_sections)
         + f"<p style='margin:20px 0 0;font-size:13px;'><a href='{OPS_DASHBOARD_LINK}' style='display:inline-block;padding:8px 14px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;'>Open Fleet 2.0 Operations &rarr;</a></p>"
         "</body></html>"
