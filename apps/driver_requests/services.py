@@ -6,8 +6,13 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.core.models import AuditLog
-from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
-from apps.pos_mirror.models import PosDriver, PosMedallion
+from apps.driver_requests.curb import fetch_cab_drivers_from_curb, normalize_curb_hack
+from apps.driver_requests.models import (
+    CurbApiSettings,
+    DriverChangeItem,
+    DriverChangeRequest,
+)
+from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosMedallion
 
 
 def sanitize_csv_cell(value) -> str:
@@ -52,10 +57,29 @@ def _driver_priority_key(driver: PosDriver) -> tuple:
     return (rank, -hire_ts, -driver.driver_id)
 
 
+def _rate_card_role_label(status_id: int | None) -> str:
+    if status_id == 0:
+        return "Primary"
+    if status_id == 1:
+        return "Secondary"
+    return f"Status {status_id}" if status_id is not None else "Driver"
+
+
+def _hack_matches_rate_card(item_hack: str, exact_hacks: set[str], base_hacks: set[str]) -> bool:
+    """Match a driver's hack license against rate card rows by exact normalized string or numeric base."""
+    normalized = (item_hack or "").strip().upper()
+    if not normalized:
+        return False
+    if normalized in exact_hacks:
+        return True
+    base = normalize_curb_hack(normalized)
+    return bool(base and base in base_hacks)
+
+
 def lookup_medallion_drivers(medallion_no: str) -> dict:
     """
-    Read-only lookup against pos_mirror.pos_medallions and pos_mirror.pos_drivers.
-    Never exposes raw driver_id or owner_id.
+    Read-only lookup against pos_mirror.pos_medallions and pos_mirror.pos_driver_lease_cards
+    (Bekman's Lease Rate Card). Never exposes raw driver_id or owner_id.
     """
     med = (medallion_no or "").strip().upper()
     if not med:
@@ -74,23 +98,26 @@ def lookup_medallion_drivers(medallion_no: str) -> dict:
         medallion_no__iexact=med
     ).exists()
 
-    active_drivers_qs = (
-        PosDriver.objects.filter(
-            medallion_no__iexact=med,
-            status_id__in=[0, 1],
+    try:
+        lease_card_rows = list(
+            PosDriverLeaseCard.objects.filter(medallion_no__iexact=med).order_by(
+                "status_id", "driver_name", "hack_license"
+            )
         )
-        .order_by("status_id", "last_name", "first_name")
-    )
+    except DatabaseError:
+        lease_card_rows = []
 
     drivers = []
-    for drv in active_drivers_qs:
-        full_name = (drv.full_name or "").strip() or (drv.nickname or "").strip() or "Unnamed Driver"
+    for row in lease_card_rows:
+        display_name = (row.driver_name or "").strip() or "Unnamed Driver"
         drivers.append(
             {
-                "full_name": full_name,
-                "hack_license": (drv.hack_license or "").strip().upper(),
-                "role_label": "Primary" if drv.status_id == 0 else "Secondary",
-                "lease_type": (drv.lease_type_txt or "").strip(),
+                "driver_name": display_name,
+                "full_name": display_name,
+                "hack_license": (row.hack_license or "").strip().upper(),
+                "dr_lic": (row.dr_lic or "").strip(),
+                "card_dated": row.card_dated,
+                "role_label": _rate_card_role_label(row.status_id),
             }
         )
 
@@ -174,134 +201,164 @@ def build_item_snapshot_kwargs(
     }
 
 
-def _bulk_active_drivers_by_medallion(medallions: set[str]) -> tuple[dict[str, set[str]], dict[str, int]]:
+def _bulk_rate_card_drivers_by_medallion(
+    medallions: set[str],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """
-    Bulk-load active PosDriver rows (status_id IN (0, 1)) for all medallions in a single query.
-    Returns (active_hacks_by_med, active_count_by_med).
+    Bulk-load PosDriverLeaseCard rows for all requested medallions in a single query.
+    Returns (exact_hacks_by_med, base_hacks_by_med).
     """
-    active_hacks_by_med: dict[str, set[str]] = defaultdict(set)
-    active_count_by_med: dict[str, int] = defaultdict(int)
+    exact_hacks_by_med: dict[str, set[str]] = defaultdict(set)
+    base_hacks_by_med: dict[str, set[str]] = defaultdict(set)
     if not medallions:
-        return active_hacks_by_med, active_count_by_med
+        return exact_hacks_by_med, base_hacks_by_med
 
     med_q = Q()
     for med in medallions:
         med_q |= Q(medallion_no__iexact=med)
 
-    active_rows = list(
-        PosDriver.objects.filter(status_id__in=[0, 1])
-        .filter(med_q)
-        .only("medallion_no", "hack_license", "status_id")
+    rows = list(
+        PosDriverLeaseCard.objects.filter(med_q).only("medallion_no", "hack_license")
     )
-    for drv in active_rows:
-        med_key = (drv.medallion_no or "").strip().upper()
+    for row in rows:
+        med_key = (row.medallion_no or "").strip().upper()
         if not med_key:
             continue
-        active_count_by_med[med_key] += 1
-        hack_key = (drv.hack_license or "").strip().upper()
+        hack_key = (row.hack_license or "").strip().upper()
         if hack_key:
-            active_hacks_by_med[med_key].add(hack_key)
+            exact_hacks_by_med[med_key].add(hack_key)
+            base_key = normalize_curb_hack(hack_key)
+            if base_key:
+                base_hacks_by_med[med_key].add(base_key)
 
-    return active_hacks_by_med, active_count_by_med
+    return exact_hacks_by_med, base_hacks_by_med
 
 
 def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict:
     """
-    Auto-reconcile open (non-cancelled, completed_at IS NULL) DriverChangeRequest rows
-    against live pos_mirror.pos_drivers (status_id IN (0, 1)):
-    - Aborts safely with {"skipped": True} if pos_drivers has 0 active rows (empty mirror guard).
-    - Reconciles auto_lrc_count from live_count + pending_adds - pending_removes.
-    - Reconciles bekmans_done ONLY when bekmans_override is None.
-    - Auto-stamps completed_at when all 4 steps are True.
-    - Completed requests (completed_at IS NOT NULL) are frozen and never modified.
+    Auto-reconcile open (non-cancelled, completed_at IS NULL, bekmans_override IS NULL)
+    DriverChangeRequest rows against pos_mirror.pos_driver_lease_cards (Bekman's Rate Card):
+    - Wraps mirror access defensively so an uninitialized table never raises 500.
+    - Aborts safely with {"skipped": True} if pos_driver_lease_cards has 0 rows.
+    - ADD: synced if item.hack_license is present on medallion's Rate Card (exact or numeric base).
+    - REMOVE: synced if item.hack_license is NOT present on medallion's Rate Card.
+    - Flips bekmans_done, writes AuditLog, and auto-stamps completed_at if all 4 steps are True.
     """
-    if not PosDriver.objects.filter(status_id__in=[0, 1]).exists():
-        return {"skipped": True, "checked": 0, "updated": 0, "auto_completed": 0}
+    try:
+        if not PosDriverLeaseCard.objects.exists():
+            return {
+                "skipped": True,
+                "checked": 0,
+                "updated": 0,
+                "synced": 0,
+                "reverted": 0,
+                "auto_completed": 0,
+            }
+    except DatabaseError:
+        return {
+            "skipped": True,
+            "checked": 0,
+            "updated": 0,
+            "synced": 0,
+            "reverted": 0,
+            "auto_completed": 0,
+        }
 
     open_qs = DriverChangeRequest.objects.filter(
         is_cancelled=False,
         completed_at__isnull=True,
+        bekmans_override__isnull=True,
     ).prefetch_related("items")
     if request_ids is not None:
         open_qs = open_qs.filter(pk__in=request_ids)
 
     open_requests = list(open_qs)
     if not open_requests:
-        return {"skipped": False, "checked": 0, "updated": 0, "auto_completed": 0}
+        return {
+            "skipped": False,
+            "checked": 0,
+            "updated": 0,
+            "synced": 0,
+            "reverted": 0,
+            "auto_completed": 0,
+        }
 
     medallions = {
         (req.medallion_no or "").strip().upper()
         for req in open_requests
         if (req.medallion_no or "").strip()
     }
-    active_hacks_by_med, _ = _bulk_active_drivers_by_medallion(medallions)
+    try:
+        exact_hacks_by_med, base_hacks_by_med = _bulk_rate_card_drivers_by_medallion(medallions)
+    except DatabaseError:
+        return {
+            "skipped": True,
+            "checked": 0,
+            "updated": 0,
+            "synced": 0,
+            "reverted": 0,
+            "auto_completed": 0,
+        }
 
     now = timezone.now()
     updated_count = 0
+    synced_count = 0
+    reverted_count = 0
     auto_completed_count = 0
 
     for req in open_requests:
         med_key = (req.medallion_no or "").strip().upper()
-        active_hacks = active_hacks_by_med.get(med_key, set())
+        exact_hacks = exact_hacks_by_med.get(med_key, set())
+        base_hacks = base_hacks_by_med.get(med_key, set())
         items = list(req.items.all())
 
         synced_flags = []
-        pending_adds = 0
-        pending_removes = 0
         for item in items:
             hack = (item.hack_license or "").strip().upper()
+            if not hack:
+                synced_flags.append(False)
+                continue
+            present = _hack_matches_rate_card(hack, exact_hacks, base_hacks)
             if item.action == DriverChangeItem.Action.ADD:
-                is_synced = bool(hack and hack in active_hacks)
-                if not is_synced:
-                    pending_adds += 1
+                synced_flags.append(present)
             else:
-                is_synced = bool(hack and hack not in active_hacks)
-                if not is_synced:
-                    pending_removes += 1
-            synced_flags.append(is_synced)
+                synced_flags.append(not present)
 
         all_items_synced = bool(items) and all(synced_flags)
-        live_count = len(active_hacks)
-        reconciled_lrc = max(0, live_count + pending_adds - pending_removes)
 
         dirty_fields: list[str] = []
         audit_entries: list[tuple[str, dict]] = []
 
-        if req.auto_lrc_count != reconciled_lrc:
-            req.auto_lrc_count = reconciled_lrc
-            dirty_fields.append("auto_lrc_count")
-
-        if req.bekmans_override is None:
-            if all_items_synced and not req.bekmans_done:
-                req.bekmans_done = True
-                req.bekmans_done_at = now
-                req.bekmans_done_by = None
-                dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
-                audit_entries.append(
-                    (
-                        "DRIVER_REQUEST_BEKMANS_AUTO_RECONCILED",
-                        {
-                            "medallion_no": req.medallion_no,
-                            "live_bekmans_count": live_count,
-                            "auto_lrc_count": req.auto_lrc_count,
-                        },
-                    )
+        if all_items_synced and not req.bekmans_done:
+            req.bekmans_done = True
+            req.bekmans_done_at = now
+            req.bekmans_done_by = None
+            dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
+            synced_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_BEKMANS_AUTO_RECONCILED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "rate_card_drivers": sorted(exact_hacks),
+                    },
                 )
-            elif not all_items_synced and req.bekmans_done:
-                req.bekmans_done = False
-                req.bekmans_done_at = None
-                req.bekmans_done_by = None
-                dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
-                audit_entries.append(
-                    (
-                        "DRIVER_REQUEST_BEKMANS_RECONCILE_REVERTED",
-                        {
-                            "medallion_no": req.medallion_no,
-                            "live_bekmans_count": live_count,
-                            "auto_lrc_count": req.auto_lrc_count,
-                        },
-                    )
+            )
+        elif not all_items_synced and req.bekmans_done:
+            req.bekmans_done = False
+            req.bekmans_done_at = None
+            req.bekmans_done_by = None
+            dirty_fields.extend(["bekmans_done", "bekmans_done_at", "bekmans_done_by"])
+            reverted_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_BEKMANS_RECONCILE_REVERTED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "rate_card_drivers": sorted(exact_hacks),
+                    },
                 )
+            )
 
         if req.is_completed and req.completed_at is None:
             req.completed_at = now
@@ -313,6 +370,7 @@ def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict
                     {
                         "medallion_no": req.medallion_no,
                         "bekmans_status_mode": req.bekmans_status_mode,
+                        "curb_status_mode": req.curb_status_mode,
                     },
                 )
             )
@@ -334,22 +392,215 @@ def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict
         "skipped": False,
         "checked": len(open_requests),
         "updated": updated_count,
+        "synced": synced_count,
+        "reverted": reverted_count,
         "auto_completed": auto_completed_count,
     }
 
 
 def safe_reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict:
-    """Safely run Bekman's reconciliation without throwing 500 if mirror table is unavailable."""
+    """Safely run Bekman's Rate Card reconciliation without throwing 500 if mirror table is unavailable."""
     try:
         return reconcile_open_driver_requests(request_ids=request_ids)
     except DatabaseError:
-        return {"skipped": True, "checked": 0, "updated": 0, "auto_completed": 0}
+        return {
+            "skipped": True,
+            "checked": 0,
+            "updated": 0,
+            "synced": 0,
+            "reverted": 0,
+            "auto_completed": 0,
+        }
 
 
-def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) -> list[DriverChangeRequest]:
+def reconcile_curb_for_open_requests(
+    request_ids: list[int] | None = None,
+    actor=None,
+) -> dict:
     """
-    Bulk-load active PosDriver rows (status_id IN (0, 1)) for all medallions in requests_list
-    (zero N+1 queries) and attach live Bekman's reconciliation attributes for UI display.
+    Auto-reconcile open (non-cancelled, completed_at IS NULL, curb_override IS NULL)
+    DriverChangeRequest rows against the Curb Taxitronic SOAP Read_CabDrivers API.
+    - Deduplicates unique medallion_no values so each medallion is queried ONCE per run.
+    - On Curb error (e.g. ERROR CAB NUMBER or timeout): records curb_last_checked_at and
+      curb_last_error ONLY; NEVER modifies curb_done.
+    - On success: updates curb_last_checked_at, curb_last_drivers, clears curb_last_error,
+      flips curb_done accordingly, writes AuditLog on state change, and auto-stamps
+      completed_at if all 4 steps are now True.
+    """
+    config = CurbApiSettings.get_solo()
+    if not config.is_enabled:
+        return {
+            "skipped": True,
+            "reason": "Curb API sync is disabled in Settings.",
+            "checked_medallions": 0,
+            "checked_requests": 0,
+            "synced": 0,
+            "reverted": 0,
+            "errors": 0,
+            "auto_completed": 0,
+        }
+    if not config.is_configured:
+        return {
+            "skipped": True,
+            "reason": "Curb API credentials are not configured in Settings -> Curb API.",
+            "checked_medallions": 0,
+            "checked_requests": 0,
+            "synced": 0,
+            "reverted": 0,
+            "errors": 0,
+            "auto_completed": 0,
+        }
+
+    open_qs = DriverChangeRequest.objects.filter(
+        is_cancelled=False,
+        completed_at__isnull=True,
+        curb_override__isnull=True,
+    ).prefetch_related("items")
+    if request_ids is not None:
+        open_qs = open_qs.filter(pk__in=request_ids)
+
+    open_requests = list(open_qs)
+    if not open_requests:
+        return {
+            "skipped": False,
+            "reason": "",
+            "checked_medallions": 0,
+            "checked_requests": 0,
+            "synced": 0,
+            "reverted": 0,
+            "errors": 0,
+            "auto_completed": 0,
+        }
+
+    unique_medallions = sorted(
+        {
+            (req.medallion_no or "").strip().upper()
+            for req in open_requests
+            if (req.medallion_no or "").strip()
+        }
+    )
+
+    curb_results: dict[str, dict] = {}
+    for med in unique_medallions:
+        curb_results[med] = fetch_cab_drivers_from_curb(med, settings_obj=config)
+
+    synced_count = 0
+    reverted_count = 0
+    error_count = 0
+    auto_completed_count = 0
+    now = timezone.now()
+
+    for req in open_requests:
+        med_key = (req.medallion_no or "").strip().upper()
+        result = curb_results.get(med_key)
+        if result is None:
+            continue
+
+        if not result["ok"]:
+            req.curb_last_checked_at = now
+            req.curb_last_error = (result.get("error") or "Curb lookup failed")[:200]
+            req.save(update_fields=["curb_last_checked_at", "curb_last_error", "updated_at"])
+            error_count += 1
+            continue
+
+        curb_drivers: set[str] = result["drivers"]
+        drivers_csv = ",".join(sorted(curb_drivers))[:255]
+
+        req.curb_last_checked_at = now
+        req.curb_last_error = ""
+        req.curb_last_drivers = drivers_csv
+        dirty_fields = ["curb_last_checked_at", "curb_last_error", "curb_last_drivers"]
+        audit_entries: list[tuple[str, dict]] = []
+
+        items = list(req.items.all())
+        synced_flags = []
+        for item in items:
+            norm_hack = normalize_curb_hack(item.hack_license)
+            if not norm_hack:
+                synced_flags.append(False)
+                continue
+            if item.action == DriverChangeItem.Action.ADD:
+                synced_flags.append(norm_hack in curb_drivers)
+            else:
+                synced_flags.append(norm_hack not in curb_drivers)
+
+        all_items_synced = bool(items) and all(synced_flags)
+
+        if all_items_synced and not req.curb_done:
+            req.curb_done = True
+            req.curb_done_at = now
+            req.curb_done_by = None
+            dirty_fields.extend(["curb_done", "curb_done_at", "curb_done_by"])
+            synced_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_CURB_AUTO_RECONCILED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "curb_drivers": sorted(curb_drivers),
+                    },
+                )
+            )
+        elif not all_items_synced and req.curb_done:
+            req.curb_done = False
+            req.curb_done_at = None
+            req.curb_done_by = None
+            dirty_fields.extend(["curb_done", "curb_done_at", "curb_done_by"])
+            reverted_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_CURB_RECONCILE_REVERTED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "curb_drivers": sorted(curb_drivers),
+                    },
+                )
+            )
+
+        if req.is_completed and req.completed_at is None:
+            req.completed_at = now
+            dirty_fields.append("completed_at")
+            auto_completed_count += 1
+            audit_entries.append(
+                (
+                    "DRIVER_REQUEST_AUTO_COMPLETED",
+                    {
+                        "medallion_no": req.medallion_no,
+                        "bekmans_status_mode": req.bekmans_status_mode,
+                        "curb_status_mode": req.curb_status_mode,
+                    },
+                )
+            )
+
+        dirty_fields.append("updated_at")
+        req.save(update_fields=list(dict.fromkeys(dirty_fields)))
+        for action_name, diff_payload in audit_entries:
+            AuditLog.objects.create(
+                actor=actor,
+                module="driver_requests",
+                record_id=str(req.pk),
+                action=action_name,
+                diff_json=diff_payload,
+            )
+
+    return {
+        "skipped": False,
+        "reason": "",
+        "checked_medallions": len(unique_medallions),
+        "checked_requests": len(open_requests),
+        "synced": synced_count,
+        "reverted": reverted_count,
+        "errors": error_count,
+        "auto_completed": auto_completed_count,
+    }
+
+
+def enrich_requests_with_live_bekmans(
+    requests_list: list[DriverChangeRequest],
+) -> list[DriverChangeRequest]:
+    """
+    Bulk-load PosDriverLeaseCard rows for all medallions in requests_list (zero N+1 queries)
+    and attach live Bekman's Rate Card reconciliation attributes for UI display.
     """
     if not requests_list:
         return requests_list
@@ -360,25 +611,26 @@ def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) 
         if (req.medallion_no or "").strip()
     }
     try:
-        active_hacks_by_med, active_count_by_med = _bulk_active_drivers_by_medallion(medallions)
+        exact_hacks_by_med, base_hacks_by_med = _bulk_rate_card_drivers_by_medallion(medallions)
     except DatabaseError:
-        active_hacks_by_med, active_count_by_med = {}, {}
+        exact_hacks_by_med, base_hacks_by_med = {}, {}
 
     for req in requests_list:
         med_key = (req.medallion_no or "").strip().upper()
-        med_hacks = active_hacks_by_med.get(med_key, set())
-        req.live_bekmans_driver_count = active_count_by_med.get(med_key, 0)
+        exact_hacks = exact_hacks_by_med.get(med_key, set())
+        base_hacks = base_hacks_by_med.get(med_key, set())
 
         items = list(req.items.all())
         pending_descriptions: list[str] = []
         for item in items:
             item_hack = (item.hack_license or "").strip().upper()
+            present = _hack_matches_rate_card(item_hack, exact_hacks, base_hacks)
             if item.action == DriverChangeItem.Action.ADD:
-                item.live_bekmans_synced = bool(item_hack and item_hack in med_hacks)
+                item.live_bekmans_synced = bool(item_hack and present)
                 if not item.live_bekmans_synced and item_hack:
                     pending_descriptions.append(f"+ADD {item_hack}")
             else:
-                item.live_bekmans_synced = bool(item_hack and item_hack not in med_hacks)
+                item.live_bekmans_synced = bool(item_hack and not present)
                 if not item.live_bekmans_synced and item_hack:
                     pending_descriptions.append(f"-REM {item_hack}")
 
@@ -387,9 +639,9 @@ def enrich_requests_with_live_bekmans(requests_list: list[DriverChangeRequest]) 
             item.live_bekmans_synced for item in items
         )
         req.pending_bekmans_summary = (
-            "Pending in Bekman's: " + ", ".join(pending_descriptions)
+            "Pending on Bekman's Rate Card: " + ", ".join(pending_descriptions)
             if pending_descriptions
-            else "All requested drivers match Bekman's"
+            else "All requested drivers match Bekman's Rate Card"
         )
 
     return requests_list

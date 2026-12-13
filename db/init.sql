@@ -198,6 +198,23 @@ CREATE TABLE pos_mirror.pos_driver_live_metrics (
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE pos_mirror.pos_driver_lease_cards (
+    id BIGSERIAL PRIMARY KEY,
+    medallion_no VARCHAR(30) NOT NULL,
+    hack_license VARCHAR(50) NOT NULL,
+    driver_name VARCHAR(150),
+    dr_lic VARCHAR(60),
+    card_dated TIMESTAMP,
+    status_id INTEGER,
+    synced_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT uq_pos_driver_lease_cards_med_hack UNIQUE (medallion_no, hack_license)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_medallion_no
+    ON pos_mirror.pos_driver_lease_cards (medallion_no);
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_hack_license
+    ON pos_mirror.pos_driver_lease_cards (hack_license);
+
 CREATE TABLE pos_mirror.pos_sync_heartbeat (
     id SERIAL PRIMARY KEY,
     job_name VARCHAR(100) NOT NULL UNIQUE,
@@ -395,6 +412,23 @@ CREATE TABLE pos_mirror.pos_driver_live_metrics (
     installments_remaining NUMERIC(12, 2) NOT NULL DEFAULT 0,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE TABLE pos_mirror.pos_driver_lease_cards (
+    id BIGSERIAL PRIMARY KEY,
+    medallion_no VARCHAR(30) NOT NULL,
+    hack_license VARCHAR(50) NOT NULL,
+    driver_name VARCHAR(150),
+    dr_lic VARCHAR(60),
+    card_dated TIMESTAMP,
+    status_id INTEGER,
+    synced_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT uq_pos_driver_lease_cards_med_hack UNIQUE (medallion_no, hack_license)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_medallion_no
+    ON pos_mirror.pos_driver_lease_cards (medallion_no);
+CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_hack_license
+    ON pos_mirror.pos_driver_lease_cards (hack_license);
 
 CREATE TABLE pos_mirror.pos_sync_heartbeat (
     id SERIAL PRIMARY KEY,

@@ -1,14 +1,15 @@
 from django.conf import settings
 from django.db import models
 
+from apps.notifications.crypto import decrypt_secret, encrypt_secret
+
 FULFILLMENT_STEPS = (
-    ("bekmans", "Bekman's"),
+    ("bekmans", "Bekman's Rate Card"),
     ("curb", "Curb"),
     ("charged", "Charged"),
     ("ins", "INS"),
 )
 MANUAL_FULFILLMENT_STEPS = (
-    ("curb", "Curb"),
     ("charged", "Charged"),
     ("ins", "INS"),
 )
@@ -72,13 +73,11 @@ class DriverChangeRequest(models.Model):
     )
     notes = models.TextField(blank=True, default="")
 
-    # Automated counts + Admin-only overrides
-    bekmans_active_before = models.PositiveSmallIntegerField(default=0)
+    # Automated net change + Admin-only overrides
     auto_net_change = models.SmallIntegerField(default=0)
-    auto_lrc_count = models.PositiveSmallIntegerField(default=0)
     bekmans_override = models.BooleanField(null=True, blank=True, default=None)
+    curb_override = models.BooleanField(null=True, blank=True, default=None)
     net_change_override = models.SmallIntegerField(null=True, blank=True)
-    lrc_count_override = models.PositiveSmallIntegerField(null=True, blank=True)
     override_reason = models.CharField(max_length=200, blank=True, default="")
     overridden_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -88,6 +87,11 @@ class DriverChangeRequest(models.Model):
         related_name="driver_requests_overridden",
     )
     overridden_at = models.DateTimeField(null=True, blank=True)
+
+    # Curb SOAP reconciliation telemetry
+    curb_last_checked_at = models.DateTimeField(null=True, blank=True)
+    curb_last_drivers = models.CharField(max_length=255, blank=True, default="")
+    curb_last_error = models.CharField(max_length=200, blank=True, default="")
 
     # 4 Fulfillment Steps (Boolean + timestamp + actor)
     bekmans_done = models.BooleanField(default=False, db_index=True)
@@ -163,7 +167,7 @@ class DriverChangeRequest(models.Model):
         super().save(*args, **kwargs)
 
     def recalculate_auto_counts(self, *, save: bool = True) -> None:
-        """Recompute request_type, auto_net_change, and auto_lrc_count from child items."""
+        """Recompute request_type and auto_net_change from child items."""
         items = list(self.items.all())
         add_count = sum(1 for item in items if item.action == DriverChangeItem.Action.ADD)
         remove_count = sum(1 for item in items if item.action == DriverChangeItem.Action.REMOVE)
@@ -176,14 +180,12 @@ class DriverChangeRequest(models.Model):
             self.request_type = self.RequestType.ADD
 
         self.auto_net_change = add_count - remove_count
-        self.auto_lrc_count = max(0, int(self.bekmans_active_before) + self.auto_net_change)
 
         if save and self.pk:
             self.save(
                 update_fields=[
                     "request_type",
                     "auto_net_change",
-                    "auto_lrc_count",
                     "updated_at",
                 ]
             )
@@ -204,19 +206,11 @@ class DriverChangeRequest(models.Model):
         return str(val)
 
     @property
-    def effective_lrc_count(self) -> int:
-        return (
-            self.lrc_count_override
-            if self.lrc_count_override is not None
-            else self.auto_lrc_count
-        )
-
-    @property
     def has_admin_override(self) -> bool:
         return (
             self.bekmans_override is not None
+            or self.curb_override is not None
             or self.net_change_override is not None
-            or self.lrc_count_override is not None
         )
 
     @property
@@ -226,6 +220,16 @@ class DriverChangeRequest(models.Model):
         if self.bekmans_override is False:
             return "OVERRIDE_PENDING"
         return "AUTO_SYNCED" if self.bekmans_done else "AUTO_WAITING"
+
+    @property
+    def curb_status_mode(self) -> str:
+        if self.curb_override is True:
+            return "OVERRIDE_DONE"
+        if self.curb_override is False:
+            return "OVERRIDE_PENDING"
+        if self.curb_last_error and not self.curb_done:
+            return "ERROR"
+        return "AUTO_SYNCED" if self.curb_done else "AUTO_WAITING"
 
     @property
     def is_urgent(self) -> bool:
@@ -338,3 +342,67 @@ class DriverChangeItem(models.Model):
 
     def __str__(self) -> str:
         return f"{self.action} {self.hack_license} ({self.driver_name_snapshot or 'Unknown'})"
+
+
+class CurbApiSettings(models.Model):
+    """Singleton (pk=1) Admin-managed Curb Taxitronic SOAP API configuration stored in ops schema."""
+
+    is_enabled = models.BooleanField(default=True)
+    endpoint_url = models.CharField(
+        max_length=255,
+        default="https://api.taxitronic.org/VTS_SERVICE/Taxi_Service.asmx",
+    )
+    user_id = models.CharField(max_length=120, blank=True, default="")
+    encrypted_password = models.TextField(blank=True, default="")
+    merchant = models.CharField(max_length=120, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_curb_api_settings",
+    )
+
+    class Meta:
+        verbose_name = "Curb API Settings"
+        verbose_name_plural = "Curb API Settings"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        self.endpoint_url = (self.endpoint_url or "").strip()
+        self.user_id = (self.user_id or "").strip()
+        self.merchant = (self.merchant or "").strip()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls) -> "CurbApiSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def set_password(self, raw_password: str) -> None:
+        cleaned = (raw_password or "").strip()
+        if not cleaned:
+            return
+        self.encrypted_password = encrypt_secret(cleaned)
+
+    def get_password(self) -> str:
+        if not self.encrypted_password:
+            return ""
+        return decrypt_secret(self.encrypted_password)
+
+    @property
+    def has_password(self) -> bool:
+        return bool((self.encrypted_password or "").strip())
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(
+            (self.user_id or "").strip()
+            and (self.encrypted_password or "").strip()
+            and (self.merchant or "").strip()
+            and (self.endpoint_url or "").strip()
+        )
+
+    def __str__(self) -> str:
+        return f"Curb API Settings ({self.merchant or 'Not Configured'})"

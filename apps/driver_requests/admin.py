@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
+from apps.driver_requests.models import CurbApiSettings, DriverChangeItem, DriverChangeRequest
 
 
 class DriverChangeItemInline(admin.TabularInline):
@@ -20,6 +20,7 @@ class DriverChangeRequestAdmin(admin.ModelAdmin):
         "bekmans_done",
         "bekmans_override",
         "curb_done",
+        "curb_override",
         "charged_done",
         "ins_done",
         "completed_at",
@@ -31,6 +32,7 @@ class DriverChangeRequestAdmin(admin.ModelAdmin):
         "bekmans_done",
         "bekmans_override",
         "curb_done",
+        "curb_override",
         "charged_done",
         "ins_done",
     )
@@ -50,3 +52,9 @@ class DriverChangeItemAdmin(admin.ModelAdmin):
     )
     list_filter = ("action", "has_bekmans_profile_snapshot")
     search_fields = ("hack_license", "driver_name_snapshot", "request__medallion_no")
+
+
+@admin.register(CurbApiSettings)
+class CurbApiSettingsAdmin(admin.ModelAdmin):
+    list_display = ("is_enabled", "endpoint_url", "user_id", "merchant", "updated_at", "updated_by")
+    exclude = ("encrypted_password",)

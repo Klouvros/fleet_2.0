@@ -46,7 +46,7 @@
 
         <!-- Left Main Column -->
         <div class="lg:col-span-8 space-y-5">
-            <!-- 1. Medallion + Live Bekman's Current Drivers -->
+            <!-- 1. Medallion + Live Bekman's Rate Card Drivers -->
             <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                 <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-700">
                     1. Medallion Number
@@ -70,7 +70,7 @@
                             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
                             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
                         </svg>
-                        Checking Bekman's...
+                        Checking Rate Card...
                     </span>
                 </div>
 
@@ -236,26 +236,39 @@
                         <div>
                             <h2 class="text-sm font-semibold text-amber-950">Admin Overrides</h2>
                             <p class="text-xs text-amber-800">
-                                Override Bekman's reconciliation, Net +/-, or # on LRC if an edge case requires manual correction.
+                                Override Bekman's Rate Card reconciliation, Curb reconciliation, or Net +/- if an edge case requires manual correction.
                             </p>
                         </div>
                         <span class="px-2 py-0.5 rounded bg-amber-200 text-amber-950 text-[11px] font-bold">Admin Only</span>
                     </div>
 
-                    <div>
-                        <label for="id_bekmans_override" class="block text-xs font-semibold text-slate-700 mb-1">
-                            Bekman's Override (Current: {{ req_obj.bekmans_status_mode }})
-                        </label>
-                        <select name="bekmans_override"
-                                id="id_bekmans_override"
-                                class="w-full max-w-md rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm text-slate-900">
-                            <option value="auto" {% if form_values.bekmans_override == 'auto' or not form_values.bekmans_override %}selected{% endif %}>Auto (Reconcile with Bekman's)</option>
-                            <option value="done" {% if form_values.bekmans_override == 'done' %}selected{% endif %}>Force Done (Override)</option>
-                            <option value="pending" {% if form_values.bekmans_override == 'pending' %}selected{% endif %}>Force Pending (Override)</option>
-                        </select>
-                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                            <label for="id_bekmans_override" class="block text-xs font-semibold text-slate-700 mb-1">
+                                Bekman's Rate Card Override ({{ req_obj.bekmans_status_mode }})
+                            </label>
+                            <select name="bekmans_override"
+                                    id="id_bekmans_override"
+                                    class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm text-slate-900">
+                                <option value="auto" {% if form_values.bekmans_override == 'auto' or not form_values.bekmans_override %}selected{% endif %}>Auto (Reconcile with Bekman's Rate Card)</option>
+                                <option value="done" {% if form_values.bekmans_override == 'done' %}selected{% endif %}>Force Done (Override)</option>
+                                <option value="pending" {% if form_values.bekmans_override == 'pending' %}selected{% endif %}>Force Pending (Override)</option>
+                            </select>
+                        </div>
 
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label for="id_curb_override" class="block text-xs font-semibold text-slate-700 mb-1">
+                                Curb Override ({{ req_obj.curb_status_mode }})
+                            </label>
+                            <select name="curb_override"
+                                    id="id_curb_override"
+                                    class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm text-slate-900">
+                                <option value="auto" {% if form_values.curb_override == 'auto' or not form_values.curb_override %}selected{% endif %}>Auto (Reconcile with Curb)</option>
+                                <option value="done" {% if form_values.curb_override == 'done' %}selected{% endif %}>Force Done (Override)</option>
+                                <option value="pending" {% if form_values.curb_override == 'pending' %}selected{% endif %}>Force Pending (Override)</option>
+                            </select>
+                        </div>
+
                         <div>
                             <label for="id_net_change_override" class="block text-xs font-semibold text-slate-700 mb-1">
                                 Net +/- Override (Auto: {{ req_obj.auto_net_change }})
@@ -264,18 +277,6 @@
                                    name="net_change_override"
                                    id="id_net_change_override"
                                    value="{{ form_values.net_change_override|default:'' }}"
-                                   placeholder="Leave blank for auto"
-                                   class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-mono">
-                        </div>
-                        <div>
-                            <label for="id_lrc_count_override" class="block text-xs font-semibold text-slate-700 mb-1">
-                                # on LRC Override (Auto: {{ req_obj.auto_lrc_count }})
-                            </label>
-                            <input type="number"
-                                   name="lrc_count_override"
-                                   id="id_lrc_count_override"
-                                   min="0"
-                                   value="{{ form_values.lrc_count_override|default:'' }}"
                                    placeholder="Leave blank for auto"
                                    class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-mono">
                         </div>
@@ -296,7 +297,7 @@
                     {% if req_obj.has_admin_override %}
                         <label class="inline-flex items-center gap-2 text-xs font-semibold text-red-800 cursor-pointer">
                             <input type="checkbox" name="clear_override" value="1" class="rounded border-red-300">
-                            Clear Admin Override (revert to Bekman's auto-calculation)
+                            Clear Admin Override (revert to automated reconciliation)
                         </label>
                     {% endif %}
                 </div>
@@ -305,39 +306,12 @@
 
         <!-- Right Sticky Summary Column -->
         <div class="lg:col-span-4 space-y-4">
-            <!-- Live Auto-Preview Box -->
-            <div class="bg-slate-900 text-white rounded-xl p-5 shadow-sm space-y-3">
-                <div class="flex items-center justify-between">
-                    <h2 class="text-sm font-semibold">Live LRC Preview</h2>
-                    <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                        Auto-calculated from Bekman's
-                    </span>
-                </div>
-
-                <div class="grid grid-cols-3 gap-2 text-center pt-1">
-                    <div class="rounded-lg bg-slate-800/80 p-3">
-                        <div class="text-[10px] uppercase tracking-wider text-slate-400">In Bekman's</div>
-                        <div id="preview-before" class="mt-1 text-2xl font-bold font-mono">
-                            {% if is_edit %}{{ req_obj.bekmans_active_before }}{% elif med_lookup %}{{ med_lookup.active_count }}{% else %}0{% endif %}
-                        </div>
-                    </div>
-                    <div class="rounded-lg bg-slate-800/80 p-3">
-                        <div class="text-[10px] uppercase tracking-wider text-slate-400">Net +/-</div>
-                        <div id="preview-net" class="mt-1 text-2xl font-bold font-mono">0</div>
-                    </div>
-                    <div class="rounded-lg bg-slate-800/80 p-3">
-                        <div class="text-[10px] uppercase tracking-wider text-slate-400">Projected LRC</div>
-                        <div id="preview-lrc" class="mt-1 text-2xl font-bold font-mono text-emerald-400">0</div>
-                    </div>
-                </div>
-
-                <div class="text-xs text-slate-300 pt-1">
-                    Request Type: <strong id="preview-type" class="text-white">-</strong>
-                </div>
-            </div>
-
             <!-- Submit Card -->
             <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <div class="flex items-center justify-between text-xs text-slate-600 pb-2 border-b border-slate-100">
+                    <span>Request Type: <strong id="preview-type" class="text-slate-900">-</strong></span>
+                    <span>Net +/-: <strong id="preview-net" class="font-mono text-slate-900">0</strong></span>
+                </div>
                 <button type="submit"
                         class="w-full px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
                     {% if is_edit %}Save Request Changes{% else %}Submit Request{% endif %}
@@ -386,7 +360,6 @@
 
 <script>
     (function () {
-        let bekmansActiveBefore = {% if is_edit %}{{ req_obj.bekmans_active_before }}{% elif med_lookup %}{{ med_lookup.active_count }}{% else %}0{% endif %};
         const lookupDriverUrl = "{% url 'driver_requests:lookup_driver' %}";
 
         function countFilled(selector) {
@@ -398,20 +371,15 @@
             return seen.size;
         }
 
-        function updateLivePreview() {
+        function updateRequestSummary() {
             const addCount = countFilled(".add-hack-input");
             const removeCount = countFilled(".remove-hack-input");
             const net = addCount - removeCount;
-            const projected = Math.max(0, bekmansActiveBefore + net);
 
-            const beforeEl = document.getElementById("preview-before");
             const netEl = document.getElementById("preview-net");
-            const lrcEl = document.getElementById("preview-lrc");
             const typeEl = document.getElementById("preview-type");
 
-            if (beforeEl) beforeEl.textContent = String(bekmansActiveBefore);
             if (netEl) netEl.textContent = net > 0 ? "+" + net : String(net);
-            if (lrcEl) lrcEl.textContent = String(projected);
             if (typeEl) {
                 if (addCount > 0 && removeCount > 0) typeEl.textContent = "Add & Remove";
                 else if (addCount > 0) typeEl.textContent = "Add";
@@ -456,11 +424,6 @@
             return row;
         }
 
-        window.setBekmansActiveBefore = function (count) {
-            bekmansActiveBefore = Number(count) || 0;
-            updateLivePreview();
-        };
-
         window.removeDriverRow = function (btn) {
             const row = btn.closest(".driver-item-row");
             if (!row) return;
@@ -472,7 +435,7 @@
                 const slot = row.querySelector(".driver-lookup-slot");
                 if (slot) slot.innerHTML = "";
             }
-            updateLivePreview();
+            updateRequestSummary();
         };
 
         window.markDriverForRemoval = function (hackLicense, fullName) {
@@ -484,7 +447,7 @@
             const existingInputs = Array.from(container.querySelectorAll(".remove-hack-input"));
             for (const inp of existingInputs) {
                 if ((inp.value || "").trim().toUpperCase() === normalized) {
-                    updateLivePreview();
+                    updateRequestSummary();
                     return;
                 }
             }
@@ -497,7 +460,7 @@
             } else {
                 container.appendChild(createDriverRow("REMOVE", normalized, fullName || ""));
             }
-            updateLivePreview();
+            updateRequestSummary();
         };
 
         const addMoreBtn = document.getElementById("btn-add-more-add");
@@ -520,12 +483,12 @@
         if (form) {
             form.addEventListener("input", function (evt) {
                 if (evt.target && (evt.target.classList.contains("add-hack-input") || evt.target.classList.contains("remove-hack-input"))) {
-                    updateLivePreview();
+                    updateRequestSummary();
                 }
             });
         }
 
-        updateLivePreview();
+        updateRequestSummary();
     })();
 </script>
 {% endblock %}
