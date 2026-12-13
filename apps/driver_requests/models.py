@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 from apps.notifications.crypto import decrypt_secret, encrypt_secret
 
@@ -406,3 +407,125 @@ class CurbApiSettings(models.Model):
 
     def __str__(self) -> str:
         return f"Curb API Settings ({self.merchant or 'Not Configured'})"
+
+
+class CurbFleetReconciliation(models.Model):
+    """Fleet-wide Curb vs. Bekman's Rate Card reconciliation snapshot (1 row per medallion)."""
+
+    class Status(models.TextChoices):
+        MATCHED = "MATCHED", "Matched"
+        MISMATCH = "MISMATCH", "Mismatch"
+        CURB_ERROR = "CURB_ERROR", "Curb Error"
+
+    class MismatchType(models.TextChoices):
+        NONE = "", "None"
+        IN_CURB_ONLY = "IN_CURB_ONLY", "In Curb Only"
+        IN_BEKMANS_ONLY = "IN_BEKMANS_ONLY", "In Bekman's Only"
+        BOTH = "BOTH", "Both Differ"
+
+    medallion_no = models.CharField(max_length=20, unique=True)
+    is_in_active_scope = models.BooleanField(default=True, db_index=True)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.MATCHED,
+        db_index=True,
+    )
+    mismatch_type = models.CharField(
+        max_length=20,
+        blank=True,
+        default="",
+        choices=MismatchType.choices,
+        db_index=True,
+    )
+    rate_card_drivers = models.JSONField(default=list, blank=True)
+    curb_drivers = models.JSONField(default=list, blank=True)
+    in_curb_only = models.JSONField(default=list, blank=True)
+    in_bekmans_only = models.JSONField(default=list, blank=True)
+    curb_error = models.CharField(max_length=200, blank=True, default="")
+    last_checked_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    first_mismatched_at = models.DateTimeField(null=True, blank=True)
+
+    # Admin exclusion fields (for non-Curb / CMT / storage cabs)
+    is_excluded = models.BooleanField(default=False, db_index=True)
+    exclude_reason = models.CharField(max_length=150, blank=True, default="")
+    excluded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    excluded_at = models.DateTimeField(null=True, blank=True)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["medallion_no"]
+        verbose_name = "Curb Fleet Reconciliation"
+        verbose_name_plural = "Curb Fleet Reconciliations"
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = (self.medallion_no or "").strip().upper()
+        self.curb_error = (self.curb_error or "").strip()[:200]
+        self.exclude_reason = (self.exclude_reason or "").strip()[:150]
+        super().save(*args, **kwargs)
+
+    @property
+    def mismatch_age_display(self) -> str:
+        if self.status != self.Status.MISMATCH or not self.first_mismatched_at:
+            return ""
+        delta = timezone.now() - self.first_mismatched_at
+        total_seconds = max(0, int(delta.total_seconds()))
+        days = total_seconds // 86400
+        hours = (total_seconds % 86400) // 3600
+        if days > 0:
+            return f"{days}d {hours}h" if hours > 0 else f"{days}d"
+        if hours > 0:
+            return f"{hours}h"
+        minutes = max(1, total_seconds // 60)
+        return f"{minutes}m"
+
+    def __str__(self) -> str:
+        return f"{self.medallion_no} ({self.status})"
+
+
+class CurbFleetSyncRun(models.Model):
+    """Lightweight run log for fleet-wide Curb vs. Bekman's reconciliation freshness."""
+
+    class RunScope(models.TextChoices):
+        FULL = "FULL", "Full Fleet"
+        MISMATCHES = "MISMATCHES", "Mismatches Only"
+        SINGLE = "SINGLE", "Single Cab"
+
+    class Status(models.TextChoices):
+        SUCCESS = "SUCCESS", "Success"
+        SKIPPED = "SKIPPED", "Skipped"
+        FAILED = "FAILED", "Failed"
+
+    started_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    run_scope = models.CharField(
+        max_length=20,
+        choices=RunScope.choices,
+        default=RunScope.FULL,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.SUCCESS,
+    )
+    total_medallions = models.PositiveIntegerField(default=0)
+    matched_count = models.PositiveIntegerField(default=0)
+    mismatch_count = models.PositiveIntegerField(default=0)
+    error_count = models.PositiveIntegerField(default=0)
+    duration_seconds = models.FloatField(default=0.0)
+    notes = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-started_at"]
+        verbose_name = "Curb Fleet Sync Run"
+        verbose_name_plural = "Curb Fleet Sync Runs"
+
+    def __str__(self) -> str:
+        return f"{self.run_scope} ({self.status}) @ {self.started_at}"

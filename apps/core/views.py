@@ -39,6 +39,7 @@ from apps.core.modules import (
 from apps.core.permissions import admin_required, staff_required
 from apps.driver_audit.services import get_driver_lease_audit
 from apps.driver_requests.services import (
+    get_curb_reconciliation_summary,
     get_driver_requests_kpis,
     safe_reconcile_open_driver_requests,
 )
@@ -314,26 +315,43 @@ def ops_dashboard(request):
             dr_kpis = get_driver_requests_kpis()
         except DatabaseError:
             dr_kpis = None
-        if dr_kpis is not None and dr_kpis["open_count"] > 0:
-            open_count = dr_kpis["open_count"]
-            urgent_count = dr_kpis["urgent_open_count"]
+        try:
+            recon_summary = get_curb_reconciliation_summary()
+            unaddressed_mismatches = int(recon_summary.get("unaddressed_mismatch_count", 0))
+        except DatabaseError:
+            unaddressed_mismatches = 0
+
+        open_count = int(dr_kpis["open_count"]) if dr_kpis is not None else 0
+        urgent_count = int(dr_kpis["urgent_open_count"]) if dr_kpis is not None else 0
+
+        if open_count > 0 or unaddressed_mismatches > 0:
             dr_details = []
             if urgent_count > 0:
                 dr_details.append(
                     f"{urgent_count} urgent add{'s' if urgent_count != 1 else ''} waiting"
                 )
-            dr_details.append(
-                f"{open_count} open request{'s' if open_count != 1 else ''} pending checkoff"
+            if open_count > 0:
+                dr_details.append(
+                    f"{open_count} open request{'s' if open_count != 1 else ''} pending checkoff"
+                )
+            if unaddressed_mismatches > 0:
+                dr_details.append(
+                    f"{unaddressed_mismatches} Curb vs. Bekman's mismatch{'es' if unaddressed_mismatches != 1 else ''}"
+                )
+            target_tab = (
+                "reconciliation"
+                if (open_count == 0 and unaddressed_mismatches > 0)
+                else "open"
             )
             attention_cards.append(
                 {
                     "key": "driver_requests",
                     "module_label": "Add / Remove Drivers",
                     "title": "Add / Remove Drivers",
-                    "count": open_count,
-                    "severity": "red" if urgent_count > 0 else "amber",
+                    "count": open_count + unaddressed_mismatches,
+                    "severity": "red" if (urgent_count > 0 or unaddressed_mismatches > 0) else "amber",
                     "details": dr_details,
-                    "url": reverse("driver_requests:dashboard") + "?tab=open",
+                    "url": reverse("driver_requests:dashboard") + f"?tab={target_tab}",
                     "cta_label": "Review",
                 }
             )

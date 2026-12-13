@@ -28,6 +28,8 @@ from apps.driver_requests.models import (
     VALID_FULFILLMENT_STEP_KEYS,
     VALID_MANUAL_STEP_KEYS,
     CurbApiSettings,
+    CurbFleetReconciliation,
+    CurbFleetSyncRun,
     DriverChangeItem,
     DriverChangeRequest,
 )
@@ -39,19 +41,31 @@ from apps.driver_requests.services import (
     build_item_snapshot_kwargs,
     completed_requests_q,
     enrich_requests_with_live_bekmans,
+    get_curb_reconciliation_summary,
     get_driver_requests_kpis,
     lookup_driver_profile,
     lookup_medallion_drivers,
     open_requests_q,
     reconcile_curb_for_open_requests,
+    reconcile_fleet_curb,
     safe_reconcile_open_driver_requests,
     sanitize_csv_cell,
+)
+
+VALID_RECON_FILTERS = (
+    "mismatches",
+    "unaddressed",
+    "in_curb_only",
+    "in_bekmans_only",
+    "errors",
+    "matched",
+    "excluded",
 )
 
 
 def _parse_board_filters(request) -> dict:
     tab = (request.GET.get("tab") or "open").strip().lower()
-    if tab not in ("open", "completed", "cancelled"):
+    if tab not in ("open", "reconciliation", "completed", "cancelled"):
         tab = "open"
 
     q = (request.GET.get("q") or "").strip()
@@ -71,6 +85,10 @@ def _parse_board_filters(request) -> dict:
     if mvr != "pending" and mvr not in VALID_MVR_STATUSES:
         mvr = ""
 
+    recon_filter = (request.GET.get("recon_filter") or "mismatches").strip().lower()
+    if recon_filter not in VALID_RECON_FILTERS:
+        recon_filter = "mismatches"
+
     return {
         "tab": tab,
         "q": q,
@@ -78,7 +96,94 @@ def _parse_board_filters(request) -> dict:
         "urgency": urgency,
         "missing_step": missing_step,
         "mvr": mvr,
+        "recon_filter": recon_filter,
     }
+
+
+def _recon_row_matches_query(row: CurbFleetReconciliation, q_lower: str) -> bool:
+    if q_lower in (row.medallion_no or "").lower():
+        return True
+    if q_lower in (row.curb_error or "").lower():
+        return True
+    if q_lower in (row.exclude_reason or "").lower():
+        return True
+    for bucket in (
+        row.rate_card_drivers,
+        row.curb_drivers,
+        row.in_curb_only,
+        row.in_bekmans_only,
+    ):
+        for entry in bucket or []:
+            if not isinstance(entry, dict):
+                continue
+            for val in (entry.get("hack"), entry.get("raw_hack"), entry.get("name")):
+                if val and q_lower in str(val).lower():
+                    return True
+    return False
+
+
+def _get_filtered_reconciliation_rows(
+    recon_filter: str,
+    q: str,
+    open_request_medallions: dict[str, int],
+) -> list[CurbFleetReconciliation]:
+    qs = CurbFleetReconciliation.objects.select_related("excluded_by")
+
+    if recon_filter == "excluded":
+        qs = qs.filter(is_excluded=True)
+    elif recon_filter == "matched":
+        qs = qs.filter(
+            is_in_active_scope=True,
+            is_excluded=False,
+            status=CurbFleetReconciliation.Status.MATCHED,
+        )
+    elif recon_filter == "errors":
+        qs = qs.filter(
+            is_in_active_scope=True,
+            is_excluded=False,
+            status=CurbFleetReconciliation.Status.CURB_ERROR,
+        )
+    elif recon_filter == "in_curb_only":
+        qs = qs.filter(
+            is_in_active_scope=True,
+            is_excluded=False,
+            status=CurbFleetReconciliation.Status.MISMATCH,
+            mismatch_type__in=[
+                CurbFleetReconciliation.MismatchType.IN_CURB_ONLY,
+                CurbFleetReconciliation.MismatchType.BOTH,
+            ],
+        )
+    elif recon_filter == "in_bekmans_only":
+        qs = qs.filter(
+            is_in_active_scope=True,
+            is_excluded=False,
+            status=CurbFleetReconciliation.Status.MISMATCH,
+            mismatch_type__in=[
+                CurbFleetReconciliation.MismatchType.IN_BEKMANS_ONLY,
+                CurbFleetReconciliation.MismatchType.BOTH,
+            ],
+        )
+    else:
+        # "mismatches" or "unaddressed"
+        qs = qs.filter(
+            is_in_active_scope=True,
+            is_excluded=False,
+            status=CurbFleetReconciliation.Status.MISMATCH,
+        )
+
+    rows = list(qs.order_by("medallion_no"))
+
+    if recon_filter == "unaddressed":
+        rows = [r for r in rows if r.medallion_no not in open_request_medallions]
+
+    q_lower = (q or "").strip().lower()
+    if q_lower:
+        rows = [r for r in rows if _recon_row_matches_query(r, q_lower)]
+
+    for row in rows:
+        row.open_request_pk = open_request_medallions.get(row.medallion_no)
+
+    return rows
 
 
 def _build_filtered_queryset(filters: dict):
@@ -255,22 +360,37 @@ def _apply_admin_overrides(
 @require_module_access("driver_requests")
 @require_GET
 def dashboard(request):
-    """Main Add / Remove Drivers board with Live Queue, Completed, and Cancelled tabs."""
+    """Main Add / Remove Drivers board with Live Queue, Curb vs. Bekman's, Completed, and Cancelled tabs."""
     safe_reconcile_open_driver_requests()
 
     filters = _parse_board_filters(request)
     tab = filters["tab"]
-    qs = _build_filtered_queryset(filters)
+    recon_summary = get_curb_reconciliation_summary()
 
+    rows = []
     page_obj = None
-    if tab == "open":
-        rows = list(qs)
-    else:
-        paginator = Paginator(qs, 50)
-        page_obj = paginator.get_page(request.GET.get("page"))
-        rows = list(page_obj.object_list)
+    recon_rows = []
+    recon_export_url = ""
 
-    enrich_requests_with_live_bekmans(rows)
+    if tab == "reconciliation":
+        recon_rows = _get_filtered_reconciliation_rows(
+            filters["recon_filter"],
+            filters["q"],
+            recon_summary["open_request_medallions"],
+        )
+        recon_params = {"recon_filter": filters["recon_filter"]}
+        if filters["q"]:
+            recon_params["q"] = filters["q"]
+        recon_export_url = f"{reverse('driver_requests:recon_export')}?{urlencode(recon_params)}"
+    else:
+        qs = _build_filtered_queryset(filters)
+        if tab == "open":
+            rows = list(qs)
+        else:
+            paginator = Paginator(qs, 50)
+            page_obj = paginator.get_page(request.GET.get("page"))
+            rows = list(page_obj.object_list)
+        enrich_requests_with_live_bekmans(rows)
 
     filter_qs = _filters_to_querystring(filters)
     context = {
@@ -280,6 +400,9 @@ def dashboard(request):
         "rows": rows,
         "page_obj": page_obj,
         "kpis": get_driver_requests_kpis(),
+        "recon_summary": recon_summary,
+        "recon_rows": recon_rows,
+        "recon_export_url": recon_export_url,
         "can_write": user_can_write_driver_requests(request.user),
         "is_admin": is_admin_user(request.user),
         "fulfillment_steps": FULFILLMENT_STEPS,
@@ -1190,6 +1313,246 @@ def export_csv(request):
                 sanitize_csv_cell("Yes" if req.ins_done else "No"),
                 sanitize_csv_cell(status_label),
                 sanitize_csv_cell(req.notes),
+            ]
+        )
+    return response
+
+
+# ============================================================================
+# Fleet-Wide Curb vs. Bekman's Reconciliation Actions & CSV Export
+# ============================================================================
+
+@driver_requests_write_required
+@require_POST
+def recheck_fleet_mismatches(request):
+    """Re-query Curb live for all current MISMATCH and CURB_ERROR medallions."""
+    recon_filter = (request.POST.get("recon_filter") or "mismatches").strip().lower()
+    if recon_filter not in VALID_RECON_FILTERS:
+        recon_filter = "mismatches"
+
+    res = reconcile_fleet_curb(
+        run_scope=CurbFleetSyncRun.RunScope.MISMATCHES,
+        actor=request.user,
+    )
+    if res.get("skipped"):
+        messages.error(request, res.get("reason") or "Curb reconciliation skipped.")
+    else:
+        summary = (
+            f"Re-checked {res['checked']} cab{'s' if res['checked'] != 1 else ''} in "
+            f"{res['duration_seconds']:.1f}s: {res['matched']} matched, "
+            f"{res['mismatches']} mismatch{'es' if res['mismatches'] != 1 else ''}, "
+            f"{res['errors']} error{'s' if res['errors'] != 1 else ''}."
+        )
+        if res["errors"] > 0:
+            messages.error(request, summary)
+        else:
+            messages.success(request, summary)
+
+    return redirect(
+        f"{reverse('driver_requests:dashboard')}?tab=reconciliation&recon_filter={recon_filter}"
+    )
+
+
+@driver_requests_write_required
+@require_POST
+def recheck_fleet_medallion(request, medallion: str):
+    """Single-cab Curb vs. Bekman's Rate Card re-check (HTMX in-place row + OOB KPI swap)."""
+    med = (medallion or "").strip().upper()
+    recon_filter = (request.POST.get("recon_filter") or "mismatches").strip().lower()
+    if recon_filter not in VALID_RECON_FILTERS:
+        recon_filter = "mismatches"
+
+    res = reconcile_fleet_curb(
+        medallions=[med],
+        run_scope=CurbFleetSyncRun.RunScope.SINGLE,
+        max_workers=1,
+        actor=request.user,
+    )
+
+    if request.headers.get("HX-Request"):
+        row = CurbFleetReconciliation.objects.select_related("excluded_by").filter(
+            medallion_no=med
+        ).first()
+        recon_summary = get_curb_reconciliation_summary()
+        if row is None:
+            return render(
+                request,
+                "driver_requests/_reconciliation_kpi_strip.html",
+                {"recon_summary": recon_summary, "oob": True},
+            )
+        row.open_request_pk = recon_summary["open_request_medallions"].get(row.medallion_no)
+        return render(
+            request,
+            "driver_requests/_reconciliation_row_with_kpis.html",
+            {
+                "row": row,
+                "recon_summary": recon_summary,
+                "recon_filter": recon_filter,
+                "can_write": True,
+                "is_admin": is_admin_user(request.user),
+            },
+        )
+
+    if res.get("skipped"):
+        messages.error(request, res.get("reason") or "Curb re-check skipped.")
+    else:
+        messages.success(request, f"Re-checked medallion {med} against Curb and Bekman's Rate Card.")
+    return redirect(
+        f"{reverse('driver_requests:dashboard')}?tab=reconciliation&recon_filter={recon_filter}"
+    )
+
+
+@admin_required
+@require_POST
+def toggle_fleet_exclude(request, medallion: str):
+    """Admin-only Exclude / Restore toggle for non-Curb / CMT / storage cabs."""
+    med = (medallion or "").strip().upper()
+    recon_filter = (request.POST.get("recon_filter") or "mismatches").strip().lower()
+    if recon_filter not in VALID_RECON_FILTERS:
+        recon_filter = "mismatches"
+
+    row = get_object_or_404(CurbFleetReconciliation, medallion_no=med)
+    reason = (request.POST.get("exclude_reason") or "").strip()[:150]
+    action_param = (request.POST.get("action") or "").strip().lower()
+
+    if action_param == "restore":
+        new_excluded = False
+    elif action_param == "exclude":
+        new_excluded = True
+    else:
+        new_excluded = not row.is_excluded
+
+    now = timezone.now()
+    with transaction.atomic():
+        row.is_excluded = new_excluded
+        if new_excluded:
+            row.exclude_reason = reason or row.exclude_reason or "Non-Curb / excluded by Admin"
+            row.excluded_by = request.user
+            row.excluded_at = now
+            audit_action = "CURB_RECON_EXCLUDED"
+        else:
+            row.exclude_reason = ""
+            row.excluded_by = None
+            row.excluded_at = None
+            audit_action = "CURB_RECON_RESTORED"
+        row.save(
+            update_fields=[
+                "is_excluded",
+                "exclude_reason",
+                "excluded_by",
+                "excluded_at",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="driver_requests",
+            record_id=med,
+            action=audit_action,
+            diff_json={
+                "medallion_no": med,
+                "is_excluded": row.is_excluded,
+                "exclude_reason": row.exclude_reason,
+            },
+        )
+
+    if request.headers.get("HX-Request"):
+        recon_summary = get_curb_reconciliation_summary()
+        return render(
+            request,
+            "driver_requests/_reconciliation_kpi_strip.html",
+            {"recon_summary": recon_summary, "oob": True},
+        )
+
+    if new_excluded:
+        messages.success(request, f"Excluded medallion {med} from Curb reconciliation.")
+    else:
+        messages.success(request, f"Restored medallion {med} to Curb reconciliation.")
+    return redirect(
+        f"{reverse('driver_requests:dashboard')}?tab=reconciliation&recon_filter={recon_filter}"
+    )
+
+
+def _format_driver_bucket(drivers: list[dict]) -> str:
+    parts = []
+    for drv in drivers or []:
+        if not isinstance(drv, dict):
+            continue
+        hack = drv.get("raw_hack") or drv.get("hack") or ""
+        name = drv.get("name") or ""
+        if name and hack:
+            parts.append(f"{name} ({hack})")
+        elif hack:
+            parts.append(str(hack))
+        elif name:
+            parts.append(str(name))
+    return "; ".join(parts)
+
+
+@require_module_access("driver_requests")
+@require_GET
+def export_reconciliation_csv(request):
+    """Export filtered Curb vs. Bekman's Rate Card reconciliation audit to CSV."""
+    recon_filter = (request.GET.get("recon_filter") or "mismatches").strip().lower()
+    if recon_filter not in VALID_RECON_FILTERS:
+        recon_filter = "mismatches"
+    q = (request.GET.get("q") or "").strip()
+
+    recon_summary = get_curb_reconciliation_summary()
+    rows = _get_filtered_reconciliation_rows(
+        recon_filter,
+        q,
+        recon_summary["open_request_medallions"],
+    )
+
+    today_str = timezone.localdate().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = (
+        f'attachment; filename="curb_vs_bekmans_{recon_filter}_{today_str}.csv"'
+    )
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Medallion",
+            "Status",
+            "Mismatch Type",
+            "Open Request",
+            "Bekman's Rate Card (Now)",
+            "Curb (Now)",
+            "In Curb Only",
+            "In Bekman's Only",
+            "Curb Error",
+            "First Mismatched At",
+            "Last Checked At",
+            "Excluded",
+            "Exclude Reason",
+        ]
+    )
+
+    for row in rows:
+        writer.writerow(
+            [
+                sanitize_csv_cell(row.medallion_no),
+                sanitize_csv_cell(row.get_status_display()),
+                sanitize_csv_cell(row.get_mismatch_type_display() if row.mismatch_type else ""),
+                sanitize_csv_cell("Yes" if row.open_request_pk else "No"),
+                sanitize_csv_cell(_format_driver_bucket(row.rate_card_drivers)),
+                sanitize_csv_cell(_format_driver_bucket(row.curb_drivers)),
+                sanitize_csv_cell(_format_driver_bucket(row.in_curb_only)),
+                sanitize_csv_cell(_format_driver_bucket(row.in_bekmans_only)),
+                sanitize_csv_cell(row.curb_error),
+                sanitize_csv_cell(
+                    row.first_mismatched_at.strftime("%Y-%m-%d %H:%M")
+                    if row.first_mismatched_at
+                    else ""
+                ),
+                sanitize_csv_cell(
+                    row.last_checked_at.strftime("%Y-%m-%d %H:%M")
+                    if row.last_checked_at
+                    else ""
+                ),
+                sanitize_csv_cell("Yes" if row.is_excluded else "No"),
+                sanitize_csv_cell(row.exclude_reason),
             ]
         )
     return response

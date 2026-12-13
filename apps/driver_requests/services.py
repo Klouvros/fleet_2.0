@@ -1,7 +1,9 @@
 import re
+import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -9,6 +11,8 @@ from apps.core.models import AuditLog
 from apps.driver_requests.curb import fetch_cab_drivers_from_curb, normalize_curb_hack
 from apps.driver_requests.models import (
     CurbApiSettings,
+    CurbFleetReconciliation,
+    CurbFleetSyncRun,
     DriverChangeItem,
     DriverChangeRequest,
 )
@@ -670,4 +674,443 @@ def get_driver_requests_kpis() -> dict:
         "pending_ins_charged_count": pending_ins_charged_count,
         "completed_count": completed_count,
         "cancelled_count": cancelled_count,
+    }
+
+
+# ============================================================================
+# Fleet-Wide Curb vs. Bekman's Rate Card Reconciliation Engine
+# ============================================================================
+
+def _build_rate_card_and_driver_maps() -> tuple[dict[str, list[dict]], dict[str, str], set[str]]:
+    """
+    Bulk-load read-only pos_mirror snapshots for fleet-wide Curb vs. Bekman's reconciliation:
+    - rate_card_by_med: {MEDALLION: [{"hack": norm, "raw_hack": raw, "name": name}, ...]}
+    - hack_to_name: {norm_hack: driver_name} (from PosDriver, prioritizing status_id IN (0, 1))
+    - active_medallions: union of medallions in PosDriverLeaseCard and active PosMedallion rows.
+    Never exposes raw driver_id or owner_id.
+    """
+    rate_card_by_med: dict[str, list[dict]] = defaultdict(list)
+    seen_med_hacks: dict[str, set[str]] = defaultdict(set)
+
+    rc_rows = (
+        PosDriverLeaseCard.objects.all()
+        .only("medallion_no", "hack_license", "driver_name", "status_id")
+        .order_by("medallion_no", "status_id", "driver_name", "hack_license")
+    )
+    for row in rc_rows:
+        med = (row.medallion_no or "").strip().upper()
+        raw_hack = (row.hack_license or "").strip().upper()
+        norm_hack = normalize_curb_hack(raw_hack)
+        if not med or not norm_hack:
+            continue
+        if norm_hack in seen_med_hacks[med]:
+            continue
+        seen_med_hacks[med].add(norm_hack)
+        rate_card_by_med[med].append(
+            {
+                "hack": norm_hack,
+                "raw_hack": raw_hack,
+                "name": (row.driver_name or "").strip(),
+            }
+        )
+
+    for med in rate_card_by_med:
+        rate_card_by_med[med].sort(key=lambda item: item["hack"])
+
+    # Bulk-load PosDriver hack -> readable name mapping (active status_id 0/1 prioritized)
+    drivers_by_norm_hack: dict[str, list[PosDriver]] = defaultdict(list)
+    for drv in PosDriver.objects.only(
+        "driver_id",
+        "first_name",
+        "middle_initial",
+        "last_name",
+        "nickname",
+        "hack_license",
+        "status_id",
+        "date_hire",
+    ):
+        norm_hack = normalize_curb_hack(drv.hack_license or "")
+        if norm_hack:
+            drivers_by_norm_hack[norm_hack].append(drv)
+
+    hack_to_name: dict[str, str] = {}
+    for norm_hack, candidates in drivers_by_norm_hack.items():
+        candidates.sort(key=_driver_priority_key)
+        best = candidates[0]
+        name = (best.full_name or "").strip() or (best.nickname or "").strip()
+        if name:
+            hack_to_name[norm_hack] = name
+
+    active_meds: set[str] = set(rate_card_by_med.keys())
+    for raw_med in PosMedallion.objects.active().values_list("medallion_no", flat=True):
+        med = (raw_med or "").strip().upper()
+        if med:
+            active_meds.add(med)
+
+    return dict(rate_card_by_med), hack_to_name, active_meds
+
+
+def reconcile_fleet_curb(
+    medallions: list[str] | set[str] | None = None,
+    run_scope: str = CurbFleetSyncRun.RunScope.FULL,
+    max_workers: int = 6,
+    actor=None,
+) -> dict:
+    """
+    Compare active Bekman's Rate Card drivers against live Curb SOAP Read_CabDrivers
+    across the fleet (or a subset of medallions) and persist CurbFleetReconciliation rows.
+    """
+    scope = (run_scope or CurbFleetSyncRun.RunScope.FULL).strip().upper()
+    if scope not in (
+        CurbFleetSyncRun.RunScope.FULL,
+        CurbFleetSyncRun.RunScope.MISMATCHES,
+        CurbFleetSyncRun.RunScope.SINGLE,
+    ):
+        scope = CurbFleetSyncRun.RunScope.FULL
+
+    log_run = scope in (CurbFleetSyncRun.RunScope.FULL, CurbFleetSyncRun.RunScope.MISMATCHES)
+    started_at = timezone.now()
+    t0 = time.monotonic()
+
+    # 1. Config Guard
+    config = CurbApiSettings.get_solo()
+    if not config.is_enabled or not config.is_configured:
+        reason = (
+            "Curb API sync is disabled in Settings."
+            if not config.is_enabled
+            else "Curb API credentials are not configured in Settings -> Curb API."
+        )
+        duration = round(time.monotonic() - t0, 2)
+        if log_run:
+            CurbFleetSyncRun.objects.create(
+                finished_at=timezone.now(),
+                run_scope=scope,
+                status=CurbFleetSyncRun.Status.SKIPPED,
+                duration_seconds=duration,
+                notes=reason[:255],
+            )
+        return {
+            "skipped": True,
+            "reason": reason,
+            "scope": scope,
+            "checked": 0,
+            "matched": 0,
+            "mismatches": 0,
+            "errors": 0,
+            "duration_seconds": duration,
+        }
+
+    # 2. Empty-Mirror Guard
+    try:
+        has_lease_cards = PosDriverLeaseCard.objects.exists()
+    except DatabaseError:
+        has_lease_cards = False
+
+    if not has_lease_cards:
+        reason = "Empty pos_driver_lease_cards mirror"
+        duration = round(time.monotonic() - t0, 2)
+        if log_run:
+            CurbFleetSyncRun.objects.create(
+                finished_at=timezone.now(),
+                run_scope=scope,
+                status=CurbFleetSyncRun.Status.SKIPPED,
+                duration_seconds=duration,
+                notes=reason,
+            )
+        return {
+            "skipped": True,
+            "reason": reason,
+            "scope": scope,
+            "checked": 0,
+            "matched": 0,
+            "mismatches": 0,
+            "errors": 0,
+            "duration_seconds": duration,
+        }
+
+    # 3. Build read-only maps and target list
+    rate_card_by_med, hack_to_name, active_medallions = _build_rate_card_and_driver_maps()
+    existing_by_med: dict[str, CurbFleetReconciliation] = {
+        row.medallion_no: row for row in CurbFleetReconciliation.objects.all()
+    }
+
+    if medallions is not None:
+        targets = sorted(
+            {(m or "").strip().upper() for m in medallions if (m or "").strip()}
+        )
+    elif scope == CurbFleetSyncRun.RunScope.MISMATCHES:
+        targets = sorted(
+            med
+            for med, row in existing_by_med.items()
+            if row.is_in_active_scope
+            and not row.is_excluded
+            and row.status
+            in (
+                CurbFleetReconciliation.Status.MISMATCH,
+                CurbFleetReconciliation.Status.CURB_ERROR,
+            )
+        )
+    else:
+        excluded_meds = {med for med, row in existing_by_med.items() if row.is_excluded}
+        targets = sorted(active_medallions - excluded_meds)
+
+    # 4. Query Curb concurrently (HTTP-only in worker threads; settings_obj already loaded)
+    curb_results: dict[str, dict] = {}
+    if targets:
+        worker_count = 1 if len(targets) <= 1 else max(1, int(max_workers or 1))
+        if worker_count == 1:
+            for med in targets:
+                curb_results[med] = fetch_cab_drivers_from_curb(med, settings_obj=config)
+        else:
+            def _query_one(med_code: str) -> tuple[str, dict]:
+                return med_code, fetch_cab_drivers_from_curb(med_code, settings_obj=config)
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                for med_code, res in executor.map(_query_one, targets):
+                    curb_results[med_code] = res
+
+    # 5. Evaluate diffs and persist inside a single transaction
+    now = timezone.now()
+    matched_count = 0
+    mismatch_count = 0
+    error_count = 0
+    to_create: list[CurbFleetReconciliation] = []
+    to_update: list[CurbFleetReconciliation] = []
+
+    for med in targets:
+        res = curb_results[med]
+        rc_list = rate_card_by_med.get(med, [])
+        rc_by_hack = {item["hack"]: item for item in rc_list}
+        rc_set = set(rc_by_hack.keys())
+        existing = existing_by_med.get(med)
+        in_active = med in active_medallions
+
+        if not res["ok"]:
+            new_status = CurbFleetReconciliation.Status.CURB_ERROR
+            new_mismatch_type = CurbFleetReconciliation.MismatchType.NONE
+            new_curb_drivers: list[dict] = []
+            new_in_curb_only: list[dict] = []
+            new_in_bekmans_only: list[dict] = []
+            new_curb_error = (res.get("error") or "Curb lookup failed")[:200]
+            new_first_mismatched_at = (
+                existing.first_mismatched_at if existing is not None else None
+            )
+            error_count += 1
+        else:
+            curb_set: set[str] = res["drivers"]
+            new_curb_drivers = [
+                {"hack": h, "name": hack_to_name.get(h, "")} for h in sorted(curb_set)
+            ]
+            in_curb_only_hacks = sorted(curb_set - rc_set)
+            in_bekmans_only_hacks = sorted(rc_set - curb_set)
+
+            new_in_curb_only = [
+                {"hack": h, "name": hack_to_name.get(h, "")} for h in in_curb_only_hacks
+            ]
+            new_in_bekmans_only = [
+                {
+                    "hack": h,
+                    "raw_hack": rc_by_hack[h]["raw_hack"],
+                    "name": rc_by_hack[h]["name"] or hack_to_name.get(h, ""),
+                }
+                for h in in_bekmans_only_hacks
+            ]
+            new_curb_error = ""
+
+            if not new_in_curb_only and not new_in_bekmans_only:
+                new_status = CurbFleetReconciliation.Status.MATCHED
+                new_mismatch_type = CurbFleetReconciliation.MismatchType.NONE
+                new_first_mismatched_at = None
+                matched_count += 1
+            else:
+                new_status = CurbFleetReconciliation.Status.MISMATCH
+                if new_in_curb_only and new_in_bekmans_only:
+                    new_mismatch_type = CurbFleetReconciliation.MismatchType.BOTH
+                elif new_in_curb_only:
+                    new_mismatch_type = CurbFleetReconciliation.MismatchType.IN_CURB_ONLY
+                else:
+                    new_mismatch_type = CurbFleetReconciliation.MismatchType.IN_BEKMANS_ONLY
+                new_first_mismatched_at = (
+                    existing.first_mismatched_at
+                    if existing is not None and existing.first_mismatched_at is not None
+                    else now
+                )
+                mismatch_count += 1
+
+        if existing is None:
+            to_create.append(
+                CurbFleetReconciliation(
+                    medallion_no=med,
+                    is_in_active_scope=in_active,
+                    status=new_status,
+                    mismatch_type=new_mismatch_type,
+                    rate_card_drivers=rc_list,
+                    curb_drivers=new_curb_drivers,
+                    in_curb_only=new_in_curb_only,
+                    in_bekmans_only=new_in_bekmans_only,
+                    curb_error=new_curb_error,
+                    last_checked_at=now,
+                    first_mismatched_at=new_first_mismatched_at,
+                )
+            )
+        else:
+            existing.is_in_active_scope = in_active
+            existing.status = new_status
+            existing.mismatch_type = new_mismatch_type
+            existing.rate_card_drivers = rc_list
+            existing.curb_drivers = new_curb_drivers
+            existing.in_curb_only = new_in_curb_only
+            existing.in_bekmans_only = new_in_bekmans_only
+            existing.curb_error = new_curb_error
+            existing.last_checked_at = now
+            existing.first_mismatched_at = new_first_mismatched_at
+            existing.updated_at = now
+            to_update.append(existing)
+
+    duration = round(time.monotonic() - t0, 2)
+
+    with transaction.atomic():
+        if scope == CurbFleetSyncRun.RunScope.FULL and medallions is None:
+            # Mark rows no longer in active Bekman's scope as out-of-scope (preserving exclusions)
+            CurbFleetReconciliation.objects.exclude(
+                medallion_no__in=active_medallions
+            ).filter(is_in_active_scope=True).update(
+                is_in_active_scope=False, updated_at=now
+            )
+            # Ensure active excluded rows keep is_in_active_scope=True
+            CurbFleetReconciliation.objects.filter(
+                medallion_no__in=active_medallions,
+                is_excluded=True,
+                is_in_active_scope=False,
+            ).update(is_in_active_scope=True, updated_at=now)
+
+        if to_create:
+            CurbFleetReconciliation.objects.bulk_create(to_create)
+
+        if to_update:
+            CurbFleetReconciliation.objects.bulk_update(
+                to_update,
+                [
+                    "is_in_active_scope",
+                    "status",
+                    "mismatch_type",
+                    "rate_card_drivers",
+                    "curb_drivers",
+                    "in_curb_only",
+                    "in_bekmans_only",
+                    "curb_error",
+                    "last_checked_at",
+                    "first_mismatched_at",
+                    "updated_at",
+                ],
+            )
+
+        if log_run:
+            run_obj = CurbFleetSyncRun.objects.create(
+                finished_at=timezone.now(),
+                run_scope=scope,
+                status=CurbFleetSyncRun.Status.SUCCESS,
+                total_medallions=len(targets),
+                matched_count=matched_count,
+                mismatch_count=mismatch_count,
+                error_count=error_count,
+                duration_seconds=duration,
+                notes=f"Triggered by {actor.username}" if actor else "",
+            )
+            CurbFleetSyncRun.objects.filter(pk=run_obj.pk).update(started_at=started_at)
+
+    return {
+        "skipped": False,
+        "reason": "",
+        "scope": scope,
+        "checked": len(targets),
+        "matched": matched_count,
+        "mismatches": mismatch_count,
+        "errors": error_count,
+        "duration_seconds": duration,
+    }
+
+
+def get_curb_reconciliation_summary() -> dict:
+    """
+    Defensively compute fleet Curb vs. Bekman's reconciliation KPIs, open-request dedup map,
+    and latest FULL sync run metadata for the module tab and /ops/ scorecard.
+    """
+    empty = {
+        "total_mismatches": 0,
+        "unaddressed_mismatch_count": 0,
+        "in_curb_only_count": 0,
+        "in_bekmans_only_count": 0,
+        "both_count": 0,
+        "matched_count": 0,
+        "curb_error_count": 0,
+        "excluded_count": 0,
+        "open_request_medallions": {},
+        "latest_full_run": None,
+    }
+    try:
+        active_rows = list(
+            CurbFleetReconciliation.objects.filter(
+                is_in_active_scope=True,
+                is_excluded=False,
+            ).only("medallion_no", "status", "mismatch_type")
+        )
+        excluded_count = CurbFleetReconciliation.objects.filter(is_excluded=True).count()
+        latest_full_run = (
+            CurbFleetSyncRun.objects.filter(run_scope=CurbFleetSyncRun.RunScope.FULL)
+            .order_by("-started_at")
+            .first()
+        )
+        open_request_medallions: dict[str, int] = {}
+        for med, req_pk in (
+            DriverChangeRequest.objects.filter(
+                is_cancelled=False,
+                completed_at__isnull=True,
+            )
+            .order_by("created_at", "id")
+            .values_list("medallion_no", "pk")
+        ):
+            med_key = (med or "").strip().upper()
+            if med_key and med_key not in open_request_medallions:
+                open_request_medallions[med_key] = req_pk
+    except DatabaseError:
+        return empty
+
+    total_mismatches = 0
+    unaddressed_mismatch_count = 0
+    in_curb_only_count = 0
+    in_bekmans_only_count = 0
+    both_count = 0
+    matched_count = 0
+    curb_error_count = 0
+
+    for row in active_rows:
+        if row.status == CurbFleetReconciliation.Status.MATCHED:
+            matched_count += 1
+        elif row.status == CurbFleetReconciliation.Status.CURB_ERROR:
+            curb_error_count += 1
+        elif row.status == CurbFleetReconciliation.Status.MISMATCH:
+            total_mismatches += 1
+            if row.medallion_no not in open_request_medallions:
+                unaddressed_mismatch_count += 1
+            if row.mismatch_type == CurbFleetReconciliation.MismatchType.BOTH:
+                both_count += 1
+                in_curb_only_count += 1
+                in_bekmans_only_count += 1
+            elif row.mismatch_type == CurbFleetReconciliation.MismatchType.IN_CURB_ONLY:
+                in_curb_only_count += 1
+            elif row.mismatch_type == CurbFleetReconciliation.MismatchType.IN_BEKMANS_ONLY:
+                in_bekmans_only_count += 1
+
+    return {
+        "total_mismatches": total_mismatches,
+        "unaddressed_mismatch_count": unaddressed_mismatch_count,
+        "in_curb_only_count": in_curb_only_count,
+        "in_bekmans_only_count": in_bekmans_only_count,
+        "both_count": both_count,
+        "matched_count": matched_count,
+        "curb_error_count": curb_error_count,
+        "excluded_count": excluded_count,
+        "open_request_medallions": open_request_medallions,
+        "latest_full_run": latest_full_run,
     }

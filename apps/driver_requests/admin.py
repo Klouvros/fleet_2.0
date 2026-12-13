@@ -1,6 +1,12 @@
 from django.contrib import admin
 
-from apps.driver_requests.models import CurbApiSettings, DriverChangeItem, DriverChangeRequest
+from apps.driver_requests.models import (
+    CurbApiSettings,
+    CurbFleetReconciliation,
+    CurbFleetSyncRun,
+    DriverChangeItem,
+    DriverChangeRequest,
+)
 
 
 class DriverChangeItemInline(admin.TabularInline):
@@ -58,3 +64,33 @@ class DriverChangeItemAdmin(admin.ModelAdmin):
 class CurbApiSettingsAdmin(admin.ModelAdmin):
     list_display = ("is_enabled", "endpoint_url", "user_id", "merchant", "updated_at", "updated_by")
     exclude = ("encrypted_password",)
+
+
+@admin.register(CurbFleetReconciliation)
+class CurbFleetReconciliationAdmin(admin.ModelAdmin):
+    list_display = (
+        "medallion_no",
+        "is_in_active_scope",
+        "status",
+        "mismatch_type",
+        "is_excluded",
+        "last_checked_at",
+        "first_mismatched_at",
+    )
+    list_filter = ("status", "mismatch_type", "is_in_active_scope", "is_excluded")
+    search_fields = ("medallion_no", "curb_error", "exclude_reason")
+
+
+@admin.register(CurbFleetSyncRun)
+class CurbFleetSyncRunAdmin(admin.ModelAdmin):
+    list_display = (
+        "started_at",
+        "run_scope",
+        "status",
+        "total_medallions",
+        "matched_count",
+        "mismatch_count",
+        "error_count",
+        "duration_seconds",
+    )
+    list_filter = ("run_scope", "status")

@@ -1,0 +1,170 @@
+<tr id="recon-row-{{ row.medallion_no }}"
+    data-recon-status="{{ row.status }}"
+    class="{% if row.is_excluded %}bg-slate-50/70 opacity-75{% elif row.status == 'MISMATCH' and not row.open_request_pk %}bg-red-50/30 hover:bg-red-50/60{% else %}hover:bg-slate-50/80{% endif %} transition border-b border-slate-200">
+    <!-- 1. Medallion -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top">
+        <div class="flex flex-col items-start gap-1">
+            <span class="inline-flex px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-slate-900">
+                {{ row.medallion_no }}
+            </span>
+            {% if row.status == 'MISMATCH' and row.mismatch_age_display %}
+                <span title="First mismatched {{ row.first_mismatched_at|date:'M j, Y g:i A' }}"
+                      class="inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-semibold">
+                    Mismatch {{ row.mismatch_age_display }}
+                </span>
+            {% endif %}
+            {% if row.open_request_pk %}
+                <a href="{% if can_write %}{% url 'driver_requests:edit' row.open_request_pk %}{% else %}{% url 'driver_requests:dashboard' %}?tab=open&q={{ row.medallion_no|urlencode }}{% endif %}"
+                   class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-200 hover:bg-sky-200 text-[10px] font-semibold transition">
+                    <span class="h-1.5 w-1.5 rounded-full bg-sky-600"></span>
+                    Open Request Pending
+                </a>
+            {% endif %}
+            {% if row.is_excluded %}
+                <span title="{{ row.exclude_reason|default:'Excluded by Admin' }}"
+                      class="inline-flex px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-semibold">
+                    Excluded{% if row.exclude_reason %}: {{ row.exclude_reason|truncatechars:24 }}{% endif %}
+                </span>
+            {% endif %}
+        </div>
+    </td>
+
+    <!-- 2. Bekman's Rate Card (Now) -->
+    <td class="px-3 py-2.5 align-top text-xs text-slate-800 min-w-[180px]">
+        {% if row.rate_card_drivers %}
+            <div class="space-y-1">
+                {% for drv in row.rate_card_drivers %}
+                    <div class="leading-snug">
+                        {% if drv.name %}
+                            <span class="font-medium text-slate-900">{{ drv.name }}</span>
+                            <span class="font-mono text-[11px] text-slate-600">({{ drv.raw_hack|default:drv.hack }})</span>
+                        {% else %}
+                            <span class="font-mono font-medium text-slate-900">{{ drv.raw_hack|default:drv.hack }}</span>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </div>
+        {% else %}
+            <span class="italic text-slate-400">None</span>
+        {% endif %}
+    </td>
+
+    <!-- 3. Curb (Now) -->
+    <td class="px-3 py-2.5 align-top text-xs text-slate-800 min-w-[180px]">
+        {% if row.status == 'CURB_ERROR' %}
+            <span class="italic text-rose-700">Unavailable</span>
+        {% elif row.curb_drivers %}
+            <div class="space-y-1">
+                {% for drv in row.curb_drivers %}
+                    <div class="leading-snug">
+                        {% if drv.name %}
+                            <span class="font-medium text-slate-900">{{ drv.name }}</span>
+                            <span class="font-mono text-[11px] text-slate-600">({{ drv.hack }})</span>
+                        {% else %}
+                            <span class="font-mono font-medium text-slate-900">{{ drv.hack }}</span>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </div>
+        {% else %}
+            <span class="italic text-slate-400">None</span>
+        {% endif %}
+    </td>
+
+    <!-- 4. Needs Action -->
+    <td class="px-3 py-2.5 align-top min-w-[280px]">
+        {% if row.status == 'MATCHED' %}
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>
+                Synced
+            </span>
+        {% elif row.status == 'CURB_ERROR' %}
+            <div class="space-y-1">
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-200">
+                    Curb Error: {{ row.curb_error|default:"Lookup failed" }}
+                </span>
+                {% if row.rate_card_drivers %}
+                    <div class="text-[11px] font-medium text-amber-800">
+                        Active Bekman's Rate Card driver(s) listed on this cab
+                    </div>
+                {% endif %}
+            </div>
+        {% else %}
+            <div class="space-y-1.5">
+                {% for drv in row.in_curb_only %}
+                    <div>
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-red-100 text-red-900 border border-red-200">
+                            In Curb Only: {{ drv.hack }}{% if drv.name %} ({{ drv.name }}){% endif %} &mdash; Remove from Curb or Add to RC
+                        </span>
+                    </div>
+                {% endfor %}
+                {% for drv in row.in_bekmans_only %}
+                    <div>
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-100 text-amber-950 border border-amber-300">
+                            In Bekman's Only: {{ drv.raw_hack|default:drv.hack }}{% if drv.name %} ({{ drv.name }}){% endif %} &mdash; Add to Curb or Remove from RC
+                        </span>
+                    </div>
+                {% endfor %}
+            </div>
+        {% endif %}
+    </td>
+
+    <!-- 5. Last Checked -->
+    <td class="px-3 py-2.5 whitespace-nowrap align-top text-xs text-slate-600">
+        {% if row.last_checked_at %}
+            <div>{{ row.last_checked_at|date:"M j, Y" }}</div>
+            <div class="text-[11px] text-slate-500">{{ row.last_checked_at|date:"g:i A" }}</div>
+        {% else %}
+            <span class="text-slate-400">-</span>
+        {% endif %}
+    </td>
+
+    <!-- 6. Actions -->
+    <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
+        <div class="inline-flex items-center justify-end gap-1.5">
+            {% if can_write %}
+                <button type="button"
+                        aria-label="Re-check {{ row.medallion_no }}"
+                        hx-post="{% url 'driver_requests:recon_recheck_medallion' row.medallion_no %}"
+                        hx-target="#recon-row-{{ row.medallion_no }}"
+                        hx-swap="outerHTML"
+                        hx-disabled-elt="this"
+                        hx-vals='{"recon_filter": "{{ recon_filter }}"}'
+                        class="inline-flex items-center px-2.5 py-1 rounded-md border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 text-xs font-semibold transition cursor-pointer disabled:opacity-50">
+                    Re-check
+                </button>
+                {% if row.status == 'MISMATCH' and not row.open_request_pk and not row.is_excluded %}
+                    <a href="{% url 'driver_requests:new' %}?medallion={{ row.medallion_no|urlencode }}"
+                       class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-900 bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold transition">
+                        + Request
+                    </a>
+                {% endif %}
+            {% endif %}
+            {% if is_admin %}
+                <form method="post"
+                      action="{% url 'driver_requests:recon_toggle_exclude' row.medallion_no %}"
+                      class="inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="recon_filter" value="{{ recon_filter }}">
+                    {% if row.is_excluded %}
+                        <input type="hidden" name="action" value="restore">
+                        <button type="submit"
+                                class="inline-flex items-center px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-semibold transition">
+                            Restore
+                        </button>
+                    {% else %}
+                        <input type="hidden" name="action" value="exclude">
+                        <button type="submit"
+                                onclick="return confirm('Exclude medallion {{ row.medallion_no|escapejs }} from Curb fleet reconciliation (e.g. non-Curb / CMT / storage)?');"
+                                class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-medium transition">
+                            Exclude
+                        </button>
+                    {% endif %}
+                </form>
+            {% endif %}
+            {% if not can_write and not is_admin %}
+                <span class="text-xs text-slate-400">View Only</span>
+            {% endif %}
+        </div>
+    </td>
+</tr>
