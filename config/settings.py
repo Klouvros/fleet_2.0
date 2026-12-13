@@ -150,7 +150,8 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
 MEDIA_URL = "media/"
-MEDIA_ROOT = BASE_DIR / "media"
+MEDIA_ROOT = Path(os.getenv("DJANGO_MEDIA_ROOT", str(BASE_DIR / "media")))
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
 
 USE_SPACES = os.getenv("USE_SPACES", "false").strip().lower() in ("true", "1", "yes")
 

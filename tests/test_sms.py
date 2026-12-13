@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from django.contrib.auth.models import Group
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
 from django.utils import timezone
@@ -17,6 +18,7 @@ from apps.sms.models import (
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
+    SmsMediaAsset,
     SmsMessageLog,
     SmsOptOut,
     SmsTemplate,
@@ -32,6 +34,7 @@ from apps.sms.services import (
     process_sms_queue,
     resolve_sms_template,
     run_daily_automations,
+    save_uploaded_mms_files,
 )
 from sync_worker.sync_pos import (
     ensure_pos_medallions_inspection_columns,
@@ -90,7 +93,7 @@ def _mock_http_response(status_code: int = 200, json_body=None, text: str = "", 
 def _seed_sms_mirror(pg_conn, *, today_ny: date | None = None) -> date:
     """
     Seed isolated pos_mirror rows for JustCall SMS testing:
-    - Medallion 7S01 (ACTIVE): TLC inspection in 3 days at 9:30 AM ET, Mile Run in 7 days, State Insp in 14 days
+    - Medallion 7S01 (ACTIVE): TLC inspection in 7 days at 9:30 AM ET, Mile Run in 7 days, State Insp in 15 days
       - Driver 9801 (Primary, status_id=0, DOV, valid cell 212-555-1001, Hack 7801001)
       - Driver 9802 (Secondary, status_id=1, WKLY, valid cell 917-555-1002, Hack 7801002)
     - Medallion 7S02 (ACTIVE): TLC inspection in 20 days, Mile Run in 7 days, State Insp None
@@ -101,10 +104,10 @@ def _seed_sms_mirror(pg_conn, *, today_ny: date | None = None) -> date:
       - Driver 9806 (Primary, status_id=0, valid cell 212-555-1006 — must be excluded because medallion is INACTIVE)
     """
     base_day = today_ny or eastern_today()
-    tlc_3d = datetime(
-        (base_day + timedelta(days=3)).year,
-        (base_day + timedelta(days=3)).month,
-        (base_day + timedelta(days=3)).day,
+    tlc_7d = datetime(
+        (base_day + timedelta(days=7)).year,
+        (base_day + timedelta(days=7)).month,
+        (base_day + timedelta(days=7)).day,
         9,
         30,
         0,
@@ -120,7 +123,7 @@ def _seed_sms_mirror(pg_conn, *, today_ny: date | None = None) -> date:
         tzinfo=EASTERN_TZ,
     )
     mile_7d = base_day + timedelta(days=7)
-    state_14d = base_day + timedelta(days=14)
+    state_15d = base_day + timedelta(days=15)
 
     with pg_conn.cursor() as cur:
         ensure_pos_medallions_inspection_columns(cur)
@@ -136,9 +139,9 @@ def _seed_sms_mirror(pg_conn, *, today_ny: date | None = None) -> date:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
             """,
             [
-                (9801, "7S01", 0, "ACTIVE", 98010, "SMS Fleet A LLC", tlc_3d, mile_7d, state_14d),
+                (9801, "7S01", 0, "ACTIVE", 98010, "SMS Fleet A LLC", tlc_7d, mile_7d, state_15d),
                 (9802, "7S02", 0, "ACTIVE", 98010, "SMS Fleet A LLC", tlc_20d, mile_7d, None),
-                (9803, "7S99", 2, "INACTIVE", 98010, "SMS Fleet A LLC", tlc_3d, mile_7d, state_14d),
+                (9803, "7S99", 2, "INACTIVE", 98010, "SMS Fleet A LLC", tlc_7d, mile_7d, state_15d),
             ],
         )
 
@@ -175,7 +178,7 @@ def _cleanup_sms_mirror(pg_conn) -> None:
 # ============================================================================
 
 @pytest.mark.django_db
-def test_default_templates_and_rules_seeded():
+def test_default_templates_and_production_rules_and_8am_schedule_seeded():
     titles = set(SmsTemplate.objects.values_list("title", flat=True))
     assert {
         "TLC Inspection Notice",
@@ -184,12 +187,54 @@ def test_default_templates_and_rules_seeded():
         "Urgent Garage Alert",
     }.issubset(titles)
 
-    rule_titles = set(SmsAutomationRule.objects.values_list("title", flat=True))
-    assert {
+    # Daily trigger hour migrated to 8 (8:00 AM - 9:00 AM ET)
+    cfg = JustCallSettings.get_solo()
+    assert cfg.daily_trigger_hour == 8
+
+    # Placeholder rules removed
+    for old_title in (
         "TLC Inspection (3-Day Notice)",
         "Mile Run (7-Day Notice)",
         "State Inspection (14-Day Notice)",
-    }.issubset(rule_titles)
+    ):
+        assert not SmsAutomationRule.objects.filter(title=old_title).exists()
+
+    tlc_body = (
+        "Hi {NAME}, reminder: TLC Inspection for Medallion {MEDALLION} is scheduled for {INSPECTION}. "
+        "Go to 24-55 BQE WEST WOODSIDE. Yes, bring your car to QML garage to get checked out Weds-Friday "
+        "before your TLC inspection date. Please ensure the vehicle is brought in on that date and time "
+        "to avoid receiving a $100 ticket."
+    )
+    mile_body = (
+        "Hi {NAME}, reminder: Vehicle {MEDALLION} is due for a Mile Run by {MILERUN}. "
+        "Go to 11-11 34th Avenue -YES, You may go early before the date to get this done, "
+        "failure to get this done on time will result in a Ticket."
+    )
+    state_body = (
+        "Hi {NAME}. NYS State Inspection for Medallion {MEDALLION} expires {STATE_INSPECTION}. "
+        "Get it done before expiration."
+    )
+
+    expected = {
+        "TLC Inspection 2 Week Notice": ("TLC_INSPECTION", 14, tlc_body),
+        "TLC Inspection 7 Days Notice": ("TLC_INSPECTION", 7, tlc_body),
+        "TLC Inspection 1 Day Notice": ("TLC_INSPECTION", 1, tlc_body),
+        "Mile Run 30 Day Notice": ("MILE_RUN", 30, mile_body),
+        "Mile Run 15 Days Notice": ("MILE_RUN", 15, mile_body),
+        "Mile Run 7 Days Notice": ("MILE_RUN", 7, mile_body),
+        "State Inspection 30 Days Notice": ("STATE_INSPECTION", 30, state_body),
+        "State Inspection 15 day Notice": ("STATE_INSPECTION", 15, state_body),
+        "State Inspection 7 Day Notice": ("STATE_INSPECTION", 7, state_body),
+    }
+
+    rules_by_title = {r.title: r for r in SmsAutomationRule.objects.all()}
+    assert len(rules_by_title) == 9
+    for title, (rtype, days_before, body) in expected.items():
+        rule = rules_by_title[title]
+        assert rule.rule_type == rtype
+        assert rule.days_before == days_before
+        assert rule.template_body == body
+        assert rule.is_active is True
 
 
 @pytest.mark.django_db
@@ -445,7 +490,7 @@ def test_get_active_fleet_sms_drivers_splits_and_filters(sync_writer_conn, clien
 
         # Upcoming due radar
         upcoming = get_upcoming_due_drivers(window_days=7, due_type="TLC_INSPECTION", today=today_ny)
-        assert any(r["medallion"] == "7S01" and r["days_until"] == 3 for r in upcoming)
+        assert any(r["medallion"] == "7S01" and r["days_until"] == 7 for r in upcoming)
     finally:
         _cleanup_sms_mirror(sync_writer_conn)
 
@@ -710,3 +755,207 @@ def test_ops_dashboard_shows_justcall_sms_card_only_when_failed_today(client):
     assert "JustCall SMS" in html
     assert "1 failed SMS delivery today" in html
     assert "/ops/sms/?tab=logs&amp;status=FAILED" in html or "/ops/sms/?tab=logs&status=FAILED" in html
+
+
+# ============================================================================
+# 9. Find Recipients (mode=lookup) vs Message Entire Fleet (mode=all_fleet)
+# ============================================================================
+
+@pytest.mark.django_db
+def test_find_recipients_lookup_and_message_entire_fleet_modes(sync_writer_conn, client):
+    _seed_sms_mirror(sync_writer_conn)
+    try:
+        ops = _make_user("sms_ops_modes", "Operations", modules=["sms"])
+        client.force_login(ops)
+        resolve_url = reverse("sms:resolve_recipients")
+
+        # 1. Empty lookup with no segment filter -> clear inline validation notice
+        resp_empty = client.get(resolve_url, {"mode": "lookup", "medallions": "", "role": "ALL"})
+        assert resp_empty.status_code == 200
+        data_empty = resp_empty.json()
+        assert data_empty["matched"] == []
+        assert "Enter one or more medallions/hacks" in data_empty["validation_error"]
+
+        # 2. Lookup with specific medallion + unknown token -> returns ONLY pasted medallion + unmatched
+        resp_lookup = client.get(resolve_url, {"mode": "lookup", "medallions": "7S01, NOPE123"})
+        assert resp_lookup.status_code == 200
+        data_lookup = resp_lookup.json()
+        assert data_lookup["validation_error"] == ""
+        assert {r["medallion"] for r in data_lookup["matched"]} == {"7S01"}
+        assert data_lookup["unmatched"] == ["NOPE123"]
+
+        # 3. Message Entire Fleet (mode=all_fleet) ignores stale medallion & segment filters and returns ALL active drivers
+        resp_fleet = client.get(
+            resolve_url,
+            {"mode": "all_fleet", "medallions": "7S01", "role": "PRIMARY", "lease_type": "DOV"},
+        )
+        assert resp_fleet.status_code == 200
+        data_fleet = resp_fleet.json()
+        assert data_fleet["mode"] == "all_fleet"
+        assert data_fleet["validation_error"] == ""
+        assert data_fleet["unmatched"] == []
+        # Must include both 7S01 drivers (Alice Primary + Bob Secondary) AND 7S02 Dana (valid phone, Secondary)
+        matched_hacks = {r["hack_license"] for r in data_fleet["matched"]}
+        assert {"7801001", "7801002", "7801004"}.issubset(matched_hacks)
+    finally:
+        _cleanup_sms_mirror(sync_writer_conn)
+
+
+# ============================================================================
+# 10. MMS Upload Validation, Public UUID Media Endpoint & JustCall media_url
+# ============================================================================
+
+@pytest.mark.django_db
+def test_mms_upload_validation_public_endpoint_and_justcall_delivery(client, settings, tmp_path):
+    settings.MEDIA_ROOT = tmp_path / "mms_media"
+    settings.PUBLIC_BASE_URL = "https://ops.qmlfleet2.com"
+    cfg = _configure_justcall()
+    ops = _make_user("sms_ops_mms", "Operations", modules=["sms"])
+
+    valid_jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    valid_png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+
+    # 1. Rejects .txt, .svg, disguised .jpg, and > 5 MB uploads
+    bad_txt = SimpleUploadedFile("note.txt", b"hello world", content_type="text/plain")
+    with pytest.raises(ValueError, match="Only JPG, PNG, and GIF"):
+        save_uploaded_mms_files([bad_txt], uploaded_by=ops)
+
+    bad_svg = SimpleUploadedFile("icon.svg", b"<svg></svg>", content_type="image/svg+xml")
+    with pytest.raises(ValueError, match="Only JPG, PNG, and GIF"):
+        save_uploaded_mms_files([bad_svg], uploaded_by=ops)
+
+    disguised_jpg = SimpleUploadedFile("evil.jpg", b"not actually a jpeg!", content_type="image/jpeg")
+    with pytest.raises(ValueError, match="not a valid JPG, PNG, or GIF"):
+        save_uploaded_mms_files([disguised_jpg], uploaded_by=ops)
+
+    oversized_jpg = SimpleUploadedFile(
+        "huge.jpg",
+        b"\xff\xd8\xff" + (b"\x00" * (5 * 1024 * 1024 + 10)),
+        content_type="image/jpeg",
+    )
+    with pytest.raises(ValueError, match="5 MB"):
+        save_uploaded_mms_files([oversized_jpg], uploaded_by=ops)
+
+    # 2. Valid JPEG upload creates SmsMediaAsset & serves publicly without login
+    good_jpg = SimpleUploadedFile("garage.jpg", valid_jpg_bytes, content_type="image/jpeg")
+    pub_url = save_uploaded_mms_files([good_jpg], uploaded_by=ops)
+    asset = SmsMediaAsset.objects.order_by("-id").first()
+    assert asset is not None
+    assert asset.content_type == "image/jpeg"
+    assert pub_url == f"https://ops.qmlfleet2.com/sms-media/{asset.token}/"
+
+    # Unauthenticated client GETs /sms-media/<uuid>/ -> HTTP 200
+    public_resp = client.get(reverse("sms_media_public", args=[asset.token]))
+    assert public_resp.status_code == 200
+    assert public_resp["Content-Type"] == "image/jpeg"
+    assert public_resp["Cache-Control"] == "public, max-age=86400"
+    assert public_resp["X-Content-Type-Options"] == "nosniff"
+    assert b"".join(public_resp.streaming_content) == valid_jpg_bytes
+
+    # 3. call_justcall_api omits media_url for text-only SMS and includes media_url for MMS
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "txt_1"}})
+        call_justcall_api("+12125551234", "Text only", settings_obj=cfg, sleep_fn=lambda _: None)
+        assert "media_url" not in mock_post.call_args.kwargs["json"]
+
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "mms_1"}})
+        call_justcall_api(
+            "+12125551234",
+            "With picture",
+            settings_obj=cfg,
+            sleep_fn=lambda _: None,
+            media_urls=pub_url,
+        )
+        assert mock_post.call_args.kwargs["json"]["media_url"] == pub_url
+
+    # 4. Direct SMS & Batch SMS with image uploads persist media_urls & show MMS badge in Delivery Log + CSV
+    client.force_login(ops)
+    direct_jpg = SimpleUploadedFile("direct.jpg", valid_jpg_bytes, content_type="image/jpeg")
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=201, json_body={"data": {"id": "direct_mms_1"}})
+        resp_direct = client.post(
+            reverse("sms:send_direct"),
+            {
+                "to_phone": "(212) 555-3333",
+                "message": "See attached garage map",
+                "media_files": direct_jpg,
+            },
+        )
+        assert resp_direct.status_code == 302
+        sent_payload = mock_post.call_args.kwargs["json"]
+        assert sent_payload["media_url"].startswith("https://ops.qmlfleet2.com/sms-media/")
+
+    direct_log = SmsMessageLog.objects.filter(phone="+12125553333").order_by("-id").first()
+    assert direct_log is not None
+    assert direct_log.media_urls == sent_payload["media_url"]
+
+    # Batch SMS with PNG upload
+    batch_png = SimpleUploadedFile("flyer.png", valid_png_bytes, content_type="image/png")
+    resp_batch = client.post(
+        reverse("sms:batch_create"),
+        {
+            "label": "MMS Flyer Batch",
+            "message_template": "Hi {NAME}, check this image!",
+            "recipients_json": json.dumps(
+                [{"medallion": "7S01", "name": "Alice", "full_name": "Alice Primary", "phone": "+12125554444"}]
+            ),
+            "media_files": batch_png,
+        },
+    )
+    assert resp_batch.status_code == 302
+    batch_job = SmsBatchJob.objects.filter(label="MMS Flyer Batch").order_by("-id").first()
+    assert batch_job is not None
+    assert batch_job.media_urls.startswith("https://ops.qmlfleet2.com/sms-media/")
+
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "batch_mms_1"}})
+        process_sms_queue(job_id=batch_job.pk, sleep_fn=lambda _: None)
+        assert mock_post.call_args.kwargs["json"]["media_url"] == batch_job.media_urls
+
+    batch_log = SmsMessageLog.objects.filter(batch_job=batch_job).first()
+    assert batch_log is not None
+    assert batch_log.media_urls == batch_job.media_urls
+
+    # Delivery log renders MMS badge and CSV includes Media URLs
+    logs_html = client.get(reverse("sms:dashboard"), {"tab": "logs"}).content.decode("utf-8")
+    assert ">MMS<" in logs_html
+    csv_text = client.get(reverse("sms:export_logs")).content.decode("utf-8")
+    assert "Media URLs" in csv_text
+    assert batch_job.media_urls in csv_text
+
+
+# ============================================================================
+# 11. Admin-Only Inline Automations Schedule Control
+# ============================================================================
+
+@pytest.mark.django_db
+def test_automations_inline_schedule_rbac_and_persistence(client):
+    admin = _make_user("sms_admin_sched", "Admin", modules=["sms"])
+    ops = _make_user("sms_ops_sched", "Operations", modules=["sms"])
+    ro = _make_user("sms_ro_sched", "Read-Only", modules=["sms"])
+    sched_url = reverse("sms:automations_schedule")
+
+    # Non-Admins get 403
+    for non_admin in (ops, ro):
+        client.force_login(non_admin)
+        resp = client.post(sched_url, {"action": "save", "daily_trigger_hour": "10"})
+        assert resp.status_code == 403
+
+    # Admin can activate & save schedule hour, then disable
+    client.force_login(admin)
+    resp_save = client.post(sched_url, {"action": "save", "daily_trigger_hour": "11"}, follow=True)
+    assert resp_save.status_code == 200
+    cfg = JustCallSettings.get_solo()
+    assert cfg.daily_automation_enabled is True
+    assert cfg.daily_trigger_hour == 11
+    assert "Active: Daily between 11:00 AM" in resp_save.content.decode("utf-8")
+    assert AuditLog.objects.filter(
+        module="sms", action="SMS_AUTOMATION_SCHEDULE_UPDATED", actor=admin
+    ).exists()
+
+    resp_disable = client.post(sched_url, {"action": "disable"}, follow=True)
+    assert resp_disable.status_code == 200
+    cfg.refresh_from_db()
+    assert cfg.daily_automation_enabled is False
+

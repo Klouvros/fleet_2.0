@@ -4,10 +4,16 @@ from django.urls import include, path
 from django.views.generic import RedirectView
 
 from apps.core import views as core_views
+from apps.sms import views as sms_views
 
 urlpatterns = [
     path("", RedirectView.as_view(url="/ops/", permanent=False), name="root"),
     path("healthz/", core_views.healthz, name="healthz"),
+    path(
+        "sms-media/<uuid:token>/",
+        sms_views.sms_media_public_view,
+        name="sms_media_public",
+    ),
     path(
         "login/",
         auth_views.LoginView.as_view(

@@ -117,6 +117,7 @@
                             Medallion Numbers or Hack Licenses
                         </label>
                         <textarea id="sms-tokens-input"
+                                  name="medallions"
                                   rows="3"
                                   placeholder="e.g. 8B71, 4N22, 5318178"
                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ preload_medallions }}</textarea>
@@ -161,16 +162,18 @@
                         </label>
 
                         <div class="flex flex-wrap items-center gap-2">
-                            <button type="button" id="btn-find-recipients"
+                            <button type="button" id="btn-find-recipients" data-mode="lookup"
                                     class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                                 Find Recipients
                             </button>
-                            <button type="button" id="btn-entire-fleet"
+                            <button type="button" id="btn-entire-fleet" data-mode="all_fleet"
                                     class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
                                 Message Entire Fleet
                             </button>
                         </div>
                     </div>
+
+                    <div id="sms-lookup-validation" class="hidden rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900"></div>
                 </div>
 
                 <!-- Warnings: Unmatched / Missing Phone / Opted Out -->
@@ -226,6 +229,7 @@
             <!-- Right: Compose Message, Live Counter & Preview, Queue Batch -->
             <div class="xl:col-span-6 space-y-5">
                 <form method="post" action="{% url 'sms:batch_create' %}" id="sms-batch-form"
+                      enctype="multipart/form-data"
                       class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
                     {% csrf_token %}
                     <input type="hidden" name="recipients_json" id="sms-recipients-json" value="[]">
@@ -288,6 +292,43 @@
                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
                     </div>
 
+                    <!-- Attach Picture(s) (Optional MMS) -->
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <label for="sms-batch-media-files" class="text-xs font-semibold text-slate-700">
+                                Attach Picture(s) (Optional MMS)
+                            </label>
+                            <span id="sms-batch-media-size" class="text-[11px] font-mono text-slate-500"></span>
+                        </div>
+                        <input type="file"
+                               name="media_files"
+                               id="sms-batch-media-files"
+                               accept="image/jpeg,image/png,image/gif"
+                               multiple
+                               data-mms-preview="sms-batch-media-preview"
+                               data-mms-size="sms-batch-media-size"
+                               data-mms-error="sms-batch-media-error"
+                               class="sms-mms-file-input block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-50">
+                        <div>
+                            <label for="sms-batch-media-urls" class="block text-[11px] font-medium text-slate-600 mb-1">
+                                Attached / Public HTTPS Image URL(s) (comma-separated, optional)
+                            </label>
+                            <input type="text"
+                                   name="media_urls"
+                                   id="sms-batch-media-urls"
+                                   value=""
+                                   placeholder="https://..."
+                                   data-mms-url-preview="sms-batch-url-preview"
+                                   class="sms-mms-url-input w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800">
+                        </div>
+                        <div id="sms-batch-media-error" class="hidden text-xs font-semibold text-red-600"></div>
+                        <div id="sms-batch-url-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                        <div id="sms-batch-media-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                        <p class="text-[11px] text-slate-500">
+                            Optional MMS: JPG, PNG, or GIF up to 5 MB total. MMS uses additional JustCall credits.
+                        </p>
+                    </div>
+
                     <!-- Live Preview -->
                     <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
                         <div class="flex items-center justify-between">
@@ -320,7 +361,7 @@
         <!-- Live Batch Jobs Panel -->
         {% include "sms/_batch_jobs_panel.html" %}
 
-        <script id="sms-templates-data" type="application/json">{{ templates_json|safe }}</script>
+        {{ templates_data|json_script:"sms-templates-data" }}
         <script>
         (function() {
             const RESOLVE_URL = "{% url 'sms:resolve_recipients' %}";
@@ -339,6 +380,7 @@
             const leaseSel = document.getElementById("sms-filter-lease");
             const dueSel = document.getElementById("sms-filter-due");
             const unpaidChk = document.getElementById("sms-filter-unpaid");
+            const validationBox = document.getElementById("sms-lookup-validation");
             const matchedListEl = document.getElementById("sms-matched-list");
             const selectAllChk = document.getElementById("sms-select-all");
             const selectedCountEl = document.getElementById("sms-selected-count");
@@ -357,6 +399,7 @@
             const templateSel = document.getElementById("sms-template-select");
             const labelInput = document.getElementById("sms-batch-label");
             const msgInput = document.getElementById("sms-batch-message");
+            const batchMediaUrlsInput = document.getElementById("sms-batch-media-urls");
             const counterEl = document.getElementById("sms-batch-counter");
             const previewDriverEl = document.getElementById("sms-preview-driver");
             const previewBodyEl = document.getElementById("sms-preview-body");
@@ -485,15 +528,25 @@
 
             async function runLookup(mode) {
                 const params = new URLSearchParams();
-                params.set("mode", mode);
-                if (mode === "list") {
-                    params.set("tokens", tokensInput.value || "");
+                if (mode === "all_fleet") {
+                    // Explicitly clear medallion text & reset segment filters so server returns entire active fleet
+                    tokensInput.value = "";
+                    roleSel.value = "ALL";
+                    leaseSel.value = "";
+                    dueSel.value = "";
+                    unpaidChk.checked = false;
+                    params.set("mode", "all_fleet");
+                } else {
+                    params.set("mode", "lookup");
+                    params.set("medallions", tokensInput.value || "");
+                    params.set("role", roleSel.value || "ALL");
+                    params.set("lease_type", leaseSel.value || "");
+                    params.set("due_filter", dueSel.value || "");
+                    if (unpaidChk.checked) params.set("unpaid_only", "1");
                 }
-                params.set("role", roleSel.value || "ALL");
-                params.set("lease_type", leaseSel.value || "");
-                params.set("due_filter", dueSel.value || "");
-                if (unpaidChk.checked) params.set("unpaid_only", "1");
 
+                validationBox.classList.add("hidden");
+                validationBox.textContent = "";
                 lookupStatusEl.textContent = "Resolving recipients...";
                 try {
                     const resp = await fetch(RESOLVE_URL + "?" + params.toString(), {
@@ -501,6 +554,18 @@
                     });
                     if (!resp.ok) throw new Error("Lookup failed (" + resp.status + ")");
                     const data = await resp.json();
+
+                    if (data.validation_error) {
+                        validationBox.textContent = data.validation_error;
+                        validationBox.classList.remove("hidden");
+                        currentMatched = [];
+                        selectedIndices = new Set();
+                        currentUnmatched = [];
+                        warningsWrap.classList.add("hidden");
+                        lookupStatusEl.textContent = "Enter medallions or choose a filter";
+                        renderMatchedList();
+                        return;
+                    }
 
                     currentMatched = data.matched || [];
                     selectedIndices = new Set(currentMatched.map((_, i) => i));
@@ -543,15 +608,15 @@
                     if (anyWarn) warningsWrap.classList.remove("hidden");
                     else warningsWrap.classList.add("hidden");
 
-                    lookupStatusEl.textContent = mode === "fleet" ? "Entire Fleet Loaded" : "List Resolved";
+                    lookupStatusEl.textContent = mode === "all_fleet" ? "Entire Active Fleet Loaded" : "Recipients Resolved";
                     renderMatchedList();
                 } catch (err) {
                     lookupStatusEl.textContent = "Error resolving recipients";
                 }
             }
 
-            document.getElementById("btn-find-recipients").addEventListener("click", () => runLookup("list"));
-            document.getElementById("btn-entire-fleet").addEventListener("click", () => runLookup("fleet"));
+            document.getElementById("btn-find-recipients").addEventListener("click", () => runLookup("lookup"));
+            document.getElementById("btn-entire-fleet").addEventListener("click", () => runLookup("all_fleet"));
 
             selectAllChk.addEventListener("change", function() {
                 if (this.checked) {
@@ -576,6 +641,10 @@
                 if (tpl) {
                     msgInput.value = tpl.body;
                     labelInput.value = tpl.title;
+                    if (batchMediaUrlsInput) {
+                        batchMediaUrlsInput.value = tpl.media_urls || "";
+                        batchMediaUrlsInput.dispatchEvent(new Event("input", { bubbles: true }));
+                    }
                     updatePreview();
                 }
             });
@@ -610,7 +679,7 @@
 
             // Auto-resolve if preloaded from Upcoming Due tab
             if ((tokensInput.value || "").trim().length > 0) {
-                runLookup("list");
+                runLookup("lookup");
             }
         })();
         </script>
@@ -626,7 +695,7 @@
                     </p>
                 </div>
 
-                <form method="post" action="{% url 'sms:send_direct' %}" class="space-y-4">
+                <form method="post" action="{% url 'sms:send_direct' %}" enctype="multipart/form-data" class="space-y-4">
                     {% csrf_token %}
                     <div>
                         <label for="id_direct_to_phone" class="block text-xs font-semibold text-slate-700 mb-1">
@@ -646,6 +715,28 @@
                                   data-sms-counter-target="sms-direct-counter"
                                   placeholder="Type your SMS message..."
                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                    </div>
+
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                        <div class="flex items-center justify-between gap-2">
+                            <label for="id_direct_media_files" class="text-xs font-semibold text-slate-700">
+                                Attach Picture(s) (Optional MMS)
+                            </label>
+                            <span id="sms-direct-media-size" class="text-[11px] font-mono text-slate-500"></span>
+                        </div>
+                        <input type="file" name="media_files" id="id_direct_media_files"
+                               accept="image/jpeg,image/png,image/gif" multiple
+                               data-mms-preview="sms-direct-media-preview"
+                               data-mms-size="sms-direct-media-size"
+                               data-mms-error="sms-direct-media-error"
+                               class="sms-mms-file-input block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-50">
+                        <input type="text" name="media_urls" placeholder="Optional https:// image URL(s), comma-separated"
+                               class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800">
+                        <div id="sms-direct-media-error" class="hidden text-xs font-semibold text-red-600"></div>
+                        <div id="sms-direct-media-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                        <p class="text-[11px] text-slate-500">
+                            Optional MMS: JPG, PNG, or GIF up to 5 MB total. MMS uses additional JustCall credits.
+                        </p>
                     </div>
 
                     {% if can_write %}
@@ -690,6 +781,15 @@
                                         </td>
                                         <td class="px-4 py-2.5 text-slate-700 max-w-sm">
                                             <div class="truncate" title="{{ log.message_body }}">{{ log.message_body }}</div>
+                                            {% if log.media_url_list %}
+                                                <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">MMS</span>
+                                                    {% for murl in log.media_url_list %}
+                                                        <a href="{{ murl }}" target="_blank" rel="noopener noreferrer"
+                                                           class="text-[11px] text-blue-600 underline hover:text-blue-800">Image {{ forloop.counter }}</a>
+                                                    {% endfor %}
+                                                </div>
+                                            {% endif %}
                                             {% if log.error_details %}
                                                 <div class="text-[11px] text-red-600">{{ log.error_details }}</div>
                                             {% endif %}
@@ -830,6 +930,7 @@
 
                     <form method="post"
                           action="{% if editing_template %}{% url 'sms:template_edit' editing_template.pk %}{% else %}{% url 'sms:template_create' %}{% endif %}"
+                          enctype="multipart/form-data"
                           class="space-y-4">
                         {% csrf_token %}
                         <div>
@@ -864,6 +965,30 @@
                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">{{ editing_template.body|default:'' }}</textarea>
                         </div>
 
+                        <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                            <div class="flex items-center justify-between gap-2">
+                                <label for="id_tpl_media_files" class="text-xs font-semibold text-slate-700">
+                                    Attach Picture(s) (Optional MMS)
+                                </label>
+                                <span id="sms-tpl-media-size" class="text-[11px] font-mono text-slate-500"></span>
+                            </div>
+                            <input type="file" name="media_files" id="id_tpl_media_files"
+                                   accept="image/jpeg,image/png,image/gif" multiple
+                                   data-mms-preview="sms-tpl-media-preview"
+                                   data-mms-size="sms-tpl-media-size"
+                                   data-mms-error="sms-tpl-media-error"
+                                   class="sms-mms-file-input block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-50">
+                            <input type="text" name="media_urls"
+                                   value="{{ editing_template.media_urls|default:'' }}"
+                                   placeholder="Optional https:// image URL(s), comma-separated"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800">
+                            <div id="sms-tpl-media-error" class="hidden text-xs font-semibold text-red-600"></div>
+                            <div id="sms-tpl-media-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                            <p class="text-[11px] text-slate-500">
+                                Optional MMS: JPG, PNG, or GIF up to 5 MB total. MMS uses additional JustCall credits.
+                            </p>
+                        </div>
+
                         <button type="submit"
                                 class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
                             {% if editing_template %}Save Template Changes{% else %}Create Template{% endif %}
@@ -881,8 +1006,22 @@
                         {% for tpl in templates_list %}
                             <div class="p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                                 <div class="space-y-1 min-w-0">
-                                    <div class="text-sm font-semibold text-slate-900">{{ tpl.title }}</div>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <span class="text-sm font-semibold text-slate-900">{{ tpl.title }}</span>
+                                        {% if tpl.media_url_list %}
+                                            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">MMS ({{ tpl.media_url_list|length }})</span>
+                                        {% endif %}
+                                    </div>
                                     <p class="text-xs text-slate-700 whitespace-pre-wrap">{{ tpl.body }}</p>
+                                    {% if tpl.media_url_list %}
+                                        <div class="flex flex-wrap gap-2 pt-1">
+                                            {% for murl in tpl.media_url_list %}
+                                                <a href="{{ murl }}" target="_blank" rel="noopener noreferrer" class="inline-block">
+                                                    <img src="{{ murl }}" alt="MMS attachment" class="h-10 w-10 object-cover rounded border border-slate-200">
+                                                </a>
+                                            {% endfor %}
+                                        </div>
+                                    {% endif %}
                                     <div class="text-[11px] text-slate-400">
                                         Updated {{ tpl.updated_at|date:"M j, Y g:i A T" }}{% if tpl.updated_by %} by {{ tpl.updated_by.username }}{% endif %}
                                     </div>
@@ -915,51 +1054,80 @@
     {% comment %} ==================== TAB 5: AUTOMATIONS ==================== {% endcomment %}
     {% elif active_tab == "automations" %}
         <div class="space-y-5">
-            <!-- Daily Schedule Status Banner -->
-            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
-                <div class="space-y-1">
+            <!-- Daily Automated Send Schedule Card -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-4">
+                    <div class="space-y-1">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <h2 class="text-base font-semibold text-slate-900">Daily Automated Send Schedule</h2>
+                            {% if config.daily_automation_enabled %}
+                                <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Active: Daily between {{ config.trigger_window_display }}
+                                </span>
+                            {% else %}
+                                <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                    Disabled
+                                </span>
+                            {% endif %}
+                        </div>
+                        <p class="text-xs text-slate-500">
+                            {% if config.last_auto_run_at %}
+                                Last run: {{ config.last_auto_run_at|date:"M j, Y g:i A T" }} ·
+                            {% endif %}
+                            Each active rule matches active Bekman's drivers exactly <code>N</code> New York calendar days before their scheduled date and guarantees zero duplicates per day.
+                        </p>
+                    </div>
+
                     <div class="flex flex-wrap items-center gap-2">
-                        <h2 class="text-base font-semibold text-slate-900">Daily Automated Reminders</h2>
-                        {% if config.daily_automation_enabled %}
-                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                Active: Daily at {{ config.trigger_hour_display }}
-                            </span>
-                        {% else %}
-                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                Schedule Disabled
-                            </span>
+                        <button type="button"
+                                hx-get="{% url 'sms:automations_preview' %}"
+                                hx-target="#automations-preview-slot"
+                                hx-swap="innerHTML"
+                                class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                            Preview Today's Matches (Dry Run)
+                        </button>
+                        {% if can_write %}
+                            <form method="post" action="{% url 'sms:automations_run' %}"
+                                  onsubmit="return confirm('Run all active daily SMS automation rules right now? Already-sent drivers today will be skipped automatically.');">
+                                {% csrf_token %}
+                                <button type="submit"
+                                        class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                                    Run Daily Automations Now
+                                </button>
+                            </form>
                         {% endif %}
                     </div>
-                    <p class="text-xs text-slate-500">
-                        {% if config.last_auto_run_at %}
-                            Last run: {{ config.last_auto_run_at|date:"M j, Y g:i A T" }} ·
-                        {% endif %}
-                        Each active rule matches active Bekman's drivers exactly <code>N</code> New York calendar days before their scheduled date and guarantees zero duplicates per day.
-                        {% if is_admin %}
-                            <a href="{% url 'sms_settings:justcall_settings' %}" class="font-semibold text-slate-800 underline ml-1">Edit Schedule in Admin Settings</a>
-                        {% endif %}
-                    </p>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2">
-                    <button type="button"
-                            hx-get="{% url 'sms:automations_preview' %}"
-                            hx-target="#automations-preview-slot"
-                            hx-swap="innerHTML"
-                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
-                        Preview Today's Matches (Dry Run)
-                    </button>
-                    {% if can_write %}
-                        <form method="post" action="{% url 'sms:automations_run' %}"
-                              onsubmit="return confirm('Run all active daily SMS automation rules right now? Already-sent drivers today will be skipped automatically.');">
-                            {% csrf_token %}
-                            <button type="submit"
-                                    class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
-                                Run Daily Automations Now
+                {% if is_admin %}
+                    <form method="post" action="{% url 'sms:automations_schedule' %}"
+                          class="pt-3 border-t border-slate-200 flex flex-wrap items-end gap-3">
+                        {% csrf_token %}
+                        <div>
+                            <label for="id_inline_trigger_hour" class="block text-[11px] font-semibold text-slate-600 mb-1">
+                                Daily Send Window (America/New_York)
+                            </label>
+                            <select name="daily_trigger_hour" id="id_inline_trigger_hour"
+                                    class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900">
+                                {% for h_val, h_label in schedule_hour_choices %}
+                                    <option value="{{ h_val }}" {% if config.daily_trigger_hour == h_val %}selected{% endif %}>
+                                        {{ h_label }}
+                                    </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <button type="submit" name="action" value="save"
+                                class="px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 transition">
+                            Save Schedule
+                        </button>
+                        {% if config.daily_automation_enabled %}
+                            <button type="submit" name="action" value="disable"
+                                    class="px-3.5 py-1.5 rounded-lg border border-red-300 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100 transition">
+                                Disable Daily Auto-Send
                             </button>
-                        </form>
-                    {% endif %}
-                </div>
+                        {% endif %}
+                    </form>
+                {% endif %}
             </div>
 
             <!-- HTMX Dry-Run Preview Slot -->
@@ -979,6 +1147,7 @@
 
                         <form method="post"
                               action="{% if editing_rule %}{% url 'sms:rule_edit' editing_rule.pk %}{% else %}{% url 'sms:rule_create' %}{% endif %}"
+                              enctype="multipart/form-data"
                               class="space-y-3.5">
                             {% csrf_token %}
                             <div>
@@ -1030,6 +1199,30 @@
                                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">{{ editing_rule.template_body|default:'' }}</textarea>
                             </div>
 
+                            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                                <div class="flex items-center justify-between gap-2">
+                                    <label for="id_rule_media_files" class="text-xs font-semibold text-slate-700">
+                                        Attach Picture(s) (Optional MMS)
+                                    </label>
+                                    <span id="sms-rule-media-size" class="text-[11px] font-mono text-slate-500"></span>
+                                </div>
+                                <input type="file" name="media_files" id="id_rule_media_files"
+                                       accept="image/jpeg,image/png,image/gif" multiple
+                                       data-mms-preview="sms-rule-media-preview"
+                                       data-mms-size="sms-rule-media-size"
+                                       data-mms-error="sms-rule-media-error"
+                                       class="sms-mms-file-input block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-50">
+                                <input type="text" name="media_urls"
+                                       value="{{ editing_rule.media_urls|default:'' }}"
+                                       placeholder="Optional https:// image URL(s), comma-separated"
+                                       class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800">
+                                <div id="sms-rule-media-error" class="hidden text-xs font-semibold text-red-600"></div>
+                                <div id="sms-rule-media-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                                <p class="text-[11px] text-slate-500">
+                                    Optional MMS: JPG, PNG, or GIF up to 5 MB total. MMS uses additional JustCall credits.
+                                </p>
+                            </div>
+
                             <label class="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
                                 <input type="checkbox" name="is_active"
                                        {% if not editing_rule or editing_rule.is_active %}checked{% endif %}
@@ -1064,8 +1257,20 @@
                                             <span class="text-xs font-mono text-slate-600">
                                                 {{ rule.days_before }}d before {{ rule.get_rule_type_display }}
                                             </span>
+                                            {% if rule.media_url_list %}
+                                                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">MMS ({{ rule.media_url_list|length }})</span>
+                                            {% endif %}
                                         </div>
                                         <p class="text-xs text-slate-700 whitespace-pre-wrap">{{ rule.template_body }}</p>
+                                        {% if rule.media_url_list %}
+                                            <div class="flex flex-wrap gap-2 pt-1">
+                                                {% for murl in rule.media_url_list %}
+                                                    <a href="{{ murl }}" target="_blank" rel="noopener noreferrer" class="inline-block">
+                                                        <img src="{{ murl }}" alt="MMS attachment" class="h-10 w-10 object-cover rounded border border-slate-200">
+                                                    </a>
+                                                {% endfor %}
+                                            </div>
+                                        {% endif %}
                                     </div>
                                     {% if can_write %}
                                         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -1200,6 +1405,18 @@
                                                 </summary>
                                                 <div class="mt-1.5 p-2 rounded bg-slate-50 border border-slate-200 text-slate-800 whitespace-pre-wrap">{{ log.message_body }}</div>
                                             </details>
+                                            {% if log.media_url_list %}
+                                                <div class="mt-1.5 flex flex-wrap items-center gap-2">
+                                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">MMS</span>
+                                                    {% for murl in log.media_url_list %}
+                                                        <a href="{{ murl }}" target="_blank" rel="noopener noreferrer"
+                                                           class="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 underline">
+                                                            <img src="{{ murl }}" alt="MMS" class="h-6 w-6 object-cover rounded border border-slate-200">
+                                                            <span>Image {{ forloop.counter }}</span>
+                                                        </a>
+                                                    {% endfor %}
+                                                </div>
+                                            {% endif %}
                                             {% if log.error_details %}
                                                 <div class="mt-1 text-[11px] text-red-600 font-medium">{{ log.error_details }}</div>
                                             {% endif %}
@@ -1395,6 +1612,83 @@
             ta.focus();
             ta.dispatchEvent(new Event("input", { bubbles: true }));
         });
+    });
+
+    // Shared client-side MMS thumbnail preview & 5 MB total size check
+    const MAX_MMS_BYTES = 5 * 1024 * 1024;
+    const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/gif"]);
+    document.querySelectorAll(".sms-mms-file-input").forEach(input => {
+        const previewEl = document.getElementById(input.dataset.mmsPreview);
+        const sizeEl = document.getElementById(input.dataset.mmsSize);
+        const errEl = document.getElementById(input.dataset.mmsError);
+        input.addEventListener("change", function() {
+            if (previewEl) previewEl.innerHTML = "";
+            if (errEl) { errEl.classList.add("hidden"); errEl.textContent = ""; }
+            const files = Array.from(this.files || []);
+            if (!files.length) {
+                if (sizeEl) sizeEl.textContent = "";
+                return;
+            }
+            let totalBytes = 0;
+            let errorMsg = "";
+            if (files.length > 10) {
+                errorMsg = "At most 10 images can be attached per message.";
+            }
+            files.forEach(file => {
+                totalBytes += file.size || 0;
+                if (!ALLOWED_TYPES.has(file.type)) {
+                    errorMsg = "Unsupported file type: " + file.name + ". Use JPG, PNG, or GIF only.";
+                }
+            });
+            if (!errorMsg && totalBytes > MAX_MMS_BYTES) {
+                errorMsg = "Total attachment size (" + (totalBytes / (1024 * 1024)).toFixed(2) + " MB) exceeds the 5 MB limit.";
+            }
+            if (sizeEl) {
+                sizeEl.textContent = files.length + " file(s) · " + (totalBytes / (1024 * 1024)).toFixed(2) + " MB / 5.00 MB";
+            }
+            if (errorMsg) {
+                if (errEl) {
+                    errEl.textContent = errorMsg;
+                    errEl.classList.remove("hidden");
+                }
+                this.value = "";
+                return;
+            }
+            if (previewEl) {
+                files.forEach(file => {
+                    const url = URL.createObjectURL(file);
+                    const img = document.createElement("img");
+                    img.src = url;
+                    img.alt = file.name;
+                    img.title = file.name;
+                    img.className = "h-14 w-14 object-cover rounded-lg border border-slate-300 bg-white";
+                    previewEl.appendChild(img);
+                });
+            }
+        });
+    });
+
+    document.querySelectorAll(".sms-mms-url-input").forEach(input => {
+        const previewEl = document.getElementById(input.dataset.mmsUrlPreview);
+        const renderUrls = () => {
+            if (!previewEl) return;
+            previewEl.innerHTML = "";
+            const urls = (input.value || "").split(",").map(s => s.trim()).filter(s => s.startsWith("https://"));
+            urls.forEach(u => {
+                const a = document.createElement("a");
+                a.href = u;
+                a.target = "_blank";
+                a.rel = "noopener noreferrer";
+                const img = document.createElement("img");
+                img.src = u;
+                img.alt = "Attached MMS";
+                img.className = "h-12 w-12 object-cover rounded-lg border border-blue-200 bg-white";
+                a.appendChild(img);
+                previewEl.appendChild(a);
+            });
+        };
+        input.addEventListener("input", renderUrls);
+        renderUrls();
     });
 })();
 </script>
