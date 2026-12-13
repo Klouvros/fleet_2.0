@@ -16,14 +16,18 @@ from apps.driver_requests.curb import (
 )
 from apps.driver_requests.models import (
     CurbApiSettings,
+    CurbFleetReconciliation,
+    CurbFleetSyncRun,
     DriverChangeItem,
     DriverChangeRequest,
 )
 from apps.driver_requests.services import (
     enrich_requests_with_live_bekmans,
+    get_curb_reconciliation_summary,
     lookup_driver_profile,
     lookup_medallion_drivers,
     reconcile_curb_for_open_requests,
+    reconcile_fleet_curb,
     reconcile_open_driver_requests,
 )
 
@@ -968,3 +972,333 @@ def test_ops_scorecard_driver_requests_card_visibility_severity_and_cancel(clien
     assert "driver_requests" not in {
         c["key"] for c in resp_cancelled.context["attention_cards"]
     }
+
+
+# ============================================================================
+# 6. Fleet-Wide Curb vs. Bekman's Rate Card Reconciliation Tests
+# ============================================================================
+
+def _seed_fleet_recon_mirror(pg_conn) -> None:
+    """
+    Seed 5 active medallions + Rate Card rows + PosDriver rows for fleet reconciliation:
+    - 8B71 (active): Rate Card has "5920173 C" (Sam Suffix) -> will MATCH Curb "5920173"
+    - 8B72 (active): 0 Rate Card drivers -> Curb has "6016706" (John Switch in PosDriver) -> IN_CURB_ONLY
+    - 8B73 (active): Rate Card has "5261583" (Jane Existing) -> Curb has "" -> IN_BEKMANS_ONLY
+    - 8B74 (active): Rate Card has "5261584" (Mark Second) -> Curb has "6016706" -> BOTH
+    - 8B75 (active): Rate Card has "5261583" -> Curb returns "ERROR CAB NUMBER" -> CURB_ERROR
+    """
+    with pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards;")
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9701 AND 9709;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9701 AND 9709;")
+        cur.execute("UPDATE pos_mirror.pos_medallions SET status_id = 1, status = 'INACTIVE' WHERE taxi_id < 9700;")
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, status_id, status, owner_id, owner_name, synced_at
+            )
+            VALUES (%s, %s, 0, 'ACTIVE', 97010, 'Recon Fleet LLC', NOW());
+            """,
+            [
+                (9701, "8B71"),
+                (9702, "8B72"),
+                (9703, "8B73"),
+                (9704, "8B74"),
+                (9705, "8B75"),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, date_hire,
+                status_id, medallion_no, lease_type_txt, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (9701, "Sam", "Suffix", "5920173 C", datetime(2023, 1, 1), 0, "8B71", "DOV"),
+                (9702, "John", "Switch", "6016706", datetime(2024, 5, 1), 0, "8B72", "DOV"),
+                (9703, "Jane", "Existing", "5261583", datetime(2022, 1, 1), 0, "8B73", "DOV"),
+                (9704, "Mark", "Second", "5261584", datetime(2023, 3, 1), 1, "8B74", "WKLY"),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards (
+                medallion_no, hack_license, driver_name, dr_lic, card_dated, status_id, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                ("8B71", "5920173 C", "Sam Suffix", "DMV5920173", datetime(2026, 12, 1), 0),
+                ("8B73", "5261583", "Jane Existing", "DMV5261583", datetime(2026, 12, 2), 0),
+                ("8B74", "5261584", "Mark Second", "DMV5261584", datetime(2026, 12, 3), 1),
+                ("8B75", "5261583", "Jane Existing", "DMV5261583", datetime(2026, 12, 4), 0),
+            ],
+        )
+    pg_conn.commit()
+
+
+def _cleanup_fleet_recon_mirror(pg_conn) -> None:
+    from sync_worker.seed_mock_pos import seed_mock_pos
+
+    with pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards;")
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9701 AND 9709;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9701 AND 9709;")
+    pg_conn.commit()
+    seed_mock_pos(pg_conn)
+
+
+@pytest.mark.django_db
+def test_fleet_reconciliation_all_5_states_timestamps_and_empty_mirror_guard(seeded_pos_mirror):
+    _seed_fleet_recon_mirror(seeded_pos_mirror)
+    _configure_curb_settings(is_enabled=True)
+
+    try:
+        def fake_post(url, data, headers, timeout):
+            body = data.decode("utf-8")
+            if "<CAB>8B71</CAB>" in body:
+                return _soap_response("DRIVERID=5920173")
+            if "<CAB>8B72</CAB>" in body:
+                return _soap_response("DRIVERID=6016706")
+            if "<CAB>8B73</CAB>" in body:
+                return _soap_response("DRIVERID=")
+            if "<CAB>8B74</CAB>" in body:
+                return _soap_response("DRIVERID=6016706")
+            if "<CAB>8B75</CAB>" in body:
+                return _soap_response("ERROR CAB NUMBER")
+            return _soap_response("DRIVERID=")
+
+        with patch("apps.driver_requests.curb.requests.post", side_effect=fake_post):
+            res = reconcile_fleet_curb(run_scope=CurbFleetSyncRun.RunScope.FULL, max_workers=2)
+
+        assert res["skipped"] is False
+        assert res["checked"] == 5
+        assert res["matched"] == 1
+        assert res["mismatches"] == 3
+        assert res["errors"] == 1
+
+        # 1. MATCHED (letter-suffixed "5920173 C" == Curb "5920173")
+        r1 = CurbFleetReconciliation.objects.get(medallion_no="8B71")
+        assert r1.status == CurbFleetReconciliation.Status.MATCHED
+        assert r1.mismatch_type == ""
+        assert r1.first_mismatched_at is None
+        assert r1.in_curb_only == []
+        assert r1.in_bekmans_only == []
+
+        # 2. Active medallion with 0 Rate Card drivers and 1 Curb driver -> IN_CURB_ONLY + PosDriver name resolved
+        r2 = CurbFleetReconciliation.objects.get(medallion_no="8B72")
+        assert r2.status == CurbFleetReconciliation.Status.MISMATCH
+        assert r2.mismatch_type == CurbFleetReconciliation.MismatchType.IN_CURB_ONLY
+        assert r2.rate_card_drivers == []
+        assert r2.in_curb_only == [{"hack": "6016706", "name": "John Switch"}]
+        assert r2.first_mismatched_at is not None
+        first_ts_r2 = r2.first_mismatched_at
+
+        # 3. IN_BEKMANS_ONLY
+        r3 = CurbFleetReconciliation.objects.get(medallion_no="8B73")
+        assert r3.status == CurbFleetReconciliation.Status.MISMATCH
+        assert r3.mismatch_type == CurbFleetReconciliation.MismatchType.IN_BEKMANS_ONLY
+        assert r3.in_bekmans_only == [
+            {"hack": "5261583", "raw_hack": "5261583", "name": "Jane Existing"}
+        ]
+        assert r3.in_curb_only == []
+
+        # 4. BOTH
+        r4 = CurbFleetReconciliation.objects.get(medallion_no="8B74")
+        assert r4.status == CurbFleetReconciliation.Status.MISMATCH
+        assert r4.mismatch_type == CurbFleetReconciliation.MismatchType.BOTH
+        assert r4.in_curb_only == [{"hack": "6016706", "name": "John Switch"}]
+        assert r4.in_bekmans_only == [
+            {"hack": "5261584", "raw_hack": "5261584", "name": "Mark Second"}
+        ]
+
+        # 5. CURB_ERROR (ERROR CAB NUMBER) preserves Rate Card drivers and clears curb_drivers
+        r5 = CurbFleetReconciliation.objects.get(medallion_no="8B75")
+        assert r5.status == CurbFleetReconciliation.Status.CURB_ERROR
+        assert r5.curb_error == "ERROR CAB NUMBER"
+        assert len(r5.rate_card_drivers) == 1
+        assert r5.curb_drivers == []
+
+        # Latest FULL sync run logged cleanly
+        latest_run = CurbFleetSyncRun.objects.filter(run_scope="FULL").first()
+        assert latest_run is not None
+        assert latest_run.status == CurbFleetSyncRun.Status.SUCCESS
+        assert latest_run.total_medallions == 5
+        assert latest_run.mismatch_count == 3
+
+        # Repeat mismatch preserves first_mismatched_at; resolving to MATCHED clears it
+        with patch("apps.driver_requests.curb.requests.post", side_effect=fake_post):
+            reconcile_fleet_curb(medallions=["8B72"], run_scope="SINGLE", max_workers=1)
+        r2.refresh_from_db()
+        assert r2.first_mismatched_at == first_ts_r2
+
+        with patch(
+            "apps.driver_requests.curb.requests.post",
+            return_value=_soap_response("DRIVERID="),
+        ):
+            reconcile_fleet_curb(medallions=["8B72"], run_scope="SINGLE", max_workers=1)
+        r2.refresh_from_db()
+        assert r2.status == CurbFleetReconciliation.Status.MATCHED
+        assert r2.first_mismatched_at is None
+
+        # Empty PosDriverLeaseCard mirror guard aborts safely without mutating rows
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards;")
+        seeded_pos_mirror.commit()
+
+        with patch("apps.driver_requests.curb.requests.post") as mock_post:
+            res_empty = reconcile_fleet_curb(run_scope="FULL", max_workers=1)
+        assert res_empty["skipped"] is True
+        assert "Empty pos_driver_lease_cards mirror" in res_empty["reason"]
+        assert mock_post.call_count == 0
+        # Existing rows untouched
+        r1.refresh_from_db()
+        assert r1.status == CurbFleetReconciliation.Status.MATCHED
+
+        # Management command reconcile_fleet_curb prints 1-line [OK] summary
+        out = StringIO()
+        call_command("reconcile_fleet_curb", "--mismatches-only", stdout=out)
+        assert out.getvalue().strip().startswith("[OK]")
+    finally:
+        _cleanup_fleet_recon_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_fleet_reconciliation_open_request_dedup_ops_scorecard_htmx_and_rbac(
+    client, seeded_pos_mirror
+):
+    _seed_fleet_recon_mirror(seeded_pos_mirror)
+    _configure_curb_settings(is_enabled=True)
+
+    ro_user = _make_user("ro_recon", "Read-Only", modules=["driver_requests"])
+    ops_user = _make_user("ops_recon", "Operations", modules=["driver_requests"])
+    admin = _make_user("admin_recon", "Admin")
+
+    try:
+        # Seed 2 mismatches: 8B72 (IN_CURB_ONLY) and 8B73 (IN_BEKMANS_ONLY)
+        def fake_post(url, data, headers, timeout):
+            body = data.decode("utf-8")
+            if "<CAB>8B72</CAB>" in body:
+                return _soap_response("DRIVERID=6016706")
+            if "<CAB>8B73</CAB>" in body:
+                return _soap_response("DRIVERID=")
+            return _soap_response("DRIVERID=5920173")
+
+        with patch("apps.driver_requests.curb.requests.post", side_effect=fake_post):
+            reconcile_fleet_curb(medallions=["8B71", "8B72", "8B73"], run_scope="FULL", max_workers=1)
+
+        # 1. With 0 open requests and 2 unaddressed mismatches: /ops/ shows RED card -> ?tab=reconciliation
+        assert client.login(username=ops_user.username, password="StrongPass#2026!")
+        ops_resp = client.get("/ops/")
+        cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
+        assert "driver_requests" in cards
+        assert cards["driver_requests"]["severity"] == "red"
+        assert cards["driver_requests"]["count"] == 2
+        assert cards["driver_requests"]["url"] == reverse("driver_requests:dashboard") + "?tab=reconciliation"
+        assert any("2 Curb vs. Bekman's mismatches" in d for d in cards["driver_requests"]["details"])
+
+        # 2. Opening a DriverChangeRequest for 8B72 deduplicates it from unaddressed_mismatch_count
+        req_8b72 = DriverChangeRequest.objects.create(
+            medallion_no="8B72",
+            request_type=DriverChangeRequest.RequestType.REMOVE,
+            remove_timing=DriverChangeRequest.RemoveTiming.IMMEDIATE,
+            submitted_by=ops_user,
+        )
+        DriverChangeItem.objects.create(
+            request=req_8b72, action=DriverChangeItem.Action.REMOVE, hack_license="6016706"
+        )
+        summary = get_curb_reconciliation_summary()
+        assert summary["total_mismatches"] == 2
+        assert summary["unaddressed_mismatch_count"] == 1
+        assert "8B72" in summary["open_request_medallions"]
+
+        # ?tab=reconciliation shows "Open Request Pending" badge for 8B72 and "+ Request" link for 8B73
+        recon_html = client.get(
+            reverse("driver_requests:dashboard") + "?tab=reconciliation"
+        ).content.decode()
+        assert "Open Request Pending" in recon_html
+        assert f"{reverse('driver_requests:new')}?medallion=8B73" in recon_html
+
+        # 3. ?medallion=8B71 pre-fills /ops/add-remove-drivers/new/ and renders Rate Card lookup
+        new_prefill_html = client.get(
+            reverse("driver_requests:new") + "?medallion=8B71"
+        ).content.decode()
+        assert 'value="8B71"' in new_prefill_html
+        assert "Currently Driving on Bekman's Rate Card" in new_prefill_html
+        assert "Sam Suffix" in new_prefill_html
+
+        # 4. Single-cab HTMX recheck updates #recon-row-8B73 in place + OOB KPI strip
+        with patch(
+            "apps.driver_requests.curb.requests.post",
+            return_value=_soap_response("DRIVERID=5261583"),
+        ):
+            htmx_resp = client.post(
+                reverse("driver_requests:recon_recheck_medallion", kwargs={"medallion": "8B73"}),
+                {"recon_filter": "mismatches"},
+                HTTP_HX_REQUEST="true",
+            )
+        assert htmx_resp.status_code == 200
+        htmx_html = htmx_resp.content.decode()
+        assert 'id="recon-row-8B73"' in htmx_html
+        assert 'data-recon-status="MATCHED"' in htmx_html
+        assert 'id="recon-kpi-strip"' in htmx_html
+        assert 'hx-swap-oob="true"' in htmx_html
+
+        # 5. RBAC checks:
+        #    Operations gets 403 on Admin-only toggle-exclude
+        assert client.post(
+            reverse("driver_requests:recon_toggle_exclude", kwargs={"medallion": "8B72"})
+        ).status_code == 403
+
+        #    Read-Only gets 200 on reconciliation tab + CSV export, 403 on recheck & toggle-exclude
+        client.logout()
+        assert client.login(username=ro_user.username, password="StrongPass#2026!")
+        assert client.get(reverse("driver_requests:dashboard") + "?tab=reconciliation").status_code == 200
+        csv_resp = client.get(reverse("driver_requests:recon_export") + "?recon_filter=mismatches")
+        assert csv_resp.status_code == 200
+        assert "8B72" in csv_resp.content.decode()
+        assert client.post(reverse("driver_requests:recon_recheck_mismatches")).status_code == 403
+        assert client.post(
+            reverse("driver_requests:recon_recheck_medallion", kwargs={"medallion": "8B72"})
+        ).status_code == 403
+        assert client.post(
+            reverse("driver_requests:recon_toggle_exclude", kwargs={"medallion": "8B72"})
+        ).status_code == 403
+
+        # 6. Admin excludes 8B72 -> drops out of mismatch counts & /ops/ scorecard (once open request cancelled)
+        req_8b72.is_cancelled = True
+        req_8b72.save(update_fields=["is_cancelled"])
+
+        client.logout()
+        assert client.login(username=admin.username, password="StrongPass#2026!")
+        resp_excl = client.post(
+            reverse("driver_requests:recon_toggle_exclude", kwargs={"medallion": "8B72"}),
+            {"action": "exclude", "exclude_reason": "CMT non-Curb cab"},
+        )
+        assert resp_excl.status_code == 302
+        r_8b72 = CurbFleetReconciliation.objects.get(medallion_no="8B72")
+        assert r_8b72.is_excluded is True
+        assert r_8b72.exclude_reason == "CMT non-Curb cab"
+        assert AuditLog.objects.filter(
+            module="driver_requests",
+            record_id="8B72",
+            action="CURB_RECON_EXCLUDED",
+        ).exists()
+
+        summary_after = get_curb_reconciliation_summary()
+        assert summary_after["total_mismatches"] == 0
+        assert summary_after["unaddressed_mismatch_count"] == 0
+        assert summary_after["excluded_count"] == 1
+
+        # /ops/ now has 0 open requests AND 0 unaddressed mismatches -> driver_requests card hidden
+        ops_clean = client.get("/ops/")
+        assert "driver_requests" not in {
+            c["key"] for c in ops_clean.context["attention_cards"]
+        }
+    finally:
+        _cleanup_fleet_recon_mirror(seeded_pos_mirror)
