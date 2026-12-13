@@ -2,6 +2,7 @@ from django.db import OperationalError, ProgrammingError
 from django.utils import timezone
 
 from apps.core.modules import get_user_module_keys, is_admin_user
+from apps.core.time_utils import format_est_datetime
 from apps.pos_mirror.models import PosSyncHeartbeat
 
 SYNC_FRESHNESS_THRESHOLD_MINUTES = 15
@@ -16,6 +17,7 @@ def pos_sync_status(request):
             "age_minutes": None,
             "label": "Bekman's Sync Offline",
             "last_success_at": None,
+            "last_success_at_est": "",
         }
     }
 
@@ -48,6 +50,7 @@ def pos_sync_status(request):
             "age_minutes": age_minutes,
             "label": label,
             "last_success_at": heartbeat.last_success_at,
+            "last_success_at_est": format_est_datetime(heartbeat.last_success_at),
         }
     }
 

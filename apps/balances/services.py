@@ -13,6 +13,7 @@ from apps.balances.models import (
 )
 from apps.core.context_processors import SYNC_FRESHNESS_THRESHOLD_MINUTES
 from apps.core.models import AuditLog
+from apps.core.time_utils import eastern_today
 from apps.pos_mirror.models import (
     PosDriver,
     PosDriverBalance,
@@ -82,8 +83,8 @@ def parse_min_owed(raw: str | Decimal | int | float | None) -> Decimal | None:
 
 
 def get_current_week_monday(as_of: date | None = None) -> date:
-    """Return the Monday of the week containing `as_of` (defaults to local today)."""
-    ref = as_of or timezone.localdate()
+    """Return the Monday of the week containing `as_of` (defaults to Eastern today)."""
+    ref = as_of or eastern_today()
     return ref - timedelta(days=ref.weekday())
 
 

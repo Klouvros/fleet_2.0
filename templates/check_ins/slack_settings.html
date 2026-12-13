@@ -85,7 +85,7 @@
                 </button>
                 {% if config.updated_at %}
                     <span class="text-xs text-slate-500">
-                        Last updated {{ config.updated_at|date:"M j, Y g:i A" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A T" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
                     </span>
                 {% endif %}
             </div>
@@ -258,7 +258,7 @@
                     <tbody class="divide-y divide-slate-200 bg-white">
                         {% for log in recent_logs %}
                             <tr>
-                                <td class="px-3 py-2 whitespace-nowrap text-slate-600">{{ log.created_at|date:"M j, Y g:i:s A" }}</td>
+                                <td class="px-3 py-2 whitespace-nowrap text-slate-600">{{ log.created_at|date:"M j, Y g:i:s A T" }}</td>
                                 <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">{{ log.assignee_name|default:"-" }}</td>
                                 <td class="px-3 py-2 whitespace-nowrap">
                                     {% if log.status == 'SENT' or log.status == 'TEST_SENT' %}

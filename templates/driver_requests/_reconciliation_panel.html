@@ -5,7 +5,7 @@
             {% with run=recon_summary.latest_full_run %}
                 {% if run %}
                     <span class="font-semibold text-slate-900">Last Full Fleet Audit:</span>
-                    <span>{{ run.finished_at|default:run.started_at|date:"M j, Y g:i A" }}</span>
+                    <span>{{ run.finished_at|default:run.started_at|date:"M j, Y g:i A T" }}</span>
                     <span class="mx-1.5 text-slate-300">&bull;</span>
                     <span><strong>{{ run.total_medallions }}</strong> cabs checked in <strong>{{ run.duration_seconds|floatformat:1 }}s</strong></span>
                     {% if run.status != 'SUCCESS' %}

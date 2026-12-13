@@ -10,6 +10,7 @@ from apps.contracts.models import (
     OwnerContractExemption,
 )
 from apps.core.models import AuditLog
+from apps.core.time_utils import format_est_datetime
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
@@ -186,7 +187,7 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[OwnerContract, Co
             contract.auto_email_enabled = bool(cleaned_data.get("auto_email_enabled"))
 
             if note_input:
-                timestamp_str = timezone.now().strftime("%Y-%m-%d %H:%M UTC")
+                timestamp_str = format_est_datetime(timezone.now())
                 appended = f"[{timestamp_str}] Addendum v{next_version}: {note_input}"
                 contract.notes = (
                     f"{contract.notes}\n{appended}".strip()
@@ -216,7 +217,7 @@ def save_contract_upload(*, user, cleaned_data: dict) -> tuple[OwnerContract, Co
             contract.effective_date = cleaned_data["effective_date"]
             contract.expiration_date = cleaned_data["expiration_date"]
             if note_input:
-                timestamp_str = timezone.now().strftime("%Y-%m-%d %H:%M UTC")
+                timestamp_str = format_est_datetime(timezone.now())
                 appended = f"[{timestamp_str}] Termination v{next_version}: {note_input}"
                 contract.notes = (
                     f"{contract.notes}\n{appended}".strip()

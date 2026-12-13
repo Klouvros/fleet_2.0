@@ -119,7 +119,7 @@
                 </button>
                 {% if config.updated_at %}
                     <span class="text-xs text-slate-500">
-                        Last updated {{ config.updated_at|date:"M j, Y g:i A" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A T" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
                     </span>
                 {% endif %}
             </div>

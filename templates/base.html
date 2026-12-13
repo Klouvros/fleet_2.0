@@ -294,6 +294,7 @@
                 {% if pos_sync.is_fresh %}
                     <span id="pos-sync-badge"
                           data-sync-status="fresh"
+                          {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
                           class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                         <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
                         {{ pos_sync.label }}
@@ -301,6 +302,7 @@
                 {% else %}
                     <span id="pos-sync-badge"
                           data-sync-status="stale"
+                          {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
                           class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
                         <span class="h-2 w-2 rounded-full bg-red-500"></span>
                         {{ pos_sync.label }}
@@ -318,7 +320,7 @@
             <div id="pos-sync-warning-banner"
                  data-sync-warning="true"
                  class="bg-red-600 text-white px-6 py-2.5 text-sm font-medium flex items-center justify-between">
-                <span>Warning: Bekman's mirror data is stale or unavailable ({{ pos_sync.label }}). Verify the sync worker before making operational decisions.</span>
+                <span>Warning: Bekman's mirror data is stale or unavailable ({{ pos_sync.label }}{% if pos_sync.last_success_at_est %} &middot; Last sync: {{ pos_sync.last_success_at_est }}{% endif %}). Verify the sync worker before making operational decisions.</span>
             </div>
         {% endif %}
 

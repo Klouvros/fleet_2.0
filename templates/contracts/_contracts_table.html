@@ -90,7 +90,7 @@
                         </td>
                         <td class="px-5 py-3.5 text-slate-700">{{ row.exemption.reason }}</td>
                         <td class="px-5 py-3.5 text-xs text-slate-600">
-                            {{ row.exemption.exempted_by.username }} &middot; {{ row.exemption.exempted_at|date:"Y-m-d H:i" }} UTC
+                            {{ row.exemption.exempted_by.username }} &middot; {{ row.exemption.exempted_at|date:"M j, Y g:i A T" }}
                         </td>
                         <td class="px-5 py-3.5 text-right whitespace-nowrap">
                             {% if can_write %}

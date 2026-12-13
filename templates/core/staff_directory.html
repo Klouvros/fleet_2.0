@@ -164,7 +164,7 @@
                             </td>
                             <td class="px-5 py-3.5 text-xs text-slate-600 whitespace-nowrap">
                                 {% if staff.last_login %}
-                                    {{ staff.last_login|date:"Y-m-d H:i" }} UTC
+                                    {{ staff.last_login|date:"M j, Y g:i A T" }}
                                 {% else %}
                                     <span class="text-slate-400">Never</span>
                                 {% endif %}

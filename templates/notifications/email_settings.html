@@ -150,7 +150,7 @@
                     </button>
                     {% if smtp.updated_by %}
                         <span class="text-xs text-slate-500">
-                            Last updated {{ smtp.updated_at|date:"Y-m-d H:i" }} UTC by {{ smtp.updated_by.username }}
+                            Last updated {{ smtp.updated_at|date:"M j, Y g:i A T" }} by {{ smtp.updated_by.username }}
                         </span>
                     {% endif %}
                 </div>

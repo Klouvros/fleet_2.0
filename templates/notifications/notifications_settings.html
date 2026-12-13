@@ -75,11 +75,11 @@
                         <div class="flex flex-wrap items-center gap-4 text-xs text-slate-500 pt-1">
                             <span>
                                 <strong>Last Checked:</strong>
-                                {% if rule.last_checked_at %}{{ rule.last_checked_at|date:"Y-m-d H:i" }} UTC{% else %}Never{% endif %}
+                                {% if rule.last_checked_at %}{{ rule.last_checked_at|date:"M j, Y g:i A T" }}{% else %}Never{% endif %}
                             </span>
                             <span>
                                 <strong>Last Sent:</strong>
-                                {% if rule.last_sent_at %}{{ rule.last_sent_at|date:"Y-m-d H:i" }} UTC{% else %}Never{% endif %}
+                                {% if rule.last_sent_at %}{{ rule.last_sent_at|date:"M j, Y g:i A T" }}{% else %}Never{% endif %}
                             </span>
                         </div>
                     </div>
@@ -139,7 +139,7 @@
                     {% for log in recent_logs %}
                         <tr class="hover:bg-slate-50">
                             <td class="px-5 py-3 text-xs text-slate-600 whitespace-nowrap">
-                                {{ log.created_at|date:"Y-m-d H:i" }} UTC
+                                {{ log.created_at|date:"M j, Y g:i A T" }}
                             </td>
                             <td class="px-5 py-3 text-xs font-medium text-slate-800 whitespace-nowrap">
                                 {% if log.rule %}{{ log.rule.name }}{% else %}{{ log.rule_key }}{% endif %}

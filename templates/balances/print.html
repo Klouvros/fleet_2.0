@@ -245,7 +245,10 @@
                 </p>
             </div>
             <div class="meta">
-                <div><strong>Printed:</strong> {{ printed_at|date:"Y-m-d H:i" }}</div>
+                <div><strong>Printed:</strong> {{ printed_at|date:"M j, Y g:i A T" }}</div>
+                {% if selected_sheet and selected_sheet.pulled_at %}
+                    <div><strong>Pulled:</strong> {{ selected_sheet.pulled_at|date:"M j, Y g:i A T" }}</div>
+                {% endif %}
                 <div>
                     <strong>Rows Printed:</strong> {{ rows|length }}
                     {% if kpis and kpis.is_min_owed_active %}

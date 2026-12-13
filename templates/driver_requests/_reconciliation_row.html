@@ -8,7 +8,7 @@
                 {{ row.medallion_no }}
             </span>
             {% if row.status == 'MISMATCH' and row.mismatch_age_display %}
-                <span title="First mismatched {{ row.first_mismatched_at|date:'M j, Y g:i A' }}"
+                <span title="First mismatched {{ row.first_mismatched_at|date:'M j, Y g:i A T' }}"
                       class="inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-semibold">
                     Mismatch {{ row.mismatch_age_display }}
                 </span>
@@ -113,7 +113,7 @@
     <td class="px-3 py-2.5 whitespace-nowrap align-top text-xs text-slate-600">
         {% if row.last_checked_at %}
             <div>{{ row.last_checked_at|date:"M j, Y" }}</div>
-            <div class="text-[11px] text-slate-500">{{ row.last_checked_at|date:"g:i A" }}</div>
+            <div class="text-[11px] text-slate-500">{{ row.last_checked_at|date:"g:i A T" }}</div>
         {% else %}
             <span class="text-slate-400">-</span>
         {% endif %}
