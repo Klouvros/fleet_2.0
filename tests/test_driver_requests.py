@@ -429,6 +429,18 @@ def test_curb_hack_normalization_and_soap_result_parser():
     )
     # Empty driver list
     assert parse_read_cab_drivers_result("DRIVERID=") == (True, set(), "")
+    # Ignored Curb test driver ID 111333
+    assert parse_read_cab_drivers_result("DRIVERID=111333") == (True, set(), "")
+    assert parse_read_cab_drivers_result("DRIVERID=111333,5318178") == (
+        True,
+        {"5318178"},
+        "",
+    )
+    assert parse_read_cab_drivers_result("DRIVERID=5318178, 111333, 5760683") == (
+        True,
+        {"5318178", "5760683"},
+        "",
+    )
     # Case-insensitive prefix
     assert parse_read_cab_drivers_result("driverid=5318178") == (True, {"5318178"}, "")
     # Error payloads
@@ -1300,5 +1312,73 @@ def test_fleet_reconciliation_open_request_dedup_ops_scorecard_htmx_and_rbac(
         assert "driver_requests" not in {
             c["key"] for c in ops_clean.context["attention_cards"]
         }
+    finally:
+        _cleanup_fleet_recon_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_curb_ignores_test_driver_id_111333_in_fleet_and_open_request_reconciliation(
+    seeded_pos_mirror,
+):
+    _seed_fleet_recon_mirror(seeded_pos_mirror)
+    _configure_curb_settings(is_enabled=True)
+
+    try:
+        # 8B72 has 0 Rate Card drivers; Curb returns only "DRIVERID=111333" -> MATCHED (not IN_CURB_ONLY)
+        # 8B73 has Rate Card driver 5261583; Curb returns "DRIVERID=111333,5261583" -> MATCHED
+        def fake_post(url, data, headers, timeout):
+            body = data.decode("utf-8")
+            if "<CAB>8B72</CAB>" in body:
+                return _soap_response("DRIVERID=111333")
+            if "<CAB>8B73</CAB>" in body:
+                return _soap_response("DRIVERID=111333,5261583")
+            return _soap_response("DRIVERID=")
+
+        with patch("apps.driver_requests.curb.requests.post", side_effect=fake_post):
+            res = reconcile_fleet_curb(
+                medallions=["8B72", "8B73"],
+                run_scope=CurbFleetSyncRun.RunScope.FULL,
+                max_workers=1,
+            )
+
+        assert res["skipped"] is False
+        assert res["matched"] == 2
+        assert res["mismatches"] == 0
+
+        r_empty = CurbFleetReconciliation.objects.get(medallion_no="8B72")
+        assert r_empty.status == CurbFleetReconciliation.Status.MATCHED
+        assert r_empty.mismatch_type == ""
+        assert r_empty.curb_drivers == []
+        assert r_empty.in_curb_only == []
+
+        r_with_driver = CurbFleetReconciliation.objects.get(medallion_no="8B73")
+        assert r_with_driver.status == CurbFleetReconciliation.Status.MATCHED
+        assert r_with_driver.curb_drivers == [{"hack": "5261583", "name": "Jane Existing"}]
+        assert r_with_driver.in_curb_only == []
+
+        # Open REMOVE request on 8B72 auto-syncs even when Curb still contains test ID 111333
+        req_rem = DriverChangeRequest.objects.create(
+            medallion_no="8B72",
+            request_type=DriverChangeRequest.RequestType.REMOVE,
+            remove_timing=DriverChangeRequest.RemoveTiming.IMMEDIATE,
+        )
+        DriverChangeItem.objects.create(
+            request=req_rem,
+            action=DriverChangeItem.Action.REMOVE,
+            hack_license="6016706",
+        )
+
+        with patch(
+            "apps.driver_requests.curb.requests.post",
+            return_value=_soap_response("DRIVERID=111333"),
+        ):
+            curb_res = reconcile_curb_for_open_requests([req_rem.pk])
+
+        assert curb_res["synced"] == 1
+        req_rem.refresh_from_db()
+        assert req_rem.curb_done is True
+        assert req_rem.curb_status_mode == "AUTO_SYNCED"
+        assert req_rem.curb_last_drivers == ""
+        assert req_rem.curb_last_error == ""
     finally:
         _cleanup_fleet_recon_mirror(seeded_pos_mirror)

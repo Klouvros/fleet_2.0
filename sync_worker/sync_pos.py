@@ -258,8 +258,11 @@ rc_dedup AS (
             ORDER BY rc.dated DESC
         ) AS rn
     FROM [dbo].[V_DRIVER_LEASE_CARD] rc WITH (NOLOCK)
+    JOIN [dbo].[DRIVER_LEASE_CARD] dlc WITH (NOLOCK)
+      ON rc.lease_cardid = dlc.lease_cardid
     WHERE rc.LEASE_CARD_STATUS = 'SE'
       AND rc.STATUSID <> 2
+      AND dlc.active = 1
       AND rc.MEDALLION IS NOT NULL
       AND rc.PROF_LIC IS NOT NULL
 )
