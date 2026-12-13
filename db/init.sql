@@ -99,6 +99,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     wcomp_policy VARCHAR(30),
     wcomp_policy_to TIMESTAMP,
     pos_note VARCHAR(2000),
+    tlc_inspection TIMESTAMPTZ,
+    mile_run DATE,
+    state_inspection DATE,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -314,6 +317,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     wcomp_policy VARCHAR(30),
     wcomp_policy_to TIMESTAMP,
     pos_note VARCHAR(2000),
+    tlc_inspection TIMESTAMPTZ,
+    mile_run DATE,
+    state_inspection DATE,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 

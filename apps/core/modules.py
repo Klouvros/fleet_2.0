@@ -52,6 +52,13 @@ MODULE_REGISTRY = (
         "url_name": "driver_requests:dashboard",
         "is_live": True,
     },
+    {
+        "key": "sms",
+        "label": "JustCall SMS",
+        "description": "Fleet batch SMS dispatch, direct texts, templates, opt-outs, upcoming inspection radar, and automated daily reminders.",
+        "url_name": "sms:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

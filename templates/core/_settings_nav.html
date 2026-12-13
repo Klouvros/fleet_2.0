@@ -25,6 +25,10 @@
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/curb/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Curb API
         </a>
+        <a href="{% url 'sms_settings:justcall_settings' %}"
+           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/justcall/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            JustCall SMS
+        </a>
     </nav>
 </div>
 {% endwith %}

@@ -1,0 +1,1401 @@
+{% extends "base.html" %}
+
+{% block title %}JustCall SMS · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">JustCall SMS</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Fleet batch SMS dispatch, direct texts, upcoming inspection radar, reusable templates, automated reminders, and opt-out protection.
+            </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            {% if config.is_configured and config.is_enabled %}
+                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                    JustCall Ready · {{ config.from_number }}
+                </span>
+            {% elif not config.is_configured %}
+                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                    API Not Configured
+                </span>
+            {% else %}
+                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
+                    <span class="h-2 w-2 rounded-full bg-red-500"></span>
+                    SMS Dispatch Disabled
+                </span>
+            {% endif %}
+            {% if is_admin %}
+                <a href="{% url 'sms_settings:justcall_settings' %}"
+                   class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    JustCall Settings
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if not config.is_configured %}
+        <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+                <strong>JustCall credentials not configured yet.</strong>
+                You can preview recipients, build templates, and configure automation rules, but sending requires an Admin to configure JustCall API credentials.
+            </span>
+            {% if is_admin %}
+                <a href="{% url 'sms_settings:justcall_settings' %}" class="font-semibold underline hover:text-amber-950">Configure JustCall API &rarr;</a>
+            {% endif %}
+        </div>
+    {% elif not config.is_enabled %}
+        <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+                <strong>JustCall SMS dispatch is currently disabled in Admin Settings.</strong> Outbound sends will be skipped or blocked until re-enabled.
+            </span>
+            {% if is_admin %}
+                <a href="{% url 'sms_settings:justcall_settings' %}" class="font-semibold underline hover:text-red-950">Update Settings &rarr;</a>
+            {% endif %}
+        </div>
+    {% endif %}
+
+    <!-- Tab Navigation -->
+    <div class="border-b border-slate-200">
+        <nav class="-mb-px flex flex-wrap gap-1" aria-label="JustCall SMS Tabs">
+            <a href="{% url 'sms:dashboard' %}?tab=batch"
+               class="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'batch' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Batch / Fleet
+                {% if active_jobs_count > 0 %}
+                    <span class="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-700">{{ active_jobs_count }}</span>
+                {% endif %}
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=direct"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'direct' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Direct / Test
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=upcoming"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'upcoming' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Upcoming Due
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=templates"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'templates' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Templates
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=automations"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'automations' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Automations
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=logs"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'logs' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Delivery Log
+            </a>
+            <a href="{% url 'sms:dashboard' %}?tab=optouts"
+               class="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'optouts' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Opt-Outs
+                {% if optout_count > 0 %}
+                    <span class="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-700">{{ optout_count }}</span>
+                {% endif %}
+            </a>
+        </nav>
+    </div>
+
+    {% comment %} ==================== TAB 1: BATCH / FLEET ==================== {% endcomment %}
+    {% if active_tab == "batch" %}
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            <!-- Left: Audience Lookup & Recipient Checklist -->
+            <div class="xl:col-span-6 space-y-5">
+                <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    <div>
+                        <h2 class="text-base font-semibold text-slate-900">1. Select Recipients</h2>
+                        <p class="text-xs text-slate-500">
+                            Paste medallion numbers or hack licenses (one per line, comma, or space), or message the entire active Bekman's fleet with optional segment filters.
+                        </p>
+                    </div>
+
+                    <div>
+                        <label for="sms-tokens-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                            Medallion Numbers or Hack Licenses
+                        </label>
+                        <textarea id="sms-tokens-input"
+                                  rows="3"
+                                  placeholder="e.g. 8B71, 4N22, 5318178"
+                                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ preload_medallions }}</textarea>
+                    </div>
+
+                    <!-- Smart Segment Filters -->
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                        <div>
+                            <label for="sms-filter-role" class="block text-[11px] font-semibold text-slate-600 mb-1">Driver Role</label>
+                            <select id="sms-filter-role" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                                <option value="ALL">All Drivers (Primary + Secondary)</option>
+                                <option value="PRIMARY">Primary Drivers Only</option>
+                                <option value="SECONDARY">Secondary Drivers Only</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="sms-filter-lease" class="block text-[11px] font-semibold text-slate-600 mb-1">Lease Type</label>
+                            <select id="sms-filter-lease" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                                <option value="">All Lease Types</option>
+                                <option value="DOV">DOV</option>
+                                <option value="WKLY">WKLY</option>
+                                <option value="MANAGER">MANAGER</option>
+                                <option value="MOD">MOD</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="sms-filter-due" class="block text-[11px] font-semibold text-slate-600 mb-1">Due Soon Filter</label>
+                            <select id="sms-filter-due" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                                <option value="">Any Due Date</option>
+                                <option value="TLC_7D">TLC Inspection (Next 7d)</option>
+                                <option value="MILE_14D">Mile Run (Next 14d)</option>
+                                <option value="STATE_30D">State Inspection (Next 30d)</option>
+                                <option value="OVERDUE">Any Overdue Inspection</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                            <input type="checkbox" id="sms-filter-unpaid" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                            <span>Unpaid Weekly Balance Only</span>
+                        </label>
+
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" id="btn-find-recipients"
+                                    class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                                Find Recipients
+                            </button>
+                            <button type="button" id="btn-entire-fleet"
+                                    class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                                Message Entire Fleet
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Warnings: Unmatched / Missing Phone / Opted Out -->
+                <div id="sms-warnings-container" class="hidden space-y-3">
+                    <div id="sms-unmatched-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2">
+                        <div class="flex items-center justify-between gap-2">
+                            <h3 class="text-xs font-bold text-amber-900">
+                                Unmatched Tokens (<span id="sms-unmatched-count">0</span>)
+                            </h3>
+                            <button type="button" id="btn-copy-unmatched"
+                                    class="px-2.5 py-1 rounded border border-amber-400 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100">
+                                Copy List
+                            </button>
+                        </div>
+                        <p id="sms-unmatched-list" class="text-xs font-mono text-amber-900 break-words"></p>
+                    </div>
+
+                    <div id="sms-missing-phone-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
+                        <h3 class="text-xs font-bold text-amber-900">
+                            Missing / Invalid Phone (<span id="sms-missing-phone-count">0</span>)
+                        </h3>
+                        <ul id="sms-missing-phone-list" class="text-xs text-amber-900 space-y-0.5 max-h-32 overflow-y-auto"></ul>
+                    </div>
+
+                    <div id="sms-opted-out-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
+                        <h3 class="text-xs font-bold text-amber-900">
+                            Skipped — Opted Out (<span id="sms-opted-out-count">0</span>)
+                        </h3>
+                        <ul id="sms-opted-out-list" class="text-xs text-amber-900 space-y-0.5 max-h-32 overflow-y-auto"></ul>
+                    </div>
+                </div>
+
+                <!-- Matched Drivers List -->
+                <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                    <div class="px-5 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2">
+                            <input type="checkbox" id="sms-select-all" checked
+                                   class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                            <span class="text-xs font-semibold text-slate-800">
+                                Matched Drivers (<span id="sms-selected-count">0</span> / <span id="sms-matched-count">0</span> selected)
+                            </span>
+                        </div>
+                        <span id="sms-lookup-status" class="text-xs text-slate-500">Click Find Recipients or Message Entire Fleet</span>
+                    </div>
+                    <div id="sms-matched-list" class="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                        <div class="px-5 py-8 text-center text-xs text-slate-400">
+                            No recipients loaded yet.
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right: Compose Message, Live Counter & Preview, Queue Batch -->
+            <div class="xl:col-span-6 space-y-5">
+                <form method="post" action="{% url 'sms:batch_create' %}" id="sms-batch-form"
+                      class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    {% csrf_token %}
+                    <input type="hidden" name="recipients_json" id="sms-recipients-json" value="[]">
+
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-base font-semibold text-slate-900">2. Compose &amp; Queue Batch SMS</h2>
+                        <span class="text-xs text-slate-500">Pacing: {{ config.pacing_ms }} ms/msg</span>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label for="sms-template-select" class="block text-xs font-semibold text-slate-700 mb-1">
+                                Load Saved Template
+                            </label>
+                            <select id="sms-template-select" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
+                                <option value="">— Custom Message —</option>
+                                {% for tpl in templates_list %}
+                                    <option value="{{ tpl.pk }}">{{ tpl.title }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="sms-batch-label" class="block text-xs font-semibold text-slate-700 mb-1">
+                                Batch Label (Audit Log)
+                            </label>
+                            <input type="text" name="label" id="sms-batch-label" maxlength="150"
+                                   value="Custom Batch"
+                                   placeholder="e.g. TLC Inspection Reminder"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900">
+                        </div>
+                    </div>
+
+                    <!-- Merge Tag Pills -->
+                    <div>
+                        <span class="block text-[11px] font-semibold text-slate-600 mb-1.5">Insert Merge Tag</span>
+                        <div class="flex flex-wrap gap-1.5">
+                            {% for tag in merge_tags %}
+                                <button type="button"
+                                        data-insert-tag="{{ tag }}"
+                                        data-target-textarea="sms-batch-message"
+                                        class="sms-tag-btn px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-mono font-semibold text-slate-700 hover:bg-slate-200 transition">
+                                    {{ tag }}
+                                </button>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <!-- Message Textarea + Live Segment Counter -->
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label for="sms-batch-message" class="text-xs font-semibold text-slate-700">Message Text</label>
+                            <span id="sms-batch-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars · 0 segments (GSM-7)</span>
+                        </div>
+                        <textarea name="message_template"
+                                  id="sms-batch-message"
+                                  rows="5"
+                                  maxlength="{{ max_sms_length }}"
+                                  required
+                                  placeholder="Hi {NAME}, ..."
+                                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                    </div>
+
+                    <!-- Live Preview -->
+                    <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-semibold text-slate-700">Live Preview (First Selected Driver)</span>
+                            <span id="sms-preview-driver" class="text-[11px] text-slate-500">No driver selected</span>
+                        </div>
+                        <p id="sms-preview-body" class="text-xs text-slate-800 whitespace-pre-wrap min-h-[2.5rem] italic text-slate-400">
+                            Select a recipient and type a message to preview merge tags...
+                        </p>
+                        <div id="sms-nodate-warning" class="hidden rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 font-medium">
+                            Warning: Preview contains <code>[No Date]</code> because the first selected driver is missing that inspection date in Bekman's.
+                        </div>
+                    </div>
+
+                    {% if can_write %}
+                        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                            <span id="sms-eta-label" class="text-xs text-slate-500"></span>
+                            <button type="submit" id="btn-queue-batch"
+                                    class="px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition disabled:opacity-50">
+                                Queue &amp; Send Batch SMS
+                            </button>
+                        </div>
+                    {% else %}
+                        <p class="text-xs text-slate-500 italic">Read-Only access: you can preview audiences and messages, but cannot dispatch SMS batches.</p>
+                    {% endif %}
+                </form>
+            </div>
+        </div>
+
+        <!-- Live Batch Jobs Panel -->
+        {% include "sms/_batch_jobs_panel.html" %}
+
+        <script id="sms-templates-data" type="application/json">{{ templates_json|safe }}</script>
+        <script>
+        (function() {
+            const RESOLVE_URL = "{% url 'sms:resolve_recipients' %}";
+            const PACING_MS = {{ config.pacing_ms|default:1100 }};
+            const MAX_LEN = {{ max_sms_length|default:1600 }};
+            const templates = JSON.parse(document.getElementById("sms-templates-data").textContent || "[]");
+            const templateById = {};
+            templates.forEach(t => { templateById[String(t.id)] = t; });
+
+            let currentMatched = [];
+            let selectedIndices = new Set();
+            let currentUnmatched = [];
+
+            const tokensInput = document.getElementById("sms-tokens-input");
+            const roleSel = document.getElementById("sms-filter-role");
+            const leaseSel = document.getElementById("sms-filter-lease");
+            const dueSel = document.getElementById("sms-filter-due");
+            const unpaidChk = document.getElementById("sms-filter-unpaid");
+            const matchedListEl = document.getElementById("sms-matched-list");
+            const selectAllChk = document.getElementById("sms-select-all");
+            const selectedCountEl = document.getElementById("sms-selected-count");
+            const matchedCountEl = document.getElementById("sms-matched-count");
+            const lookupStatusEl = document.getElementById("sms-lookup-status");
+            const warningsWrap = document.getElementById("sms-warnings-container");
+            const unmatchedBox = document.getElementById("sms-unmatched-box");
+            const unmatchedCountEl = document.getElementById("sms-unmatched-count");
+            const unmatchedListEl = document.getElementById("sms-unmatched-list");
+            const missingBox = document.getElementById("sms-missing-phone-box");
+            const missingCountEl = document.getElementById("sms-missing-phone-count");
+            const missingListEl = document.getElementById("sms-missing-phone-list");
+            const optedBox = document.getElementById("sms-opted-out-box");
+            const optedCountEl = document.getElementById("sms-opted-out-count");
+            const optedListEl = document.getElementById("sms-opted-out-list");
+            const templateSel = document.getElementById("sms-template-select");
+            const labelInput = document.getElementById("sms-batch-label");
+            const msgInput = document.getElementById("sms-batch-message");
+            const counterEl = document.getElementById("sms-batch-counter");
+            const previewDriverEl = document.getElementById("sms-preview-driver");
+            const previewBodyEl = document.getElementById("sms-preview-body");
+            const noDateWarnEl = document.getElementById("sms-nodate-warning");
+            const etaLabelEl = document.getElementById("sms-eta-label");
+            const recipientsJsonEl = document.getElementById("sms-recipients-json");
+            const batchForm = document.getElementById("sms-batch-form");
+
+            function escapeHtml(s) {
+                return String(s || "").replace(/[&<>"']/g, c => ({
+                    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+                }[c]));
+            }
+
+            function resolveTemplateClient(tmpl, drv) {
+                if (!tmpl) return "";
+                const map = {
+                    "{NAME}": (drv && drv.name) ? drv.name : "Driver",
+                    "{MEDALLION}": (drv && drv.medallion) ? drv.medallion : "",
+                    "{INSPECTION}": (drv && drv.inspection) ? drv.inspection : "[No Date]",
+                    "{MILERUN}": (drv && drv.milerun) ? drv.milerun : "[No Date]",
+                    "{STATE_INSPECTION}": (drv && drv.state_inspection) ? drv.state_inspection : "[No Date]"
+                };
+                return tmpl.replace(/\{(NAME|MEDALLION|INSPECTION|MILERUN|STATE_INSPECTION)\}/gi, m => map[m.toUpperCase()] ?? m);
+            }
+
+            function getSelectedDrivers() {
+                const out = [];
+                currentMatched.forEach((d, idx) => {
+                    if (selectedIndices.has(idx)) out.push(d);
+                });
+                return out;
+            }
+
+            function updateSelectionUI() {
+                const selected = getSelectedDrivers();
+                selectedCountEl.textContent = String(selected.length);
+                matchedCountEl.textContent = String(currentMatched.length);
+                if (currentMatched.length === 0) {
+                    selectAllChk.checked = false;
+                    selectAllChk.indeterminate = false;
+                } else if (selected.length === currentMatched.length) {
+                    selectAllChk.checked = true;
+                    selectAllChk.indeterminate = false;
+                } else if (selected.length === 0) {
+                    selectAllChk.checked = false;
+                    selectAllChk.indeterminate = false;
+                } else {
+                    selectAllChk.indeterminate = true;
+                }
+
+                if (etaLabelEl) {
+                    if (selected.length > 0) {
+                        const mins = ((selected.length * PACING_MS) / 60000).toFixed(1);
+                        etaLabelEl.textContent = selected.length + " selected · Est. ~" + mins + " min";
+                    } else {
+                        etaLabelEl.textContent = "";
+                    }
+                }
+                updatePreview();
+            }
+
+            function updatePreview() {
+                const text = msgInput.value || "";
+                if (window.updateSmsCounter) {
+                    window.updateSmsCounter(text, counterEl, MAX_LEN);
+                }
+                const selected = getSelectedDrivers();
+                if (!selected.length || !text.trim()) {
+                    previewDriverEl.textContent = selected.length ? (selected[0].full_name + " (" + selected[0].medallion + ")") : "No driver selected";
+                    previewBodyEl.textContent = "Select a recipient and type a message to preview merge tags...";
+                    previewBodyEl.classList.add("italic", "text-slate-400");
+                    noDateWarnEl.classList.add("hidden");
+                    return;
+                }
+                const first = selected[0];
+                const rendered = resolveTemplateClient(text, first);
+                previewDriverEl.textContent = first.full_name + " · Med " + first.medallion + " (" + first.phone + ")";
+                previewBodyEl.textContent = rendered;
+                previewBodyEl.classList.remove("italic", "text-slate-400");
+                if (rendered.indexOf("[No Date]") !== -1) {
+                    noDateWarnEl.classList.remove("hidden");
+                } else {
+                    noDateWarnEl.classList.add("hidden");
+                }
+            }
+
+            function renderMatchedList() {
+                if (!currentMatched.length) {
+                    matchedListEl.innerHTML = '<div class="px-5 py-8 text-center text-xs text-slate-400">No sendable matched drivers found for this selection.</div>';
+                    updateSelectionUI();
+                    return;
+                }
+                const rowsHtml = currentMatched.map((d, idx) => {
+                    const checked = selectedIndices.has(idx) ? "checked" : "";
+                    const meta = [d.role_label, d.lease_type].filter(Boolean).join(" · ");
+                    return (
+                        '<label class="flex items-start gap-3 px-4 py-2.5 hover:bg-slate-50 cursor-pointer text-xs">' +
+                            '<input type="checkbox" class="sms-driver-chk mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900" data-idx="' + idx + '" ' + checked + '>' +
+                            '<div class="min-w-0 flex-1">' +
+                                '<div class="flex flex-wrap items-center justify-between gap-2">' +
+                                    '<span class="font-semibold text-slate-900">' + escapeHtml(d.full_name) + ' <span class="font-mono text-slate-500">(' + escapeHtml(d.medallion) + ')</span></span>' +
+                                    '<span class="font-mono text-slate-600">' + escapeHtml(d.phone) + '</span>' +
+                                '</div>' +
+                                '<div class="text-[11px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">' +
+                                    '<span>' + escapeHtml(meta) + '</span>' +
+                                    (d.inspection ? '<span>TLC: ' + escapeHtml(d.inspection) + '</span>' : '') +
+                                    (d.milerun ? '<span>Mile: ' + escapeHtml(d.milerun) + '</span>' : '') +
+                                    (d.state_inspection ? '<span>State: ' + escapeHtml(d.state_inspection) + '</span>' : '') +
+                                '</div>' +
+                            '</div>' +
+                        '</label>'
+                    );
+                }).join("");
+                matchedListEl.innerHTML = rowsHtml;
+                matchedListEl.querySelectorAll(".sms-driver-chk").forEach(cb => {
+                    cb.addEventListener("change", function() {
+                        const i = Number(this.dataset.idx);
+                        if (this.checked) selectedIndices.add(i);
+                        else selectedIndices.delete(i);
+                        updateSelectionUI();
+                    });
+                });
+                updateSelectionUI();
+            }
+
+            async function runLookup(mode) {
+                const params = new URLSearchParams();
+                params.set("mode", mode);
+                if (mode === "list") {
+                    params.set("tokens", tokensInput.value || "");
+                }
+                params.set("role", roleSel.value || "ALL");
+                params.set("lease_type", leaseSel.value || "");
+                params.set("due_filter", dueSel.value || "");
+                if (unpaidChk.checked) params.set("unpaid_only", "1");
+
+                lookupStatusEl.textContent = "Resolving recipients...";
+                try {
+                    const resp = await fetch(RESOLVE_URL + "?" + params.toString(), {
+                        headers: { "Accept": "application/json" }
+                    });
+                    if (!resp.ok) throw new Error("Lookup failed (" + resp.status + ")");
+                    const data = await resp.json();
+
+                    currentMatched = data.matched || [];
+                    selectedIndices = new Set(currentMatched.map((_, i) => i));
+                    currentUnmatched = data.unmatched || [];
+                    const missing = data.missing_phone || [];
+                    const opted = data.opted_out || [];
+
+                    let anyWarn = false;
+                    if (currentUnmatched.length) {
+                        anyWarn = true;
+                        unmatchedCountEl.textContent = String(currentUnmatched.length);
+                        unmatchedListEl.textContent = currentUnmatched.join(", ");
+                        unmatchedBox.classList.remove("hidden");
+                    } else {
+                        unmatchedBox.classList.add("hidden");
+                    }
+
+                    if (missing.length) {
+                        anyWarn = true;
+                        missingCountEl.textContent = String(missing.length);
+                        missingListEl.innerHTML = missing.map(d =>
+                            '<li><span class="font-mono font-semibold">' + escapeHtml(d.medallion) + '</span> — ' + escapeHtml(d.full_name) + '</li>'
+                        ).join("");
+                        missingBox.classList.remove("hidden");
+                    } else {
+                        missingBox.classList.add("hidden");
+                    }
+
+                    if (opted.length) {
+                        anyWarn = true;
+                        optedCountEl.textContent = String(opted.length);
+                        optedListEl.innerHTML = opted.map(d =>
+                            '<li><span class="font-mono font-semibold">' + escapeHtml(d.medallion) + '</span> — ' + escapeHtml(d.full_name) + ' (' + escapeHtml(d.phone) + ')</li>'
+                        ).join("");
+                        optedBox.classList.remove("hidden");
+                    } else {
+                        optedBox.classList.add("hidden");
+                    }
+
+                    if (anyWarn) warningsWrap.classList.remove("hidden");
+                    else warningsWrap.classList.add("hidden");
+
+                    lookupStatusEl.textContent = mode === "fleet" ? "Entire Fleet Loaded" : "List Resolved";
+                    renderMatchedList();
+                } catch (err) {
+                    lookupStatusEl.textContent = "Error resolving recipients";
+                }
+            }
+
+            document.getElementById("btn-find-recipients").addEventListener("click", () => runLookup("list"));
+            document.getElementById("btn-entire-fleet").addEventListener("click", () => runLookup("fleet"));
+
+            selectAllChk.addEventListener("change", function() {
+                if (this.checked) {
+                    selectedIndices = new Set(currentMatched.map((_, i) => i));
+                } else {
+                    selectedIndices.clear();
+                }
+                renderMatchedList();
+            });
+
+            document.getElementById("btn-copy-unmatched").addEventListener("click", function() {
+                if (!currentUnmatched.length) return;
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(currentUnmatched.join("\n"));
+                    this.textContent = "Copied!";
+                    setTimeout(() => { this.textContent = "Copy List"; }, 1500);
+                }
+            });
+
+            templateSel.addEventListener("change", function() {
+                const tpl = templateById[this.value];
+                if (tpl) {
+                    msgInput.value = tpl.body;
+                    labelInput.value = tpl.title;
+                    updatePreview();
+                }
+            });
+
+            msgInput.addEventListener("input", updatePreview);
+
+            batchForm.addEventListener("submit", function(e) {
+                const selected = getSelectedDrivers();
+                const text = (msgInput.value || "").trim();
+                if (!selected.length) {
+                    e.preventDefault();
+                    alert("Please resolve and select at least one matched driver before queueing a batch.");
+                    return;
+                }
+                if (!text) {
+                    e.preventDefault();
+                    alert("Please enter an SMS message.");
+                    return;
+                }
+                const estMins = ((selected.length * PACING_MS) / 60000).toFixed(1);
+                const sample = resolveTemplateClient(text, selected[0]);
+                const confirmMsg =
+                    "Queue SMS batch to " + selected.length + " driver(s)?\n" +
+                    "Estimated dispatch time: ~" + estMins + " min (at " + PACING_MS + "ms/msg)\n\n" +
+                    "Sample (" + selected[0].full_name + " / " + selected[0].medallion + "):\n" + sample;
+                if (!window.confirm(confirmMsg)) {
+                    e.preventDefault();
+                    return;
+                }
+                recipientsJsonEl.value = JSON.stringify(selected);
+            });
+
+            // Auto-resolve if preloaded from Upcoming Due tab
+            if ((tokensInput.value || "").trim().length > 0) {
+                runLookup("list");
+            }
+        })();
+        </script>
+
+    {% comment %} ==================== TAB 2: DIRECT / TEST ==================== {% endcomment %}
+    {% elif active_tab == "direct" %}
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">Send Direct / Test SMS</h2>
+                    <p class="text-xs text-slate-500">
+                        Sends immediately via JustCall v2.1 and logs to the permanent Delivery Log. Respects the Opt-Out (Do-Not-Text) list.
+                    </p>
+                </div>
+
+                <form method="post" action="{% url 'sms:send_direct' %}" class="space-y-4">
+                    {% csrf_token %}
+                    <div>
+                        <label for="id_direct_to_phone" class="block text-xs font-semibold text-slate-700 mb-1">
+                            Recipient Phone Number
+                        </label>
+                        <input type="text" name="to_phone" id="id_direct_to_phone" required
+                               placeholder="(212) 555-0199 or +12125550199"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    </div>
+
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label for="id_direct_message" class="text-xs font-semibold text-slate-700">Message Text</label>
+                            <span id="sms-direct-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars · 0 segments (GSM-7)</span>
+                        </div>
+                        <textarea name="message" id="id_direct_message" rows="5" maxlength="{{ max_sms_length }}" required
+                                  data-sms-counter-target="sms-direct-counter"
+                                  placeholder="Type your SMS message..."
+                                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                    </div>
+
+                    {% if can_write %}
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                            Send Direct SMS
+                        </button>
+                    {% else %}
+                        <p class="text-xs text-slate-500 italic">Read-Only users cannot send SMS messages.</p>
+                    {% endif %}
+                </form>
+            </div>
+
+            <div class="lg:col-span-7 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                    <h2 class="text-sm font-semibold text-slate-900">Recent Direct / Test Sends</h2>
+                </div>
+                {% if recent_direct_logs %}
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                                <tr>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Time (ET)</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Status</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Message</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for log in recent_direct_logs %}
+                                    <tr>
+                                        <td class="px-4 py-2.5 text-slate-500 whitespace-nowrap">{{ log.created_at|date:"M j, Y g:i A T" }}</td>
+                                        <td class="px-4 py-2.5 font-mono text-slate-800 whitespace-nowrap">{{ log.phone }}</td>
+                                        <td class="px-4 py-2.5 whitespace-nowrap">
+                                            {% if log.status == "SENT" %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Sent</span>
+                                            {% elif log.status == "FAILED" %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200" title="{{ log.error_details }}">Failed</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">{{ log.get_status_display }}</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-4 py-2.5 text-slate-700 max-w-sm">
+                                            <div class="truncate" title="{{ log.message_body }}">{{ log.message_body }}</div>
+                                            {% if log.error_details %}
+                                                <div class="text-[11px] text-red-600">{{ log.error_details }}</div>
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                {% else %}
+                    <div class="px-5 py-8 text-center text-sm text-slate-500">No direct SMS messages sent yet.</div>
+                {% endif %}
+            </div>
+        </div>
+
+    {% comment %} ==================== TAB 3: UPCOMING DUE ==================== {% endcomment %}
+    {% elif active_tab == "upcoming" %}
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-semibold text-slate-600 mr-1">Window:</span>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=7&due_type={{ upcoming_due_type }}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '7' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        Next 7 Days
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=14&due_type={{ upcoming_due_type }}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '14' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        Next 14 Days
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=30&due_type={{ upcoming_due_type }}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '30' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        Next 30 Days
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=overdue&due_type={{ upcoming_due_type }}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-red-700 border-red-300 hover:bg-red-50{% endif %}">
+                        Overdue
+                    </a>
+
+                    <span class="text-xs font-semibold text-slate-600 ml-3 mr-1">Type:</span>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=ALL"
+                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'ALL' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        All
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=TLC_INSPECTION"
+                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'TLC_INSPECTION' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        TLC Inspection
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=MILE_RUN"
+                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'MILE_RUN' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        Mile Run
+                    </a>
+                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=STATE_INSPECTION"
+                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'STATE_INSPECTION' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                        State Inspection
+                    </a>
+                </div>
+
+                {% if upcoming_medallions_csv %}
+                    <a href="{% url 'sms:dashboard' %}?tab=batch&medallions={{ upcoming_medallions_csv|urlencode }}"
+                       class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        Load Filtered Medallions into Batch Composer &rarr;
+                    </a>
+                {% endif %}
+            </div>
+
+            {% if upcoming_rows %}
+                <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table class="min-w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                            <tr>
+                                <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Driver</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Due Type</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Scheduled / Due (ET)</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for row in upcoming_rows %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-4 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">{{ row.medallion }}</td>
+                                    <td class="px-4 py-2.5 text-slate-800 whitespace-nowrap">
+                                        {{ row.full_name }} <span class="text-slate-400">({{ row.role_label }})</span>
+                                    </td>
+                                    <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                                        {% if row.phone %}
+                                            {{ row.phone }}
+                                            {% if row.is_opted_out %}
+                                                <span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-sans font-semibold">Opted Out</span>
+                                            {% endif %}
+                                        {% else %}
+                                            <span class="text-red-600 font-sans">Missing Phone</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-2.5 font-semibold text-slate-700 whitespace-nowrap">{{ row.due_type_label }}</td>
+                                    <td class="px-4 py-2.5 font-mono text-slate-800 whitespace-nowrap">{{ row.due_display }}</td>
+                                    <td class="px-4 py-2.5 whitespace-nowrap">
+                                        {% if row.days_until < 0 %}
+                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">
+                                                Overdue
+                                            </span>
+                                        {% elif row.days_until == 0 %}
+                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                                Due Today
+                                            </span>
+                                        {% else %}
+                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                                                In {{ row.days_until }} day{{ row.days_until|pluralize }}
+                                            </span>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="py-10 text-center text-sm text-slate-500">
+                    No active drivers have inspections or mile runs matching this window.
+                </div>
+            {% endif %}
+        </div>
+
+    {% comment %} ==================== TAB 4: TEMPLATES ==================== {% endcomment %}
+    {% elif active_tab == "templates" %}
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {% if can_write %}
+                <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    <div class="flex items-center justify-between">
+                        <h2 class="text-base font-semibold text-slate-900">
+                            {% if editing_template %}Edit Template{% else %}New SMS Template{% endif %}
+                        </h2>
+                        {% if editing_template %}
+                            <a href="{% url 'sms:dashboard' %}?tab=templates" class="text-xs font-semibold text-slate-500 hover:text-slate-900">Cancel Edit</a>
+                        {% endif %}
+                    </div>
+
+                    <form method="post"
+                          action="{% if editing_template %}{% url 'sms:template_edit' editing_template.pk %}{% else %}{% url 'sms:template_create' %}{% endif %}"
+                          class="space-y-4">
+                        {% csrf_token %}
+                        <div>
+                            <label for="id_tpl_title" class="block text-xs font-semibold text-slate-700 mb-1">Template Title</label>
+                            <input type="text" name="title" id="id_tpl_title" required maxlength="120"
+                                   value="{{ editing_template.title|default:'' }}"
+                                   placeholder="e.g. TLC Inspection Notice"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                        </div>
+
+                        <div>
+                            <span class="block text-[11px] font-semibold text-slate-600 mb-1">Insert Merge Tag</span>
+                            <div class="flex flex-wrap gap-1.5">
+                                {% for tag in merge_tags %}
+                                    <button type="button"
+                                            data-insert-tag="{{ tag }}"
+                                            data-target-textarea="id_tpl_body"
+                                            class="sms-tag-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-[11px] font-mono font-semibold text-slate-700 hover:bg-slate-200">
+                                        {{ tag }}
+                                    </button>
+                                {% endfor %}
+                            </div>
+                        </div>
+
+                        <div>
+                            <div class="flex items-center justify-between mb-1">
+                                <label for="id_tpl_body" class="text-xs font-semibold text-slate-700">Template Body</label>
+                                <span id="sms-tpl-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars</span>
+                            </div>
+                            <textarea name="body" id="id_tpl_body" rows="5" maxlength="{{ max_sms_length }}" required
+                                      data-sms-counter-target="sms-tpl-counter"
+                                      class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">{{ editing_template.body|default:'' }}</textarea>
+                        </div>
+
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                            {% if editing_template %}Save Template Changes{% else %}Create Template{% endif %}
+                        </button>
+                    </form>
+                </div>
+            {% endif %}
+
+            <div class="{% if can_write %}lg:col-span-7{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                    <h2 class="text-sm font-semibold text-slate-900">Saved Templates ({{ templates_list|length }})</h2>
+                </div>
+                {% if templates_list %}
+                    <div class="divide-y divide-slate-200">
+                        {% for tpl in templates_list %}
+                            <div class="p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                                <div class="space-y-1 min-w-0">
+                                    <div class="text-sm font-semibold text-slate-900">{{ tpl.title }}</div>
+                                    <p class="text-xs text-slate-700 whitespace-pre-wrap">{{ tpl.body }}</p>
+                                    <div class="text-[11px] text-slate-400">
+                                        Updated {{ tpl.updated_at|date:"M j, Y g:i A T" }}{% if tpl.updated_by %} by {{ tpl.updated_by.username }}{% endif %}
+                                    </div>
+                                </div>
+                                {% if can_write %}
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        <a href="{% url 'sms:dashboard' %}?tab=templates&edit={{ tpl.pk }}"
+                                           class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                            Edit
+                                        </a>
+                                        <form method="post" action="{% url 'sms:template_delete' tpl.pk %}"
+                                              onsubmit="return confirm('Delete template \'{{ tpl.title|escapejs }}\'?');">
+                                            {% csrf_token %}
+                                            <button type="submit"
+                                                    class="px-2.5 py-1 rounded border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100">
+                                                Delete
+                                            </button>
+                                        </form>
+                                    </div>
+                                {% endif %}
+                            </div>
+                        {% endfor %}
+                    </div>
+                {% else %}
+                    <div class="px-5 py-8 text-center text-sm text-slate-500">No SMS templates saved yet.</div>
+                {% endif %}
+            </div>
+        </div>
+
+    {% comment %} ==================== TAB 5: AUTOMATIONS ==================== {% endcomment %}
+    {% elif active_tab == "automations" %}
+        <div class="space-y-5">
+            <!-- Daily Schedule Status Banner -->
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+                <div class="space-y-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <h2 class="text-base font-semibold text-slate-900">Daily Automated Reminders</h2>
+                        {% if config.daily_automation_enabled %}
+                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                Active: Daily at {{ config.trigger_hour_display }}
+                            </span>
+                        {% else %}
+                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                Schedule Disabled
+                            </span>
+                        {% endif %}
+                    </div>
+                    <p class="text-xs text-slate-500">
+                        {% if config.last_auto_run_at %}
+                            Last run: {{ config.last_auto_run_at|date:"M j, Y g:i A T" }} ·
+                        {% endif %}
+                        Each active rule matches active Bekman's drivers exactly <code>N</code> New York calendar days before their scheduled date and guarantees zero duplicates per day.
+                        {% if is_admin %}
+                            <a href="{% url 'sms_settings:justcall_settings' %}" class="font-semibold text-slate-800 underline ml-1">Edit Schedule in Admin Settings</a>
+                        {% endif %}
+                    </p>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button"
+                            hx-get="{% url 'sms:automations_preview' %}"
+                            hx-target="#automations-preview-slot"
+                            hx-swap="innerHTML"
+                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                        Preview Today's Matches (Dry Run)
+                    </button>
+                    {% if can_write %}
+                        <form method="post" action="{% url 'sms:automations_run' %}"
+                              onsubmit="return confirm('Run all active daily SMS automation rules right now? Already-sent drivers today will be skipped automatically.');">
+                            {% csrf_token %}
+                            <button type="submit"
+                                    class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                                Run Daily Automations Now
+                            </button>
+                        </form>
+                    {% endif %}
+                </div>
+            </div>
+
+            <!-- HTMX Dry-Run Preview Slot -->
+            <div id="automations-preview-slot"></div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {% if can_write %}
+                    <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-sm font-semibold text-slate-900">
+                                {% if editing_rule %}Edit Automation Rule{% else %}New Automation Rule{% endif %}
+                            </h3>
+                            {% if editing_rule %}
+                                <a href="{% url 'sms:dashboard' %}?tab=automations" class="text-xs font-semibold text-slate-500 hover:text-slate-900">Cancel Edit</a>
+                            {% endif %}
+                        </div>
+
+                        <form method="post"
+                              action="{% if editing_rule %}{% url 'sms:rule_edit' editing_rule.pk %}{% else %}{% url 'sms:rule_create' %}{% endif %}"
+                              class="space-y-3.5">
+                            {% csrf_token %}
+                            <div>
+                                <label for="id_rule_title" class="block text-xs font-semibold text-slate-700 mb-1">Rule Title</label>
+                                <input type="text" name="title" id="id_rule_title" required maxlength="120"
+                                       value="{{ editing_rule.title|default:'' }}"
+                                       placeholder="e.g. TLC Inspection (3-Day Notice)"
+                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                            </div>
+
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <label for="id_rule_type" class="block text-xs font-semibold text-slate-700 mb-1">Trigger Date Field</label>
+                                    <select name="rule_type" id="id_rule_type" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
+                                        {% for val, label in rule_type_choices %}
+                                            <option value="{{ val }}" {% if editing_rule and editing_rule.rule_type == val %}selected{% endif %}>{{ label }}</option>
+                                        {% endfor %}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label for="id_rule_days" class="block text-xs font-semibold text-slate-700 mb-1">Days Before (0–90)</label>
+                                    <input type="number" name="days_before" id="id_rule_days" min="0" max="90" required
+                                           value="{{ editing_rule.days_before|default:'3' }}"
+                                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                                </div>
+                            </div>
+
+                            <div>
+                                <span class="block text-[11px] font-semibold text-slate-600 mb-1">Insert Merge Tag</span>
+                                <div class="flex flex-wrap gap-1.5">
+                                    {% for tag in merge_tags %}
+                                        <button type="button"
+                                                data-insert-tag="{{ tag }}"
+                                                data-target-textarea="id_rule_body"
+                                                class="sms-tag-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-[11px] font-mono font-semibold text-slate-700 hover:bg-slate-200">
+                                            {{ tag }}
+                                        </button>
+                                    {% endfor %}
+                                </div>
+                            </div>
+
+                            <div>
+                                <div class="flex items-center justify-between mb-1">
+                                    <label for="id_rule_body" class="text-xs font-semibold text-slate-700">SMS Template Body</label>
+                                    <span id="sms-rule-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars</span>
+                                </div>
+                                <textarea name="template_body" id="id_rule_body" rows="4" maxlength="{{ max_sms_length }}" required
+                                          data-sms-counter-target="sms-rule-counter"
+                                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">{{ editing_rule.template_body|default:'' }}</textarea>
+                            </div>
+
+                            <label class="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                                <input type="checkbox" name="is_active"
+                                       {% if not editing_rule or editing_rule.is_active %}checked{% endif %}
+                                       class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                <span>Rule is active</span>
+                            </label>
+
+                            <button type="submit"
+                                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                                {% if editing_rule %}Save Rule Changes{% else %}Create Rule{% endif %}
+                            </button>
+                        </form>
+                    </div>
+                {% endif %}
+
+                <div class="{% if can_write %}lg:col-span-7{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                    <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                        <h3 class="text-sm font-semibold text-slate-900">Automation Rules ({{ rules|length }})</h3>
+                    </div>
+                    {% if rules %}
+                        <div class="divide-y divide-slate-200">
+                            {% for rule in rules %}
+                                <div class="p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                                    <div class="space-y-1 min-w-0">
+                                        <div class="flex flex-wrap items-center gap-2">
+                                            <span class="text-sm font-semibold text-slate-900">{{ rule.title }}</span>
+                                            {% if rule.is_active %}
+                                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Active</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">Paused</span>
+                                            {% endif %}
+                                            <span class="text-xs font-mono text-slate-600">
+                                                {{ rule.days_before }}d before {{ rule.get_rule_type_display }}
+                                            </span>
+                                        </div>
+                                        <p class="text-xs text-slate-700 whitespace-pre-wrap">{{ rule.template_body }}</p>
+                                    </div>
+                                    {% if can_write %}
+                                        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                                            <form method="post" action="{% url 'sms:rule_toggle' rule.pk %}">
+                                                {% csrf_token %}
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                                    {% if rule.is_active %}Pause{% else %}Activate{% endif %}
+                                                </button>
+                                            </form>
+                                            <a href="{% url 'sms:dashboard' %}?tab=automations&edit={{ rule.pk }}"
+                                               class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                                Edit
+                                            </a>
+                                            <form method="post" action="{% url 'sms:rule_delete' rule.pk %}"
+                                                  onsubmit="return confirm('Delete automation rule \'{{ rule.title|escapejs }}\'?');">
+                                                {% csrf_token %}
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100">
+                                                    Delete
+                                                </button>
+                                            </form>
+                                        </div>
+                                    {% endif %}
+                                </div>
+                            {% endfor %}
+                        </div>
+                    {% else %}
+                        <div class="px-5 py-8 text-center text-sm text-slate-500">No automation rules configured.</div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+
+    {% comment %} ==================== TAB 6: DELIVERY LOG ==================== {% endcomment %}
+    {% elif active_tab == "logs" %}
+        <div class="space-y-4">
+            <form method="get" action="{% url 'sms:dashboard' %}"
+                  class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-end gap-3">
+                <input type="hidden" name="tab" value="logs">
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Source</label>
+                    <select name="source" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="">All Sources</option>
+                        {% for val, label in log_source_choices %}
+                            <option value="{{ val }}" {% if log_filters.source == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Status</label>
+                    <select name="status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="">All Statuses</option>
+                        {% for val, label in log_status_choices %}
+                            <option value="{{ val }}" {% if log_filters.status == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">From Date (ET)</label>
+                    <input type="date" name="date_from" value="{{ log_filters.date_from }}"
+                           class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900">
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">To Date (ET)</label>
+                    <input type="date" name="date_to" value="{{ log_filters.date_to }}"
+                           class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900">
+                </div>
+                <div class="flex-1 min-w-[180px]">
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
+                    <input type="text" name="q" value="{{ log_filters.q }}"
+                           placeholder="Medallion, driver, phone, label, message..."
+                           class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
+                </div>
+                <div class="flex items-center gap-2">
+                    <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+                    <a href="{% url 'sms:dashboard' %}?tab=logs" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
+                    <a href="{{ logs_export_url }}" class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50">Download CSV</a>
+                </div>
+            </form>
+
+            <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                {% if page_obj.object_list %}
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                                <tr>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Time (ET)</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Source / Label</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Medallion / Driver</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Status</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Message / Error</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for log in page_obj %}
+                                    <tr class="hover:bg-slate-50 align-top">
+                                        <td class="px-4 py-2.5 text-slate-500 whitespace-nowrap">
+                                            {{ log.created_at|date:"M j, Y g:i A T" }}
+                                            {% if log.sent_by %}
+                                                <div class="text-[10px] text-slate-400">{{ log.sent_by.username }}</div>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-4 py-2.5 whitespace-nowrap">
+                                            <span class="font-semibold text-slate-900">{{ log.get_source_display }}</span>
+                                            <div class="text-[11px] text-slate-500">{{ log.label|default:"—" }}</div>
+                                        </td>
+                                        <td class="px-4 py-2.5 whitespace-nowrap">
+                                            <span class="font-mono font-bold text-slate-900">{{ log.medallion_no|default:"—" }}</span>
+                                            {% if log.driver_name %}
+                                                <div class="text-[11px] text-slate-600">{{ log.driver_name }}</div>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ log.phone|default:"—" }}</td>
+                                        <td class="px-4 py-2.5 whitespace-nowrap">
+                                            {% if log.status == "SENT" %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Sent</span>
+                                            {% elif log.status == "FAILED" %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Failed</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">{{ log.get_status_display }}</span>
+                                            {% endif %}
+                                            {% if log.provider_message_id %}
+                                                <div class="text-[10px] font-mono text-slate-400 mt-0.5">ID: {{ log.provider_message_id }}</div>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-4 py-2.5 max-w-md">
+                                            <details class="group">
+                                                <summary class="cursor-pointer text-slate-700 list-none">
+                                                    <span class="line-clamp-2" title="{{ log.message_body }}">{{ log.message_body }}</span>
+                                                </summary>
+                                                <div class="mt-1.5 p-2 rounded bg-slate-50 border border-slate-200 text-slate-800 whitespace-pre-wrap">{{ log.message_body }}</div>
+                                            </details>
+                                            {% if log.error_details %}
+                                                <div class="mt-1 text-[11px] text-red-600 font-medium">{{ log.error_details }}</div>
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    {% if page_obj.paginator.num_pages > 1 %}
+                        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between text-xs text-slate-600">
+                            <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} total logs)</span>
+                            <div class="flex items-center gap-2">
+                                {% if page_obj.has_previous %}
+                                    <a href="{% url 'sms:dashboard' %}?tab=logs&page={{ page_obj.previous_page_number }}{% if log_filter_qs %}&{{ log_filter_qs }}{% endif %}"
+                                       class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Previous</a>
+                                {% endif %}
+                                {% if page_obj.has_next %}
+                                    <a href="{% url 'sms:dashboard' %}?tab=logs&page={{ page_obj.next_page_number }}{% if log_filter_qs %}&{{ log_filter_qs }}{% endif %}"
+                                       class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Next</a>
+                                {% endif %}
+                            </div>
+                        </div>
+                    {% endif %}
+                {% else %}
+                    <div class="px-5 py-10 text-center text-sm text-slate-500">No SMS delivery log entries match these filters.</div>
+                {% endif %}
+            </div>
+        </div>
+
+    {% comment %} ==================== TAB 7: OPT-OUTS ==================== {% endcomment %}
+    {% elif active_tab == "optouts" %}
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {% if can_write %}
+                <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    <div>
+                        <h2 class="text-base font-semibold text-slate-900">Add Opt-Out (Do-Not-Text)</h2>
+                        <p class="text-xs text-slate-500">
+                            Numbers added here are automatically skipped across Batch, Direct, and Daily Automated SMS sends.
+                        </p>
+                    </div>
+                    <form method="post" action="{% url 'sms:optout_create' %}" class="space-y-3">
+                        {% csrf_token %}
+                        <div>
+                            <label for="id_opt_phone" class="block text-xs font-semibold text-slate-700 mb-1">Phone Number *</label>
+                            <input type="text" name="phone" id="id_opt_phone" required placeholder="(212) 555-0199"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                        </div>
+                        <div>
+                            <label for="id_opt_name" class="block text-xs font-semibold text-slate-700 mb-1">Driver Name</label>
+                            <input type="text" name="driver_name" id="id_opt_name" maxlength="150"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label for="id_opt_med" class="block text-xs font-semibold text-slate-700 mb-1">Medallion</label>
+                                <input type="text" name="medallion_no" id="id_opt_med" maxlength="20"
+                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
+                            </div>
+                            <div>
+                                <label for="id_opt_hack" class="block text-xs font-semibold text-slate-700 mb-1">Hack License</label>
+                                <input type="text" name="hack_license" id="id_opt_hack" maxlength="40"
+                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
+                            </div>
+                        </div>
+                        <div>
+                            <label for="id_opt_reason" class="block text-xs font-semibold text-slate-700 mb-1">Reason</label>
+                            <input type="text" name="reason" id="id_opt_reason" maxlength="200" value="Driver opted out"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                        </div>
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                            Add to Opt-Out List
+                        </button>
+                    </form>
+                </div>
+            {% endif %}
+
+            <div class="{% if can_write %}lg:col-span-8{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                    <h2 class="text-sm font-semibold text-slate-900">Do-Not-Text List ({{ optouts|length }})</h2>
+                    <form method="get" action="{% url 'sms:dashboard' %}" class="flex items-center gap-2">
+                        <input type="hidden" name="tab" value="optouts">
+                        <input type="text" name="q" value="{{ optout_q }}" placeholder="Search phone, driver, medallion..."
+                               class="rounded-lg border border-slate-300 px-3 py-1 text-xs text-slate-900">
+                        <button type="submit" class="px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold">Search</button>
+                    </form>
+                </div>
+                {% if optouts %}
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                                <tr>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Driver / Medallion</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Reason</th>
+                                    <th class="px-4 py-2.5 text-left font-semibold">Added (ET)</th>
+                                    {% if can_write %}
+                                        <th class="px-4 py-2.5 text-right font-semibold">Action</th>
+                                    {% endif %}
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for opt in optouts %}
+                                    <tr>
+                                        <td class="px-4 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">{{ opt.phone }}</td>
+                                        <td class="px-4 py-2.5 text-slate-700">
+                                            {{ opt.driver_name|default:"—" }}
+                                            {% if opt.medallion_no %}
+                                                <span class="font-mono text-slate-500">({{ opt.medallion_no }})</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-4 py-2.5 text-slate-600">{{ opt.reason }}</td>
+                                        <td class="px-4 py-2.5 text-slate-500 whitespace-nowrap">{{ opt.created_at|date:"M j, Y g:i A T" }}</td>
+                                        {% if can_write %}
+                                            <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                                                <form method="post" action="{% url 'sms:optout_delete' opt.pk %}"
+                                                      onsubmit="return confirm('Remove {{ opt.phone }} from Opt-Out list?');">
+                                                    {% csrf_token %}
+                                                    <button type="submit"
+                                                            class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                                        Remove
+                                                    </button>
+                                                </form>
+                                            </td>
+                                        {% endif %}
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                {% else %}
+                    <div class="px-5 py-8 text-center text-sm text-slate-500">No opted-out phone numbers recorded.</div>
+                {% endif %}
+            </div>
+        </div>
+    {% endif %}
+</div>
+
+<!-- Shared GSM-7 / Unicode SMS Segment Counter & Merge-Tag Insertion Helper -->
+<script>
+(function() {
+    const GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+    const GSM7_EXT = "^{}\\[~]|€";
+
+    window.updateSmsCounter = function(text, targetEl, maxLen) {
+        if (!targetEl) return;
+        const limit = maxLen || 1600;
+        let isUnicode = false;
+        let gsmLen = 0;
+        for (const ch of (text || "")) {
+            if (GSM7_BASIC.indexOf(ch) !== -1) {
+                gsmLen += 1;
+            } else if (GSM7_EXT.indexOf(ch) !== -1) {
+                gsmLen += 2;
+            } else {
+                isUnicode = true;
+                break;
+            }
+        }
+        const rawLen = (text || "").length;
+        const effectiveLen = isUnicode ? rawLen : gsmLen;
+        let segments = 0;
+        if (effectiveLen > 0) {
+            if (isUnicode) {
+                segments = effectiveLen <= 70 ? 1 : Math.ceil(effectiveLen / 67);
+            } else {
+                segments = effectiveLen <= 160 ? 1 : Math.ceil(effectiveLen / 153);
+            }
+        }
+        const enc = isUnicode ? "Unicode 70/67" : "GSM-7 160/153";
+        targetEl.textContent = rawLen + " / " + limit + " chars · " + segments + " segment" + (segments === 1 ? "" : "s") + " (" + enc + ")";
+    };
+
+    document.querySelectorAll("[data-sms-counter-target]").forEach(el => {
+        const target = document.getElementById(el.dataset.smsCounterTarget);
+        const maxLen = Number(el.getAttribute("maxlength")) || 1600;
+        const refresh = () => window.updateSmsCounter(el.value, target, maxLen);
+        el.addEventListener("input", refresh);
+        refresh();
+    });
+
+    document.querySelectorAll(".sms-tag-btn").forEach(btn => {
+        btn.addEventListener("click", function() {
+            const tag = this.dataset.insertTag;
+            const ta = document.getElementById(this.dataset.targetTextarea);
+            if (!ta || !tag) return;
+            const start = ta.selectionStart || 0;
+            const end = ta.selectionEnd || 0;
+            ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
+            ta.selectionStart = ta.selectionEnd = start + tag.length;
+            ta.focus();
+            ta.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+    });
+})();
+</script>
+{% endblock %}

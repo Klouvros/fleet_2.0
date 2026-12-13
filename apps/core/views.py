@@ -46,6 +46,7 @@ from apps.driver_requests.services import (
 from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
+from apps.sms.services import get_sms_failed_today_count
 
 
 @require_GET
@@ -71,6 +72,7 @@ def ops_dashboard(request):
     can_access_balances = has_module_access(request.user, "balances")
     can_access_check_ins = has_module_access(request.user, "check_ins")
     can_access_driver_requests = has_module_access(request.user, "driver_requests")
+    can_access_sms = has_module_access(request.user, "sms")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -356,6 +358,27 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_sms:
+        try:
+            failed_today_count = int(get_sms_failed_today_count())
+        except DatabaseError:
+            failed_today_count = 0
+        if failed_today_count > 0:
+            attention_cards.append(
+                {
+                    "key": "justcall_sms",
+                    "module_label": "JustCall SMS",
+                    "title": "JustCall SMS",
+                    "count": failed_today_count,
+                    "severity": "red",
+                    "details": [
+                        f"{failed_today_count} failed SMS deliver{'y' if failed_today_count == 1 else 'ies'} today"
+                    ],
+                    "url": reverse("sms:dashboard") + "?tab=logs&status=FAILED",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -366,6 +389,7 @@ def ops_dashboard(request):
         "can_access_balances": can_access_balances,
         "can_access_check_ins": can_access_check_ins,
         "can_access_driver_requests": can_access_driver_requests,
+        "can_access_sms": can_access_sms,
     }
     return render(request, "ops/dashboard.html", context)
 

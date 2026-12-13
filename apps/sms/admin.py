@@ -1,0 +1,74 @@
+from django.contrib import admin
+
+from apps.sms.models import (
+    JustCallSettings,
+    SmsAutomationRule,
+    SmsBatchJob,
+    SmsBatchRecipient,
+    SmsMessageLog,
+    SmsOptOut,
+    SmsTemplate,
+)
+
+
+@admin.register(JustCallSettings)
+class JustCallSettingsAdmin(admin.ModelAdmin):
+    list_display = (
+        "is_enabled",
+        "from_number",
+        "pacing_ms",
+        "daily_automation_enabled",
+        "daily_trigger_hour",
+        "last_auto_run_at",
+        "updated_at",
+    )
+    exclude = ("encrypted_api_key", "encrypted_api_secret")
+
+
+@admin.register(SmsTemplate)
+class SmsTemplateAdmin(admin.ModelAdmin):
+    list_display = ("title", "updated_at", "updated_by")
+    search_fields = ("title", "body")
+
+
+@admin.register(SmsAutomationRule)
+class SmsAutomationRuleAdmin(admin.ModelAdmin):
+    list_display = ("title", "rule_type", "days_before", "is_active", "updated_at")
+    list_filter = ("rule_type", "is_active")
+    search_fields = ("title", "template_body")
+
+
+@admin.register(SmsOptOut)
+class SmsOptOutAdmin(admin.ModelAdmin):
+    list_display = ("phone", "driver_name", "hack_license", "medallion_no", "reason", "created_at")
+    search_fields = ("phone", "driver_name", "hack_license", "medallion_no")
+
+
+@admin.register(SmsBatchJob)
+class SmsBatchJobAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "label",
+        "source",
+        "status",
+        "total_count",
+        "sent_count",
+        "failed_count",
+        "skipped_count",
+        "created_at",
+    )
+    list_filter = ("source", "status")
+
+
+@admin.register(SmsBatchRecipient)
+class SmsBatchRecipientAdmin(admin.ModelAdmin):
+    list_display = ("job", "medallion_no", "driver_name", "phone", "status", "processed_at")
+    list_filter = ("status",)
+    search_fields = ("medallion_no", "phone", "driver_name")
+
+
+@admin.register(SmsMessageLog)
+class SmsMessageLogAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "source", "label", "medallion_no", "driver_name", "phone", "status")
+    list_filter = ("source", "status")
+    search_fields = ("medallion_no", "phone", "driver_name", "message_body")

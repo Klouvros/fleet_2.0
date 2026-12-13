@@ -74,6 +74,7 @@ INSTALLED_APPS = [
     "apps.balances.apps.BalancesConfig",
     "apps.check_ins.apps.CheckInsConfig",
     "apps.driver_requests.apps.DriverRequestsConfig",
+    "apps.sms.apps.SmsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 
