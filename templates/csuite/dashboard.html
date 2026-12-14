@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+
+{% block title %}C-Suite Financials &middot; Fleet 2.0 Finance{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <div class="flex items-center gap-2 flex-wrap">
+                <h1 class="text-2xl font-bold text-slate-900">C-Suite Financials</h1>
+                <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    <svg class="h-3 w-3 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                    </svg>
+                    Finance Gate
+                </span>
+                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                    Phase 2 Roadmap: Weekly P&amp;L &amp; Per-Medallion P&amp;L queued
+                </span>
+            </div>
+            <p class="mt-1 text-sm text-slate-500">
+                Executive P&amp;L, debt portfolio, medallion distributions &amp; cap table, run-rate budget, and fleet growth model.
+                {% if cfg.last_workbook_import_at %}
+                    <span class="text-xs text-slate-400 ml-1">&middot; Last workbook sync: {{ cfg.last_workbook_import_at|date:"M j, Y g:i A T" }}</span>
+                {% endif %}
+            </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            {% if is_superuser %}
+                <a href="{% url 'csuite:import_workbook' %}"
+                   class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Import Workbook (.xlsx)
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 5-Tab Navigation -->
+    <div class="border-b border-slate-200">
+        <nav class="-mb-px flex flex-wrap gap-1" aria-label="C-Suite Financials Tabs">
+            <a href="{% url 'csuite:dashboard' %}?tab=summary"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'summary' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Executive Summary
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=budget"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'budget' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Run-Rate P&amp;L
+                <span class="ml-1 text-xs font-normal text-slate-400">({{ snapshot.budget.count }})</span>
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=loans"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'loans' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Loans
+                <span class="ml-1 text-xs font-normal text-slate-400">({{ snapshot.loans.medallion_count|add:snapshot.loans.vehicle_count|add:snapshot.loans.sba_count }})</span>
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=ownership"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ownership' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Distributions &amp; Ownership
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=growth"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'growth' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Growth Model &amp; Assumptions
+            </a>
+        </nav>
+    </div>
+
+    {% if active_tab == 'summary' %}
+        {% include "csuite/_tab_summary.html" %}
+    {% elif active_tab == 'budget' %}
+        {% include "csuite/_tab_budget.html" %}
+    {% elif active_tab == 'loans' %}
+        {% include "csuite/_tab_loans.html" %}
+    {% elif active_tab == 'ownership' %}
+        {% include "csuite/_tab_ownership.html" %}
+    {% elif active_tab == 'growth' %}
+        {% include "csuite/_tab_growth.html" %}
+    {% endif %}
+</div>
+{% endblock %}
