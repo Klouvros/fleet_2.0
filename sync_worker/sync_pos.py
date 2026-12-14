@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 import time
-from datetime import date, datetime, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
@@ -33,11 +33,16 @@ def _eastern_now_label() -> str:
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-QUERY_TIMEOUT_SECONDS = 30
+QUERY_TIMEOUT_SECONDS = 45
 HEARTBEAT_JOB_NAME = "pos_full_sync"
 WEEKLY_FARES_JOB_NAME = "pos_weekly_fares"
 WEEKLY_FARES_THROTTLE_SECONDS = 3600
-DEFAULT_RECEIPT_DAYS = 45
+DEFAULT_RECEIPT_DAYS = 14
+RECEIPT_ID_CHUNK_SIZE = 1000
+DEFAULT_FARES_DAYS = 35
+FARES_SINGLE_QUERY_MAX_DAYS = 45
+FARES_CHUNK_DAYS = 28  # 4 full Mon-Sun weeks (<= 30 days) so weeks never split across chunks
+PG_UPSERT_PAGE_SIZE = 500
 
 # ============================================================================
 # Explicit Allowlisted Read-Only SQL Server Queries (WITH (NOLOCK))
@@ -293,45 +298,30 @@ LEFT JOIN driver_lic dl
 WHERE rc.rn = 1
 """.strip()
 
-SQL_RECEIPT_SUMMARIES = """
-WITH rec AS (
-    SELECT
-        RECEIPTID,
-        CAST(RECEIPTDATE AS date) AS receipt_date,
-        UPPER(LTRIM(RTRIM(ISNULL(MEDALLION, '')))) AS medallion_no,
-        UPPER(LTRIM(RTRIM(ISNULL(PROF_LIC, '')))) AS hack_license,
-        LTRIM(RTRIM(ISNULL(DRNAME, ''))) AS driver_name,
-        ISNULL(PAYMENT, 0) AS payment_amount
-    FROM dbo.V_RECEIPT WITH (NOLOCK)
-    WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
-),
-dp_agg AS (
-    SELECT
-        dp.RECEIPTID,
-        SUM(CASE WHEN dp.EXPTYPE = 1093 THEN -dp.PAYMENT ELSE 0 END) AS cc_card_amount,
-        SUM(CASE WHEN dp.EXPTYPE = 1    THEN  dp.PAYMENT ELSE 0 END) AS medallion_lease_amount,
-        SUM(CASE WHEN dp.EXPTYPE = 5    THEN  dp.PAYMENT ELSE 0 END) AS ez_pass_amount,
-        SUM(CASE WHEN dp.EXPTYPE = 67   THEN  dp.PAYMENT ELSE 0 END) AS ticket_amount,
-        SUM(CASE WHEN dp.EXPTYPE = 1101 THEN  dp.PAYMENT ELSE 0 END) AS savings_amount
-    FROM dbo.DRIVERPAYMENT dp WITH (NOLOCK)
-    INNER JOIN rec ON rec.RECEIPTID = dp.RECEIPTID
-    WHERE dp.EXPTYPE IN (1, 5, 67, 1093, 1101)
-    GROUP BY dp.RECEIPTID
-)
+SQL_RECEIPT_HEADERS = """
 SELECT
-    rec.RECEIPTID,
-    rec.receipt_date,
-    rec.medallion_no,
-    rec.hack_license,
-    rec.driver_name,
-    rec.payment_amount,
-    ISNULL(dp.cc_card_amount, 0) AS cc_card_amount,
-    ISNULL(dp.medallion_lease_amount, 0) AS medallion_lease_amount,
-    ISNULL(dp.ez_pass_amount, 0) AS ez_pass_amount,
-    ISNULL(dp.ticket_amount, 0) AS ticket_amount,
-    ISNULL(dp.savings_amount, 0) AS savings_amount
-FROM rec
-LEFT JOIN dp_agg dp ON dp.RECEIPTID = rec.RECEIPTID
+    RECEIPTID,
+    CAST(RECEIPTDATE AS date) AS receipt_date,
+    UPPER(LTRIM(RTRIM(ISNULL(MEDALLION, '')))) AS medallion_no,
+    UPPER(LTRIM(RTRIM(ISNULL(PROF_LIC, '')))) AS hack_license,
+    LTRIM(RTRIM(ISNULL(DRNAME, ''))) AS driver_name,
+    ISNULL(PAYMENT, 0) AS payment_amount
+FROM dbo.V_RECEIPT WITH (NOLOCK)
+WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+""".strip()
+
+SQL_RECEIPT_EXPENSES_CHUNK = """
+SELECT
+    RECEIPTID,
+    SUM(CASE WHEN EXPTYPE = 1093 THEN -PAYMENT ELSE 0 END) AS cc_card_amount,
+    SUM(CASE WHEN EXPTYPE = 1    THEN  PAYMENT ELSE 0 END) AS medallion_lease_amount,
+    SUM(CASE WHEN EXPTYPE = 5    THEN  PAYMENT ELSE 0 END) AS ez_pass_amount,
+    SUM(CASE WHEN EXPTYPE = 67   THEN  PAYMENT ELSE 0 END) AS ticket_amount,
+    SUM(CASE WHEN EXPTYPE = 1101 THEN  PAYMENT ELSE 0 END) AS savings_amount
+FROM dbo.DRIVERPAYMENT WITH (NOLOCK)
+WHERE RECEIPTID BETWEEN ? AND ?
+  AND EXPTYPE IN (1, 5, 67, 1093, 1101)
+GROUP BY RECEIPTID
 """.strip()
 
 SQL_WEEKLY_FARES = """
@@ -344,7 +334,34 @@ WITH cte AS (
         CAST(picktime AS date) AS DROPDATE,
         DATEADD(dd, 7 - (DATEPART(dw, CAST(picktime AS date))), CAST(picktime AS date)) AS weekend
     FROM dbo.V_triplog WITH (NOLOCK)
-    WHERE picktime > CAST(DATEADD(day, -750, GETDATE()) AS date)
+    WHERE picktime >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+      AND amount < 100000000
+      AND DRIVERLIC <> 111333
+)
+SELECT
+    weekend AS week_end,
+    COUNT(DISTINCT MEDALLION) AS medallions_running,
+    COUNT(DISTINCT DRIVERLIC) AS drivers,
+    COUNT(*) AS trips,
+    SUM(amount) AS total_amount
+FROM cte
+WHERE weekend < CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date)
+GROUP BY weekend
+ORDER BY weekend
+""".strip()
+
+SQL_WEEKLY_FARES_RANGE = """
+SET DATEFIRST 1;
+WITH cte AS (
+    SELECT
+        Medallion,
+        DRIVERLIC,
+        AMOUNT,
+        CAST(picktime AS date) AS DROPDATE,
+        DATEADD(dd, 7 - (DATEPART(dw, CAST(picktime AS date))), CAST(picktime AS date)) AS weekend
+    FROM dbo.V_triplog WITH (NOLOCK)
+    WHERE picktime >= ?
+      AND picktime < ?
       AND amount < 100000000
       AND DRIVERLIC <> 111333
 )
@@ -369,8 +386,10 @@ ALL_SYNC_QUERIES = {
     "pos_driver_balances": SQL_DRIVER_BALANCES,
     "pos_driver_live_metrics": SQL_DRIVER_LIVE_METRICS,
     "pos_driver_lease_cards": SQL_DRIVER_LEASE_CARDS,
-    "pos_receipt_summaries": SQL_RECEIPT_SUMMARIES,
+    "pos_receipt_headers": SQL_RECEIPT_HEADERS,
+    "pos_receipt_expenses_chunk": SQL_RECEIPT_EXPENSES_CHUNK,
     "pos_weekly_fares": SQL_WEEKLY_FARES,
+    "pos_weekly_fares_range": SQL_WEEKLY_FARES_RANGE,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -889,7 +908,7 @@ def should_sync_weekly_fares(pg_conn: psycopg.Connection, *, force: bool = False
 # ============================================================================
 
 def get_sqlserver_connection():
-    """Open a read-only pyodbc connection to legacy SQL Server with 30s timeout."""
+    """Open a read-only pyodbc connection to legacy SQL Server with 45s timeout."""
     import pyodbc  # Lazy import so Django/pytest venv doesn't require pyodbc
 
     driver = os.getenv("POS_SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server")
@@ -935,10 +954,143 @@ def get_postgres_sync_connection(dbname: str | None = None) -> psycopg.Connectio
     )
 
 
+def fetch_receipt_summaries_chunked(
+    cur,
+    *,
+    receipt_days: int = DEFAULT_RECEIPT_DAYS,
+    chunk_size: int = RECEIPT_ID_CHUNK_SIZE,
+) -> list[tuple]:
+    """
+    2-step chunked receipt sync avoiding expensive V_RECEIPT JOIN DRIVERPAYMENT scans:
+      Step A: Fetch recent V_RECEIPT headers (~0.3s).
+      Step B: Query DRIVERPAYMENT in 1,000-RECEIPTID BETWEEN chunks (~1.5-2s/chunk)
+              and merge sums onto headers in Python.
+    """
+    cur.execute(SQL_RECEIPT_HEADERS, (max(1, int(receipt_days)),))
+    header_rows = cur.fetchall()
+    if not header_rows:
+        return []
+
+    parsed_headers: list[tuple] = []
+    receipt_ids: list[int] = []
+    for row in header_rows:
+        vals = list(row)
+        rid = _clean_int(vals[0], default=0) or 0
+        if rid <= 0 or vals[1] is None:
+            continue
+        parsed_headers.append(
+            (rid, vals[1], vals[2], vals[3], vals[4], vals[5])
+        )
+        receipt_ids.append(rid)
+
+    if not receipt_ids:
+        return []
+
+    min_id = min(receipt_ids)
+    max_id = max(receipt_ids)
+    step = max(1, int(chunk_size))
+    expenses_by_rid: dict[int, tuple] = {}
+
+    chunk_start = min_id
+    while chunk_start <= max_id:
+        chunk_end = min(chunk_start + step - 1, max_id)
+        cur.execute(SQL_RECEIPT_EXPENSES_CHUNK, (chunk_start, chunk_end))
+        for exp_row in cur.fetchall():
+            exp_vals = list(exp_row)
+            erid = _clean_int(exp_vals[0], default=0) or 0
+            if erid > 0:
+                expenses_by_rid[erid] = (
+                    exp_vals[1],
+                    exp_vals[2],
+                    exp_vals[3],
+                    exp_vals[4],
+                    exp_vals[5],
+                )
+        chunk_start = chunk_end + 1
+
+    zero_exp = (
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+    )
+    summaries: list[tuple] = []
+    for hdr in parsed_headers:
+        exp = expenses_by_rid.get(hdr[0], zero_exp)
+        norm = normalize_receipt_summary_row((*hdr, *exp))
+        if norm[0] and norm[1] is not None:
+            summaries.append(norm)
+    return summaries
+
+
+def fetch_weekly_fares_chunked(
+    cur,
+    *,
+    fares_days: int = DEFAULT_FARES_DAYS,
+    today_et: date | None = None,
+) -> list[tuple]:
+    """
+    Fetch weekly fare aggregates from dbo.V_triplog:
+      - <= 45 days (default 35): single fast query (~0.9s).
+      - > 45 days: Monday-aligned 28-day (<= 30-day) chunks combined by week_end
+        in Python so manual backfills never hit ODBC query timeouts.
+    """
+    days = max(1, int(fares_days))
+    if days <= FARES_SINGLE_QUERY_MAX_DAYS:
+        cur.execute(SQL_WEEKLY_FARES, (days,))
+        return [
+            row
+            for row in (normalize_weekly_fare_row(r) for r in cur.fetchall())
+            if row[0] is not None
+        ]
+
+    ref_today = today_et or datetime.now(dt_timezone.utc).astimezone(EASTERN_TZ).date()
+    raw_start = ref_today - timedelta(days=days)
+    # Align to Monday on or before raw_start so every Mon-Sun week falls cleanly inside one 28-day chunk
+    chunk_start = raw_start - timedelta(days=raw_start.weekday())
+    upper_bound = ref_today + timedelta(days=1)
+
+    combined: dict[date, dict[str, Any]] = {}
+    while chunk_start < upper_bound:
+        chunk_end = min(chunk_start + timedelta(days=FARES_CHUNK_DAYS), upper_bound)
+        cur.execute(SQL_WEEKLY_FARES_RANGE, (chunk_start, chunk_end))
+        for raw_row in cur.fetchall():
+            norm = normalize_weekly_fare_row(raw_row)
+            w_end = norm[0]
+            if w_end is None:
+                continue
+            bucket = combined.get(w_end)
+            if bucket is None:
+                combined[w_end] = {
+                    "medallions_running": norm[1],
+                    "drivers": norm[2],
+                    "trips": norm[3],
+                    "total_amount": norm[4],
+                }
+            else:
+                bucket["medallions_running"] = max(bucket["medallions_running"], norm[1])
+                bucket["drivers"] = max(bucket["drivers"], norm[2])
+                bucket["trips"] += norm[3]
+                bucket["total_amount"] += norm[4]
+        chunk_start = chunk_end
+
+    result: list[tuple] = []
+    for w_end in sorted(combined.keys()):
+        b = combined[w_end]
+        result.append(
+            normalize_weekly_fare_row(
+                (w_end, b["medallions_running"], b["drivers"], b["trips"], b["total_amount"])
+            )
+        )
+    return result
+
+
 def fetch_pos_data(
     sql_conn,
     *,
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
+    fares_days: int = DEFAULT_FARES_DAYS,
     include_weekly_fares: bool = True,
 ) -> dict[str, list[tuple] | None]:
     """Fetch and normalize all allowlisted datasets from SQL Server."""
@@ -975,21 +1127,17 @@ def fetch_pos_data(
         if row[0] and row[1]
     ]
 
-    cur.execute(SQL_RECEIPT_SUMMARIES, (max(1, int(receipt_days)),))
-    receipt_summaries = [
-        row
-        for row in (normalize_receipt_summary_row(r) for r in cur.fetchall())
-        if row[0] and row[1] is not None
-    ]
+    receipt_summaries = fetch_receipt_summaries_chunked(
+        cur,
+        receipt_days=receipt_days,
+    )
 
     weekly_fares: list[tuple] | None = None
     if include_weekly_fares:
-        cur.execute(SQL_WEEKLY_FARES)
-        weekly_fares = [
-            row
-            for row in (normalize_weekly_fare_row(r) for r in cur.fetchall())
-            if row[0] is not None
-        ]
+        weekly_fares = fetch_weekly_fares_chunked(
+            cur,
+            fares_days=fares_days,
+        )
 
     cur.close()
     return {
@@ -1063,6 +1211,40 @@ def _dedupe_driver_lease_cards(rows: list[tuple]) -> list[tuple]:
             if new_dt is not None and (old_dt is None or new_dt > old_dt):
                 by_key[key] = (med, hack, row[2], row[3], row[4], row[5])
     return sorted(by_key.values(), key=lambda r: (r[0], r[1]))
+
+
+def _execute_values_batched(
+    cur,
+    prefix_sql: str,
+    row_placeholder: str,
+    suffix_sql: str,
+    rows: list[tuple],
+    *,
+    page_size: int = PG_UPSERT_PAGE_SIZE,
+) -> int:
+    """
+    Execute multi-row batched VALUES upserts (500 rows/statement) on psycopg v3,
+    providing execute_values(..., page_size=500) throughput without row-by-row round-trips.
+    """
+    if not rows:
+        return 0
+    modified = 0
+    for idx in range(0, len(rows), page_size):
+        batch = rows[idx : idx + page_size]
+        values_sql = ", ".join(row_placeholder for _ in batch)
+        flat_params = [col for row in batch for col in row]
+        cur.execute(f"{prefix_sql} {values_sql} {suffix_sql}", flat_params)
+        modified += max(0, cur.rowcount)
+    return modified
+
+
+def _dedupe_by_first_key(rows: list[tuple]) -> list[tuple]:
+    """Deduplicate tuples by their primary key at index 0 before multi-row ON CONFLICT upserts."""
+    by_pk: dict[Any, tuple] = {}
+    for row in rows:
+        if row and row[0] is not None:
+            by_pk[row[0]] = row
+    return list(by_pk.values())
 
 
 def upsert_pos_mirror(
@@ -1633,18 +1815,20 @@ def upsert_pos_mirror(
                 lease_cards_modified = max(len(incoming_lease_cards), len(existing_lease_cards))
 
         if receipt_summaries:
-            cur.executemany(
+            deduped_receipts = _dedupe_by_first_key(receipt_summaries)
+            receipts_count = len(deduped_receipts)
+            receipts_modified = _execute_values_batched(
+                cur,
                 """
                 INSERT INTO pos_mirror.pos_receipt_summaries (
                     receipt_id, receipt_date, medallion_no, hack_license, driver_name,
                     payment_amount, cc_card_amount, medallion_lease_amount,
                     ez_pass_amount, ticket_amount, savings_amount, synced_at
                 )
-                VALUES (
-                    %s, %s, %s, %s, %s,
-                    %s, %s, %s,
-                    %s, %s, %s, NOW()
-                )
+                VALUES
+                """,
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                """
                 ON CONFLICT (receipt_id) DO UPDATE SET
                     receipt_date = EXCLUDED.receipt_date,
                     medallion_no = EXCLUDED.medallion_no,
@@ -1681,19 +1865,25 @@ def upsert_pos_mirror(
                     EXCLUDED.savings_amount
                 );
                 """,
-                receipt_summaries,
+                deduped_receipts,
+                page_size=PG_UPSERT_PAGE_SIZE,
             )
-            receipts_modified = max(0, cur.rowcount)
 
         if weekly_fares is not None:
             if weekly_fares:
-                cur.executemany(
+                deduped_fares = _dedupe_by_first_key(weekly_fares)
+                weekly_fares_count = len(deduped_fares)
+                weekly_fares_modified = _execute_values_batched(
+                    cur,
                     """
                     INSERT INTO pos_mirror.pos_weekly_fares (
                         week_end, medallions_running, drivers, trips,
                         total_amount, avg_total_fares, synced_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                    VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, NOW())",
+                    """
                     ON CONFLICT (week_end) DO UPDATE SET
                         medallions_running = EXCLUDED.medallions_running,
                         drivers = EXCLUDED.drivers,
@@ -1715,9 +1905,9 @@ def upsert_pos_mirror(
                         EXCLUDED.avg_total_fares
                     );
                     """,
-                    weekly_fares,
+                    deduped_fares,
+                    page_size=PG_UPSERT_PAGE_SIZE,
                 )
-                weekly_fares_modified = max(0, cur.rowcount)
             cur.execute(
                 """
                 INSERT INTO pos_mirror.pos_sync_heartbeat (
@@ -1837,6 +2027,7 @@ def run_sync(
     dry_run: bool = False,
     dbname: str | None = None,
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
+    fares_days: int = DEFAULT_FARES_DAYS,
     force_weekly_fares: bool = True,
 ) -> int:
     started_at = time.monotonic()
@@ -1852,6 +2043,7 @@ def run_sync(
         data = fetch_pos_data(
             sql_conn,
             receipt_days=receipt_days,
+            fares_days=fares_days,
             include_weekly_fares=include_weekly_fares,
         )
         fetch_elapsed = time.monotonic() - started_at
@@ -1984,6 +2176,12 @@ def main() -> None:
         help=f"Rolling day window for pos_receipt_summaries (default: {DEFAULT_RECEIPT_DAYS}).",
     )
     parser.add_argument(
+        "--fares-days",
+        type=int,
+        default=DEFAULT_FARES_DAYS,
+        help=f"Trailing day window for pos_weekly_fares V_triplog query (default: {DEFAULT_FARES_DAYS}).",
+    )
+    parser.add_argument(
         "--throttle-weekly-fares",
         action="store_true",
         help="Skip V_triplog weekly fares query when synced within the last 60 minutes.",
@@ -1994,6 +2192,7 @@ def main() -> None:
             dry_run=args.dry_run,
             dbname=args.database,
             receipt_days=args.receipt_days,
+            fares_days=args.fares_days,
             force_weekly_fares=not args.throttle_weekly_fares,
         )
     )
