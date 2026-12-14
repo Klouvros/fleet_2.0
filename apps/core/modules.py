@@ -83,6 +83,14 @@ MODULE_REGISTRY = (
         "category": FINANCE_CATEGORY,
         "is_live": True,
     },
+    {
+        "key": "csuite",
+        "label": "C-Suite Financials",
+        "description": "Executive P&L, debt portfolio, medallion distributions & cap table, run-rate budget, and fleet growth model.",
+        "url_name": "csuite:dashboard",
+        "category": FINANCE_CATEGORY,
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

@@ -25,4 +25,5 @@ urlpatterns = [
     path("add-remove-drivers/", include("apps.driver_requests.urls")),
     path("sms/", include("apps.sms.urls")),
     path("tif/", include("apps.tif.urls")),
+    path("finance/csuite/", include("apps.csuite.urls")),
 ]

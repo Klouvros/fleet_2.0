@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+
+{% block title %}Import C-Suite Workbook &middot; C-Suite Financials{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-4xl space-y-6">
+    <div class="flex items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'csuite:dashboard' %}" class="hover:underline">C-Suite Financials</a> / Import Workbook
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Import C-Suite Financials Workbook (.xlsx)</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Superuser-only streaming XML preloader. Reads balance-sheet, loan, distribution, ownership, recurring P&amp;L, and assumption tabs while skipping massive raw payment sheets to protect server memory.
+            </p>
+        </div>
+        <a href="{% url 'csuite:dashboard' %}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back to C-Suite
+        </a>
+    </div>
+
+    <!-- Step 1: Upload -->
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <h2 class="text-sm font-semibold text-slate-900">Step 1 &middot; Upload Workbook for Dry-Run Preview</h2>
+        <form method="post" enctype="multipart/form-data" class="flex flex-col sm:flex-row sm:items-center gap-3">
+            {% csrf_token %}
+            <input type="hidden" name="step" value="preview">
+            <input type="file"
+                   name="workbook"
+                   accept=".xlsx"
+                   required
+                   class="block w-full text-sm text-slate-700 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-4 file:py-2 file:text-xs file:font-semibold file:text-slate-800 hover:file:bg-slate-200">
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 whitespace-nowrap">
+                Run Dry-Run Preview
+            </button>
+        </form>
+    </section>
+
+    {% if preview_data %}
+        <!-- Step 2: Dry-Run Preview & Commit -->
+        <section class="bg-white rounded-xl border border-emerald-200 p-6 shadow-sm space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 class="text-base font-bold text-slate-900">Step 2 &middot; Dry-Run Preview: {{ staged_filename }}</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">
+                        Loaded {{ preview_data.loaded_sheets|length }} sheets; skipped {{ preview_data.skipped_sheets|length }} heavy/auxiliary sheets ({{ preview_data.skipped_sheets|join:", "|default:"None" }}).
+                    </p>
+                </div>
+                <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="step" value="commit">
+                    <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                    <button type="submit"
+                            class="px-5 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition">
+                        Confirm &amp; Commit Import
+                    </button>
+                </form>
+            </div>
+
+            <!-- Row Counts -->
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Medallion Loans</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.medallion_loans }}</div>
+                    <div class="text-[10px] text-indigo-700">{{ preview_data.counts.medallion_loans_manual_override }} manual bal</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Vehicle Loans</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.vehicle_loans }}</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">SBA Loans</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.sba_loans }}</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Distributions</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.distributions }}</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Ownership Splits</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.ownerships }}</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Recurring P&amp;L</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.recurring_lines }}</div>
+                </div>
+            </div>
+
+            <!-- Projected vs. Workbook SUMMARY Comparison -->
+            <div class="overflow-x-auto rounded-lg border border-slate-200">
+                <table class="w-full divide-y divide-slate-200 text-sm">
+                    <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-4 py-2.5">Executive Metric</th>
+                            <th class="px-4 py-2.5 text-right">Fleet 2.0 Projected</th>
+                            <th class="px-4 py-2.5 text-right">Workbook SUMMARY Sheet</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        <tr>
+                            <td class="px-4 py-2.5 font-medium text-slate-900">Gross Income (Yearly)</td>
+                            <td class="px-4 py-2.5 text-right font-mono">${{ preview_data.projected_summary.gross_income_yearly|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                {% if preview_data.workbook_summary.gross_income_yearly != None %}${{ preview_data.workbook_summary.gross_income_yearly|floatformat:"2g" }}{% else %}-{% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="px-4 py-2.5 font-medium text-slate-900">Expenses (Yearly)</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-red-700">${{ preview_data.projected_summary.total_expenses_yearly|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                {% if preview_data.workbook_summary.total_expenses_yearly != None %}${{ preview_data.workbook_summary.total_expenses_yearly|floatformat:"2g" }}{% else %}-{% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="px-4 py-2.5 font-medium text-slate-900">Excess Free Cash Flow</td>
+                            <td class="px-4 py-2.5 text-right font-mono font-semibold">${{ preview_data.projected_summary.excess_cash_flow_yearly|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                {% if preview_data.workbook_summary.excess_cash_flow_yearly != None %}${{ preview_data.workbook_summary.excess_cash_flow_yearly|floatformat:"2g" }}{% else %}-{% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="px-4 py-2.5 font-medium text-slate-900">Current Net Profit</td>
+                            <td class="px-4 py-2.5 text-right font-mono font-semibold text-emerald-700">${{ preview_data.projected_summary.current_net_profit|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                {% if preview_data.workbook_summary.current_net_profit != None %}${{ preview_data.workbook_summary.current_net_profit|floatformat:"2g" }}{% else %}-{% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="px-4 py-2.5 font-medium text-slate-900">Total Debt Balance</td>
+                            <td class="px-4 py-2.5 text-right font-mono font-semibold">${{ preview_data.projected_summary.total_debt_balance|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                {% if preview_data.workbook_summary.total_debt_balance != None %}${{ preview_data.workbook_summary.total_debt_balance|floatformat:"2g" }}{% else %}-{% endif %}
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    {% endif %}
+</div>
+{% endblock %}

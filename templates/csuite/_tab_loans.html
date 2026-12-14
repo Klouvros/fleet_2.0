@@ -1,0 +1,232 @@
+{% with l=snapshot.loans %}
+<!-- Lender Summary Strip -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+    {% if loan_sub == 'medallion' %}
+        {% for item in l.medallion_lender_summaries %}
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=medallion&lender={{ item.lender|urlencode }}"
+               class="bg-white rounded-xl border p-3.5 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-1 ring-slate-900{% else %}border-slate-200 hover:border-slate-300{% endif %}">
+                <div class="text-xs font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
+                <div class="mt-1 text-base font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
+                <div class="text-[11px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
+            </a>
+        {% endfor %}
+    {% elif loan_sub == 'vehicle' %}
+        {% for item in l.vehicle_lender_summaries %}
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle&lender={{ item.lender|urlencode }}"
+               class="bg-white rounded-xl border p-3.5 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-1 ring-slate-900{% else %}border-slate-200 hover:border-slate-300{% endif %}">
+                <div class="text-xs font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
+                <div class="mt-1 text-base font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
+                <div class="text-[11px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
+            </a>
+        {% endfor %}
+    {% else %}
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-xs font-semibold text-slate-600">SBA Loans ({{ l.sba_count }})</div>
+            <div class="mt-1 text-base font-bold text-slate-900">${{ l.total_sba_balance|floatformat:"2g" }}</div>
+            <div class="text-[11px] font-mono text-red-700">${{ l.total_sba_monthly|floatformat:"2g" }}/mo</div>
+        </div>
+    {% endif %}
+</div>
+
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <!-- Sub-pills -->
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=medallion"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'medallion' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Medallion Loans ({{ l.medallion_count }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'vehicle' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Vehicle Loans ({{ l.vehicle_count }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=sba"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'sba' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                SBA Loans ({{ l.sba_count }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=loans&sub={{ loan_sub }}{% if lender_filter %}&lender={{ lender_filter|urlencode }}{% endif %}{% if not maturing_only %}&maturing=1{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if maturing_only %}border-amber-500 bg-amber-100 text-amber-900{% else %}border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
+                Maturity &le; 90d
+            </a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get" action="{% url 'csuite:dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="loans">
+                <input type="hidden" name="sub" value="{{ loan_sub }}">
+                {% if maturing_only %}<input type="hidden" name="maturing" value="1">{% endif %}
+                <select name="lender" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                    <option value="">All Lenders</option>
+                    {% for lnd in loan_lenders %}
+                        <option value="{{ lnd }}" {% if lender_filter == lnd %}selected{% endif %}>{{ lnd }}</option>
+                    {% endfor %}
+                </select>
+                <input type="search" name="q" value="{{ query }}" placeholder="Search med / VIN / loan..."
+                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Search
+                </button>
+            </form>
+
+            {% if can_edit %}
+                {% if loan_sub == 'medallion' %}
+                    <a href="{% url 'csuite:medallion_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                {% elif loan_sub == 'vehicle' %}
+                    <a href="{% url 'csuite:vehicle_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                {% else %}
+                    <a href="{% url 'csuite:sba_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                {% endif %}
+            {% endif %}
+
+            <a href="{% url 'csuite:export_loans' %}?sub={{ loan_sub }}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Download CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        {% if loan_sub == 'medallion' %}
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Medallion / Corp</th>
+                        <th class="px-4 py-2.5">Lender</th>
+                        <th class="px-4 py-2.5 text-right">Current Balance</th>
+                        <th class="px-4 py-2.5 text-right">Monthly Pmt</th>
+                        <th class="px-4 py-2.5 text-right">Upcoming P / I</th>
+                        <th class="px-4 py-2.5 text-right">Pmts Left</th>
+                        <th class="px-4 py-2.5">Maturity</th>
+                        <th class="px-4 py-2.5 text-right">Rate</th>
+                        <th class="px-4 py-2.5 text-right">Total Balloon</th>
+                        {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in loan_rows %}
+                        <tr class="hover:bg-slate-50 {% if row.maturing_soon %}bg-amber-50/40{% endif %}">
+                            <td class="px-4 py-2.5">
+                                <div class="font-mono font-semibold text-slate-900">{{ row.medallion_no }}</div>
+                                <div class="text-xs text-slate-500">{{ row.company|default:"-" }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 text-xs">
+                                <div class="font-medium text-slate-900">{{ row.lender }}</div>
+                                {% if row.loan_number %}<div class="font-mono text-slate-400">{{ row.loan_number }}</div>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">
+                                ${{ row.current_balance|floatformat:"2g" }}
+                                {% if row.has_manual_override %}<div class="text-[10px] font-sans text-indigo-600">Manual Override</div>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-[11px] text-slate-600">
+                                <div>P: ${{ row.upcoming_principal|floatformat:"2g" }}</div>
+                                <div>I: ${{ row.upcoming_interest|floatformat:"2g" }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.payments_left }}</td>
+                            <td class="px-4 py-2.5 text-xs whitespace-nowrap">
+                                {% if row.maturity_date %}{{ row.maturity_date|date:"M j, Y" }}{% else %}-{% endif %}
+                                {% if row.maturing_soon %}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">&le;90d</span>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.rate_pct|floatformat:2 }}%</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-700">${{ row.total_balloon|floatformat:"2g" }}</td>
+                            {% if can_edit %}
+                                <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                                    <a href="{% url 'csuite:medallion_loan_edit' row.id %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100">Edit</a>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="{% if can_edit %}10{% else %}9{% endif %}" class="px-5 py-8 text-center text-slate-500">No medallion loans match the current filters.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% elif loan_sub == 'vehicle' %}
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Medallion / VIN</th>
+                        <th class="px-4 py-2.5">Vehicle</th>
+                        <th class="px-4 py-2.5">Lender</th>
+                        <th class="px-4 py-2.5 text-right">Current Balance</th>
+                        <th class="px-4 py-2.5 text-right">Monthly Pmt</th>
+                        <th class="px-4 py-2.5 text-right">Pmts Left</th>
+                        <th class="px-4 py-2.5">Maturity</th>
+                        <th class="px-4 py-2.5 text-right">Rate</th>
+                        {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in loan_rows %}
+                        <tr class="hover:bg-slate-50 {% if row.maturing_soon %}bg-amber-50/40{% endif %}">
+                            <td class="px-4 py-2.5">
+                                <div class="flex items-center gap-1.5">
+                                    <span class="font-mono font-semibold text-slate-900">{{ row.medallion_no }}</span>
+                                    {% if row.medallion_from_pos %}<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">Live POS</span>{% endif %}
+                                </div>
+                                <div class="font-mono text-[11px] text-slate-500">{{ row.vin }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 text-xs">
+                                <div class="font-medium text-slate-900">{{ row.vehicle_year|default:"" }} {{ row.make }} {{ row.model }}</div>
+                                {% if row.is_wav %}<span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-semibold">WAV</span>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.lender }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.current_balance|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.payments_left }}</td>
+                            <td class="px-4 py-2.5 text-xs whitespace-nowrap">{% if row.maturity_date %}{{ row.maturity_date|date:"M j, Y" }}{% else %}-{% endif %}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.rate_pct|floatformat:2 }}%</td>
+                            {% if can_edit %}
+                                <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                                    <a href="{% url 'csuite:vehicle_loan_edit' row.id %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100">Edit</a>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="{% if can_edit %}9{% else %}8{% endif %}" class="px-5 py-8 text-center text-slate-500">No vehicle loans match the current filters.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Company / Loan #</th>
+                        <th class="px-4 py-2.5">Lender</th>
+                        <th class="px-4 py-2.5 text-right">Note A</th>
+                        <th class="px-4 py-2.5 text-right">Current Balance</th>
+                        <th class="px-4 py-2.5 text-right">Monthly Pmt</th>
+                        <th class="px-4 py-2.5 text-right">Pmts Left</th>
+                        <th class="px-4 py-2.5">Maturity</th>
+                        <th class="px-4 py-2.5 text-right">Rate</th>
+                        {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in loan_rows %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2.5">
+                                <div class="font-medium text-slate-900">{{ row.company }}</div>
+                                <div class="font-mono text-xs text-slate-500">{{ row.loan_number }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.lender }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">${{ row.note_a|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.current_balance|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.payments_left }}</td>
+                            <td class="px-4 py-2.5 text-xs">{% if row.maturity_date %}{{ row.maturity_date|date:"M j, Y" }}{% else %}-{% endif %}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.rate_pct|floatformat:2 }}%</td>
+                            {% if can_edit %}
+                                <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                                    <a href="{% url 'csuite:sba_loan_edit' row.id %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100">Edit</a>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="{% if can_edit %}9{% else %}8{% endif %}" class="px-5 py-8 text-center text-slate-500">No SBA loans found.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% endif %}
+    </div>
+</section>
+{% endwith %}

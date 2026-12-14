@@ -76,6 +76,7 @@ INSTALLED_APPS = [
     "apps.driver_requests.apps.DriverRequestsConfig",
     "apps.sms.apps.SmsConfig",
     "apps.tif.apps.TifConfig",
+    "apps.csuite.apps.CsuiteConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

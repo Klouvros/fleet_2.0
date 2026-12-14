@@ -1,0 +1,195 @@
+{% with s=snapshot.summary l=snapshot.loans o=snapshot.ownership g=snapshot.growth %}
+<!-- Top Executive KPI Cards -->
+<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Gross Income (Yearly)</div>
+        <div class="mt-2 text-2xl font-bold text-slate-900">${{ s.gross_income_yearly|floatformat:"2g" }}</div>
+        <div class="mt-1 text-xs text-slate-500">${{ g.gross_income_per_car|floatformat:"2g" }} / car &middot; {{ g.current_cars }} cars</div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Expenses (Yearly)</div>
+        <div class="mt-2 text-2xl font-bold text-red-700">${{ s.total_expenses_yearly|floatformat:"2g" }}</div>
+        <div class="mt-1 text-xs text-slate-500">Overhead: ${{ snapshot.budget.overhead_annual|floatformat:"2g" }}</div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Excess Free Cash Flow</div>
+        <div class="mt-2 text-2xl font-bold {% if s.excess_cash_flow_yearly >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+            ${{ s.excess_cash_flow_yearly|floatformat:"2g" }}
+        </div>
+        <div class="mt-1 text-xs text-slate-500">After exec dist &amp; excess lease</div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="flex items-center justify-between gap-2">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Current Net Profit</div>
+            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-50 text-emerald-700 border border-emerald-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
+                {{ s.current_margin_pct|floatformat:2 }}%
+            </span>
+        </div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">${{ s.current_net_profit|floatformat:"2g" }}</div>
+        <div class="mt-2">
+            <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div class="h-full rounded-full {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-500{% else %}bg-amber-500{% endif %}"
+                     style="width: {{ s.margin_progress_pct }}%"></div>
+            </div>
+            <div class="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                <span>Goal {{ s.goal_low_pct|floatformat:0 }}%&ndash;{{ s.goal_high_pct|floatformat:0 }}%</span>
+                <span>Avg ${{ s.goal_avg_income|floatformat:"0g" }}</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Debt Balance</div>
+        <div class="mt-2 text-2xl font-bold text-slate-900">${{ l.total_debt_balance|floatformat:"2g" }}</div>
+        <div class="mt-1 text-xs text-slate-500">Monthly debt service: ${{ l.total_debt_monthly|floatformat:"2g" }}</div>
+    </div>
+</div>
+
+<!-- Balance Sheet & Business/Medallion Health -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <!-- Balance Sheet & Debt Breakdown -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-slate-900">Balance Sheet &amp; Debt Breakdown</h2>
+            <a href="{% url 'csuite:dashboard' %}?tab=loans" class="text-xs font-medium text-slate-600 hover:text-slate-900">View Loans &rarr;</a>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-5 py-2.5">Facility / Lender</th>
+                        <th class="px-4 py-2.5 text-right">Count</th>
+                        <th class="px-4 py-2.5 text-right">Monthly Payment</th>
+                        <th class="px-5 py-2.5 text-right">Current Balance</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in l.medallion_lender_summaries %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-2.5 font-medium text-slate-900">Medallion &middot; {{ row.lender }}</td>
+                            <td class="px-4 py-2.5 text-right text-slate-600">{{ row.count }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
+                            <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.balance|floatformat:"2g" }}</td>
+                        </tr>
+                    {% endfor %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-2.5 font-medium text-slate-900">Vehicle Loans</td>
+                        <td class="px-4 py-2.5 text-right text-slate-600">{{ l.vehicle_count }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ l.total_vehicle_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ l.total_vehicle_balance|floatformat:"2g" }}</td>
+                    </tr>
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-2.5 font-medium text-slate-900">SBA Loans</td>
+                        <td class="px-4 py-2.5 text-right text-slate-600">{{ l.sba_count }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ l.total_sba_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ l.total_sba_balance|floatformat:"2g" }}</td>
+                    </tr>
+                </tbody>
+                <tfoot class="bg-slate-50 font-semibold text-slate-900 border-t border-slate-200">
+                    <tr>
+                        <td class="px-5 py-2.5">Total Debt</td>
+                        <td class="px-4 py-2.5 text-right">{{ l.medallion_count|add:l.vehicle_count|add:l.sba_count }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ l.total_debt_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2.5 text-right font-mono text-xs">${{ l.total_debt_balance|floatformat:"2g" }}</td>
+                    </tr>
+                </tfoot>
+            </table>
+        </div>
+    </section>
+
+    <!-- Business & Medallion Health -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-slate-900">Business &amp; Medallion Health</h2>
+            <span class="text-xs text-slate-500">As of {{ snapshot.as_of|date:"M j, Y" }}</span>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Gross Profit / Med</div>
+                <div class="mt-1 text-lg font-bold text-slate-900">${{ s.gross_profit_per_medallion_mo|floatformat:"2g" }}/mo</div>
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Base Lease Rate</div>
+                <div class="mt-1 text-lg font-bold text-slate-900">${{ s.base_lease_rate_monthly|floatformat:"2g" }}/mo</div>
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Net Profit / Med</div>
+                <div class="mt-1 text-lg font-bold {% if s.net_profit_per_medallion_mo >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                    ${{ s.net_profit_per_medallion_mo|floatformat:"2g" }}/mo
+                </div>
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-white p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Exec Owner Medallions</div>
+                <div class="mt-1 text-lg font-bold text-slate-900">{{ o.exec_medallions|floatformat:2 }}</div>
+                <div class="text-[11px] text-slate-500">{{ o.exec_fleet_pct|floatformat:1 }}% of fleet</div>
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-white p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Exec Market Value</div>
+                <div class="mt-1 text-lg font-bold text-slate-900">${{ o.exec_market_value|floatformat:"0g" }}</div>
+                <div class="text-[11px] text-slate-500">@ ${{ cfg.medallion_market_value|floatformat:"0g" }} / med</div>
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-white p-3">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Exec Owner ROR</div>
+                <div class="mt-1 text-lg font-bold text-emerald-700">{{ o.exec_ror_pct|floatformat:2 }}%</div>
+                <div class="text-[11px] text-slate-500">Loan/Med: ${{ o.loan_per_exec_med|floatformat:"0g" }}</div>
+            </div>
+        </div>
+
+        <div class="rounded-lg border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+            <span>Goal Band ({{ s.goal_low_pct|floatformat:0 }}%&ndash;{{ s.goal_high_pct|floatformat:0 }}%): <strong>${{ s.goal_low_income|floatformat:"0g" }}</strong> &ndash; <strong>${{ s.goal_high_income|floatformat:"0g" }}</strong></span>
+            <span>Exec Payroll Add-Back: <strong>${{ cfg.exec_payroll_annual|floatformat:"2g" }}</strong></span>
+        </div>
+    </section>
+</div>
+
+<!-- Owner Cap Table Summary -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-slate-900">Owner Cap Table Summary</h2>
+        <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=cap_table" class="text-xs font-medium text-slate-600 hover:text-slate-900">Manage Cap Table &rarr;</a>
+    </div>
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-5 py-2.5">Owner</th>
+                    <th class="px-4 py-2.5 text-right">Medallions</th>
+                    <th class="px-4 py-2.5 text-right">Monthly</th>
+                    <th class="px-4 py-2.5 text-right">Yearly</th>
+                    <th class="px-4 py-2.5 text-right">$/Medallion/Mo</th>
+                    <th class="px-5 py-2.5 text-right">% of Fleet</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in o.cap_table %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-5 py-2.5 font-medium text-slate-900">
+                            <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=splits&owner={{ row.owner|urlencode }}" class="hover:underline">
+                                {{ row.owner }}
+                            </a>
+                            {% if row.is_public %}
+                                <span class="ml-1.5 inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">Public</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs">{{ row.medallions|floatformat:2 }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs">${{ row.monthly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold">${{ row.yearly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs">${{ row.per_medallion_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2.5 text-right font-mono text-xs">{{ row.fleet_pct|floatformat:2 }}%</td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-5 py-8 text-center text-slate-500">
+                            No ownership cap table rows yet. {% if is_superuser %}Use <strong>Import Workbook (.xlsx)</strong> to preload QML C-Suite Financials.{% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endwith %}
