@@ -1,0 +1,661 @@
+import json
+from datetime import date, timedelta
+from decimal import Decimal
+from io import StringIO
+from unittest.mock import MagicMock, patch
+from xml.sax.saxutils import escape as xml_escape
+
+import pytest
+from django.contrib.auth.models import Group
+from django.core.management import call_command
+from django.urls import reverse
+
+from apps.core.models import AuditLog, StaffModuleAccess, User
+from apps.core.time_utils import eastern_today
+from apps.driver_requests.models import CurbApiSettings
+from apps.hack_ups.models import HackUpVehicle
+from apps.tif.curb_trips import fetch_cab_trips_range, parse_trips_log11_xml
+from apps.tif.models import (
+    TifDailyTripCount,
+    TifEnrollment,
+    TifPayment,
+    TifQuarterRecord,
+    TifSettings,
+)
+from apps.tif.services import (
+    commit_ach_payments,
+    compute_tif_forecast,
+    generate_enrollment_quarters,
+    handle_hack_up_completed,
+    is_wav_model,
+    parse_ach_payment_rows,
+    rollup_quarter_trips_and_statuses,
+)
+
+
+def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
+    group, _ = Group.objects.get_or_create(name=role)
+    user = User.objects.create_user(
+        username=username,
+        password="StrongPass#2026!",
+        user_type=User.UserType.STAFF,
+        is_active=True,
+        is_staff=False,
+        is_superuser=False,
+    )
+    user.groups.add(group)
+    for key in modules or []:
+        StaffModuleAccess.objects.get_or_create(user=user, module_key=key)
+    return user
+
+
+def _configure_curb() -> CurbApiSettings:
+    cfg = CurbApiSettings.get_solo()
+    cfg.is_enabled = True
+    cfg.endpoint_url = "https://api.taxitronic.org/VTS_SERVICE/Taxi_Service.asmx"
+    cfg.user_id = "curb_user"
+    cfg.merchant = "TEST_MERCHANT"
+    cfg.set_password("CurbSecret#123")
+    cfg.save()
+    return cfg
+
+
+def _trips_soap_response(inner_trips_xml: str, status_code: int = 200) -> MagicMock:
+    escaped = xml_escape(inner_trips_xml)
+    soap = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+        "<soap:Body>"
+        '<GET_TRIPS_LOG11Response xmlns="https://www.taxitronic.org/VTS_SERVICE/">'
+        f"<GET_TRIPS_LOG11Result>{escaped}</GET_TRIPS_LOG11Result>"
+        "</GET_TRIPS_LOG11Response>"
+        "</soap:Body>"
+        "</soap:Envelope>"
+    )
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = soap
+    return resp
+
+
+# ============================================================================
+# 1. WAV Detection, Hack-Up Auto-Integration, Email Deduplication & Re-Hack
+# ============================================================================
+
+@pytest.mark.django_db
+def test_wav_detection_and_hack_up_auto_creates_tif_with_email_and_smtp_fault_tolerance(client):
+    cfg = TifSettings.get_solo()
+    cfg.app_email_enabled = True
+    cfg.app_notification_recipients = "tif-ops@qmltaxi.com, billing@qmltaxi.com"
+    cfg.save()
+
+    assert is_wav_model("2026 Toyota Sienna Hybrid", cfg) is True
+    assert is_wav_model("FORD TRANSIT CONNECT", cfg) is True
+    assert is_wav_model("nissan nv200", cfg) is True
+    assert is_wav_model("2026 Toyota Camry", cfg) is False
+    assert is_wav_model("RAV4", cfg) is False
+
+    ops = _make_user("tif_ops_hu", "Operations", modules=["hack_ups", "tif"])
+    client.force_login(ops)
+
+    # 1. Non-WAV completing Hack-Up does NOT create TifEnrollment
+    camry = HackUpVehicle.objects.create(
+        medallion_no="1C01",
+        vehicle_type=HackUpVehicle.VehicleType.HYB,
+        vehicle_model="CAMRY",
+        vin="VIN_CAMRY_001",
+        hack_up=False,
+    )
+    with patch("apps.tif.services.send_configured_email") as mock_email:
+        resp = client.post(
+            reverse("hack_ups:toggle_milestone", args=[camry.pk, "hack_up"]),
+            {"value": "true"},
+        )
+        assert resp.status_code == 302
+        assert not TifEnrollment.objects.filter(medallion_no="1C01").exists()
+        mock_email.assert_not_called()
+
+    # 2. WAV (Sienna) completing Hack-Up creates TifEnrollment + 16 quarters + sends 1 email
+    sienna = HackUpVehicle.objects.create(
+        medallion_no="9W01",
+        vehicle_type=HackUpVehicle.VehicleType.WAV,
+        vehicle_year=2026,
+        vehicle_model="SIENNA",
+        vin="5TDYRKEC0TS000001",
+        hack_up=False,
+    )
+    with patch("apps.tif.services.send_configured_email", return_value=1) as mock_email:
+        resp2 = client.post(
+            reverse("hack_ups:toggle_milestone", args=[sienna.pk, "hack_up"]),
+            {"value": "true"},
+        )
+        assert resp2.status_code == 302
+        mock_email.assert_called_once()
+        subject = mock_email.call_args.kwargs["subject"]
+        assert "Medallion 9W01" in subject
+        assert mock_email.call_args.kwargs["recipients"] == ["tif-ops@qmltaxi.com", "billing@qmltaxi.com"]
+
+    enr = TifEnrollment.objects.get(hack_up=sienna)
+    assert enr.medallion_no == "9W01"
+    assert enr.status == TifEnrollment.Status.PENDING_APP
+    assert enr.expiration_date == enr.initial_hack_up_date + timedelta(days=1462)
+    assert enr.application_email_sent_at is not None
+    assert enr.quarters.count() == 16
+
+    # Re-triggering handle_hack_up_completed is strictly idempotent (no duplicate, no 2nd email)
+    sienna.refresh_from_db()
+    with patch("apps.tif.services.send_configured_email", return_value=1) as mock_email2:
+        again = handle_hack_up_completed(sienna, actor=ops)
+        assert again.pk == enr.pk
+        assert TifEnrollment.objects.filter(medallion_no="9W01").count() == 1
+        mock_email2.assert_not_called()
+
+    # 3. SMTP outage MUST NOT break Hack-Up save or roll back TifEnrollment
+    transit = HackUpVehicle.objects.create(
+        medallion_no="9W02",
+        vehicle_type=HackUpVehicle.VehicleType.WAV,
+        vehicle_model="TRANSIT",
+        vin="1FMZK1YM0TKA00002",
+        hack_up=False,
+    )
+    with patch("apps.tif.services.send_configured_email", side_effect=RuntimeError("SMTP down")):
+        resp3 = client.post(
+            reverse("hack_ups:toggle_milestone", args=[transit.pk, "hack_up"]),
+            {"value": "true"},
+        )
+        assert resp3.status_code == 302
+
+    transit.refresh_from_db()
+    assert transit.hack_up is True
+    enr2 = TifEnrollment.objects.get(hack_up=transit)
+    assert enr2.application_email_sent_at is None
+    assert enr2.quarters.count() == 16
+
+
+@pytest.mark.django_db
+def test_rehack_closes_prior_enrollment_and_opens_fresh_16_quarters():
+    old_enr = TifEnrollment.objects.create(
+        medallion_no="8R10",
+        vehicle_model="2022 SIENNA",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2024, 1, 15),
+    )
+    generate_enrollment_quarters(old_enr)
+    # Mark Q1 2024 as PAID; future quarters should become NOT_EXPECTED when re-hacked in 2026
+    q1_2024 = old_enr.quarters.get(year=2024, quarter=1)
+    q1_2024.status = TifQuarterRecord.Status.PAID
+    q1_2024.paid_amount = Decimal("625.00")
+    q1_2024.save()
+
+    new_hu = HackUpVehicle.objects.create(
+        medallion_no="8R10",
+        hack_type=HackUpVehicle.HackType.RE_HACK,
+        vehicle_type=HackUpVehicle.VehicleType.WAV,
+        vehicle_year=2026,
+        vehicle_model="SIENNA",
+        vin="5TDYRKEC0TS999999",
+        hack_up=True,
+        hack_up_date=date(2026, 4, 10),
+    )
+    with patch("apps.tif.services.send_configured_email", return_value=1):
+        new_enr = handle_hack_up_completed(new_hu)
+
+    old_enr.refresh_from_db()
+    assert old_enr.status == TifEnrollment.Status.REMOVED
+    assert old_enr.removed_date == date(2026, 4, 10)
+    # Historical PAID quarter stays PAID; future unpaid quarters become NOT_EXPECTED
+    assert old_enr.quarters.get(year=2024, quarter=1).status == TifQuarterRecord.Status.PAID
+    assert old_enr.quarters.get(year=2026, quarter=3).status == TifQuarterRecord.Status.NOT_EXPECTED
+
+    assert new_enr.pk != old_enr.pk
+    assert new_enr.status == TifEnrollment.Status.PENDING_APP
+    assert new_enr.quarters.count() == 16
+    assert new_enr.quarters.first().year == 2026
+    assert new_enr.quarters.first().quarter == 2
+
+
+# ============================================================================
+# 2. Curb GET_TRIPS_LOG11 Parser, Deduplication, 111333 Filter & 4900 Bisect
+# ============================================================================
+
+@pytest.mark.django_db
+def test_curb_get_trips_log11_parsing_dedup_ignore_111333_and_auto_bisect():
+    cfg = _configure_curb()
+
+    # 1. Sample XML parsing: dedup ID='T1', filter out DRIVER='111333', filter out-of-range date
+    sample_xml = (
+        "<TRIPS>"
+        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:15:00" />'
+        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:15:00" />'
+        '<RECORD ID="T2" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 14:20:00" />'
+        '<RECORD ID="T3" CABNUMBER="8B71" DRIVER="111333" START_DATE="10/01/2026 16:00:00" />'
+        '<RECORD ID="T4" CABNUMBER="8B71" DRIVER="5431814" START_DATE="10/02/2026 09:00:00" />'
+        '<RECORD ID="T5" CABNUMBER="8B71" DRIVER="5431814" START_DATE="10/03/2026 00:05:00" />'
+        "</TRIPS>"
+    )
+    ok, recs, err = parse_trips_log11_xml(sample_xml)
+    assert ok is True and err == "" and len(recs) == 6
+
+    with patch("apps.tif.curb_trips.requests.post") as mock_post:
+        mock_post.return_value = _trips_soap_response(sample_xml)
+        res = fetch_cab_trips_range("8B71", date(2026, 10, 1), date(2026, 10, 3), settings_obj=cfg)
+
+    assert res["ok"] is True
+    # 10/01 has T1 (deduped) + T2 (T3 ignored because driver 111333) = 2; 10/02 has T4 = 1; 10/03 excluded (exclusive end)
+    assert res["daily_counts"] == {date(2026, 10, 1): 2, date(2026, 10, 2): 1}
+
+    # 2. Auto-bisect when >= 4,900 rows returned on initial 4-day range
+    big_xml = "<TRIPS>" + "".join(
+        f'<RECORD ID="B{i}" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:00:00" />'
+        for i in range(4900)
+    ) + "</TRIPS>"
+    left_xml = (
+        "<TRIPS>"
+        '<RECORD ID="L1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 09:00:00" />'
+        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/02/2026 23:59:00" />'
+        "</TRIPS>"
+    )
+    right_xml = (
+        "<TRIPS>"
+        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/02/2026 23:59:00" />'
+        '<RECORD ID="R1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/03/2026 11:00:00" />'
+        "</TRIPS>"
+    )
+    with patch("apps.tif.curb_trips.requests.post") as mock_post:
+        mock_post.side_effect = [
+            _trips_soap_response(big_xml),
+            _trips_soap_response(left_xml),
+            _trips_soap_response(right_xml),
+        ]
+        bisected = fetch_cab_trips_range("8B71", date(2026, 10, 1), date(2026, 10, 5), settings_obj=cfg)
+
+    assert bisected["ok"] is True
+    assert mock_post.call_count == 3
+    # SHARED is deduplicated across bisect halves!
+    assert bisected["daily_counts"] == {
+        date(2026, 10, 1): 1,
+        date(2026, 10, 2): 1,
+        date(2026, 10, 3): 1,
+    }
+
+
+# ============================================================================
+# 3. Quarter Trip Rollup (749 Short vs 750 Pending vs Grace Period Missing)
+# ============================================================================
+
+@pytest.mark.django_db
+def test_quarter_rollup_749_short_750_pending_and_grace_period_missing():
+    enr_short = TifEnrollment.objects.create(
+        medallion_no="3T01",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2026, 1, 5),
+    )
+    generate_enrollment_quarters(enr_short)
+
+    enr_ok = TifEnrollment.objects.create(
+        medallion_no="3T02",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2026, 1, 5),
+    )
+    generate_enrollment_quarters(enr_ok)
+
+    # Q1 2026 closes 2026-03-31
+    TifDailyTripCount.objects.create(medallion_no="3T01", trip_date=date(2026, 2, 10), trip_count=749)
+    TifDailyTripCount.objects.create(medallion_no="3T02", trip_date=date(2026, 2, 10), trip_count=750)
+
+    # 30 days after Q1 close (2026-04-30): 749 -> SHORT_TRIPS, 750 -> PENDING_PAYOUT (< 75d grace)
+    rollup_quarter_trips_and_statuses(today=date(2026, 4, 30))
+    q_short = enr_short.quarters.get(year=2026, quarter=1)
+    q_ok = enr_ok.quarters.get(year=2026, quarter=1)
+    assert q_short.curb_trip_count == 749
+    assert q_short.status == TifQuarterRecord.Status.SHORT_TRIPS
+    assert q_ok.curb_trip_count == 750
+    assert q_ok.status == TifQuarterRecord.Status.PENDING_PAYOUT
+
+    # 80 days after Q1 close (2026-06-19 >= 75d grace): 750 unpaid -> MISSING_PAYMENT
+    rollup_quarter_trips_and_statuses(today=date(2026, 6, 19))
+    q_ok.refresh_from_db()
+    assert q_ok.status == TifQuarterRecord.Status.MISSING_PAYMENT
+
+
+# ============================================================================
+# 4. Bank ACH Batch Parsing, Classification, Duplicates & Quarter Reconcile
+# ============================================================================
+
+@pytest.mark.django_db
+def test_ach_batch_parse_classify_duplicates_post_and_reconcile_quarter():
+    enr_hu = TifEnrollment.objects.create(
+        medallion_no="5A01",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.APP_SENT,
+        initial_hack_up_date=date(2026, 1, 10),
+    )
+    generate_enrollment_quarters(enr_hu)
+
+    enr_ops = TifEnrollment.objects.create(
+        medallion_no="5A02",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2026, 1, 10),
+        expected_quarterly_rate=Decimal("1000.00"),
+    )
+    generate_enrollment_quarters(enr_ops)
+
+    # Two unpaid medallions in Q1 2026: 5A03 has 800 trips (-> MISSING_PAYMENT), 5A04 has 500 trips (-> SHORT_TRIPS)
+    enr_miss = TifEnrollment.objects.create(
+        medallion_no="5A03",
+        vehicle_model="TRANSIT",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2026, 1, 10),
+    )
+    generate_enrollment_quarters(enr_miss)
+    q_miss = enr_miss.quarters.get(year=2026, quarter=1)
+    q_miss.curb_trip_count = 800
+    q_miss.save()
+
+    enr_short = TifEnrollment.objects.create(
+        medallion_no="5A04",
+        vehicle_model="NV200",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=date(2026, 1, 10),
+    )
+    generate_enrollment_quarters(enr_short)
+    q_short = enr_short.quarters.get(year=2026, quarter=1)
+    q_short.curb_trip_count = 500
+    q_short.save()
+
+    raw_ach = "\n".join(
+        [
+            "Date,Medallion,Amount",
+            "04/20/2026,5A01,\"$20,000.00\"",
+            "2026-04-20,5A02,$1,000.00",
+            "2026-04-20,5A01,$625.00",
+            "2026-04-20,9Z99,$1,250.00",
+        ]
+    )
+    parsed = parse_ach_payment_rows(raw_ach)
+    assert len(parsed) == 4
+    assert parsed[0]["payment_type"] == TifPayment.PaymentType.HACK_UP
+    assert parsed[1]["payment_type"] == TifPayment.PaymentType.OPERATIONAL
+    assert parsed[2]["payment_type"] == TifPayment.PaymentType.OPERATIONAL
+    assert parsed[3]["payment_type"] == TifPayment.PaymentType.OPERATIONAL
+    assert parsed[3]["is_matched"] is False
+
+    res = commit_ach_payments(
+        parsed,
+        default_year=2026,
+        default_quarter=1,
+        reconcile_quarter=True,
+        bank_reference="ACH-2026-Q1",
+    )
+    assert res["posted_count"] == 4
+    assert res["hack_up_count"] == 1
+    assert res["operational_count"] == 3
+    assert res["reconciled_missing"] == 1
+    assert res["reconciled_short"] == 1
+
+    enr_hu.refresh_from_db()
+    assert enr_hu.status == TifEnrollment.Status.ACTIVE
+    assert enr_hu.hack_up_paid_amount == Decimal("20000.00")
+    assert enr_hu.quarters.get(year=2026, quarter=1).status == TifQuarterRecord.Status.PAID
+    assert enr_ops.quarters.get(year=2026, quarter=1).paid_amount == Decimal("1000.00")
+
+    q_miss.refresh_from_db()
+    q_short.refresh_from_db()
+    assert q_miss.status == TifQuarterRecord.Status.MISSING_PAYMENT
+    assert q_short.status == TifQuarterRecord.Status.SHORT_TRIPS
+
+    # Re-parsing same rows now detects duplicates cleanly
+    parsed_again = parse_ach_payment_rows(raw_ach)
+    assert all(r["is_duplicate"] for r in parsed_again)
+
+
+# ============================================================================
+# 5. Forecast Math (ALL_ACTIVE vs WAV_ONLY, 25% Miss Haircut & Exclusions)
+# ============================================================================
+
+@pytest.mark.django_db
+def test_tif_forecast_math_all_active_wav_only_and_exclusions(sync_writer_conn):
+    # Ensure exact known active PosMedallion count = 70 for clean math (70 * 10% = 7, 70 / 7 = 10 -> 17 hack-ups * $20,000 = $340,000)
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 99001 AND 99099;")
+        cur.execute("SELECT COUNT(DISTINCT medallion_no) FROM pos_mirror.pos_medallions WHERE status_id = 0 OR UPPER(status) = 'ACTIVE';")
+        existing_active = cur.fetchone()[0]
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (taxi_id, medallion_no, status_id, status, owner_id, owner_name, synced_at)
+            VALUES (%s, %s, 0, 'ACTIVE', 99000, 'Forecast LLC', NOW());
+            """,
+            [(99001 + i, f"FC{i:02d}") for i in range(14)],
+        )
+    sync_writer_conn.commit()
+
+    try:
+        expected_all_active = existing_active + 14
+
+        # 2 Active eligible WAVs + 1 Owner Direct + 1 Removed (all starting Q1 2026)
+        e1 = TifEnrollment.objects.create(
+            medallion_no="FC01", status=TifEnrollment.Status.ACTIVE,
+            initial_hack_up_date=date(2026, 1, 1), expected_quarterly_rate=Decimal("1000.00"),
+        )
+        generate_enrollment_quarters(e1)
+        # Q1 PAID ($1,000), Q2 SHORT_TRIPS (excluded!), Q3 UPCOMING ($1,000), Q4 UPCOMING ($1,000)
+        q1 = e1.quarters.get(year=2026, quarter=1)
+        q1.status = TifQuarterRecord.Status.PAID
+        q1.paid_amount = Decimal("1000.00")
+        q1.save()
+        q2 = e1.quarters.get(year=2026, quarter=2)
+        q2.status = TifQuarterRecord.Status.SHORT_TRIPS
+        q2.save()
+
+        e2 = TifEnrollment.objects.create(
+            medallion_no="FC02", status=TifEnrollment.Status.ACTIVE,
+            initial_hack_up_date=date(2026, 1, 1), expected_quarterly_rate=Decimal("625.00"),
+        )
+        generate_enrollment_quarters(e2)
+        # All 4 quarters UPCOMING -> $2,500 gross
+
+        e_owner = TifEnrollment.objects.create(
+            medallion_no="FC03", status=TifEnrollment.Status.OWNER_DIRECT,
+            initial_hack_up_date=date(2026, 1, 1), expected_quarterly_rate=Decimal("1000.00"),
+        )
+        generate_enrollment_quarters(e_owner)
+
+        e_rem = TifEnrollment.objects.create(
+            medallion_no="FC04", status=TifEnrollment.Status.REMOVED,
+            initial_hack_up_date=date(2026, 1, 1), expected_quarterly_rate=Decimal("1000.00"),
+        )
+        generate_enrollment_quarters(e_rem)
+
+        # ALL_ACTIVE forecast
+        f_all = compute_tif_forecast(
+            year=2026,
+            miss_rate_pct=Decimal("25.00"),
+            growth_rate_pct=Decimal("10.00"),
+            retirement_years=Decimal("7.00"),
+            fleet_scope="ALL_ACTIVE",
+        )
+        assert f_all["current_cars"] == expected_all_active
+        expected_growth = (Decimal(expected_all_active) * Decimal("0.10")).quantize(Decimal("0.01"))
+        expected_retiring = (Decimal(expected_all_active) / Decimal("7.00")).quantize(Decimal("0.01"))
+        assert f_all["forecast_hack_up_cars"] == expected_growth + expected_retiring
+        # Remaining gross: e1 (Q3+Q4 = $2,000) + e2 (Q1..Q4 = $2,500) = $4,500 (OWNER_DIRECT, REMOVED, SHORT_TRIPS excluded!)
+        assert f_all["ytd_operational_paid"] == Decimal("1000.00")
+        assert f_all["remaining_expected_gross"] == Decimal("4500.00")
+        # 25% miss -> 75% realization = $3,375.00
+        assert f_all["remaining_expected_net"] == Decimal("3375.00")
+        assert f_all["forecast_operational_income"] == Decimal("4375.00")
+
+        # WAV_ONLY forecast: current_cars = 2 (e1, e2 only; excludes OWNER_DIRECT & REMOVED)
+        f_wav = compute_tif_forecast(
+            year=2026,
+            miss_rate_pct=Decimal("25.00"),
+            growth_rate_pct=Decimal("10.00"),
+            retirement_years=Decimal("7.00"),
+            fleet_scope="WAV_ONLY",
+        )
+        assert f_wav["current_cars"] == 2
+        assert f_wav["growth_cars"] == Decimal("0.20")
+        assert f_wav["retiring_cars"] == Decimal("0.29")
+        assert f_wav["forecast_hack_up_cars"] == Decimal("0.49")
+        assert f_wav["forecast_hack_up_income"] == Decimal("9800.00")
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 99001 AND 99099;")
+        sync_writer_conn.commit()
+
+
+# ============================================================================
+# 6. RBAC, Admin Settings, Trip Override Guard & Management Command
+# ============================================================================
+
+@pytest.mark.django_db
+def test_tif_rbac_settings_and_management_command(client):
+    admin = _make_user("tif_admin_rbac", "Admin", modules=["tif"])
+    ops = _make_user("tif_ops_rbac", "Operations", modules=["tif"])
+    ro = _make_user("tif_ro_rbac", "Read-Only", modules=["tif"])
+    no_access = _make_user("tif_no_access", "Operations", modules=["contracts"])
+
+    enr = TifEnrollment.objects.create(
+        medallion_no="6R01",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.PENDING_APP,
+        initial_hack_up_date=date(2026, 1, 5),
+    )
+    generate_enrollment_quarters(enr)
+    q1 = enr.quarters.first()
+    pay = TifPayment.objects.create(
+        payment_date=date(2026, 2, 1),
+        medallion_no="6R01",
+        amount=Decimal("625.00"),
+        payment_type=TifPayment.PaymentType.OPERATIONAL,
+        quarter_year=2026,
+        quarter_num=1,
+        enrollment=enr,
+        quarter_record=q1,
+    )
+
+    # 1. Unauthorized staff without tif module gets 403 everywhere and no sidebar link
+    client.force_login(no_access)
+    assert client.get(reverse("tif:dashboard")).status_code == 403
+    assert client.get(reverse("tif:enrollment_detail", args=[enr.pk])).status_code == 403
+    assert client.get(reverse("tif_settings:tif_settings")).status_code == 403
+    assert "/ops/tif/" not in client.get(reverse("ops_dashboard")).content.decode("utf-8")
+
+    # 2. Read-Only can view all tabs & export CSV, gets 403 on all POST actions
+    client.force_login(ro)
+    for tab in ("tracker", "trips", "payments", "forecast"):
+        assert client.get(reverse("tif:dashboard"), {"tab": tab}).status_code == 200
+    assert client.get(reverse("tif:enrollment_detail", args=[enr.pk])).status_code == 200
+    assert client.get(reverse("tif:export_tracker")).status_code == 200
+    assert client.get(reverse("tif:export_payments")).status_code == 200
+    assert client.get(reverse("tif_settings:tif_settings")).status_code == 403
+
+    assert client.post(reverse("tif:mark_app_sent", args=[enr.pk])).status_code == 403
+    assert client.post(reverse("tif:quarter_update", args=[q1.pk]), {"status": "PAID"}).status_code == 403
+    assert client.post(reverse("tif:sync_trips"), {"quarter": "2026Q1"}).status_code == 403
+    assert client.post(reverse("tif:payment_single"), {"medallion_no": "6R01"}).status_code == 403
+    assert client.post(reverse("tif:forecast_save_defaults"), {"miss_rate_pct": "20"}).status_code == 403
+    assert client.post(reverse("tif:enrollment_delete", args=[enr.pk])).status_code == 403
+
+    # 3. Operations can mark app sent, update quarter status (but NOT trip_count_override), gets 403 on settings & deletes
+    client.force_login(ops)
+    assert client.post(reverse("tif:mark_app_sent", args=[enr.pk])).status_code == 302
+    enr.refresh_from_db()
+    assert enr.status == TifEnrollment.Status.APP_SENT
+
+    assert client.post(
+        reverse("tif:quarter_update", args=[q1.pk]),
+        {"status": "HELD", "paid_amount": "0.00", "trip_count_override": "999", "notes": "Ops check"},
+    ).status_code == 302
+    q1.refresh_from_db()
+    assert q1.status == TifQuarterRecord.Status.HELD
+    assert q1.trip_count_override is None  # Admin-only enforced server-side!
+
+    assert client.get(reverse("tif_settings:tif_settings")).status_code == 403
+    assert client.post(reverse("tif:enrollment_delete", args=[enr.pk])).status_code == 403
+    assert client.post(reverse("tif:payment_delete", args=[pay.pk])).status_code == 403
+
+    # 4. Admin can set trip_count_override, update TIF settings, and delete payments
+    client.force_login(admin)
+    assert client.post(
+        reverse("tif:quarter_update", args=[q1.pk]),
+        {"status": "PENDING_PAYOUT", "paid_amount": "0.00", "trip_count_override": "805", "notes": "Admin override"},
+    ).status_code == 302
+    q1.refresh_from_db()
+    assert q1.trip_count_override == 805
+
+    resp_cfg = client.post(
+        reverse("tif_settings:tif_settings"),
+        {
+            "wav_model_keywords": "Sienna, Transit, NV200, Pacifica",
+            "auto_create_on_hack_up": "on",
+            "app_email_enabled": "on",
+            "app_notification_recipients": "tif@qmltaxi.com",
+            "default_hack_up_amount": "20000.00",
+            "default_quarterly_rate": "625.00",
+            "trip_threshold": "750",
+            "missing_payment_grace_days": "75",
+            "operational_miss_rate_pct": "25.00",
+            "estimated_growth_rate_pct": "12.00",
+            "retirement_years": "7.00",
+            "forecast_fleet_scope": "ALL_ACTIVE",
+        },
+        follow=True,
+    )
+    assert resp_cfg.status_code == 200
+    assert "Pacifica" in TifSettings.get_solo().get_wav_keywords()
+    assert AuditLog.objects.filter(module="tif", action="TIF_SETTINGS_UPDATED", actor=admin).exists()
+
+    # Management command runs cleanly with mocked Curb response
+    _configure_curb()
+    out = StringIO()
+    with patch("apps.tif.curb_trips.requests.post", return_value=_trips_soap_response("<TRIPS/>")):
+        call_command("sync_tif_trips", "--days", "2", "--medallion", "6R01", "--workers", "1", stdout=out)
+    assert "[OK] TIF trips sync" in out.getvalue()
+
+
+# ============================================================================
+# 7. Operations Scorecard (/ops/) Integration
+# ============================================================================
+
+@pytest.mark.django_db
+def test_ops_dashboard_tif_card_visibility_and_severity(client):
+    ops = _make_user("tif_ops_scorecard", "Operations", modules=["tif"])
+    client.force_login(ops)
+    today_ny = eastern_today()
+
+    # 1. Clean state -> TIF Payments card hidden completely
+    resp_clean = client.get(reverse("ops_dashboard"))
+    assert resp_clean.status_code == 200
+    assert "pending TIF application" not in resp_clean.content.decode("utf-8")
+    assert "missing quarterly payment" not in resp_clean.content.decode("utf-8")
+
+    # 2. Pending Application -> card appears (amber)
+    enr = TifEnrollment.objects.create(
+        medallion_no="7P01",
+        vehicle_model="SIENNA",
+        status=TifEnrollment.Status.PENDING_APP,
+        initial_hack_up_date=today_ny,
+    )
+    generate_enrollment_quarters(enr)
+    resp_pending = client.get(reverse("ops_dashboard"))
+    html_p = resp_pending.content.decode("utf-8")
+    assert "TIF Payments" in html_p
+    assert "1 WAV pending TIF application" in html_p
+    assert "/ops/tif/?tab=tracker" in html_p
+
+    # 3. Overdue Hack-Up (>45d) & Missing Quarterly Payment -> shows both lines
+    enr.status = TifEnrollment.Status.APP_SENT
+    enr.application_sent_date = today_ny - timedelta(days=50)
+    enr.save()
+    q1 = enr.quarters.first()
+    q1.status = TifQuarterRecord.Status.MISSING_PAYMENT
+    q1.save()
+
+    resp_red = client.get(reverse("ops_dashboard"))
+    html_r = resp_red.content.decode("utf-8")
+    assert "1 missing quarterly payment (&gt;=750 trips)" in html_r or "1 missing quarterly payment (>=750 trips)" in html_r
+    assert "1 overdue hack-up payout (&gt;45d)" in html_r or "1 overdue hack-up payout (>45d)" in html_r

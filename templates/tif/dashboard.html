@@ -1,0 +1,737 @@
+{% extends "base.html" %}
+
+{% block title %}TIF Payments · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">TIF Payments</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                NYC TLC Taxi Improvement Fund (TIF) WAV hack-up grants, 16-quarter operational payouts, live 750-trip pace tracker, Bank ACH posting, and annual revenue forecast.
+            </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            {% if can_write %}
+                <a href="{% url 'tif:enrollment_create' %}"
+                   class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    + Add WAV Enrollment
+                </a>
+                <a href="{% url 'tif:dashboard' %}?tab=payments"
+                   class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    Post Bank ACH Payments
+                </a>
+            {% endif %}
+            {% if is_admin %}
+                <a href="{% url 'tif_settings:tif_settings' %}"
+                   class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    TIF Settings
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Tab Navigation -->
+    <div class="border-b border-slate-200">
+        <nav class="-mb-px flex flex-wrap gap-1" aria-label="TIF Payments Tabs">
+            <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'tracker' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Tracker
+            </a>
+            <a href="{% url 'tif:dashboard' %}?tab=trips"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'trips' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                750-Trip Pace
+            </a>
+            <a href="{% url 'tif:dashboard' %}?tab=payments"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'payments' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Bank ACH Payments
+            </a>
+            <a href="{% url 'tif:dashboard' %}?tab=forecast&year={{ selected_year }}"
+               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'forecast' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+                Forecast
+            </a>
+        </nav>
+    </div>
+
+    {% comment %} ==================== TAB 1: TRACKER ==================== {% endcomment %}
+    {% if active_tab == "tracker" %}
+        <!-- 4 KPI Cards -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=pending_apps"
+               class="bg-white rounded-xl border p-4 shadow-sm hover:border-slate-400 transition {% if kpi_pending_apps > 0 %}border-amber-300 bg-amber-50/40{% else %}border-slate-200{% endif %}">
+                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Pending Applications</div>
+                <div class="mt-1 text-2xl font-bold {% if kpi_pending_apps > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">
+                    {{ kpi_pending_apps }}
+                </div>
+                <div class="mt-0.5 text-xs text-slate-500">WAVs waiting to file TLC TIF app</div>
+            </a>
+
+            <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=hack_up_due"
+               class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-slate-400 transition">
+                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Hack-Ups Due</div>
+                <div class="mt-1 text-2xl font-bold font-mono text-slate-900">
+                    ${{ kpi_hack_ups_due_amount|floatformat:"0g" }}
+                </div>
+                <div class="mt-0.5 text-xs text-slate-500">{{ kpi_hack_ups_due_count }} eligible WAV{{ kpi_hack_ups_due_count|pluralize }} unpaid</div>
+            </a>
+
+            <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=missing_payment"
+               class="bg-white rounded-xl border p-4 shadow-sm hover:border-slate-400 transition {% if kpi_missing_payments > 0 %}border-red-300 bg-red-50/40{% else %}border-slate-200{% endif %}">
+                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Missing Payments (&ge;{{ config.trip_threshold }} Trips)</div>
+                <div class="mt-1 text-2xl font-bold {% if kpi_missing_payments > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                    {{ kpi_missing_payments }}
+                </div>
+                <div class="mt-0.5 text-xs text-slate-500">Qualified quarters overdue from TLC</div>
+            </a>
+
+            <a href="{% url 'tif:dashboard' %}?tab=forecast&year={{ selected_year }}"
+               class="bg-white rounded-xl border border-emerald-200 bg-emerald-50/30 p-4 shadow-sm hover:border-emerald-400 transition">
+                <div class="text-xs font-semibold text-emerald-700 uppercase tracking-wider">{{ selected_year }} TIF Income Estimate</div>
+                <div class="mt-1 text-2xl font-bold font-mono text-emerald-900">
+                    ${{ kpi_annual_forecast|floatformat:"0g" }}
+                </div>
+                <div class="mt-0.5 text-xs text-emerald-700">View Forecast &amp; Assumptions &rarr;</div>
+            </a>
+        </div>
+
+        <!-- Filter Bar -->
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
+            <form method="get" action="{% url 'tif:dashboard' %}" class="flex flex-wrap items-end gap-3">
+                <input type="hidden" name="tab" value="tracker">
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Year</label>
+                    <select name="year" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900">
+                        {% for yr in year_choices %}
+                            <option value="{{ yr }}" {% if yr == selected_year %}selected{% endif %}>{{ yr }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Status</label>
+                    <select name="status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="">All Statuses</option>
+                        {% for val, label in status_choices %}
+                            <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="flex-1 min-w-[200px]">
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
+                    <input type="text" name="q" value="{{ q_search }}" placeholder="Medallion, VIN, model, notes..."
+                           class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
+                </div>
+                <div class="flex items-center gap-2">
+                    <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+                    <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
+                    <a href="{{ tracker_export_url }}" class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50">Download CSV</a>
+                </div>
+            </form>
+
+            <!-- Quick Pills -->
+            <div class="flex flex-wrap gap-1.5 pt-1">
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=all"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">All</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=pending_apps"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'pending_apps' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Pending Apps</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=hack_up_due"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'hack_up_due' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Hack-Up Due</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=missing_payment"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'missing_payment' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Missing Payment</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=short_trips"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'short_trips' %}bg-orange-600 text-white border-orange-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Short Trips</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=owner_direct"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'owner_direct' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Owner Direct</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=removed"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'removed' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Removed</a>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=expired"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'expired' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Expired</a>
+            </div>
+        </div>
+
+        <!-- Matrix Table -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            {% if tracker_rows %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                            <tr>
+                                <th class="px-4 py-3 text-left font-semibold">Medallion / Model</th>
+                                <th class="px-3 py-3 text-left font-semibold">Status</th>
+                                <th class="px-3 py-3 text-left font-semibold">Hack-Up &amp; Exp</th>
+                                <th class="px-3 py-3 text-left font-semibold">Application</th>
+                                <th class="px-3 py-3 text-left font-semibold">Hack-Up Grant</th>
+                                <th class="px-2 py-3 text-center font-semibold">Q1 {{ selected_year }}</th>
+                                <th class="px-2 py-3 text-center font-semibold">Q2 {{ selected_year }}</th>
+                                <th class="px-2 py-3 text-center font-semibold">Q3 {{ selected_year }}</th>
+                                <th class="px-2 py-3 text-center font-semibold">Q4 {{ selected_year }}</th>
+                                <th class="px-3 py-3 text-center font-semibold">Qtrs</th>
+                                <th class="px-3 py-3 text-right font-semibold">Detail</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for row in tracker_rows %}
+                                {% with enr=row.enrollment %}
+                                <tr class="hover:bg-slate-50/70">
+                                    <td class="px-4 py-2.5 whitespace-nowrap">
+                                        <a href="{% url 'tif:enrollment_detail' enr.pk %}" class="font-mono font-bold text-slate-900 hover:underline">{{ enr.medallion_no }}</a>
+                                        <div class="text-[11px] text-slate-500">{{ enr.vehicle_model|default:"WAV" }}</div>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap">
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold border {% if enr.status == 'ACTIVE' %}bg-emerald-50 text-emerald-700 border-emerald-200{% elif enr.status == 'PENDING_APP' %}bg-amber-50 text-amber-800 border-amber-200{% elif enr.status == 'APP_SENT' %}bg-blue-50 text-blue-700 border-blue-200{% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                            {{ enr.get_status_display }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-slate-700">
+                                        <div>{{ enr.initial_hack_up_date|date:"m/d/Y"|default:"—" }}</div>
+                                        <div class="text-[11px] text-slate-400">Exp: {{ enr.expiration_date|date:"m/d/Y"|default:"—" }}</div>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap">
+                                        {% include "tif/_app_status_cell.html" with enrollment=enr can_write=can_write %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap font-mono">
+                                        {% if enr.status == "OWNER_DIRECT" %}
+                                            <span class="text-slate-400 font-sans">Owner Direct</span>
+                                        {% elif enr.is_hack_up_paid %}
+                                            <span class="font-bold text-emerald-700">Paid ${{ enr.hack_up_paid_amount|floatformat:"0g" }}</span>
+                                            {% if enr.hack_up_paid_date %}<div class="text-[10px] text-slate-400">{{ enr.hack_up_paid_date|date:"m/d/Y" }}</div>{% endif %}
+                                        {% elif enr.hack_up_balance_due > 0 %}
+                                            <span class="font-bold text-amber-800">Due ${{ enr.hack_up_balance_due|floatformat:"0g" }}</span>
+                                        {% else %}
+                                            <span class="text-slate-400">$0</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-2 py-2">{% include "tif/_quarter_cell.html" with qrec=row.q1 %}</td>
+                                    <td class="px-2 py-2">{% include "tif/_quarter_cell.html" with qrec=row.q2 %}</td>
+                                    <td class="px-2 py-2">{% include "tif/_quarter_cell.html" with qrec=row.q3 %}</td>
+                                    <td class="px-2 py-2">{% include "tif/_quarter_cell.html" with qrec=row.q4 %}</td>
+                                    <td class="px-3 py-2.5 text-center font-mono text-slate-700 whitespace-nowrap">
+                                        {{ row.qtrs_used }}/{{ enr.max_quarters }}
+                                    </td>
+                                    <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                                        <a href="{% url 'tif:enrollment_detail' enr.pk %}"
+                                           class="px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                                            Edit / 16 Qtrs
+                                        </a>
+                                    </td>
+                                </tr>
+                                {% endwith %}
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-5 py-10 text-center text-sm text-slate-500">
+                    No TIF enrollments match these filters. WAV vehicles completing Hack-Up appear here automatically, or click <strong>+ Add WAV Enrollment</strong>.
+                </div>
+            {% endif %}
+        </div>
+
+    {% comment %} ==================== TAB 2: 750-TRIP PACE ==================== {% endcomment %}
+    {% elif active_tab == "trips" %}
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <form method="get" action="{% url 'tif:dashboard' %}" class="flex flex-wrap items-center gap-3">
+                    <input type="hidden" name="tab" value="trips">
+                    <label for="id_trip_quarter" class="text-xs font-semibold text-slate-700">Quarter:</label>
+                    <select name="quarter" id="id_trip_quarter" onchange="this.form.submit()"
+                            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900">
+                        {% for q_val, q_label in quarter_options %}
+                            <option value="{{ q_val }}" {% if q_val == trip_quarter_code %}selected{% endif %}>{{ q_label }}</option>
+                        {% endfor %}
+                    </select>
+                    <span class="text-xs text-slate-500">
+                        {{ q_start|date:"M j, Y" }} – {{ q_end|date:"M j, Y" }} ·
+                        <strong>{{ days_elapsed }}</strong>/{{ total_days }} days elapsed ({{ days_remaining }} remaining)
+                    </span>
+                </form>
+
+                {% if can_write %}
+                    <form method="post" action="{% url 'tif:sync_trips' %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="quarter" value="{{ trip_quarter_code }}">
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            Sync Quarter Trips
+                        </button>
+                    </form>
+                {% endif %}
+            </div>
+
+            <div class="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div class="h-full bg-slate-800 transition-all" style="width: {{ quarter_pct }}%;"></div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div class="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4">
+                    <div class="text-xs font-semibold text-emerald-700 uppercase">Qualified ({{ threshold }}+)</div>
+                    <div class="mt-1 text-2xl font-bold text-emerald-900">{{ qualified_count }}</div>
+                </div>
+                <div class="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
+                    <div class="text-xs font-semibold text-blue-700 uppercase">On Pace</div>
+                    <div class="mt-1 text-2xl font-bold text-blue-900">{{ on_pace_count }}</div>
+                </div>
+                <div class="rounded-xl border border-red-200 bg-red-50/40 p-4">
+                    <div class="text-xs font-semibold text-red-700 uppercase">At Risk (&lt;{{ threshold }} Pace)</div>
+                    <div class="mt-1 text-2xl font-bold text-red-800">{{ at_risk_count }}</div>
+                </div>
+                <div class="rounded-xl border border-amber-200 bg-amber-50/40 p-4">
+                    <div class="text-xs font-semibold text-amber-800 uppercase">At-Risk Quarter Revenue</div>
+                    <div class="mt-1 text-2xl font-bold font-mono text-amber-900">${{ at_risk_revenue|floatformat:"0g" }}</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            {% if pace_rows %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                            <tr>
+                                <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Model</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Rate</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Trips So Far / {{ threshold }}</th>
+                                <th class="px-4 py-2.5 text-right font-semibold">Projected End</th>
+                                <th class="px-4 py-2.5 text-right font-semibold">Trips Needed</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Pace</th>
+                                {% if can_write %}
+                                    <th class="px-4 py-2.5 text-right font-semibold">Action</th>
+                                {% endif %}
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for r in pace_rows %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-4 py-2.5 font-mono font-bold text-slate-900">
+                                        <a href="{% url 'tif:enrollment_detail' r.enrollment.pk %}" class="hover:underline">{{ r.enrollment.medallion_no }}</a>
+                                    </td>
+                                    <td class="px-4 py-2.5 text-slate-700">{{ r.enrollment.vehicle_model|default:"WAV" }}</td>
+                                    <td class="px-4 py-2.5 font-mono text-slate-800">${{ r.enrollment.expected_quarterly_rate|floatformat:0 }}</td>
+                                    <td class="px-4 py-2.5 min-w-[200px]">
+                                        <div class="flex items-center justify-between text-[11px] font-mono mb-1">
+                                            <span class="font-bold">{{ r.trips }} / {{ r.threshold }}</span>
+                                            <span>{{ r.pct }}%</span>
+                                        </div>
+                                        <div class="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                                            <div class="h-full {% if r.pace_status == 'QUALIFIED' %}bg-emerald-500{% elif r.pace_status == 'AT_RISK' %}bg-red-500{% else %}bg-blue-500{% endif %}" style="width: {{ r.pct }}%;"></div>
+                                        </div>
+                                    </td>
+                                    <td class="px-4 py-2.5 text-right font-mono font-semibold text-slate-800">{{ r.projected }}</td>
+                                    <td class="px-4 py-2.5 text-right font-mono {% if r.trips_needed > 0 %}text-red-700 font-semibold{% else %}text-emerald-700{% endif %}">{{ r.trips_needed }}</td>
+                                    <td class="px-4 py-2.5 whitespace-nowrap">
+                                        {% if r.pace_status == "QUALIFIED" %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">{{ r.pace_label }}</span>
+                                        {% elif r.pace_status == "AT_RISK" %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">{{ r.pace_label }}</span>
+                                        {% else %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">{{ r.pace_label }}</span>
+                                        {% endif %}
+                                    </td>
+                                    {% if can_write %}
+                                        <td class="px-4 py-2.5 text-right">
+                                            <form method="post" action="{% url 'tif:sync_trips' %}">
+                                                {% csrf_token %}
+                                                <input type="hidden" name="quarter" value="{{ trip_quarter_code }}">
+                                                <input type="hidden" name="medallion" value="{{ r.enrollment.medallion_no }}">
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                                                    Sync
+                                                </button>
+                                            </form>
+                                        </td>
+                                    {% endif %}
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-5 py-10 text-center text-sm text-slate-500">No eligible TIF WAV enrollments have a slot in Q{{ trip_quarter }} {{ trip_year }}.</div>
+            {% endif %}
+        </div>
+
+    {% comment %} ==================== TAB 3: BANK ACH PAYMENTS ==================== {% endcomment %}
+    {% elif active_tab == "payments" %}
+        {% if can_write %}
+            {% if ach_preview_rows %}
+                <!-- Preview & Confirm ACH Import -->
+                <div class="bg-white rounded-xl border border-blue-300 p-5 shadow-sm space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                            <h2 class="text-base font-semibold text-slate-900">Preview Bank ACH Batch Import</h2>
+                            <p class="text-xs text-slate-600">
+                                {{ ach_valid_count }} valid row{{ ach_valid_count|pluralize }} ·
+                                {{ ach_unmatched_count }} unmatched medallion{{ ach_unmatched_count|pluralize }} ·
+                                {{ ach_duplicate_count }} potential duplicate{{ ach_duplicate_count|pluralize }}.
+                            </p>
+                        </div>
+                        <a href="{% url 'tif:dashboard' %}?tab=payments" class="text-xs font-semibold text-slate-500 hover:text-slate-900">Cancel Preview</a>
+                    </div>
+
+                    <div class="overflow-x-auto border border-slate-200 rounded-lg">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase text-[11px]">
+                                <tr>
+                                    <th class="px-3 py-2 text-left">Line</th>
+                                    <th class="px-3 py-2 text-left">Date</th>
+                                    <th class="px-3 py-2 text-left">Medallion</th>
+                                    <th class="px-3 py-2 text-right">Amount</th>
+                                    <th class="px-3 py-2 text-left">Detected Type</th>
+                                    <th class="px-3 py-2 text-left">Match Status</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for r in ach_preview_rows %}
+                                    <tr class="{% if r.error %}bg-red-50{% elif r.is_duplicate %}bg-amber-50{% endif %}">
+                                        <td class="px-3 py-2 font-mono text-slate-400">{{ r.line_no }}</td>
+                                        <td class="px-3 py-2 font-mono">{{ r.payment_date_str }}</td>
+                                        <td class="px-3 py-2 font-mono font-bold">{{ r.medallion_no }}</td>
+                                        <td class="px-3 py-2 text-right font-mono">${{ r.amount_str }}</td>
+                                        <td class="px-3 py-2">{{ r.payment_type|default:"—" }}</td>
+                                        <td class="px-3 py-2">
+                                            {% if r.error %}
+                                                <span class="text-red-700 font-semibold">{{ r.error }}</span>
+                                            {% elif r.is_duplicate %}
+                                                <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold">Duplicate Detected</span>
+                                            {% elif r.is_matched %}
+                                                <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold">Matched ({{ r.enrollment_status }})</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">Unmatched Medallion</span>
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <form method="post" action="{% url 'tif:payment_import_commit' %}" class="flex flex-wrap items-center justify-between gap-4">
+                        {% csrf_token %}
+                        <input type="hidden" name="rows_json" value="{{ ach_preview_json }}">
+                        <input type="hidden" name="default_year" value="{{ ach_default_year }}">
+                        <input type="hidden" name="default_quarter" value="{{ ach_default_quarter }}">
+                        <input type="hidden" name="bank_reference" value="{{ ach_bank_reference }}">
+
+                        <div class="flex flex-wrap items-center gap-4 text-xs">
+                            <label class="flex items-center gap-2 cursor-pointer font-medium text-slate-800">
+                                <input type="checkbox" name="skip_duplicates" checked class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                <span>Skip potential duplicates</span>
+                            </label>
+                            <label class="flex items-center gap-2 cursor-pointer font-medium text-slate-800">
+                                <input type="checkbox" name="reconcile_quarter" {% if ach_reconcile_quarter %}checked{% endif %} class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                <span>Reconcile unpaid Q{{ ach_default_quarter }} {{ ach_default_year }} WAVs immediately (&lt;750 Short Trips, &ge;750 Missing Payment)</span>
+                            </label>
+                        </div>
+
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
+                            Confirm &amp; Post ACH Batch
+                        </button>
+                    </form>
+                </div>
+            {% endif %}
+
+            <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                <!-- Import Bank ACH Batch -->
+                <div class="xl:col-span-7 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    <div>
+                        <h2 class="text-base font-semibold text-slate-900">Import Bank ACH Batch</h2>
+                        <p class="text-xs text-slate-500">
+                            Paste tab/comma-separated rows (<code class="font-mono">Date, Medallion, Amount</code>) or upload a CSV. Amounts &ge; $10,000 auto-classify as Hack-Up Grants.
+                        </p>
+                    </div>
+                    <form method="post" action="{% url 'tif:payment_import_preview' %}" enctype="multipart/form-data" class="space-y-3.5">
+                        {% csrf_token %}
+                        <div>
+                            <textarea name="raw_rows" rows="5"
+                                      placeholder="2026-10-15, 8B71, 625.00&#10;2026-10-15, 4N22, 20000.00"
+                                      class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"></textarea>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Or Upload CSV</label>
+                                <input type="file" name="csv_file" accept=".csv,text/csv" class="block w-full text-xs text-slate-600">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Operational Year</label>
+                                <input type="number" name="default_year" value="{{ default_pay_year }}" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Operational Qtr</label>
+                                <select name="default_quarter" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                                    {% for qn in "1234" %}
+                                        <option value="{{ qn }}" {% if default_pay_quarter|stringformat:"s" == qn %}selected{% endif %}>Q{{ qn }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Bank Reference</label>
+                                <input type="text" name="bank_reference" placeholder="ACH Batch #" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-3">
+                            <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                                <input type="checkbox" name="reconcile_quarter" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                <span>Flag remaining unpaid WAVs for this quarter on commit</span>
+                            </label>
+                            <button type="submit"
+                                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                                Preview ACH Import
+                            </button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Add Single Payment -->
+                <div class="xl:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                    <h2 class="text-base font-semibold text-slate-900">Add Single Payment</h2>
+                    <form method="post" action="{% url 'tif:payment_single' %}" class="space-y-3">
+                        {% csrf_token %}
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Date *</label>
+                                <input type="date" name="payment_date" value="{{ default_pay_date }}" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Medallion *</label>
+                                <input type="text" name="medallion_no" required placeholder="8B71" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono uppercase">
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Amount ($) *</label>
+                                <input type="number" step="0.01" name="amount" required placeholder="625.00" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Type *</label>
+                                <select name="payment_type" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                                    {% for val, label in pay_type_choices %}
+                                        <option value="{{ val }}">{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-3 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Qtr Year</label>
+                                <input type="number" name="quarter_year" value="{{ default_pay_year }}" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Quarter</label>
+                                <select name="quarter_num" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                                    {% for qn in "1234" %}
+                                        <option value="{{ qn }}" {% if default_pay_quarter|stringformat:"s" == qn %}selected{% endif %}>Q{{ qn }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Bank Ref</label>
+                                <input type="text" name="bank_reference" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                            </div>
+                        </div>
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                            Post Payment
+                        </button>
+                    </form>
+                </div>
+            </div>
+        {% endif %}
+
+        <!-- Payment Ledger -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                <h2 class="text-sm font-semibold text-slate-900">Bank ACH Payment Ledger</h2>
+                <form method="get" action="{% url 'tif:dashboard' %}" class="flex flex-wrap items-center gap-2">
+                    <input type="hidden" name="tab" value="payments">
+                    <select name="payment_type" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs">
+                        <option value="">All Types</option>
+                        {% for val, label in pay_type_choices %}
+                            <option value="{{ val }}" {% if pay_type == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <input type="text" name="q" value="{{ pay_search }}" placeholder="Medallion, ref..." class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs">
+                    <button type="submit" class="px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold">Search</button>
+                    <a href="{% url 'tif:export_payments' %}?q={{ pay_search|urlencode }}&payment_type={{ pay_type|urlencode }}"
+                       class="px-3 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Download CSV</a>
+                </form>
+            </div>
+            {% if payments_page.object_list %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-slate-600 uppercase text-[11px]">
+                            <tr>
+                                <th class="px-4 py-2.5 text-left font-semibold">Date</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Type</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Quarter</th>
+                                <th class="px-4 py-2.5 text-right font-semibold">Amount</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Bank Ref</th>
+                                <th class="px-4 py-2.5 text-left font-semibold">Recorded By</th>
+                                {% if is_admin %}<th class="px-4 py-2.5 text-right font-semibold">Action</th>{% endif %}
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for p in payments_page %}
+                                <tr class="hover:bg-slate-50">
+                                    <td class="px-4 py-2.5 font-mono text-slate-700">{{ p.payment_date|date:"m/d/Y" }}</td>
+                                    <td class="px-4 py-2.5 font-mono font-bold text-slate-900">
+                                        {% if p.enrollment %}
+                                            <a href="{% url 'tif:enrollment_detail' p.enrollment_id %}" class="hover:underline">{{ p.medallion_no }}</a>
+                                        {% else %}
+                                            {{ p.medallion_no }}
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-4 py-2.5">{{ p.get_payment_type_display }}</td>
+                                    <td class="px-4 py-2.5 font-mono">{{ p.quarter_display }}</td>
+                                    <td class="px-4 py-2.5 text-right font-mono font-bold text-emerald-700">${{ p.amount|floatformat:"2g" }}</td>
+                                    <td class="px-4 py-2.5 text-slate-600">{{ p.bank_reference|default:"—" }}</td>
+                                    <td class="px-4 py-2.5 text-slate-500">{{ p.recorded_by.username|default:"—" }}</td>
+                                    {% if is_admin %}
+                                        <td class="px-4 py-2.5 text-right">
+                                            <form method="post" action="{% url 'tif:payment_delete' p.pk %}" onsubmit="return confirm('Delete this ${{ p.amount }} payment and reverse it?');">
+                                                {% csrf_token %}
+                                                <button type="submit" class="px-2 py-1 rounded border border-red-200 bg-red-50 text-[11px] font-semibold text-red-700 hover:bg-red-100">Delete</button>
+                                            </form>
+                                        </td>
+                                    {% endif %}
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="px-5 py-8 text-center text-sm text-slate-500">No Bank ACH payments recorded yet.</div>
+            {% endif %}
+        </div>
+
+    {% comment %} ==================== TAB 4: FORECAST ==================== {% endcomment %}
+    {% elif active_tab == "forecast" %}
+        <!-- Executive Forecast Cards -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div class="bg-white rounded-xl border border-emerald-300 bg-emerald-50/40 p-5 shadow-sm">
+                <div class="text-xs font-semibold text-emerald-800 uppercase">Total {{ forecast.year }} TIF Income Estimate</div>
+                <div class="mt-1 text-3xl font-bold font-mono text-emerald-950">${{ forecast.total_tif_income_estimate|floatformat:"0g" }}</div>
+                <div class="mt-1 text-xs text-emerald-700">Hack-Up + Net Operational</div>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div class="text-xs font-semibold text-slate-500 uppercase">Hack-Up Income Forecast</div>
+                <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ forecast.forecast_hack_up_income|floatformat:"0g" }}</div>
+                <div class="mt-1 text-xs text-slate-500">{{ forecast.forecast_hack_up_cars }} cars &times; ${{ forecast.default_hack_up_amount|floatformat:"0g" }}</div>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div class="text-xs font-semibold text-slate-500 uppercase">Operational Income Forecast</div>
+                <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ forecast.forecast_operational_income|floatformat:"0g" }}</div>
+                <div class="mt-1 text-xs text-slate-500">YTD Paid + {{ forecast.realization_pct|floatformat:0 }}% of Remaining</div>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div class="text-xs font-semibold text-slate-500 uppercase">YTD Collected ({{ forecast.year }})</div>
+                <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ forecast.ytd_collected_total|floatformat:"0g" }}</div>
+                <div class="mt-1 text-xs text-slate-500">Hack-Up ${{ forecast.ytd_hack_up_paid|floatformat:"0g" }} · Ops ${{ forecast.ytd_operational_paid|floatformat:"0g" }}</div>
+            </div>
+        </div>
+
+        <!-- Interactive What-If & Save Defaults Bar -->
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            <h2 class="text-base font-semibold text-slate-900">Forecast Assumptions &amp; What-If</h2>
+            <form method="get" action="{% url 'tif:dashboard' %}" id="tif-forecast-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+                <input type="hidden" name="tab" value="forecast">
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Year</label>
+                    <select name="year" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold">
+                        {% for yr in year_choices %}
+                            <option value="{{ yr }}" {% if yr == forecast.year %}selected{% endif %}>{{ yr }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Fleet Scope</label>
+                    <select name="fleet_scope" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                        {% for val, label in scope_choices %}
+                            <option value="{{ val }}" {% if forecast.fleet_scope == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Growth Rate (%)</label>
+                    <input type="number" step="0.5" name="growth_rate_pct" value="{{ forecast.growth_rate_pct }}" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Retirement (Years)</label>
+                    <input type="number" step="0.5" name="retirement_years" value="{{ forecast.retirement_years }}" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Ops Miss Rate (%)</label>
+                    <input type="number" step="0.5" name="miss_rate_pct" value="{{ forecast.miss_rate_pct }}" class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div class="flex items-center gap-2">
+                    <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Recalculate</button>
+                    {% if can_write %}
+                        <button type="submit"
+                                formmethod="post"
+                                formaction="{% url 'tif:forecast_save_defaults' %}"
+                                class="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-800 hover:bg-emerald-100">
+                            Save Defaults
+                        </button>
+                        {% csrf_token %}
+                    {% endif %}
+                </div>
+            </form>
+
+            <!-- Formula Transparency Box -->
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="space-y-1">
+                    <div class="font-semibold text-slate-900">Hack-Up Forecast Formula (100% Retained)</div>
+                    <div>Current Cars ({{ forecast.fleet_scope }}): <span class="font-mono font-bold">{{ forecast.current_cars }}</span></div>
+                    <div>Growth Cars: <span class="font-mono">{{ forecast.current_cars }} &times; {{ forecast.growth_rate_pct }}% = {{ forecast.growth_cars }}</span></div>
+                    <div>Retiring Cars: <span class="font-mono">{{ forecast.current_cars }} / {{ forecast.retirement_years }} yrs = {{ forecast.retiring_cars }}</span></div>
+                    <div>Total Forecast Hack-Ups: <span class="font-mono font-bold">{{ forecast.forecast_hack_up_cars }} cars &times; ${{ forecast.default_hack_up_amount|floatformat:"0g" }} = ${{ forecast.forecast_hack_up_income|floatformat:"2g" }}</span></div>
+                </div>
+                <div class="space-y-1">
+                    <div class="font-semibold text-slate-900">Operational Quarterly Formula ({{ forecast.year }})</div>
+                    <div>YTD Operational Paid: <span class="font-mono font-bold">${{ forecast.ytd_operational_paid|floatformat:"2g" }}</span></div>
+                    <div>Remaining Eligible Gross: <span class="font-mono">${{ forecast.remaining_expected_gross|floatformat:"2g" }}</span> (excludes Short Trips, Removed, Owner Direct)</div>
+                    <div>Miss Haircut ({{ forecast.miss_rate_pct }}% miss &rarr; {{ forecast.realization_pct }}% realization): <span class="font-mono font-bold">${{ forecast.remaining_expected_net|floatformat:"2g" }}</span></div>
+                    <div>Operational Forecast Total: <span class="font-mono font-bold">${{ forecast.forecast_operational_income|floatformat:"2g" }}</span></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Q1-Q4 Breakdown Table -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                <h3 class="text-sm font-semibold text-slate-900">{{ forecast.year }} Quarterly Operational Breakdown</h3>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-600 uppercase text-[11px]">
+                        <tr>
+                            <th class="px-4 py-2.5 text-left font-semibold">Quarter</th>
+                            <th class="px-4 py-2.5 text-right font-semibold">Paid ($)</th>
+                            <th class="px-4 py-2.5 text-right font-semibold">Remaining Gross ($)</th>
+                            <th class="px-4 py-2.5 text-right font-semibold">Remaining Net ({{ forecast.realization_pct|floatformat:0 }}%)</th>
+                            <th class="px-4 py-2.5 text-right font-semibold">Total Forecast ($)</th>
+                            <th class="px-4 py-2.5 text-center font-semibold">Short Trips</th>
+                            <th class="px-4 py-2.5 text-center font-semibold">Missing Pay</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for q in forecast.quarterly_breakdown %}
+                            <tr>
+                                <td class="px-4 py-2.5 font-semibold text-slate-900">{{ q.label }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-emerald-700 font-semibold">${{ q.paid|floatformat:"2g" }} <span class="text-slate-400 font-normal">({{ q.paid_count }})</span></td>
+                                <td class="px-4 py-2.5 text-right font-mono text-slate-700">${{ q.remaining_gross|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-slate-800">${{ q.remaining_net|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono font-bold text-slate-900">${{ q.total_forecast|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2.5 text-center font-mono text-orange-700">{{ q.short_trips_count }}</td>
+                                <td class="px-4 py-2.5 text-center font-mono {% if q.missing_payment_count > 0 %}text-red-700 font-bold{% else %}text-slate-400{% endif %}">{{ q.missing_payment_count }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

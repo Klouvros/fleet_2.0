@@ -1,0 +1,30 @@
+<div id="tif-app-cell-{{ enrollment.pk }}" class="space-y-1">
+    {% if enrollment.status == "PENDING_APP" %}
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+            Pending App
+        </span>
+        {% if can_write %}
+            <div>
+                <button type="button"
+                        hx-post="{% url 'tif:mark_app_sent' enrollment.pk %}"
+                        hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
+                        hx-target="#tif-app-cell-{{ enrollment.pk }}"
+                        hx-swap="outerHTML"
+                        class="mt-0.5 px-2 py-0.5 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 transition">
+                    Mark App Sent
+                </button>
+            </div>
+        {% endif %}
+    {% elif enrollment.application_sent_date %}
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+            Sent {{ enrollment.application_sent_date|date:"m/d/Y" }}
+        </span>
+    {% else %}
+        <span class="text-slate-400">—</span>
+    {% endif %}
+    {% if enrollment.application_email_sent_at %}
+        <div class="text-[10px] text-emerald-700" title="Alert emailed {{ enrollment.application_email_sent_at|date:'M j, Y g:i A T' }}">
+            Email alert sent
+        </div>
+    {% endif %}
+</div>

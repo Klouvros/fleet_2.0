@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+
+{% block title %}Add WAV TIF Enrollment · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-4xl space-y-6">
+    <div class="flex items-center justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Add WAV TIF Enrollment</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Create a new NYC TLC TIF lifecycle record and automatically generate its 16 quarterly operational payment slots.
+            </p>
+        </div>
+        <a href="{% url 'tif:dashboard' %}?tab=tracker"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+            &larr; Back to TIF Tracker
+        </a>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" class="space-y-5">
+            {% csrf_token %}
+
+            {% if form.errors %}
+                <div class="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                    Please correct the highlighted fields below.
+                </div>
+            {% endif %}
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="id_medallion_no" class="block text-xs font-semibold text-slate-700 mb-1">Medallion # *</label>
+                    <input type="text" name="medallion_no" id="id_medallion_no" required
+                           value="{{ form.medallion_no.value|default:'' }}"
+                           placeholder="e.g. 8B71"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
+                    {% if form.medallion_no.errors %}<p class="mt-1 text-xs text-red-600">{{ form.medallion_no.errors.0 }}</p>{% endif %}
+                </div>
+                <div>
+                    <label for="id_vehicle_model" class="block text-xs font-semibold text-slate-700 mb-1">Vehicle Model</label>
+                    <input type="text" name="vehicle_model" id="id_vehicle_model"
+                           value="{{ form.vehicle_model.value|default:'' }}"
+                           placeholder="e.g. 2026 SIENNA"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                </div>
+                <div>
+                    <label for="id_vin" class="block text-xs font-semibold text-slate-700 mb-1">VIN</label>
+                    <input type="text" name="vin" id="id_vin"
+                           value="{{ form.vin.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div>
+                    <label for="id_status" class="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                    <select name="status" id="id_status" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900">
+                        {% for val, label in form.fields.status.choices %}
+                            <option value="{{ val }}" {% if form.status.value == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="id_initial_hack_up_date" class="block text-xs font-semibold text-slate-700 mb-1">Initial Hack-Up Date</label>
+                    <input type="date" name="initial_hack_up_date" id="id_initial_hack_up_date"
+                           value="{{ form.initial_hack_up_date.value|date:'Y-m-d'|default:form.initial_hack_up_date.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                </div>
+                <div>
+                    <label for="id_expiration_date" class="block text-xs font-semibold text-slate-700 mb-1">Expiration Date</label>
+                    <input type="date" name="expiration_date" id="id_expiration_date"
+                           value="{{ form.expiration_date.value|date:'Y-m-d'|default:form.expiration_date.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                    <p class="mt-0.5 text-[11px] text-slate-400">Blank = auto +1462 days</p>
+                </div>
+                <div>
+                    <label for="id_application_sent_date" class="block text-xs font-semibold text-slate-700 mb-1">App Sent Date</label>
+                    <input type="date" name="application_sent_date" id="id_application_sent_date"
+                           value="{{ form.application_sent_date.value|date:'Y-m-d'|default:form.application_sent_date.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div>
+                    <label for="id_expected_hack_up_amount" class="block text-xs font-semibold text-slate-700 mb-1">Expected Hack-Up ($)</label>
+                    <input type="number" step="0.01" name="expected_hack_up_amount" id="id_expected_hack_up_amount"
+                           value="{{ form.expected_hack_up_amount.value|default:'20000.00' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                </div>
+                <div>
+                    <label for="id_hack_up_paid_amount" class="block text-xs font-semibold text-slate-700 mb-1">Hack-Up Paid ($)</label>
+                    <input type="number" step="0.01" name="hack_up_paid_amount" id="id_hack_up_paid_amount"
+                           value="{{ form.hack_up_paid_amount.value|default:'0.00' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                </div>
+                <div>
+                    <label for="id_expected_quarterly_rate" class="block text-xs font-semibold text-slate-700 mb-1">Quarterly Rate ($)</label>
+                    <input type="number" step="0.01" name="expected_quarterly_rate" id="id_expected_quarterly_rate"
+                           value="{{ form.expected_quarterly_rate.value|default:'625.00' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                    <p class="mt-0.5 text-[11px] text-slate-400">e.g. 625 or 1000</p>
+                </div>
+                <div>
+                    <label for="id_max_quarters" class="block text-xs font-semibold text-slate-700 mb-1">Max Quarters</label>
+                    <input type="number" name="max_quarters" id="id_max_quarters" min="1" max="32"
+                           value="{{ form.max_quarters.value|default:'16' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_former_medallion" class="block text-xs font-semibold text-slate-700 mb-1">Former Medallion (Optional)</label>
+                    <input type="text" name="former_medallion" id="id_former_medallion"
+                           value="{{ form.former_medallion.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
+                </div>
+                <div class="flex items-center pt-5">
+                    <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input type="checkbox" name="close_prior" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Close any prior active TIF cycle for this medallion as Removed / Replaced (re-hack)</span>
+                    </label>
+                </div>
+            </div>
+
+            <div>
+                <label for="id_notes" class="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+                <textarea name="notes" id="id_notes" rows="3"
+                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">{{ form.notes.value|default:'' }}</textarea>
+            </div>
+
+            <div class="flex items-center gap-3 pt-2">
+                <button type="submit"
+                        class="px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Create TIF Enrollment
+                </button>
+                <a href="{% url 'tif:dashboard' %}?tab=tracker"
+                   class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                    Cancel
+                </a>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

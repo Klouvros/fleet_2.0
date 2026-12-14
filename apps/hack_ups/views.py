@@ -36,6 +36,7 @@ from apps.hack_ups.services import (
     serialize_vehicle_snapshot,
     sort_active_rows,
 )
+from apps.tif.services import handle_hack_up_completed
 
 LEASED_PAGE_SIZE = 50
 
@@ -164,6 +165,8 @@ def hack_up_create(request):
                     action="HACK_UP_CREATED",
                     diff_json=serialize_vehicle_snapshot(vehicle),
                 )
+            if vehicle.hack_up:
+                handle_hack_up_completed(vehicle, actor=request.user)
             messages.success(
                 request,
                 f"Added Hack Up vehicle ({vehicle.medallion_no or 'Unassigned'} · {vehicle.vehicle_summary}).",
@@ -210,6 +213,8 @@ def hack_up_edit(request, pk: int):
                     action="HACK_UP_UPDATED",
                     diff_json=diff,
                 )
+            if updated.hack_up:
+                handle_hack_up_completed(updated, actor=request.user)
             messages.success(
                 request,
                 f"Updated Hack Up vehicle ({updated.medallion_no or 'Unassigned'} · {updated.vehicle_summary}).",
@@ -254,6 +259,9 @@ def toggle_milestone(request, pk: int, milestone: str):
             action="HACK_UP_MILESTONE_TOGGLED",
             diff_json=diff,
         )
+
+    if milestone == "hack_up" and vehicle.hack_up:
+        handle_hack_up_completed(vehicle, actor=request.user)
 
     if request.headers.get("HX-Request") == "true":
         tab = (request.POST.get("tab") or "active").strip().lower()
