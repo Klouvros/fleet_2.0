@@ -24,8 +24,10 @@ from apps.check_ins.models import (
     SlackCheckInSettings,
 )
 from apps.check_ins.permissions import (
+    check_ins_admin_required,
     check_ins_write_required,
     user_can_write_check_ins,
+    user_is_check_ins_admin,
 )
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.check_ins.services import (
@@ -136,6 +138,7 @@ def check_ins_dashboard(request):
     context = {
         "active_tab": tab,
         "can_write": can_write,
+        "is_check_ins_admin": user_is_check_ins_admin(request.user),
         "kpis": kpis,
         "group_assignees": group_assignees,
         "rep_assignees": rep_assignees,
@@ -456,7 +459,7 @@ def complete_check_in(request, pk: int):
     return redirect(reverse("check_ins:dashboard") + "?tab=live")
 
 
-@admin_required
+@check_ins_admin_required
 @require_POST
 def delete_check_in(request, pk: int):
     """Admin-only permanent deletion of a completed historical CheckInRecord."""

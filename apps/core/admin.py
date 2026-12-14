@@ -12,20 +12,21 @@ class CustomUserAdmin(UserAdmin):
         "user_type",
         "is_staff",
         "is_active",
+        "has_finance_access",
         "pos_driver_id",
         "pos_owner_id",
     )
-    list_filter = ("user_type", "is_staff", "is_superuser", "is_active", "groups")
+    list_filter = ("user_type", "is_staff", "is_superuser", "is_active", "has_finance_access", "groups")
     fieldsets = UserAdmin.fieldsets + (
         (
             "Fleet 2.0 Identity",
-            {"fields": ("user_type", "pos_driver_id", "pos_owner_id")},
+            {"fields": ("user_type", "has_finance_access", "pos_driver_id", "pos_owner_id")},
         ),
     )
     add_fieldsets = UserAdmin.add_fieldsets + (
         (
             "Fleet 2.0 Identity",
-            {"fields": ("user_type", "pos_driver_id", "pos_owner_id")},
+            {"fields": ("user_type", "has_finance_access", "pos_driver_id", "pos_owner_id")},
         ),
     )
 
@@ -56,6 +57,6 @@ class AuditLogAdmin(admin.ModelAdmin):
 
 @admin.register(StaffModuleAccess)
 class StaffModuleAccessAdmin(admin.ModelAdmin):
-    list_display = ("user", "module_key", "granted_by", "created_at")
-    list_filter = ("module_key",)
+    list_display = ("user", "module_key", "access_level", "granted_by", "created_at")
+    list_filter = ("module_key", "access_level")
     search_fields = ("user__username", "module_key")

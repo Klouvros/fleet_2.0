@@ -61,8 +61,17 @@ def _create_staff_user(
         is_superuser=is_superuser,
     )
     user.groups.add(group)
-    if grant_contracts and group_name != "Admin" and not is_superuser:
-        StaffModuleAccess.objects.get_or_create(user=user, module_key="contracts")
+    if grant_contracts and not is_superuser:
+        level = (
+            StaffModuleAccess.AccessLevel.EDIT
+            if group_name in ("Admin", "Operations")
+            else StaffModuleAccess.AccessLevel.READ_ONLY
+        )
+        StaffModuleAccess.objects.update_or_create(
+            user=user,
+            module_key="contracts",
+            defaults={"access_level": level},
+        )
     return user
 
 

@@ -26,15 +26,24 @@ from apps.core.forms import (
     StaffPasswordResetForm,
     count_other_active_admins,
     get_user_staff_role,
+    parse_module_matrix_from_post,
     user_is_active_admin,
 )
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import (
-    MODULE_BY_KEY,
+    ACCESS_EDIT,
+    ACCESS_NONE,
+    ACCESS_READ_ONLY,
+    clear_user_permission_cache,
+    get_finance_module_keys,
+    get_finance_modules,
     get_live_modules,
+    get_operations_module_keys,
+    get_operations_modules,
     get_user_module_keys,
     get_valid_module_keys,
     has_module_access,
+    user_has_finance_access,
 )
 from apps.core.permissions import admin_required, staff_required
 from apps.driver_audit.services import get_driver_lease_audit
@@ -451,35 +460,70 @@ def _assign_single_staff_role(user: User, role_name: str) -> None:
     user.groups.add(target_group)
 
 
-def _sync_user_modules(
+def _get_explicit_category_maps(user: User) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (ops_map, fin_map) of explicit StaffModuleAccess rows for `user`."""
+    ops_keys = get_operations_module_keys()
+    fin_keys = get_finance_module_keys()
+    ops_map: dict[str, str] = {}
+    fin_map: dict[str, str] = {}
+    for row in StaffModuleAccess.objects.filter(user=user):
+        if row.module_key in ops_keys:
+            ops_map[row.module_key] = row.access_level
+        elif row.module_key in fin_keys:
+            fin_map[row.module_key] = row.access_level
+    return ops_map, fin_map
+
+
+def _sync_user_module_permissions(
     user: User,
-    desired_keys: list[str],
+    desired_map: dict[str, str],
     *,
     granted_by: User,
-) -> tuple[list[str], list[str]]:
-    """Atomically sync StaffModuleAccess rows for `user` to match `desired_keys`."""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Atomically sync StaffModuleAccess rows + access_level for `user`."""
     valid_keys = get_valid_module_keys()
-    old_keys = sorted(
-        StaffModuleAccess.objects.filter(user=user).values_list("module_key", flat=True)
-    )
-    new_keys = sorted(set(desired_keys) & valid_keys)
+    existing_rows = {
+        row.module_key: row
+        for row in StaffModuleAccess.objects.filter(user=user)
+    }
+    old_map = {k: r.access_level for k, r in sorted(existing_rows.items())}
+    new_map = {
+        k: lvl
+        for k, lvl in sorted(desired_map.items())
+        if k in valid_keys and lvl in (ACCESS_READ_ONLY, ACCESS_EDIT)
+    }
 
-    to_remove = set(old_keys) - set(new_keys)
-    to_add = set(new_keys) - set(old_keys)
-
+    to_remove = set(existing_rows.keys()) - set(new_map.keys())
     if to_remove:
         StaffModuleAccess.objects.filter(user=user, module_key__in=to_remove).delete()
-    for key in sorted(to_add):
-        StaffModuleAccess.objects.get_or_create(
-            user=user,
-            module_key=key,
-            defaults={"granted_by": granted_by},
-        )
 
-    if hasattr(user, "_cached_module_keys"):
-        delattr(user, "_cached_module_keys")
+    for key, level in new_map.items():
+        existing = existing_rows.get(key)
+        if existing is None:
+            StaffModuleAccess.objects.create(
+                user=user,
+                module_key=key,
+                access_level=level,
+                granted_by=granted_by,
+            )
+        elif existing.access_level != level:
+            existing.access_level = level
+            existing.granted_by = granted_by
+            existing.save(update_fields=["access_level", "granted_by"])
 
-    return old_keys, new_keys
+    clear_user_permission_cache(user)
+    return old_map, new_map
+
+
+def _build_matrix_rows(modules: tuple[dict, ...], level_map: dict[str, str]) -> list[dict]:
+    """Attach selected `level` (NONE / READ_ONLY / EDIT) to each module dict for template rendering."""
+    return [
+        {
+            **mod,
+            "level": level_map.get(mod["key"], ACCESS_NONE),
+        }
+        for mod in modules
+    ]
 
 
 @admin_required
@@ -493,10 +537,11 @@ def staff_directory(request):
     all_staff = list(
         User.objects.filter(user_type=User.UserType.STAFF)
         .prefetch_related("groups", "module_access")
-        .order_by("-is_active", "username")
+        .order_by("-is_active", "-is_superuser", "username")
     )
 
-    live_key_order = [m["key"] for m in get_live_modules()]
+    ops_keys = get_operations_module_keys()
+    fin_keys = get_finance_module_keys()
 
     summary = {
         "total_staff": len(all_staff),
@@ -521,22 +566,35 @@ def staff_directory(request):
         else:
             summary["read_only"] += 1
 
-        is_admin_role = role_label == STAFF_ROLE_ADMIN or staff_user.is_superuser
-        granted_keys = {m.module_key for m in staff_user.module_access.all()}
-        module_labels = [
-            MODULE_BY_KEY[k]["label"]
-            for k in live_key_order
-            if k in granted_keys and k in MODULE_BY_KEY
-        ]
+        finance_authorized = user_has_finance_access(staff_user)
+        if staff_user.is_superuser:
+            edit_count = len(get_live_modules())
+            readonly_count = 0
+        else:
+            edit_count = 0
+            readonly_count = 0
+            for m in staff_user.module_access.all():
+                if m.module_key in fin_keys and not finance_authorized:
+                    continue
+                if m.module_key not in ops_keys and m.module_key not in fin_keys:
+                    continue
+                if m.access_level == ACCESS_EDIT:
+                    edit_count += 1
+                elif m.access_level == ACCESS_READ_ONLY:
+                    readonly_count += 1
 
         enriched_rows.append(
             {
                 "user": staff_user,
                 "full_name": staff_user.get_full_name().strip(),
                 "role": role_label,
-                "is_admin_role": is_admin_role,
-                "module_labels": module_labels,
+                "is_superuser": staff_user.is_superuser,
+                "has_finance_access": finance_authorized,
+                "edit_count": edit_count,
+                "readonly_count": readonly_count,
+                "total_module_count": edit_count + readonly_count,
                 "is_self": staff_user.pk == request.user.pk,
+                "can_manage": request.user.is_superuser or not staff_user.is_superuser,
             }
         )
 
@@ -569,12 +627,33 @@ def staff_directory(request):
 
 @admin_required
 def staff_create(request):
-    live_modules = get_live_modules()
+    ops_modules = get_operations_modules()
+    fin_modules = get_finance_modules()
+    actor_is_superuser = bool(request.user.is_superuser)
+
     if request.method == "POST":
         form = StaffCreateForm(request.POST)
+        raw_role = request.POST.get("role") or STAFF_ROLE_OPERATIONS
+        ops_map, new_finance_access, fin_map = parse_module_matrix_from_post(
+            request.POST,
+            role=raw_role,
+            actor_is_superuser=actor_is_superuser,
+            existing_ops_map=None,
+            existing_finance_access=False,
+            existing_finance_map={},
+        )
         if form.is_valid():
             data = form.cleaned_data
             role = data["role"]
+            ops_map, new_finance_access, fin_map = parse_module_matrix_from_post(
+                request.POST,
+                role=role,
+                actor_is_superuser=actor_is_superuser,
+                existing_ops_map=None,
+                existing_finance_access=False,
+                existing_finance_map={},
+            )
+            combined_map = {**ops_map, **fin_map}
             with transaction.atomic():
                 new_user = User.objects.create_user(
                     username=data["username"],
@@ -586,16 +665,14 @@ def staff_create(request):
                     is_active=True,
                     is_staff=False,
                     is_superuser=False,
+                    has_finance_access=new_finance_access,
                 )
                 _assign_single_staff_role(new_user, role)
-                if role == STAFF_ROLE_ADMIN:
-                    assigned_modules = ["ALL (Admin)"]
-                else:
-                    _, assigned_modules = _sync_user_modules(
-                        new_user,
-                        data.get("modules") or [],
-                        granted_by=request.user,
-                    )
+                _, assigned_map = _sync_user_module_permissions(
+                    new_user,
+                    combined_map,
+                    granted_by=request.user,
+                )
                 AuditLog.objects.create(
                     actor=request.user,
                     module="core",
@@ -607,10 +684,23 @@ def staff_create(request):
                         "last_name": new_user.last_name,
                         "email": new_user.email,
                         "role": role,
-                        "modules": assigned_modules,
+                        "has_finance_access": new_finance_access,
+                        "modules": assigned_map,
                         "user_type": new_user.user_type,
                     },
                 )
+                if new_finance_access or fin_map:
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="core",
+                        record_id=str(new_user.pk),
+                        action="USER_FINANCE_ACCESS_CHANGED",
+                        diff_json={
+                            "username": new_user.username,
+                            "has_finance_access": {"old": False, "new": new_finance_access},
+                            "finance_modules": {"old": {}, "new": fin_map},
+                        },
+                    )
             messages.success(
                 request,
                 f"Created staff account '{new_user.username}' with role {role}.",
@@ -618,15 +708,19 @@ def staff_create(request):
             return redirect("staff_directory")
     else:
         form = StaffCreateForm()
+        ops_map = {"contracts": ACCESS_EDIT}
+        new_finance_access = False
+        fin_map = {}
 
-    selected_modules = set(form["modules"].value() or [])
     return render(
         request,
         "core/staff_create.html",
         {
             "form": form,
-            "live_modules": live_modules,
-            "selected_modules": selected_modules,
+            "ops_module_rows": _build_matrix_rows(ops_modules, ops_map),
+            "finance_module_rows": _build_matrix_rows(fin_modules, fin_map),
+            "has_finance_access_checked": new_finance_access,
+            "actor_is_superuser": actor_is_superuser,
         },
     )
 
@@ -638,11 +732,20 @@ def staff_edit(request, user_id: int):
         pk=user_id,
         user_type=User.UserType.STAFF,
     )
+    if target_user.is_superuser and not request.user.is_superuser:
+        return render(
+            request,
+            "403.html",
+            {"denied_reason": "Only Superusers can edit Superuser accounts."},
+            status=403,
+        )
+
+    actor_is_superuser = bool(request.user.is_superuser)
     old_role = get_user_staff_role(target_user)
-    live_modules = get_live_modules()
-    current_explicit_modules = sorted(
-        m.module_key for m in target_user.module_access.all()
-    )
+    ops_modules = get_operations_modules()
+    fin_modules = get_finance_modules()
+    old_ops_map, old_fin_map = _get_explicit_category_maps(target_user)
+    old_finance_access = bool(target_user.has_finance_access)
 
     if request.method == "POST":
         form = StaffEditForm(
@@ -650,11 +753,28 @@ def staff_edit(request, user_id: int):
             actor=request.user,
             target_user=target_user,
         )
+        raw_role = request.POST.get("role") or old_role
+        ops_map, new_finance_access, fin_map = parse_module_matrix_from_post(
+            request.POST,
+            role=raw_role,
+            actor_is_superuser=actor_is_superuser,
+            existing_ops_map=old_ops_map,
+            existing_finance_access=old_finance_access,
+            existing_finance_map=old_fin_map,
+        )
         if form.is_valid():
             data = form.cleaned_data
             new_role = data["role"]
-            diff: dict = {"username": target_user.username}
+            ops_map, new_finance_access, fin_map = parse_module_matrix_from_post(
+                request.POST,
+                role=new_role,
+                actor_is_superuser=actor_is_superuser,
+                existing_ops_map=old_ops_map,
+                existing_finance_access=old_finance_access,
+                existing_finance_map=old_fin_map,
+            )
 
+            diff: dict = {"username": target_user.username}
             if target_user.first_name != data["first_name"]:
                 diff["first_name"] = {"old": target_user.first_name, "new": data["first_name"]}
             if target_user.last_name != data["last_name"]:
@@ -663,49 +783,80 @@ def staff_edit(request, user_id: int):
                 diff["email"] = {"old": target_user.email, "new": data["email"]}
             diff["role"] = {"old": old_role, "new": new_role}
 
+            ops_changed = old_ops_map != ops_map
+            finance_changed = (
+                actor_is_superuser
+                and not target_user.is_superuser
+                and (old_finance_access != new_finance_access or old_fin_map != fin_map)
+            )
+
             with transaction.atomic():
                 target_user.first_name = data["first_name"]
                 target_user.last_name = data["last_name"]
                 target_user.email = data["email"]
-                target_user.save(update_fields=["first_name", "last_name", "email"])
+                update_fields = ["first_name", "last_name", "email"]
+                if actor_is_superuser and not target_user.is_superuser:
+                    target_user.has_finance_access = new_finance_access
+                    update_fields.append("has_finance_access")
+                target_user.save(update_fields=update_fields)
                 _assign_single_staff_role(target_user, new_role)
 
-                if new_role == STAFF_ROLE_ADMIN:
-                    old_mods, _ = _sync_user_modules(
+                if not target_user.is_superuser:
+                    combined_map = {**ops_map, **fin_map}
+                    _sync_user_module_permissions(
                         target_user,
-                        [],
+                        combined_map,
                         granted_by=request.user,
                     )
-                    old_modules_log = ["ALL (Admin)"] if old_role == STAFF_ROLE_ADMIN else old_mods
-                    new_modules_log = ["ALL (Admin)"]
-                else:
-                    old_mods, new_mods = _sync_user_modules(
-                        target_user,
-                        data.get("modules") or [],
-                        granted_by=request.user,
-                    )
-                    old_modules_log = ["ALL (Admin)"] if old_role == STAFF_ROLE_ADMIN else old_mods
-                    new_modules_log = new_mods
 
-                modules_changed = old_modules_log != new_modules_log
-                if modules_changed:
-                    diff["old_modules"] = old_modules_log
-                    diff["new_modules"] = new_modules_log
+                if ops_changed and not target_user.is_superuser:
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="core",
+                        record_id=str(target_user.pk),
+                        action="USER_PERMISSIONS_UPDATED",
+                        diff_json={
+                            "username": target_user.username,
+                            "old_operations_modules": old_ops_map,
+                            "new_operations_modules": ops_map,
+                        },
+                    )
+
+                if finance_changed:
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="core",
+                        record_id=str(target_user.pk),
+                        action="USER_FINANCE_ACCESS_CHANGED",
+                        diff_json={
+                            "username": target_user.username,
+                            "has_finance_access": {
+                                "old": old_finance_access,
+                                "new": new_finance_access,
+                            },
+                            "finance_modules": {
+                                "old": old_fin_map,
+                                "new": fin_map,
+                            },
+                        },
+                    )
 
                 if old_role != new_role:
-                    action = "STAFF_ROLE_CHANGED"
-                elif modules_changed:
-                    action = "STAFF_MODULES_UPDATED"
-                else:
-                    action = "STAFF_UPDATED"
-
-                AuditLog.objects.create(
-                    actor=request.user,
-                    module="core",
-                    record_id=str(target_user.pk),
-                    action=action,
-                    diff_json=diff,
-                )
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="core",
+                        record_id=str(target_user.pk),
+                        action="STAFF_ROLE_CHANGED",
+                        diff_json=diff,
+                    )
+                elif not ops_changed and not finance_changed:
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="core",
+                        record_id=str(target_user.pk),
+                        action="STAFF_UPDATED",
+                        diff_json=diff,
+                    )
 
             messages.success(
                 request,
@@ -713,24 +864,28 @@ def staff_edit(request, user_id: int):
             )
             return redirect("staff_directory")
     else:
-        initial_modules = (
-            [m["key"] for m in live_modules]
-            if old_role == STAFF_ROLE_ADMIN
-            else current_explicit_modules
-        )
         form = StaffEditForm(
             initial={
                 "first_name": target_user.first_name,
                 "last_name": target_user.last_name,
                 "email": target_user.email,
                 "role": old_role,
-                "modules": initial_modules,
             },
             actor=request.user,
             target_user=target_user,
         )
+        ops_map = (
+            {m["key"]: ACCESS_EDIT for m in ops_modules}
+            if target_user.is_superuser
+            else old_ops_map
+        )
+        new_finance_access = True if target_user.is_superuser else old_finance_access
+        fin_map = (
+            {m["key"]: ACCESS_EDIT for m in fin_modules}
+            if target_user.is_superuser
+            else old_fin_map
+        )
 
-    selected_modules = set(form["modules"].value() or [])
     return render(
         request,
         "core/staff_edit.html",
@@ -738,8 +893,10 @@ def staff_edit(request, user_id: int):
             "form": form,
             "target_user": target_user,
             "current_role": old_role,
-            "live_modules": live_modules,
-            "selected_modules": selected_modules,
+            "ops_module_rows": _build_matrix_rows(ops_modules, ops_map),
+            "finance_module_rows": _build_matrix_rows(fin_modules, fin_map),
+            "has_finance_access_checked": new_finance_access,
+            "actor_is_superuser": actor_is_superuser,
             "is_self": target_user.pk == request.user.pk,
         },
     )
@@ -752,6 +909,13 @@ def staff_reset_password(request, user_id: int):
         pk=user_id,
         user_type=User.UserType.STAFF,
     )
+    if target_user.is_superuser and not request.user.is_superuser:
+        return render(
+            request,
+            "403.html",
+            {"denied_reason": "Only Superusers can reset a Superuser's password."},
+            status=403,
+        )
 
     if request.method == "POST":
         form = StaffPasswordResetForm(request.POST, target_user=target_user)
@@ -797,6 +961,13 @@ def staff_toggle_active(request, user_id: int):
             pk=user_id,
             user_type=User.UserType.STAFF,
         )
+        if target_user.is_superuser and not request.user.is_superuser:
+            return render(
+                request,
+                "403.html",
+                {"denied_reason": "Only Superusers can disable or reactivate Superuser accounts."},
+                status=403,
+            )
 
         if target_user.is_active:
             if target_user.pk == request.user.pk:

@@ -211,20 +211,31 @@
             </a>
             {% endif %}
 
-            {% if 'tif' in allowed_modules %}
-            <a href="{% url 'tif:dashboard' %}"
-               title="TIF Payments"
-               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/tif/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
-                <span class="flex items-center gap-3 min-w-0">
-                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" />
+            {% if has_finance_access and finance_nav_modules %}
+            <div data-finance-nav="true" class="pt-3 mt-2 border-t border-slate-800/80 space-y-1">
+                <div class="sidebar-hide-collapsed pb-1 px-3 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                    <svg class="h-3.5 w-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                     </svg>
-                    <span class="sidebar-label leading-snug">TIF Payments</span>
-                </span>
-                {% if '/ops/tif/' in path %}
-                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
-                {% endif %}
-            </a>
+                    <span>Finance</span>
+                </div>
+                {% for fin_mod in finance_nav_modules %}
+                {% url fin_mod.url_name as fin_url %}
+                <a href="{{ fin_url }}"
+                   title="{{ fin_mod.label }}"
+                   class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if fin_url and fin_url in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                    <span class="flex items-center gap-3 min-w-0">
+                        <svg class="h-5 w-5 shrink-0 text-emerald-400/90" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" />
+                        </svg>
+                        <span class="sidebar-label leading-snug">{{ fin_mod.label }}</span>
+                    </span>
+                    {% if fin_url and fin_url in path %}
+                        <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    {% endif %}
+                </a>
+                {% endfor %}
+            </div>
             {% endif %}
 
             {% if is_admin_staff %}
@@ -358,6 +369,16 @@
 
         <!-- Page Content -->
         <main class="flex-1 w-full max-w-none px-4 lg:px-6 py-5">
+            {% if current_module_is_readonly %}
+                <div data-readonly-banner="true"
+                     class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 flex items-center gap-2">
+                    <svg class="h-4 w-4 shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                    </svg>
+                    <span><strong>Read-Only Access</strong> &mdash; You can view, search, and export data in this module, but changes are disabled.</span>
+                </div>
+            {% endif %}
             {% if messages %}
                 <div class="mb-4 space-y-2">
                     {% for message in messages %}

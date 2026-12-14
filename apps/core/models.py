@@ -27,6 +27,11 @@ class User(AbstractUser):
         blank=True,
         db_index=True,
     )
+    has_finance_access = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Explicit Superuser-only grant allowing access to Finance-gated modules.",
+    )
 
     @property
     def primary_role_group(self) -> str:
@@ -64,12 +69,21 @@ class AuditLog(models.Model):
 
 
 class StaffModuleAccess(models.Model):
+    class AccessLevel(models.TextChoices):
+        READ_ONLY = "READ_ONLY", "Read-Only"
+        EDIT = "EDIT", "Edit"
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name="module_access",
     )
     module_key = models.CharField(max_length=50, db_index=True)
+    access_level = models.CharField(
+        max_length=12,
+        choices=AccessLevel.choices,
+        default=AccessLevel.EDIT,
+    )
     granted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -89,4 +103,4 @@ class StaffModuleAccess(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f"{self.user_id}:{self.module_key}"
+        return f"{self.user_id}:{self.module_key} ({self.access_level})"

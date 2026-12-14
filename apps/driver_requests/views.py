@@ -12,7 +12,6 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
-from apps.core.modules import is_admin_user
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.driver_requests.curb import fetch_cab_drivers_from_curb
@@ -35,8 +34,10 @@ from apps.driver_requests.models import (
     DriverChangeRequest,
 )
 from apps.driver_requests.permissions import (
+    driver_requests_admin_required,
     driver_requests_write_required,
     user_can_write_driver_requests,
+    user_is_driver_requests_admin,
 )
 from apps.driver_requests.services import (
     build_item_snapshot_kwargs,
@@ -405,7 +406,7 @@ def dashboard(request):
         "recon_rows": recon_rows,
         "recon_export_url": recon_export_url,
         "can_write": user_can_write_driver_requests(request.user),
-        "is_admin": is_admin_user(request.user),
+        "is_admin": user_is_driver_requests_admin(request.user),
         "fulfillment_steps": FULFILLMENT_STEPS,
         "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
         "export_url": f"{reverse('driver_requests:export')}?{filter_qs}",
@@ -436,7 +437,7 @@ def live_queue_partial(request):
             "page_obj": None,
             "kpis": get_driver_requests_kpis(),
             "can_write": user_can_write_driver_requests(request.user),
-            "is_admin": is_admin_user(request.user),
+            "is_admin": user_is_driver_requests_admin(request.user),
             "fulfillment_steps": FULFILLMENT_STEPS,
             "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
             "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{filter_qs}",
@@ -473,7 +474,7 @@ def _form_template_context(
 @driver_requests_write_required
 def new_request(request):
     """Create a new Add / Remove Drivers request with live Bekman's Rate Card lookup."""
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_driver_requests_admin(request.user)
     if request.method == "GET":
         initial_med = (request.GET.get("medallion") or "").strip().upper()
         form_values = {
@@ -603,7 +604,7 @@ def edit_request(request, pk: int):
         DriverChangeRequest.objects.prefetch_related("items").select_related("overridden_by"),
         pk=pk,
     )
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_driver_requests_admin(request.user)
 
     if request.method == "GET":
         existing_adds = [
@@ -888,7 +889,7 @@ def toggle_step(request, pk: int, step: str):
                 "active_tab": tab,
                 "kpis": kpis,
                 "can_write": True,
-                "is_admin": is_admin_user(request.user),
+                "is_admin": user_is_driver_requests_admin(request.user),
                 "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
             },
         )
@@ -959,7 +960,7 @@ def sync_curb_row(request, pk: int):
                 "active_tab": tab,
                 "kpis": kpis,
                 "can_write": True,
-                "is_admin": is_admin_user(request.user),
+                "is_admin": user_is_driver_requests_admin(request.user),
                 "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
             },
         )
@@ -1023,7 +1024,7 @@ def update_mvr(request, pk: int):
                 "active_tab": tab,
                 "kpis": get_driver_requests_kpis(),
                 "can_write": True,
-                "is_admin": is_admin_user(request.user),
+                "is_admin": user_is_driver_requests_admin(request.user),
                 "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
             },
         )
@@ -1072,7 +1073,7 @@ def cancel_request(request, pk: int):
     return redirect(reverse("driver_requests:dashboard") + "?tab=open")
 
 
-@admin_required
+@driver_requests_admin_required
 @require_POST
 def override_request(request, pk: int):
     """Dedicated Admin-only endpoint to set or clear Rate Card, Curb, and Net +/- overrides."""
@@ -1148,7 +1149,7 @@ def override_request(request, pk: int):
     return redirect("driver_requests:edit", pk=req_obj.pk)
 
 
-@admin_required
+@driver_requests_admin_required
 @require_POST
 def delete_request(request, pk: int):
     """Admin-only permanent deletion of a completed or cancelled request."""
@@ -1390,7 +1391,7 @@ def recheck_fleet_medallion(request, medallion: str):
                 "recon_summary": recon_summary,
                 "recon_filter": recon_filter,
                 "can_write": True,
-                "is_admin": is_admin_user(request.user),
+                "is_admin": user_is_driver_requests_admin(request.user),
             },
         )
 
@@ -1403,7 +1404,7 @@ def recheck_fleet_medallion(request, medallion: str):
     )
 
 
-@admin_required
+@driver_requests_admin_required
 @require_POST
 def toggle_fleet_exclude(request, medallion: str):
     """Admin-only Exclude / Restore toggle for non-Curb / CMT / storage cabs."""

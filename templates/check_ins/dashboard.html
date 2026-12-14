@@ -162,7 +162,7 @@
                                 <th class="px-3 py-2.5">Reason for Visit</th>
                                 <th class="px-3 py-2.5">Assigned Rep</th>
                                 <th class="px-3 py-2.5">Serviced By</th>
-                                {% if is_admin_staff %}
+                                {% if is_check_ins_admin %}
                                     <th class="px-3 py-2.5 text-right">Actions</th>
                                 {% endif %}
                             </tr>
@@ -195,7 +195,7 @@
                                     <td class="px-3 py-2.5 text-xs text-slate-700 max-w-xs">{{ rec.reason_for_visit|default:"-" }}</td>
                                     <td class="px-3 py-2.5 text-xs font-medium text-slate-800">{{ rec.assigned_to.name|default:"Unassigned" }}</td>
                                     <td class="px-3 py-2.5 text-xs text-slate-600">{{ rec.serviced_by.username|default:"-" }}</td>
-                                    {% if is_admin_staff %}
+                                    {% if is_check_ins_admin %}
                                         <td class="px-3 py-2.5 text-right whitespace-nowrap">
                                             <form method="post"
                                                   action="{% url 'check_ins:delete_record' rec.pk %}"

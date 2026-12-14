@@ -4,49 +4,32 @@ from django.conf import settings
 from django.contrib.auth.views import redirect_to_login
 from django.shortcuts import render
 
-from apps.core.models import User
-from apps.core.modules import ADMIN_GROUP_NAME, has_module_access, is_admin_user
-
-BALANCES_WRITE_GROUPS = (ADMIN_GROUP_NAME, "Operations")
+from apps.core.permissions import (
+    can_edit_module,
+    is_admin_user,
+    require_module_access,
+)
 
 
 def user_is_balances_admin(user) -> bool:
-    """Return True if user is an active STAFF Admin or superuser."""
-    return is_admin_user(user)
+    """Return True if user is an active STAFF Admin/superuser with EDIT access on balances."""
+    return bool(is_admin_user(user) and can_edit_module(user, "balances"))
 
 
 def user_can_write_balances(user) -> bool:
-    """Return True if user has balances module access and belongs to Admin or Operations."""
-    if not has_module_access(user, "balances"):
-        return False
-    if is_admin_user(user):
-        return True
-    return bool(
-        user.user_type == User.UserType.STAFF
-        and user.groups.filter(name__in=BALANCES_WRITE_GROUPS).exists()
-    )
+    """Return True if user has EDIT access on balances."""
+    return can_edit_module(user, "balances")
 
 
 def balances_write_required(view_func):
-    """Enforce balances module access PLUS Admin/Operations write role (Read-Only -> 403)."""
-
-    @wraps(view_func)
-    def _wrapped(request, *args, **kwargs):
-        if not request.user.is_authenticated:
-            return redirect_to_login(
-                request.get_full_path(),
-                login_url=settings.LOGIN_URL,
-            )
-        if not user_can_write_balances(request.user):
-            return render(request, "403.html", status=403)
-        return view_func(request, *args, **kwargs)
-
-    return _wrapped
+    """Enforce balances module EDIT access (NONE or READ_ONLY -> 403)."""
+    return require_module_access("balances", require_edit=True)(view_func)
 
 
 def balances_admin_required(view_func):
-    """Enforce Admin-only access on destructive Driver Balances actions (sheet delete)."""
+    """Enforce Admin-only + EDIT access on destructive Driver Balances actions (sheet delete)."""
 
+    @require_module_access("balances", require_edit=True)
     @wraps(view_func)
     def _wrapped(request, *args, **kwargs):
         if not request.user.is_authenticated:

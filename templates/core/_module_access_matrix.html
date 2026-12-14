@@ -1,0 +1,217 @@
+<!-- Per-Module Access Matrix (Operations) -->
+<div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3" data-ops-matrix="true">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-700">Operations Module Access</div>
+            <p class="text-xs text-slate-500 mt-0.5">
+                Assign per-module access: <strong>None</strong> (blocked), <strong>Read-Only</strong> (view/filter/CSV export only), or <strong>Edit</strong> (full operational control).
+            </p>
+        </div>
+        {% if not target_is_superuser %}
+            <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button"
+                        data-matrix-quick="NONE"
+                        class="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-[11px] font-semibold text-slate-600 hover:bg-slate-100 transition">
+                    All None
+                </button>
+                <button type="button"
+                        data-matrix-quick="READ_ONLY"
+                        class="px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 transition">
+                    All Read-Only
+                </button>
+                <button type="button"
+                        data-matrix-quick="EDIT"
+                        class="px-2.5 py-1 rounded-md border border-emerald-300 bg-emerald-50 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 transition">
+                    All Edit
+                </button>
+            </div>
+        {% endif %}
+    </div>
+
+    {% if target_is_superuser %}
+        <div class="rounded-lg bg-slate-900 text-white px-3.5 py-2.5 text-xs font-medium flex items-center gap-2">
+            <span>Superuser accounts automatically have full Edit access across all Operations and Finance modules.</span>
+        </div>
+    {% endif %}
+
+    <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-3.5 py-2.5">Module</th>
+                    <th class="px-3 py-2.5 text-center w-24">None</th>
+                    <th class="px-3 py-2.5 text-center w-28">Read-Only</th>
+                    <th class="px-3 py-2.5 text-center w-24">Edit</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for mod in ops_module_rows %}
+                    <tr class="hover:bg-slate-50/70">
+                        <td class="px-3.5 py-2.5">
+                            <div class="font-medium text-slate-900 text-sm">{{ mod.label }}</div>
+                            <div class="text-xs text-slate-500">{{ mod.description }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="NONE"
+                                       class="ops-matrix-radio h-4 w-4 text-slate-700 border-slate-300 focus:ring-slate-900"
+                                       {% if mod.level == 'NONE' %}checked{% endif %}
+                                       {% if target_is_superuser %}disabled{% endif %}>
+                            </label>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="READ_ONLY"
+                                       class="ops-matrix-radio h-4 w-4 text-amber-600 border-slate-300 focus:ring-amber-600"
+                                       {% if mod.level == 'READ_ONLY' %}checked{% endif %}
+                                       {% if target_is_superuser %}disabled{% endif %}>
+                            </label>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="EDIT"
+                                       class="ops-matrix-radio h-4 w-4 text-emerald-600 border-slate-300 focus:ring-emerald-600"
+                                       {% if mod.level == 'EDIT' %}checked{% endif %}
+                                       {% if target_is_superuser %}disabled{% endif %}>
+                            </label>
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Finance Gate Section (Strictly Superuser-Only) -->
+{% if actor_is_superuser %}
+<div class="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3" data-finance-gate-section="true">
+    <div class="flex items-start justify-between gap-3">
+        <div class="flex items-start gap-2.5">
+            <svg class="h-4 w-4 mt-0.5 shrink-0 text-emerald-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+            </svg>
+            <div>
+                <div class="text-xs font-semibold uppercase tracking-wider text-emerald-900">Finance Gate Access (Superuser Only)</div>
+                <p class="text-xs text-emerald-800/80 mt-0.5">
+                    Only Superusers can grant or revoke Finance access. Without this gate enabled, Finance modules are strictly hidden and blocked.
+                </p>
+            </div>
+        </div>
+    </div>
+
+    <label class="flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-white px-3.5 py-2.5 cursor-pointer">
+        <input type="checkbox"
+               name="has_finance_access"
+               id="id_has_finance_access"
+               value="1"
+               class="h-4 w-4 rounded border-emerald-400 text-emerald-700 focus:ring-emerald-600"
+               {% if has_finance_access_checked %}checked{% endif %}
+               {% if target_is_superuser %}disabled{% endif %}>
+        <span class="text-sm font-semibold text-slate-900">Authorize Finance Gate Access</span>
+    </label>
+
+    <div class="overflow-x-auto rounded-lg border border-emerald-200 bg-white">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-emerald-50/70 text-left text-[11px] font-semibold uppercase tracking-wider text-emerald-900">
+                <tr>
+                    <th class="px-3.5 py-2.5">Finance Module</th>
+                    <th class="px-3 py-2.5 text-center w-24">None</th>
+                    <th class="px-3 py-2.5 text-center w-28">Read-Only</th>
+                    <th class="px-3 py-2.5 text-center w-24">Edit</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for mod in finance_module_rows %}
+                    <tr class="hover:bg-slate-50/70">
+                        <td class="px-3.5 py-2.5">
+                            <div class="font-medium text-slate-900 text-sm">{{ mod.label }}</div>
+                            <div class="text-xs text-slate-500">{{ mod.description }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="NONE"
+                                       class="finance-matrix-radio h-4 w-4 text-slate-700 border-slate-300 focus:ring-slate-900"
+                                       {% if mod.level == 'NONE' %}checked{% endif %}
+                                       {% if target_is_superuser or not has_finance_access_checked %}disabled{% endif %}>
+                            </label>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="READ_ONLY"
+                                       class="finance-matrix-radio h-4 w-4 text-amber-600 border-slate-300 focus:ring-amber-600"
+                                       {% if mod.level == 'READ_ONLY' %}checked{% endif %}
+                                       {% if target_is_superuser or not has_finance_access_checked %}disabled{% endif %}>
+                            </label>
+                        </td>
+                        <td class="px-3 py-2.5 text-center">
+                            <label class="inline-flex items-center justify-center cursor-pointer">
+                                <input type="radio"
+                                       name="mod_{{ mod.key }}"
+                                       value="EDIT"
+                                       class="finance-matrix-radio h-4 w-4 text-emerald-600 border-slate-300 focus:ring-emerald-600"
+                                       {% if mod.level == 'EDIT' %}checked{% endif %}
+                                       {% if target_is_superuser or not has_finance_access_checked %}disabled{% endif %}>
+                            </label>
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+<script>
+(function () {
+    const opsRadios = Array.from(document.querySelectorAll(".ops-matrix-radio"));
+    const quickButtons = Array.from(document.querySelectorAll("[data-matrix-quick]"));
+    quickButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const targetVal = btn.getAttribute("data-matrix-quick");
+            opsRadios.forEach(function (radio) {
+                if (!radio.disabled && radio.value === targetVal) {
+                    radio.checked = true;
+                }
+            });
+        });
+    });
+
+    const roleSelect = document.getElementById("id_role");
+    if (roleSelect && opsRadios.length > 0 && !opsRadios[0].disabled) {
+        roleSelect.addEventListener("change", function () {
+            if (roleSelect.value === "Admin") {
+                opsRadios.forEach(function (radio) {
+                    if (radio.value === "EDIT") radio.checked = true;
+                });
+            }
+        });
+    }
+
+    const finToggle = document.getElementById("id_has_finance_access");
+    const finRadios = Array.from(document.querySelectorAll(".finance-matrix-radio"));
+    function syncFinanceMatrix() {
+        if (!finToggle) return;
+        const enabled = finToggle.checked && !finToggle.disabled;
+        finRadios.forEach(function (radio) {
+            radio.disabled = !enabled;
+            if (!enabled && radio.value === "NONE") {
+                radio.checked = true;
+            }
+        });
+    }
+    if (finToggle) {
+        finToggle.addEventListener("change", syncFinanceMatrix);
+        syncFinanceMatrix();
+    }
+})();
+</script>

@@ -21,8 +21,22 @@ def _make_user(username: str, role: str, *, modules: list[str] | None = None) ->
         is_superuser=False,
     )
     user.groups.add(group)
-    for key in modules or []:
-        StaffModuleAccess.objects.get_or_create(user=user, module_key=key)
+    level = (
+        StaffModuleAccess.AccessLevel.EDIT
+        if role in ("Admin", "Operations")
+        else StaffModuleAccess.AccessLevel.READ_ONLY
+    )
+    keys = (
+        ["savings", "contracts", "driver_audit", "hack_ups", "balances", "check_ins", "driver_requests", "sms"]
+        if role == "Admin" and modules is None
+        else (modules or [])
+    )
+    for key in keys:
+        StaffModuleAccess.objects.update_or_create(
+            user=user,
+            module_key=key,
+            defaults={"access_level": level},
+        )
     return user
 
 

@@ -127,9 +127,15 @@ class Command(BaseCommand):
                 and not spec["is_superuser"]
                 and spec["group"] != "Admin"
             ):
-                StaffModuleAccess.objects.get_or_create(
+                level = (
+                    StaffModuleAccess.AccessLevel.EDIT
+                    if spec["group"] == "Operations"
+                    else StaffModuleAccess.AccessLevel.READ_ONLY
+                )
+                StaffModuleAccess.objects.update_or_create(
                     user=user,
                     module_key="contracts",
+                    defaults={"access_level": level},
                 )
 
             status = "created" if created else "updated"
