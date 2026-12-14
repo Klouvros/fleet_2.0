@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+
+{% block title %}TIF Settings · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+            Configure WAV auto-detection keywords, TLC TIF application alert emails, program payout defaults, and annual forecast assumptions.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-6">
+        <form method="post" action="{% url 'tif_settings:tif_settings' %}" class="space-y-6">
+            {% csrf_token %}
+
+            <!-- 1. WAV Detection & Application Alert Email -->
+            <div class="space-y-4 pb-5 border-b border-slate-200">
+                <h2 class="text-base font-semibold text-slate-900">WAV Auto-Detection &amp; Application Alerts</h2>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                        <label for="id_wav_model_keywords" class="block text-xs font-semibold text-slate-700 mb-1">
+                            WAV Model Keywords (comma-separated, case-insensitive)
+                        </label>
+                        <input type="text" name="wav_model_keywords" id="id_wav_model_keywords" required
+                               value="{{ form.wav_model_keywords.value|default:'Sienna, Transit, NV200' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                        {% if form.wav_model_keywords.errors %}
+                            <p class="mt-1 text-xs text-red-600">{{ form.wav_model_keywords.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+                    <div>
+                        <label for="id_app_notification_recipients" class="block text-xs font-semibold text-slate-700 mb-1">
+                            Application Alert Email Recipients (comma-separated)
+                        </label>
+                        <input type="text" name="app_notification_recipients" id="id_app_notification_recipients"
+                               value="{{ form.app_notification_recipients.value|default:'' }}"
+                               placeholder="ops@qmltaxi.com, billing@qmltaxi.com"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap gap-6">
+                    <label class="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
+                        <input type="checkbox" name="auto_create_on_hack_up" {% if form.auto_create_on_hack_up.value %}checked{% endif %}
+                               class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Auto-create TIF Enrollment when a WAV completes Hack-Up</span>
+                    </label>
+                    <label class="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
+                        <input type="checkbox" name="app_email_enabled" {% if form.app_email_enabled.value %}checked{% endif %}
+                               class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Send automated TLC TIF application alert email</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- 2. Program Defaults -->
+            <div class="space-y-4 pb-5 border-b border-slate-200">
+                <h2 class="text-base font-semibold text-slate-900">TLC TIF Program Defaults</h2>
+                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+                    <div>
+                        <label for="id_default_hack_up_amount" class="block text-xs font-semibold text-slate-700 mb-1">Default Hack-Up Grant ($)</label>
+                        <input type="number" step="0.01" name="default_hack_up_amount" id="id_default_hack_up_amount" required
+                               value="{{ form.default_hack_up_amount.value|default:'20000.00' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                    <div>
+                        <label for="id_default_quarterly_rate" class="block text-xs font-semibold text-slate-700 mb-1">Default Quarterly Rate ($)</label>
+                        <input type="number" step="0.01" name="default_quarterly_rate" id="id_default_quarterly_rate" required
+                               value="{{ form.default_quarterly_rate.value|default:'625.00' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                    <div>
+                        <label for="id_trip_threshold" class="block text-xs font-semibold text-slate-700 mb-1">Quarterly Trip Threshold</label>
+                        <input type="number" name="trip_threshold" id="id_trip_threshold" min="1" required
+                               value="{{ form.trip_threshold.value|default:'750' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                    <div>
+                        <label for="id_missing_payment_grace_days" class="block text-xs font-semibold text-slate-700 mb-1">Missing Payment Grace (Days)</label>
+                        <input type="number" name="missing_payment_grace_days" id="id_missing_payment_grace_days" min="1" required
+                               value="{{ form.missing_payment_grace_days.value|default:'75' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                </div>
+            </div>
+
+            <!-- 3. Annual Forecast Defaults -->
+            <div class="space-y-4">
+                <h2 class="text-base font-semibold text-slate-900">Annual TIF Income Forecast Defaults</h2>
+                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+                    <div>
+                        <label for="id_forecast_fleet_scope" class="block text-xs font-semibold text-slate-700 mb-1">Forecast Fleet Scope</label>
+                        <select name="forecast_fleet_scope" id="id_forecast_fleet_scope"
+                                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                            {% for val, label in form.fields.forecast_fleet_scope.choices %}
+                                <option value="{{ val }}" {% if form.forecast_fleet_scope.value == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="id_operational_miss_rate_pct" class="block text-xs font-semibold text-slate-700 mb-1">Operational Miss Rate (%)</label>
+                        <input type="number" step="0.01" name="operational_miss_rate_pct" id="id_operational_miss_rate_pct" required
+                               value="{{ form.operational_miss_rate_pct.value|default:'25.00' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                        <p class="mt-0.5 text-[11px] text-slate-500">25% miss = 75% realization</p>
+                    </div>
+                    <div>
+                        <label for="id_estimated_growth_rate_pct" class="block text-xs font-semibold text-slate-700 mb-1">Estimated Fleet Growth (%)</label>
+                        <input type="number" step="0.01" name="estimated_growth_rate_pct" id="id_estimated_growth_rate_pct" required
+                               value="{{ form.estimated_growth_rate_pct.value|default:'10.00' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                    <div>
+                        <label for="id_retirement_years" class="block text-xs font-semibold text-slate-700 mb-1">Retirement Cycle (Years)</label>
+                        <input type="number" step="0.01" name="retirement_years" id="id_retirement_years" required
+                               value="{{ form.retirement_years.value|default:'7.00' }}"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono">
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 pt-2">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Save TIF Settings
+                </button>
+                <a href="{% url 'tif:dashboard' %}"
+                   class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                    Open TIF Payments
+                </a>
+                {% if config.updated_at %}
+                    <span class="text-xs text-slate-500">
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A T" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

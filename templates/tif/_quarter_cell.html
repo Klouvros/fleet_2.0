@@ -1,0 +1,29 @@
+{% if qrec %}
+    <a href="{% url 'tif:enrollment_detail' qrec.enrollment_id %}#quarter-{{ qrec.pk }}"
+       class="block rounded-lg px-2 py-1.5 border text-center transition hover:opacity-90 {% if qrec.status == 'PAID' %}bg-emerald-50 border-emerald-200 text-emerald-800{% elif qrec.status == 'SHORT_TRIPS' %}bg-orange-50 border-orange-200 text-orange-800{% elif qrec.status == 'MISSING_PAYMENT' %}bg-red-50 border-red-300 text-red-800{% elif qrec.status == 'PENDING_PAYOUT' %}bg-blue-50 border-blue-200 text-blue-800{% elif qrec.status == 'HELD' %}bg-amber-50 border-amber-300 text-amber-900{% elif qrec.status == 'NOT_EXPECTED' %}bg-slate-100 border-slate-200 text-slate-500{% else %}bg-white border-slate-200 text-slate-600{% endif %}">
+        <div class="text-[11px] font-bold whitespace-nowrap">
+            {% if qrec.status == "PAID" %}
+                ${{ qrec.paid_amount|floatformat:0 }}
+            {% elif qrec.status == "SHORT_TRIPS" %}
+                Short Trips
+            {% elif qrec.status == "MISSING_PAYMENT" %}
+                Missing Pay
+            {% elif qrec.status == "PENDING_PAYOUT" %}
+                Pending
+            {% elif qrec.status == "HELD" %}
+                Held
+            {% elif qrec.status == "NOT_EXPECTED" %}
+                N/A
+            {% else %}
+                Open
+            {% endif %}
+        </div>
+        {% if qrec.effective_trips > 0 or qrec.status == "SHORT_TRIPS" or qrec.status == "MISSING_PAYMENT" or qrec.status == "PENDING_PAYOUT" %}
+            <div class="text-[10px] font-mono opacity-80 whitespace-nowrap">
+                {{ qrec.effective_trips }} trips
+            </div>
+        {% endif %}
+    </a>
+{% else %}
+    <span class="text-slate-300 text-center block">—</span>
+{% endif %}

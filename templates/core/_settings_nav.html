@@ -29,6 +29,10 @@
            class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/justcall/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             JustCall SMS
         </a>
+        <a href="{% url 'tif_settings:tif_settings' %}"
+           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/tif/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            TIF Settings
+        </a>
     </nav>
 </div>
 {% endwith %}

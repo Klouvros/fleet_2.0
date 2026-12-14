@@ -14,6 +14,7 @@ urlpatterns = [
     path("settings/slack/", include("apps.check_ins.settings_urls")),
     path("settings/curb/", include("apps.driver_requests.settings_urls")),
     path("settings/justcall/", include("apps.sms.settings_urls")),
+    path("settings/tif/", include("apps.tif.settings_urls")),
     path("settings/", include("apps.notifications.urls")),
     path("contracts/", include("apps.contracts.urls")),
     path("driver-audit/", include("apps.driver_audit.urls")),
@@ -23,4 +24,5 @@ urlpatterns = [
     path("check-ins/", include("apps.check_ins.urls")),
     path("add-remove-drivers/", include("apps.driver_requests.urls")),
     path("sms/", include("apps.sms.urls")),
+    path("tif/", include("apps.tif.urls")),
 ]

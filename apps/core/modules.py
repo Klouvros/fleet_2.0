@@ -59,6 +59,13 @@ MODULE_REGISTRY = (
         "url_name": "sms:dashboard",
         "is_live": True,
     },
+    {
+        "key": "tif",
+        "label": "TIF Payments",
+        "description": "TLC TIF WAV hack-up grants, 16-quarter operational payments, live 750-trip pace tracker, Bank ACH posting, and annual revenue forecast.",
+        "url_name": "tif:dashboard",
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}

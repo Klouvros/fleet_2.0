@@ -47,6 +47,7 @@ from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
+from apps.tif.services import get_tif_ops_scorecard_summary
 
 
 @require_GET
@@ -73,6 +74,7 @@ def ops_dashboard(request):
     can_access_check_ins = has_module_access(request.user, "check_ins")
     can_access_driver_requests = has_module_access(request.user, "driver_requests")
     can_access_sms = has_module_access(request.user, "sms")
+    can_access_tif = has_module_access(request.user, "tif")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -379,6 +381,47 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_tif:
+        try:
+            tif_summary = get_tif_ops_scorecard_summary()
+        except DatabaseError:
+            tif_summary = {
+                "pending_app_count": 0,
+                "missing_payment_count": 0,
+                "overdue_hack_up_count": 0,
+                "total_count": 0,
+            }
+        pending_app = int(tif_summary.get("pending_app_count", 0))
+        missing_pay = int(tif_summary.get("missing_payment_count", 0))
+        overdue_hu = int(tif_summary.get("overdue_hack_up_count", 0))
+        tif_total = pending_app + missing_pay + overdue_hu
+        if tif_total > 0:
+            tif_details: list[str] = []
+            if pending_app > 0:
+                tif_details.append(
+                    f"{pending_app} WAV{'s' if pending_app != 1 else ''} pending TIF application"
+                )
+            if missing_pay > 0:
+                tif_details.append(
+                    f"{missing_pay} missing quarterly payment{'s' if missing_pay != 1 else ''} (>=750 trips)"
+                )
+            if overdue_hu > 0:
+                tif_details.append(
+                    f"{overdue_hu} overdue hack-up payout{'s' if overdue_hu != 1 else ''} (>45d)"
+                )
+            attention_cards.append(
+                {
+                    "key": "tif_payments",
+                    "module_label": "TIF Payments",
+                    "title": "TIF Payments",
+                    "count": tif_total,
+                    "severity": "red" if (missing_pay > 0 or overdue_hu > 0) else "amber",
+                    "details": tif_details,
+                    "url": reverse("tif:dashboard") + "?tab=tracker",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -390,6 +433,7 @@ def ops_dashboard(request):
         "can_access_check_ins": can_access_check_ins,
         "can_access_driver_requests": can_access_driver_requests,
         "can_access_sms": can_access_sms,
+        "can_access_tif": can_access_tif,
     }
     return render(request, "ops/dashboard.html", context)
 

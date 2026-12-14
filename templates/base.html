@@ -211,6 +211,22 @@
             </a>
             {% endif %}
 
+            {% if 'tif' in allowed_modules %}
+            <a href="{% url 'tif:dashboard' %}"
+               title="TIF Payments"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/tif/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">TIF Payments</span>
+                </span>
+                {% if '/ops/tif/' in path %}
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
             {% if is_admin_staff %}
             <a href="{% url 'notifications:email_settings' %}"
                title="Settings"
