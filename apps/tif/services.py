@@ -17,6 +17,7 @@ from django.utils import timezone
 from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.driver_requests.models import CurbApiSettings
+from apps.hack_ups.models import HackUpVehicle
 from apps.notifications.services import send_configured_email
 from apps.pos_mirror.models import PosMedallion
 from apps.tif.curb_trips import fetch_cab_trips_range
@@ -96,8 +97,13 @@ def is_wav_model(model_text: str, settings_obj: TifSettings | None = None) -> bo
 
 
 def generate_enrollment_quarters(enrollment: TifEnrollment) -> list[TifQuarterRecord]:
-    """Idempotently generate up to max_quarters (16) quarterly slots starting at initial_hack_up_date."""
-    start_date = enrollment.initial_hack_up_date or eastern_today()
+    """
+    Idempotently generate up to max_quarters (16) quarterly slots starting at initial_hack_up_date.
+    If initial_hack_up_date is not set yet, waits until staff confirm/enter the hack-up date.
+    """
+    if not enrollment.initial_hack_up_date:
+        return list(enrollment.quarters.order_by("year", "quarter"))
+    start_date = enrollment.initial_hack_up_date
     start_year, start_qtr = date_to_quarter(start_date)
     total_slots = max(1, int(enrollment.max_quarters or 16))
 
@@ -345,6 +351,346 @@ def handle_hack_up_completed(hack_up, actor=None) -> TifEnrollment | None:
         send_tif_application_email(enrollment, settings_obj=cfg, actor=actor)
 
     return enrollment
+
+
+# ============================================================================
+# Bekman's WAV Auto-Population & Sync Engine
+# ============================================================================
+
+def _format_pos_medallion_model(pm: PosMedallion) -> str:
+    parts = [
+        (pm.make_year or "").strip(),
+        (pm.maker or "").strip(),
+        (pm.model or "").strip(),
+    ]
+    return " ".join(p for p in parts if p)[:100]
+
+
+def _pick_matching_hack_up(
+    candidates: list[HackUpVehicle],
+    pm_vin: str,
+    already_linked_ids: set[int],
+) -> tuple[HackUpVehicle | None, date | None]:
+    """
+    Choose the best matching HackUpVehicle for an active Bekman's WAV.
+    Returns (linkable_hack_up_or_None, completed_hack_up_date_or_None).
+    """
+    if not candidates:
+        return None, None
+
+    matched = None
+    if pm_vin:
+        for hu in candidates:
+            if (hu.vin or "").strip().upper() == pm_vin:
+                matched = hu
+                break
+    if matched is None:
+        for hu in candidates:
+            if hu.hack_up and hu.hack_up_date:
+                matched = hu
+                break
+    if matched is None:
+        matched = candidates[0]
+
+    hu_date = matched.hack_up_date if (matched and matched.hack_up_date) else None
+    linkable = matched if (matched and matched.pk not in already_linked_ids) else None
+    return linkable, hu_date
+
+
+def sync_tif_enrollments_from_bekmans(*, send_emails: bool = True, actor=None) -> dict:
+    """
+    Auto-populate and synchronize TifEnrollment records from active Bekman's WAVs in pos_mirror.pos_medallions.
+    - Empty-mirror guard: aborts cleanly if 0 ACTIVE PosMedallions exist.
+    - Baseline mode (0 existing TifEnrollments): imports active WAVs as ACTIVE (or EXPIRED if >1462d old)
+      without sending application alert emails.
+    - Ongoing mode: auto-creates newly appearing WAVs as PENDING_APP (+ sends alert email),
+      detects VIN re-hacks on the same medallion (closes prior cycle REMOVED and opens fresh PENDING_APP cycle),
+      marks removed/converted non-WAVs REMOVED (preserving OWNER_DIRECT), and refreshes metadata without
+      overwriting staff confirmations.
+    """
+    try:
+        has_active = PosMedallion.objects.filter(status__iexact="ACTIVE").exists()
+    except DatabaseError as exc:
+        logger.warning("Skipping Bekman's WAV TIF sync due to DB error: %s", exc)
+        return {
+            "skipped": True,
+            "reason": "Bekman's pos_medallions mirror is unavailable.",
+            "active_count": 0,
+            "created_count": 0,
+            "removed_count": 0,
+            "rehack_count": 0,
+            "updated_count": 0,
+            "emails_sent": 0,
+        }
+
+    if not has_active:
+        return {
+            "skipped": True,
+            "reason": "Empty pos_medallions mirror (0 ACTIVE medallions).",
+            "active_count": 0,
+            "created_count": 0,
+            "removed_count": 0,
+            "rehack_count": 0,
+            "updated_count": 0,
+            "emails_sent": 0,
+        }
+
+    settings_obj = TifSettings.get_solo()
+    today_ny = eastern_today()
+    is_baseline = not TifEnrollment.objects.exists()
+
+    # Load active WAVs from pos_mirror.pos_medallions
+    active_wav_map: dict[str, PosMedallion] = {}
+    for pm in PosMedallion.objects.filter(status__iexact="ACTIVE").order_by("medallion_no", "-taxi_id"):
+        med_key = (pm.medallion_no or "").strip().upper()
+        if not med_key or med_key in active_wav_map:
+            continue
+        model_check_text = f"{pm.maker or ''} {pm.model or ''}"
+        if is_wav_model(model_check_text, settings_obj=settings_obj):
+            active_wav_map[med_key] = pm
+
+    # Preload HackUpVehicles newest first by normalized medallion_no
+    hack_ups_by_med: dict[str, list[HackUpVehicle]] = {}
+    for hu in HackUpVehicle.objects.exclude(medallion_no="").order_by("-hack_up_date", "-created_at", "-id"):
+        m_key = (hu.medallion_no or "").strip().upper()
+        if m_key:
+            hack_ups_by_med.setdefault(m_key, []).append(hu)
+
+    already_linked_hu_ids = set(
+        TifEnrollment.objects.filter(hack_up__isnull=False).values_list("hack_up_id", flat=True)
+    )
+
+    open_statuses = [
+        TifEnrollment.Status.PENDING_APP,
+        TifEnrollment.Status.APP_SENT,
+        TifEnrollment.Status.ACTIVE,
+        TifEnrollment.Status.OWNER_DIRECT,
+    ]
+    open_by_med: dict[str, list[TifEnrollment]] = {}
+    for enr in TifEnrollment.objects.filter(status__in=open_statuses).order_by("-initial_hack_up_date", "-id"):
+        open_by_med.setdefault(enr.medallion_no.upper(), []).append(enr)
+
+    # Also track EXPIRED enrollments so a 4+ year old WAV still driving on the same VIN
+    # does NOT spawn duplicate PENDING_APP cycles (only a NEW VIN triggers a fresh cycle).
+    expired_by_med: dict[str, list[TifEnrollment]] = {}
+    for enr in TifEnrollment.objects.filter(status=TifEnrollment.Status.EXPIRED).order_by("-initial_hack_up_date", "-id"):
+        expired_by_med.setdefault(enr.medallion_no.upper(), []).append(enr)
+
+    removed_count = 0
+    created_count = 0
+    rehack_count = 0
+    updated_count = 0
+    emails_to_send: list[TifEnrollment] = []
+
+    with transaction.atomic():
+        # A. Handle Removals / Non-WAV Conversions (preserve OWNER_DIRECT)
+        for med_no, enr_list in open_by_med.items():
+            if med_no in active_wav_map:
+                continue
+            for enr in enr_list:
+                if enr.status == TifEnrollment.Status.OWNER_DIRECT:
+                    continue
+                old_status = enr.status
+                enr.status = TifEnrollment.Status.REMOVED
+                enr.removed_date = enr.removed_date or today_ny
+                if actor is not None:
+                    enr.updated_by = actor
+                enr.save(update_fields=["status", "removed_date", "updated_by", "updated_at"])
+
+                enr.quarters.filter(
+                    status=TifQuarterRecord.Status.UPCOMING,
+                    paid_amount=Decimal("0.00"),
+                ).update(status=TifQuarterRecord.Status.NOT_EXPECTED)
+
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="tif",
+                    record_id=str(enr.pk),
+                    action="TIF_ENROLLMENT_AUTO_REMOVED",
+                    diff_json={
+                        "medallion_no": enr.medallion_no,
+                        "status": {"old": old_status, "new": enr.status},
+                        "removed_date": enr.removed_date.isoformat(),
+                    },
+                )
+                removed_count += 1
+
+        # B. Handle Active WAVs (Refresh, VIN Re-Hacks, New Enrollments)
+        for med_no, pm in active_wav_map.items():
+            pm_vin = (pm.vin or "").strip().upper()[:40]
+            pm_model = _format_pos_medallion_model(pm)
+            existing_open = open_by_med.get(med_no, [])
+            existing_expired = expired_by_med.get(med_no, [])
+
+            needs_new_enrollment = False
+            rehack_prior_vin = ""
+
+            if existing_open:
+                primary_enr = existing_open[0]
+                enr_vin = (primary_enr.vin or "").strip().upper()
+
+                if enr_vin and pm_vin and enr_vin != pm_vin:
+                    # Case 2: VIN Re-Hack on the same medallion!
+                    rehack_prior_vin = enr_vin
+                    for old_enr in existing_open:
+                        old_status = old_enr.status
+                        old_enr.status = TifEnrollment.Status.REMOVED
+                        old_enr.removed_date = old_enr.removed_date or today_ny
+                        if actor is not None:
+                            old_enr.updated_by = actor
+                        old_enr.save(update_fields=["status", "removed_date", "updated_by", "updated_at"])
+                        old_enr.quarters.filter(
+                            status=TifQuarterRecord.Status.UPCOMING,
+                            paid_amount=Decimal("0.00"),
+                        ).update(status=TifQuarterRecord.Status.NOT_EXPECTED)
+                        AuditLog.objects.create(
+                            actor=actor,
+                            module="tif",
+                            record_id=str(old_enr.pk),
+                            action="TIF_ENROLLMENT_REHACK_CLOSED",
+                            diff_json={
+                                "medallion_no": old_enr.medallion_no,
+                                "old_vin": old_enr.vin,
+                                "new_vin": pm_vin,
+                                "status": {"old": old_status, "new": old_enr.status},
+                            },
+                        )
+                    rehack_count += 1
+                    needs_new_enrollment = True
+                else:
+                    # Case 1: Matching VIN (or blank VIN on either side) -> refresh metadata only
+                    changed_fields: list[str] = []
+                    if pm_model and primary_enr.vehicle_model != pm_model:
+                        primary_enr.vehicle_model = pm_model
+                        changed_fields.append("vehicle_model")
+                    if pm_vin and not enr_vin:
+                        primary_enr.vin = pm_vin
+                        changed_fields.append("vin")
+                    if (
+                        primary_enr.expiration_date
+                        and primary_enr.expiration_date < today_ny
+                        and primary_enr.status == TifEnrollment.Status.ACTIVE
+                    ):
+                        primary_enr.status = TifEnrollment.Status.EXPIRED
+                        changed_fields.append("status")
+
+                    if changed_fields:
+                        changed_fields.append("updated_at")
+                        primary_enr.save(update_fields=changed_fields)
+                        updated_count += 1
+            elif existing_expired:
+                # Same WAV car still on road past 4-year expiration: keep EXPIRED unless VIN changed (re-hack!)
+                latest_exp = existing_expired[0]
+                exp_vin = (latest_exp.vin or "").strip().upper()
+                if exp_vin and pm_vin and exp_vin != pm_vin:
+                    rehack_prior_vin = exp_vin
+                    rehack_count += 1
+                    needs_new_enrollment = True
+                else:
+                    changed_fields = []
+                    if pm_model and latest_exp.vehicle_model != pm_model:
+                        latest_exp.vehicle_model = pm_model
+                        changed_fields.append("vehicle_model")
+                    if pm_vin and not exp_vin:
+                        latest_exp.vin = pm_vin
+                        changed_fields.append("vin")
+                    if changed_fields:
+                        changed_fields.append("updated_at")
+                        latest_exp.save(update_fields=changed_fields)
+                        updated_count += 1
+            else:
+                needs_new_enrollment = True
+
+            if needs_new_enrollment:
+                # Case 3: Create fresh TifEnrollment cycle
+                matched_hu, hu_date = _pick_matching_hack_up(
+                    hack_ups_by_med.get(med_no, []),
+                    pm_vin,
+                    already_linked_hu_ids,
+                )
+                if matched_hu is not None:
+                    already_linked_hu_ids.add(matched_hu.pk)
+
+                if is_baseline:
+                    if hu_date and (hu_date + timedelta(days=1462)) < today_ny:
+                        init_status = TifEnrollment.Status.EXPIRED
+                    else:
+                        init_status = TifEnrollment.Status.ACTIVE
+                else:
+                    init_status = TifEnrollment.Status.PENDING_APP
+
+                note_text = f"Re-hacked from prior VIN {rehack_prior_vin}" if rehack_prior_vin else ""
+                new_enr = TifEnrollment.objects.create(
+                    medallion_no=med_no,
+                    vin=pm_vin,
+                    vehicle_model=pm_model,
+                    hack_up=matched_hu,
+                    status=init_status,
+                    initial_hack_up_date=hu_date,
+                    expected_hack_up_amount=settings_obj.default_hack_up_amount,
+                    expected_quarterly_rate=settings_obj.default_quarterly_rate,
+                    max_quarters=16,
+                    former_medallion=med_no if rehack_prior_vin else "",
+                    notes=note_text,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+                if new_enr.initial_hack_up_date:
+                    generate_enrollment_quarters(new_enr)
+
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="tif",
+                    record_id=str(new_enr.pk),
+                    action="TIF_ENROLLMENT_AUTO_CREATED",
+                    diff_json={
+                        "medallion_no": new_enr.medallion_no,
+                        "vin": new_enr.vin,
+                        "vehicle_model": new_enr.vehicle_model,
+                        "status": new_enr.status,
+                        "is_baseline": is_baseline,
+                        "is_rehack": bool(rehack_prior_vin),
+                    },
+                )
+                created_count += 1
+                if not is_baseline and send_emails and settings_obj.app_email_enabled:
+                    emails_to_send.append(new_enr)
+
+    emails_sent = 0
+    for enr in emails_to_send:
+        res = send_tif_application_email(enr, settings_obj=settings_obj, actor=actor)
+        if res.get("sent"):
+            emails_sent += 1
+
+    return {
+        "skipped": False,
+        "reason": "",
+        "is_baseline": is_baseline,
+        "active_count": len(active_wav_map),
+        "created_count": created_count,
+        "removed_count": removed_count,
+        "rehack_count": rehack_count,
+        "updated_count": updated_count,
+        "emails_sent": emails_sent,
+    }
+
+
+def safe_sync_tif_enrollments_from_bekmans(*, send_emails: bool = True, actor=None) -> dict:
+    """Wrapper ensuring Bekman's WAV sync never throws a 500 on /ops/ or /ops/tif/."""
+    try:
+        return sync_tif_enrollments_from_bekmans(send_emails=send_emails, actor=actor)
+    except DatabaseError as exc:
+        logger.warning("safe_sync_tif_enrollments_from_bekmans skipped: %s", exc)
+        return {
+            "skipped": True,
+            "reason": "Database error during WAV sync.",
+            "active_count": 0,
+            "created_count": 0,
+            "removed_count": 0,
+            "rehack_count": 0,
+            "updated_count": 0,
+            "emails_sent": 0,
+        }
 
 
 # ============================================================================
