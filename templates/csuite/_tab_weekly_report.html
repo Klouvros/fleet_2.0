@@ -1,0 +1,262 @@
+{% with wr=weekly_report %}
+{% if not wr.has_data %}
+    <div class="bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
+        <h2 class="text-base font-semibold text-slate-900">No Weekly Report Data Yet</h2>
+        <p class="mt-1 text-sm text-slate-500">
+            Import <code>QML - CSUITE FINANCIALS.xlsx</code> to preload historical weeks or wait for Bekman's receipt summaries &amp; Curb settlements to sync.
+        </p>
+    </div>
+{% else %}
+    {% with w=wr.week comp=wr.comparative grp=wr.growth_panel fwd=wr.forward %}
+    <!-- Toolbar: Week Picker & Print Brief -->
+    <div class="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+        <form method="get" action="{% url 'csuite:dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="tab" value="weekly_report">
+            <label for="wr_week_end" class="text-xs font-semibold uppercase tracking-wider text-slate-500">Week Ending</label>
+            <select id="wr_week_end"
+                    name="week_end"
+                    onchange="this.form.submit()"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800">
+                {% for opt in wr.available_weeks %}
+                    <option value="{{ opt.week_end|date:'Y-m-d' }}" {% if opt.week_end == w.week_end %}selected{% endif %}>
+                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({{ opt.source }})
+                    </option>
+                {% endfor %}
+            </select>
+            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if w.source == 'LIVE' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}">
+                {% if w.source == 'LIVE' %}Live Sync{% else %}Archived Workbook{% endif %}
+            </span>
+        </form>
+        <div class="flex items-center gap-2">
+            <a href="{% url 'csuite:weekly_report_print' %}?week_end={{ w.week_end|date:'Y-m-d' }}"
+               target="_blank"
+               rel="noopener"
+               class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
+                Print Executive Brief
+            </a>
+        </div>
+    </div>
+
+    <!-- Header KPI Strip -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Week #</div>
+            <div class="mt-1 text-xl font-bold text-slate-900">Wk {{ w.week_number }}</div>
+            <div class="text-[11px] text-slate-500">{{ w.week_end|date:"M j, Y" }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Medallions Paid Out</div>
+            <div class="mt-1 text-xl font-bold text-slate-900">{{ w.meds_paid_out }}</div>
+            <div class="text-[11px] text-slate-500">of {{ w.current_medallions }} fleet</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Avg Lease Charge</div>
+            <div class="mt-1 text-xl font-bold text-slate-900">${{ w.actual_lease_charged|floatformat:"2g" }}</div>
+            <div class="text-[11px] text-slate-500">6-wk avg ${{ comp.lease_avg6|floatformat:"2g" }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">CC / Medallion</div>
+            <div class="mt-1 text-xl font-bold text-slate-900">${{ w.cc_per_med|floatformat:"2g" }}</div>
+            <div class="text-[11px] text-slate-500">Rate {{ wr.cc_rate_pct|floatformat:2 }}%</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Free Cash Flow</div>
+            <div class="mt-1 text-xl font-bold {% if w.cash_flow >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                ${{ w.cash_flow|floatformat:"2g" }}
+            </div>
+            <div class="text-[11px] text-slate-500">YTD ${{ w.net_cash_flow_ytd|floatformat:"0g" }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Weekly Net Profit</div>
+            <div class="mt-1 text-xl font-bold {% if w.net_profit >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                ${{ w.net_profit|floatformat:"2g" }}
+            </div>
+            <div class="text-[11px] text-slate-500">After exec add-backs</div>
+        </div>
+    </div>
+
+    <!-- Main 2-Column Executive Weekly Report -->
+    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <!-- Left 7 Cols: Structured Weekly P&L Statement -->
+        <section class="xl:col-span-7 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                <h2 class="text-sm font-semibold text-slate-900">Executive Weekly P&amp;L Statement</h2>
+                <span class="text-xs text-slate-500">{{ w.week_start|date:"M j" }} &ndash; {{ w.week_end|date:"M j, Y" }}</span>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full divide-y divide-slate-200 text-sm">
+                    <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-5 py-2.5">Line Item</th>
+                            <th class="px-4 py-2.5 text-right">Total</th>
+                            <th class="px-4 py-2.5 text-right">Per Medallion</th>
+                            <th class="px-5 py-2.5 text-right">% of Income</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Medallion Income</td></tr>
+                        {% for row in wr.income_rows %}
+                            <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold border-t border-slate-200{% endif %}">
+                                <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+
+                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Operating Expenses &amp; Gross Income</td></tr>
+                        {% for row in wr.expense_rows %}
+                            <tr class="{% if row.is_highlight %}bg-emerald-50/70 font-bold{% elif row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-emerald-800{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+
+                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Loans</td></tr>
+                        {% for row in wr.loan_rows %}
+                            <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+
+                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Other &amp; Free Cash Flow</td></tr>
+                        {% for row in wr.other_rows %}
+                            <tr class="{% if row.is_highlight %}bg-slate-900 text-white font-bold{% elif row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                <td class="px-5 py-2 {% if not row.is_highlight %}text-slate-900{% endif %}">{{ row.label }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs {% if not row.is_highlight %}{% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs {% if not row.is_highlight %}text-slate-600{% endif %}">${{ row.per_med|floatformat:"2g" }}</td>
+                                <td class="px-5 py-2 text-right font-mono text-xs {% if not row.is_highlight %}text-slate-600{% endif %}">{{ row.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+
+                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Net Profit Reconciliation</td></tr>
+                        {% for row in wr.net_profit_rows %}
+                            <tr class="{% if row.is_highlight %}bg-emerald-50 font-bold text-emerald-900{% endif %}">
+                                <td class="px-5 py-2">{{ row.label }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs">${{ row.total|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono text-xs">${{ row.per_med|floatformat:"2g" }}</td>
+                                <td class="px-5 py-2 text-right font-mono text-xs">{{ row.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- Right 5 Cols: Comparative, Growth Trajectory & Forward-Looking -->
+        <div class="xl:col-span-5 space-y-6">
+            <!-- Comparative Performance -->
+            <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-3.5 border-b border-slate-200">
+                    <h2 class="text-sm font-semibold text-slate-900">Comparative Performance (This Week vs. Trailing Avg)</h2>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-4 py-2.5">Metric</th>
+                                <th class="px-3 py-2.5 text-right">Running Avg</th>
+                                <th class="px-3 py-2.5 text-right">This Week</th>
+                                <th class="px-4 py-2.5 text-right">Diff</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            <tr>
+                                <td class="px-4 py-2.5 font-medium text-slate-900">Medallions Running</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs">{{ comp.running_avg6|floatformat:1 }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs font-semibold">{{ comp.running_this_week|floatformat:0 }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold {% if comp.running_diff >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                    {% if comp.running_diff > 0 %}+{% endif %}{{ comp.running_diff|floatformat:1 }}
+                                </td>
+                            </tr>
+                            <tr>
+                                <td class="px-4 py-2.5 font-medium text-slate-900">Inventory Rate</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs">{{ comp.inv_avg6_pct|floatformat:2 }}%</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs font-semibold">{{ comp.inv_this_week_pct|floatformat:2 }}%</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold {% if comp.inv_diff_pct >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                    {% if comp.inv_diff_pct > 0 %}+{% endif %}{{ comp.inv_diff_pct|floatformat:2 }}%
+                                </td>
+                            </tr>
+                            <tr>
+                                <td class="px-4 py-2.5 font-medium text-slate-900">Lease Charge / Med</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs">${{ comp.lease_avg6|floatformat:"2g" }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs font-semibold">${{ comp.lease_this_week|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold {% if comp.lease_diff >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                    {% if comp.lease_diff > 0 %}+{% endif %}${{ comp.lease_diff|floatformat:"2g" }}
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Growth Target vs Trajectory -->
+            <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <h2 class="text-sm font-semibold text-slate-900">Fleet Growth Target vs. Trajectory</h2>
+                <div class="grid grid-cols-2 gap-3 text-sm">
+                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                        <div class="text-xs text-slate-500">Medallions 1 Yr Ago</div>
+                        <div class="mt-1 font-mono text-lg font-bold text-slate-900">{{ grp.medallions_1_year_ago }}</div>
+                    </div>
+                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                        <div class="text-xs text-slate-500">Current Fleet</div>
+                        <div class="mt-1 font-mono text-lg font-bold text-slate-900">{{ grp.current_medallions }}</div>
+                    </div>
+                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                        <div class="text-xs text-slate-500">Target ({{ grp.target_growth_pct|floatformat:1 }}%)</div>
+                        <div class="mt-1 font-mono text-lg font-bold text-emerald-700">{{ grp.cars_target }} cars</div>
+                    </div>
+                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                        <div class="text-xs text-slate-500">Trajectory ({{ grp.trajectory_growth_pct|floatformat:2 }}%)</div>
+                        <div class="mt-1 font-mono text-lg font-bold {% if grp.trajectory_growth_pct >= 0 %}text-emerald-700{% else %}text-amber-700{% endif %}">
+                            {{ grp.cars_trajectory }} cars
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Forward-Looking FCF & Net Profit -->
+            <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-3.5 border-b border-slate-200">
+                    <h2 class="text-sm font-semibold text-slate-900">Forward-Looking Run-Rate Projections</h2>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full divide-y divide-slate-200 text-sm">
+                        <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th class="px-4 py-2.5">Projection</th>
+                                <th class="px-3 py-2.5 text-right">Week</th>
+                                <th class="px-3 py-2.5 text-right">Month</th>
+                                <th class="px-3 py-2.5 text-right">Year</th>
+                                <th class="px-4 py-2.5 text-right">% Inc</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            <tr>
+                                <td class="px-4 py-2.5 font-medium text-slate-900">Free Cash Flow</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs">${{ fwd.fcf_week|floatformat:"0g" }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs">${{ fwd.fcf_month|floatformat:"0g" }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs font-semibold">${{ fwd.fcf_year|floatformat:"0g" }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs">{{ fwd.fcf_pct|floatformat:2 }}%</td>
+                            </tr>
+                            <tr class="bg-emerald-50/50">
+                                <td class="px-4 py-2.5 font-semibold text-emerald-900">Net Profit</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs text-emerald-900">${{ fwd.np_week|floatformat:"0g" }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs text-emerald-900">${{ fwd.np_month|floatformat:"0g" }}</td>
+                                <td class="px-3 py-2.5 text-right font-mono text-xs font-bold text-emerald-900">${{ fwd.np_year|floatformat:"0g" }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-emerald-900">{{ fwd.np_pct|floatformat:2 }}%</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </div>
+    {% endwith %}
+{% endif %}
+{% endwith %}

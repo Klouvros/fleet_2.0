@@ -1,0 +1,231 @@
+{% with ws=weekly_series cd=curb_data %}
+<!-- Top Sub-Navigation & Actions Bar -->
+<div class="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+    <div class="flex flex-wrap items-center gap-2">
+        <a href="{% url 'csuite:dashboard' %}?tab=weekly_pnl&sub=ledger{% if ws.selected_year %}&year={{ ws.selected_year }}{% endif %}"
+           class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if weekly_pnl_sub == 'ledger' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+            Weekly Ledger ({{ ws.all_rows|length }})
+        </a>
+        <a href="{% url 'csuite:dashboard' %}?tab=weekly_pnl&sub=settlements"
+           class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if weekly_pnl_sub == 'settlements' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+            Daily CC Settlements ({{ cd.settlement_count }})
+        </a>
+        <a href="{% url 'csuite:dashboard' %}?tab=weekly_pnl&sub=chargebacks"
+           class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if weekly_pnl_sub == 'chargebacks' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+            Chargebacks ({{ cd.chargeback_count }})
+        </a>
+
+        {% if weekly_pnl_sub == 'ledger' and ws.available_years %}
+            <form method="get" action="{% url 'csuite:dashboard' %}" class="ml-2 flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="weekly_pnl">
+                <input type="hidden" name="sub" value="ledger">
+                <select name="year" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700">
+                    <option value="">All Years</option>
+                    {% for yr in ws.available_years %}
+                        <option value="{{ yr }}" {% if ws.selected_year == yr %}selected{% endif %}>{{ yr }}</option>
+                    {% endfor %}
+                </select>
+            </form>
+        {% endif %}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+        {% if cd.latest_api_sync %}
+            <span class="text-xs text-slate-500">Last Curb API sync: {{ cd.latest_api_sync|date:"M j, Y g:i A T" }}</span>
+        {% endif %}
+        {% if can_edit %}
+            <form method="post" action="{% url 'csuite:sync_curb_payments' %}" class="inline-flex items-center gap-1.5">
+                {% csrf_token %}
+                <input type="hidden" name="next_tab" value="weekly_pnl">
+                <input type="hidden" name="sub" value="{{ weekly_pnl_sub }}">
+                <input type="hidden" name="days" value="14">
+                <button type="submit"
+                        class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition">
+                    Sync Curb Payments (14d)
+                </button>
+            </form>
+        {% endif %}
+        {% if weekly_pnl_sub == 'ledger' %}
+            <a href="{% url 'csuite:export_weekly_pnl' %}{% if ws.selected_year %}?year={{ ws.selected_year }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                Export CSV
+            </a>
+        {% elif weekly_pnl_sub == 'settlements' %}
+            <a href="{% url 'csuite:export_curb_settlements' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                Export CSV
+            </a>
+        {% endif %}
+    </div>
+</div>
+
+{% if weekly_pnl_sub == 'ledger' %}
+    <!-- Sub-Tab 1: Weekly P&L Ledger -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-slate-900">Weekly Cash Flow &amp; P&amp;L Ledger</h2>
+            <span class="text-xs text-slate-500">{{ ws.live_week_count }} live weeks &middot; {{ ws.archive_week_count }} archived weeks</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-3 py-2.5">Week</th>
+                        <th class="px-3 py-2.5">Dates</th>
+                        <th class="px-3 py-2.5">Src</th>
+                        <th class="px-3 py-2.5 text-right">Curb Net</th>
+                        <th class="px-3 py-2.5 text-right">Reimb</th>
+                        <th class="px-3 py-2.5 text-right">EZ/Tix</th>
+                        <th class="px-3 py-2.5 text-right">Med Exp + Ovh</th>
+                        <th class="px-3 py-2.5 text-right">Loans</th>
+                        <th class="px-3 py-2.5 text-right">Cash Flow</th>
+                        <th class="px-3 py-2.5 text-right">Net Profit</th>
+                        <th class="px-3 py-2.5 text-right">Meds</th>
+                        <th class="px-3 py-2.5 text-right">Lease/Med</th>
+                        <th class="px-3 py-2.5 text-right">CC/Med</th>
+                        <th class="px-3 py-2.5 text-right">YTD CF</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for r in ws.rows_desc %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
+                                <a href="{% url 'csuite:dashboard' %}?tab=weekly_report&week_end={{ r.week_end|date:'Y-m-d' }}" class="hover:underline">
+                                    W{{ r.week_number }} {{ r.year }}
+                                </a>
+                            </td>
+                            <td class="px-3 py-2 text-slate-600 whitespace-nowrap">{{ r.week_start|date:"M j" }}&ndash;{{ r.week_end|date:"M j" }}</td>
+                            <td class="px-3 py-2">
+                                <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if r.source == 'LIVE' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                    {{ r.source }}
+                                </span>
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono">${{ r.curb_net|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.reimbursements|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.ez_pass|add:r.tickets|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.total_operating_expenses|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.loans|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono font-semibold {% if r.cash_flow >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                ${{ r.cash_flow|floatformat:"0g" }}
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono font-semibold {% if r.net_profit >= 0 %}text-slate-900{% else %}text-red-700{% endif %}">
+                                ${{ r.net_profit|floatformat:"0g" }}
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono">{{ r.meds_paid_out }}</td>
+                            <td class="px-3 py-2 text-right font-mono">${{ r.actual_lease_charged|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono">${{ r.cc_per_med|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono {% if r.net_cash_flow_ytd >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                ${{ r.net_cash_flow_ytd|floatformat:"0g" }}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="14" class="px-5 py-8 text-center text-slate-500">
+                                No weekly P&amp;L history yet. Import the C-Suite workbook or sync Bekman's receipt summaries.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+{% elif weekly_pnl_sub == 'settlements' %}
+    <!-- Sub-Tab 2: Daily Curb CC Settlements -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-slate-900">Daily Curb Credit Card Settlements (Latest 120 Days)</h2>
+            <span class="text-xs text-slate-500">Total records: {{ cd.settlement_count }}</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Receipt Date</th>
+                        <th class="px-3 py-2.5">Source</th>
+                        <th class="px-3 py-2.5 text-right">Sub Total</th>
+                        <th class="px-3 py-2.5 text-right">Proc Fees</th>
+                        <th class="px-3 py-2.5 text-right">Govt Fees (Ded)</th>
+                        <th class="px-3 py-2.5 text-right">Svc / Disb</th>
+                        <th class="px-3 py-2.5 text-right">Chargebacks</th>
+                        <th class="px-3 py-2.5 text-right">Net Total</th>
+                        <th class="px-4 py-2.5 text-right">Rate</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for s in cd.settlements %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2 font-semibold text-slate-900 whitespace-nowrap">{{ s.receipt_date|date:"M j, Y" }}</td>
+                            <td class="px-3 py-2">
+                                <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if s.source == 'CURB_API' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                    {{ s.get_source_display }}
+                                </span>
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono">${{ s.sub_total|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ s.processing_fees|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ s.deductions|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-slate-600">${{ s.service_fee|add:s.disbursement_fee|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono {% if s.chargebacks < 0 %}text-red-700 font-semibold{% else %}text-slate-500{% endif %}">${{ s.chargebacks|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono font-semibold text-slate-900">${{ s.total|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2 text-right font-mono text-slate-600">{{ s.processing_rate|floatformat:4 }}</td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="9" class="px-5 py-8 text-center text-slate-500">
+                                No Curb settlement days synced yet. Click <strong>Sync Curb Payments</strong> or import the workbook.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+{% else %}
+    <!-- Sub-Tab 3: Curb Chargebacks & Manual Adjustments -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-slate-900">Curb Chargebacks &amp; Manual Payments</h2>
+            <span class="text-xs text-slate-500">Sourced via Curb <code>Get_Manual_Payments</code></span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Date</th>
+                        <th class="px-3 py-2.5">Medallion</th>
+                        <th class="px-3 py-2.5">Category</th>
+                        <th class="px-3 py-2.5">Status</th>
+                        <th class="px-3 py-2.5">Driver Hack</th>
+                        <th class="px-3 py-2.5">Trip / Case</th>
+                        <th class="px-3 py-2.5 text-right">Amount</th>
+                        <th class="px-4 py-2.5">Note</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for cb in cd.chargebacks %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2 font-medium text-slate-900 whitespace-nowrap">{{ cb.chargeback_date|date:"M j, Y" }}</td>
+                            <td class="px-3 py-2 font-mono font-semibold text-slate-900">{{ cb.medallion_no|default:"—" }}</td>
+                            <td class="px-3 py-2 text-slate-700">{{ cb.category|default:"—" }}</td>
+                            <td class="px-3 py-2 text-slate-600">{{ cb.status_name|default:"—" }}</td>
+                            <td class="px-3 py-2 font-mono text-slate-600">{{ cb.driver_hack|default:"—" }}</td>
+                            <td class="px-3 py-2 font-mono text-slate-600">{{ cb.trip_number|default:"—" }}{% if cb.case_number %} / {{ cb.case_number }}{% endif %}</td>
+                            <td class="px-3 py-2 text-right font-mono font-semibold {% if cb.amount < 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+                                ${{ cb.amount|floatformat:"2g" }}
+                            </td>
+                            <td class="px-4 py-2 text-slate-600 max-w-xs truncate" title="{{ cb.note }}">{{ cb.note|default:"—" }}</td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="8" class="px-5 py-8 text-center text-slate-500">
+                                No Curb chargeback or manual adjustment records yet. Run <strong>Sync Curb Payments</strong> to pull from Curb.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+{% endif %}
+{% endwith %}

@@ -2,12 +2,15 @@ from django.contrib import admin
 
 from apps.csuite.models import (
     CsuiteSettings,
+    CurbChargeback,
+    CurbSettlementDay,
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
+    WeeklyFinancialHistory,
 )
 
 
@@ -60,3 +63,23 @@ class RecurringLineItemAdmin(admin.ModelAdmin):
     list_display = ("sort_order", "account", "category", "calc_mode", "is_active")
     list_filter = ("category", "calc_mode", "is_active")
     search_fields = ("account", "description")
+
+
+@admin.register(CurbSettlementDay)
+class CurbSettlementDayAdmin(admin.ModelAdmin):
+    list_display = ("receipt_date", "payment_id", "sub_total", "processing_fees", "deductions", "total", "source")
+    list_filter = ("source", "status")
+    search_fields = ("payment_id",)
+
+
+@admin.register(CurbChargeback)
+class CurbChargebackAdmin(admin.ModelAdmin):
+    list_display = ("chargeback_date", "medallion_no", "driver_hack", "category", "amount", "case_number")
+    list_filter = ("category", "status_name")
+    search_fields = ("medallion_no", "driver_hack", "case_number", "manual_payment_id")
+
+
+@admin.register(WeeklyFinancialHistory)
+class WeeklyFinancialHistoryAdmin(admin.ModelAdmin):
+    list_display = ("week_end", "week_number", "meds_paid_out", "curb_net", "cash_flow", "source")
+    list_filter = ("source",)

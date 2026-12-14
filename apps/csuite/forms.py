@@ -48,6 +48,7 @@ class CsuiteSettingsForm(_StyledModelForm):
             "goal_margin_low_pct",
             "goal_margin_high_pct",
             "link_live_tif_forecast",
+            "use_live_weekly_baselines",
             "average_lease_weekly",
             "inventory_rate",
             "cc_per_med_6wk_avg",

@@ -22,12 +22,14 @@ from apps.core.models import AuditLog
 from apps.csuite.finance_math import TWO_PLACES, edate
 from apps.csuite.models import (
     CsuiteSettings,
+    CurbSettlementDay,
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
+    WeeklyFinancialHistory,
     detect_wav_vehicle,
 )
 from apps.csuite.services import compute_csuite_snapshot
@@ -45,6 +47,7 @@ TARGET_SHEETS = {
     "weekly_info2": "WeeklyInfo2",
     "summary": "SUMMARY",
     "weekly": "Weekly",
+    "credit_cards_incoming": "Credit Cards Incoming",
 }
 
 _COL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -704,32 +707,59 @@ def _classify_recurring_line(
         m = re.search(r"(-?\d+\.\d+)", f_per_car or f_monthly)
         if m:
             try:
-                percent_factor = Decimal(m.group(1))
+                parsed_factor = Decimal(m.group(1))
+                if (f_per_car or f_monthly).strip().startswith("-") and parsed_factor > 0:
+                    parsed_factor = -parsed_factor
+                percent_factor = parsed_factor
             except InvalidOperation:
                 pass
     elif "claims paid out" in acct_lower:
         mode = RecurringLineItem.CalcMode.PCT_OF_ACCOUNT
         reference_account = "Claim Service"
         percent_factor = Decimal("-0.15000")
-        m = re.search(r"(-?\d+\.\d+)", f_monthly or f_annual)
+        f_ref = (f_monthly or f_annual).strip()
+        m = re.search(r"(-?\d+\.\d+)", f_ref)
         if m:
             try:
-                percent_factor = Decimal(m.group(1))
+                parsed_factor = Decimal(m.group(1))
+                if (f_ref.startswith("-") or monthly_val < Decimal("0")) and parsed_factor > 0:
+                    parsed_factor = -parsed_factor
+                percent_factor = parsed_factor
             except InvalidOperation:
                 pass
-    elif "*52" in f_annual.replace(" ", "") or "weekly" in occ_lower:
+    elif "*52" in all_f.replace(" ", "") or (
+        "weekly" in occ_lower
+        and annual_val != Decimal("0.00")
+        and abs(monthly_val * Decimal("12") - annual_val) > Decimal("0.05")
+    ):
         mode = RecurringLineItem.CalcMode.FIXED_WEEKLY
-        m = re.search(r"(-?\d+(?:\.\d+)?)\s*\*\s*52", f_annual)
-        if m:
-            weekly_val = _to_q2(m.group(1))
-        elif annual_val != Decimal("0.00"):
+        if annual_val != Decimal("0.00"):
             weekly_val = _to_q2(annual_val / Decimal("52"))
+        else:
+            m = re.search(r"(-?\d+(?:\.\d+)?)\s*\*\s*52", f_annual or f_monthly)
+            if m:
+                weekly_val = _to_q2(m.group(1))
     elif per_car_val and per_car_val != Decimal("0"):
-        if "running" in all_f or "cars_running" in all_f or "d4" in f_monthly.lower():
+        f_mo_norm = f_monthly.lower().replace(" ", "")
+        if (
+            "running" in all_f
+            or "cars_running" in all_f
+            or "$g$2" in f_mo_norm
+            or "!g2" in f_mo_norm
+            or "d4" in f_mo_norm
+        ):
             mode = RecurringLineItem.CalcMode.PER_RUNNING_CAR
         else:
             mode = RecurringLineItem.CalcMode.PER_CURRENT_CAR
-    elif "year" in occ_lower or "annual" in occ_lower:
+    elif (
+        "/12" in f_monthly.replace(" ", "")
+        or "year" in occ_lower
+        or "annual" in occ_lower
+        or (
+            annual_val != Decimal("0.00")
+            and abs(monthly_val * Decimal("12") - annual_val) > Decimal("0.02")
+        )
+    ):
         mode = RecurringLineItem.CalcMode.FIXED_ANNUAL
     else:
         mode = RecurringLineItem.CalcMode.FIXED_MONTHLY
@@ -751,9 +781,10 @@ def _classify_recurring_line(
 def _parse_recurring_expenses(
     rows: list[tuple[int, dict[str, dict]]],
     known_lenders: set[str],
-) -> list[dict]:
+) -> tuple[list[dict], dict[str, Decimal]]:
     header_map: dict[str, str] | None = None
     parsed: list[dict] = []
+    wb_cached_annuals: dict[str, Decimal] = {}
     seen_accounts: set[str] = set()
     sort_idx = 0
 
@@ -796,6 +827,7 @@ def _parse_recurring_expenses(
             annual_meta=_cell_meta(cells, col_annual),
             known_lenders=known_lenders,
         )
+        wb_cached_annuals[acct_lower] = _to_q2(_cell_val(cells, col_annual))
         sort_idx += 10
         parsed.append(
             {
@@ -808,7 +840,7 @@ def _parse_recurring_expenses(
                 **classified,
             }
         )
-    return parsed
+    return parsed, wb_cached_annuals
 
 
 def _extract_settings_and_summary(
@@ -817,8 +849,11 @@ def _extract_settings_and_summary(
     summary_rows: list[tuple[int, dict[str, dict]]],
     weekly_rows: list[tuple[int, dict[str, dict]]],
 ) -> tuple[dict, dict]:
-    """Extract optional CsuiteSettings overrides and SUMMARY sheet comparison benchmarks."""
-    settings_updates: dict = {}
+    """
+    Extract authoritative CsuiteSettings overrides and SUMMARY sheet comparison benchmarks.
+    Prefers exact table values from Growth Financials row 2 & WeeklyInfo2 over single-week Weekly rows.
+    """
+    settings_updates: dict = {"link_live_tif_forecast": False}
     workbook_summary: dict = {}
 
     def _scan_kv(rows: list[tuple[int, dict[str, dict]]]) -> list[tuple[str, Decimal]]:
@@ -836,77 +871,332 @@ def _extract_settings_and_summary(
                             break
         return pairs
 
+    # 1. Growth Financials table (Row 1 headers -> Row 2 authoritative values)
+    if len(growth_rows) >= 2:
+        gf_headers = {
+            col: _norm_header(c["value"])
+            for col, c in growth_rows[0][1].items()
+            if c["value"] not in (None, "")
+        }
+        gf_vals = growth_rows[1][1]
+        for col, htext in gf_headers.items():
+            num = _to_decimal(_cell_val(gf_vals, col), default=None)
+            if num is None:
+                continue
+            if "growth rate" in htext:
+                settings_updates["target_growth_rate_pct"] = (
+                    num * Decimal("100") if num <= Decimal("1") else num
+                ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            elif htext == "1 year ago" and num > 0:
+                settings_updates["medallions_1_year_ago"] = int(round(float(num)))
+            elif "inventory rate" in htext and Decimal("0") <= num < Decimal("1"):
+                settings_updates["inventory_rate"] = num.quantize(
+                    Decimal("0.0000000001"), rounding=ROUND_HALF_UP
+                )
+            elif "average lease" in htext and num > Decimal("100"):
+                settings_updates["average_lease_weekly"] = num.quantize(
+                    Decimal("0.00000001"), rounding=ROUND_HALF_UP
+                )
+            elif "hybrid cost" in htext and num > 0:
+                settings_updates["hybrid_cost"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            elif "wav cost" in htext and num > 0:
+                settings_updates["wav_cost"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            elif "interest rate" in htext and num > 0:
+                settings_updates["car_loan_interest_rate_pct"] = (
+                    num * Decimal("100") if num <= Decimal("1") else num
+                ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+
+    # Also support key-value layout in Growth Financials (e.g. synthetic test workbooks)
     for label, num in _scan_kv(growth_rows):
-        if "growth rate" in label:
+        if "growth rate" in label and "target_growth_rate_pct" not in settings_updates:
             settings_updates["target_growth_rate_pct"] = (
                 num * Decimal("100") if num <= Decimal("1") else num
             ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
         elif "retirement" in label and num > 0:
             settings_updates["retirement_years"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        elif "hybrid cost" in label and num > 0:
+        elif "hybrid cost" in label and num > 0 and "hybrid_cost" not in settings_updates:
             settings_updates["hybrid_cost"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        elif "wav cost" in label and num > 0:
+        elif "wav cost" in label and num > 0 and "wav_cost" not in settings_updates:
             settings_updates["wav_cost"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        elif "interest rate" in label and num > 0:
+        elif "interest rate" in label and num > 0 and "car_loan_interest_rate_pct" not in settings_updates:
             settings_updates["car_loan_interest_rate_pct"] = (
                 num * Decimal("100") if num <= Decimal("1") else num
             ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
 
+    # 2. WeeklyInfo2 exact cells + Week Ending serial lookup key
+    winfo_by_row = {rn: cells for rn, cells in weekly_info_rows}
+    target_week_ending_serial = _to_decimal(
+        _cell_val(winfo_by_row.get(3, {}), "B"), default=None
+    )
+
     for label, num in _scan_kv(weekly_info_rows):
-        if "base lease" in label and num > 0:
+        if "cc processing rate" in label and Decimal("-1") < num < Decimal("1"):
+            settings_updates["cc_processing_rate"] = num.quantize(
+                Decimal("0.0000000001"), rounding=ROUND_HALF_UP
+            )
+        elif "medallions 1 year ago" in label and num > 0:
+            settings_updates["medallions_1_year_ago"] = int(round(float(num)))
+        elif "base lease" in label and num > 0:
             settings_updates["base_lease_rate_monthly"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
         elif "market value" in label and num > 0:
             settings_updates["medallion_market_value"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
+    # WeeklyInfo2 vertical header/value pairs: A88="Base Lease Rate/Month" -> A89=600, A93="Medallion Value" -> A94=105000
+    a89 = _to_decimal(_cell_val(winfo_by_row.get(89, {}), "A"), default=None)
+    if a89 is not None and a89 > 0 and "base_lease_rate_monthly" not in settings_updates:
+        settings_updates["base_lease_rate_monthly"] = a89.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+    a94 = _to_decimal(_cell_val(winfo_by_row.get(94, {}), "A"), default=None)
+    if a94 is not None and a94 > 0 and "medallion_market_value" not in settings_updates:
+        settings_updates["medallion_market_value"] = a94.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+    # 3. SUMMARY sheet: populate ALL 5 executive comparison metrics
+    debt_components: dict[str, Decimal] = {}
     for label, num in _scan_kv(summary_rows):
         if label in ("gross income", "gross income yearly"):
             workbook_summary["gross_income_yearly"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
         elif label in ("expenses", "total expenses", "expenses yearly"):
             workbook_summary["total_expenses_yearly"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        elif "excess" in label and "cash" in label or label == "free cash flow":
+        elif ("excess" in label and "cash" in label) or label == "free cash flow":
             workbook_summary["excess_cash_flow_yearly"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        elif "net profit" in label:
+        elif label == "current income" or "net profit" in label:
             workbook_summary["current_net_profit"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
         elif "total debt" in label or "total loans" in label:
             workbook_summary["total_debt_balance"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+        elif "vehicle loan balance" in label:
+            debt_components["vehicle"] = num
+        elif "medallion loan balance" in label:
+            debt_components["medallion"] = num
+        elif "sba loan balance" in label:
+            debt_components["sba"] = num
         elif "exec" in label and "payroll" in label and num > 0:
             settings_updates["exec_payroll_annual"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
-    # Read latest populated Weekly row for trailing baselines if columns match
+    if "total_debt_balance" not in workbook_summary and debt_components:
+        workbook_summary["total_debt_balance"] = sum(
+            debt_components.values(), Decimal("0.00")
+        ).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+    # 4. Weekly sheet: match exact Week Ending from WeeklyInfo2!B3, or latest COMPLETED week (Med Paid Out > 0 & numeric Avg Lease)
     if len(weekly_rows) >= 2:
         header_map = {
             col: _norm_header(c["value"])
             for col, c in weekly_rows[0][1].items()
             if c["value"] not in (None, "")
         }
+        col_end_dt = _find_col(header_map, "end date")
+        col_med_paid = _find_col(header_map, "med paid out")
         col_avg_lease = _find_col(header_map, "average lease", "avg lease")
         col_inv_rate = _find_col(header_map, "inventory rate", "inv rate")
-        col_cc_avg = _find_col(header_map, "cc per med", "6wk avg", "cc 6wk")
-        col_cc_rate = _find_col(header_map, "cc processing rate", "processing rate")
-        for _, cells in reversed(weekly_rows[1:]):
-            avg_l = _to_decimal(_cell_val(cells, col_avg_lease), default=None)
-            if avg_l is not None and avg_l > Decimal("100"):
-                settings_updates["average_lease_weekly"] = avg_l.quantize(
-                    Decimal("0.0001"), rounding=ROUND_HALF_UP
-                )
-                inv_r = _to_decimal(_cell_val(cells, col_inv_rate), default=None)
+        col_cc_avg = _find_col(header_map, "cc med avg", "cc per med", "6wk avg", "cc 6wk")
+        col_cc_rate = _find_col(header_map, "cc rate", "cc processing rate", "processing rate")
+        col_1yr = _find_col(header_map, "1yearago", "1 year ago")
+
+        chosen_cells: dict[str, dict] | None = None
+        if target_week_ending_serial is not None and col_end_dt:
+            for _, cells in weekly_rows[1:]:
+                end_num = _to_decimal(_cell_val(cells, col_end_dt), default=None)
+                if end_num is not None and abs(end_num - target_week_ending_serial) <= Decimal("0.5"):
+                    chosen_cells = cells
+                    break
+
+        if chosen_cells is None:
+            for _, cells in reversed(weekly_rows[1:]):
+                med_paid = _to_decimal(_cell_val(cells, col_med_paid), default=Decimal("0")) if col_med_paid else Decimal("1")
+                avg_l = _to_decimal(_cell_val(cells, col_avg_lease), default=None)
+                if (med_paid is None or med_paid > Decimal("0")) and avg_l is not None and avg_l > Decimal("100"):
+                    chosen_cells = cells
+                    break
+
+        if chosen_cells is not None:
+            if "average_lease_weekly" not in settings_updates:
+                avg_l = _to_decimal(_cell_val(chosen_cells, col_avg_lease), default=None)
+                if avg_l is not None and avg_l > Decimal("100"):
+                    settings_updates["average_lease_weekly"] = avg_l.quantize(
+                        Decimal("0.00000001"), rounding=ROUND_HALF_UP
+                    )
+            if "inventory_rate" not in settings_updates:
+                inv_r = _to_decimal(_cell_val(chosen_cells, col_inv_rate), default=None)
                 if inv_r is not None and Decimal("0") <= inv_r < Decimal("1"):
                     settings_updates["inventory_rate"] = inv_r.quantize(
-                        Decimal("0.000001"), rounding=ROUND_HALF_UP
+                        Decimal("0.0000000001"), rounding=ROUND_HALF_UP
                     )
-                cc_a = _to_decimal(_cell_val(cells, col_cc_avg), default=None)
-                if cc_a is not None and cc_a > Decimal("0"):
-                    settings_updates["cc_per_med_6wk_avg"] = cc_a.quantize(
-                        Decimal("0.0001"), rounding=ROUND_HALF_UP
-                    )
-                cc_r = _to_decimal(_cell_val(cells, col_cc_rate), default=None)
+            cc_a = _to_decimal(_cell_val(chosen_cells, col_cc_avg), default=None)
+            if cc_a is not None and cc_a > Decimal("0"):
+                settings_updates["cc_per_med_6wk_avg"] = cc_a.quantize(
+                    Decimal("0.00000001"), rounding=ROUND_HALF_UP
+                )
+            if "cc_processing_rate" not in settings_updates:
+                cc_r = _to_decimal(_cell_val(chosen_cells, col_cc_rate), default=None)
                 if cc_r is not None and Decimal("-1") < cc_r < Decimal("1"):
                     settings_updates["cc_processing_rate"] = cc_r.quantize(
-                        Decimal("0.000001"), rounding=ROUND_HALF_UP
+                        Decimal("0.0000000001"), rounding=ROUND_HALF_UP
                     )
-                break
+            if "medallions_1_year_ago" not in settings_updates and col_1yr:
+                m1 = _to_decimal(_cell_val(chosen_cells, col_1yr), default=None)
+                if m1 is not None and m1 > 0:
+                    settings_updates["medallions_1_year_ago"] = int(round(float(m1)))
 
     return settings_updates, workbook_summary
+
+
+def _parse_credit_cards_incoming(rows: list[tuple[int, dict[str, dict]]]) -> list[dict]:
+    """
+    Parse `Credit Cards Incoming` daily settlement ledger into CurbSettlementDay dicts.
+    Keyed as `XLSX-<YYYY-MM-DD>` so live `CURB_API` records supersede workbook rows cleanly.
+    """
+    header_map: dict[str, str] | None = None
+    by_date: dict[date, dict] = {}
+
+    for _, cells in rows:
+        if header_map is None:
+            norm = {col: _norm_header(c["value"]) for col, c in cells.items() if c["value"] not in (None, "")}
+            vals = set(norm.values())
+            if any("receipt date" in v or v == "date" for v in vals) and any(
+                "sub total" in v or "subtotal" in v or "processing" in v for v in vals
+            ):
+                header_map = norm
+            continue
+
+        col_dt = _find_col(header_map, "receipt date", "date")
+        col_sub = _find_col(header_map, "sub total", "subtotal")
+        col_proc = _find_col(header_map, "processing fees", "processing fee")
+        col_ded = _find_col(header_map, "deductions", "deduction")
+        col_svc = _find_col(header_map, "service fee", "service fees")
+        col_disb = _find_col(header_map, "disbursement fee", "disbursement")
+        col_tot = _find_col(header_map, "total")
+        col_cb = _find_col(header_map, "chargebacks", "chargeback")
+        col_rate = _find_col(header_map, "rate")
+
+        rec_date = _to_date(_cell_val(cells, col_dt))
+        if rec_date is None:
+            continue
+
+        sub_total = _to_q2(_cell_val(cells, col_sub))
+        proc_fees = _to_q2(_cell_val(cells, col_proc))
+        deductions = _to_q2(_cell_val(cells, col_ded))
+        svc_fee = _to_q2(_cell_val(cells, col_svc))
+        disb_fee = _to_q2(_cell_val(cells, col_disb))
+        total = _to_q2(_cell_val(cells, col_tot))
+        chargebacks = _to_q2(_cell_val(cells, col_cb))
+
+        if sub_total == Decimal("0.00") and total == Decimal("0.00") and proc_fees == Decimal("0.00"):
+            continue
+
+        raw_rate = _to_decimal(_cell_val(cells, col_rate), default=None)
+        if raw_rate is None or abs(raw_rate) >= Decimal("1"):
+            rate = (
+                (proc_fees / sub_total).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+                if sub_total != Decimal("0.00")
+                else Decimal("0.000000")
+            )
+        else:
+            rate = raw_rate.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+
+        by_date[rec_date] = {
+            "payment_id": f"XLSX-{rec_date.isoformat()}",
+            "receipt_date": rec_date,
+            "payment_timestamp": None,
+            "sub_total": sub_total,
+            "processing_fees": proc_fees,
+            "deductions": deductions,
+            "raw_api_deductions": None,
+            "service_fee": svc_fee,
+            "disbursement_fee": disb_fee,
+            "chargebacks": chargebacks,
+            "total": total,
+            "processing_rate": rate,
+            "status": "Paid",
+            "source": CurbSettlementDay.Source.WORKBOOK,
+        }
+
+    return [by_date[d] for d in sorted(by_date.keys())]
+
+
+def _parse_weekly_history(rows: list[tuple[int, dict[str, dict]]]) -> list[dict]:
+    """
+    Parse completed weeks from the `Weekly` sheet into WeeklyFinancialHistory dicts.
+    Skips future/incomplete weeks where `Med Paid Out <= 0`.
+    """
+    header_map: dict[str, str] | None = None
+    by_end: dict[date, dict] = {}
+
+    for _, cells in rows:
+        if header_map is None:
+            norm = {col: _norm_header(c["value"]) for col, c in cells.items() if c["value"] not in (None, "")}
+            vals = set(norm.values())
+            if any("end date" in v for v in vals) and any("med paid out" in v or "curb" in v for v in vals):
+                header_map = norm
+            continue
+
+        col_wk = _find_col(header_map, "week")
+        col_start = _find_col(header_map, "start date")
+        col_end = _find_col(header_map, "end date")
+        col_curb = _find_col(header_map, "curb")
+        col_other = _find_col(header_map, "other income")
+        col_reimb = _find_col(header_map, "reimbursements", "driver reimbursements")
+        col_ez = _find_col(header_map, "ezpass", "ez pass")
+        col_tix = _find_col(header_map, "tickets")
+        col_med_exp = _find_col(header_map, "medallion expenses", "medallion expense")
+        col_ovh = _find_col(header_map, "overhead")
+        col_loans = _find_col(header_map, "loans")
+        col_self = _find_col(header_map, "self insurance")
+        col_ins = _find_col(header_map, "insider lease payments", "insider lease")
+        col_cf = _find_col(header_map, "cash flow")
+        col_med_paid = _find_col(header_map, "med paid out")
+        col_act_lease = _find_col(header_map, "actual lease charged")
+        col_tot_curb = _find_col(header_map, "total curb")
+        col_cc_rate = _find_col(header_map, "cc rate")
+        col_cur_meds = _find_col(header_map, "current medallions")
+        col_avg_fares = _find_col(header_map, "average total fares", "avg total fares")
+        col_govt = _find_col(header_map, "govt fees", "government fees")
+
+        week_end = _to_date(_cell_val(cells, col_end))
+        if week_end is None:
+            continue
+        meds_paid = _to_int(_cell_val(cells, col_med_paid), 0)
+        if meds_paid <= 0:
+            continue
+
+        week_start = _to_date(_cell_val(cells, col_start)) or (week_end - timedelta(days=6))
+        week_num = _to_int(_cell_val(cells, col_wk), 0)
+        if week_num <= 0:
+            week_num = week_end.isocalendar()[1]
+
+        cc_rate_raw = _to_decimal(_cell_val(cells, col_cc_rate), default=Decimal("0")) or Decimal("0")
+        if abs(cc_rate_raw) >= Decimal("1"):
+            cc_rate_raw = Decimal("0")
+
+        by_end[week_end] = {
+            "week_start": week_start,
+            "week_end": week_end,
+            "week_number": max(1, min(53, week_num)),
+            "curb_net": _to_q2(_cell_val(cells, col_curb)),
+            "total_curb": _to_q2(_cell_val(cells, col_tot_curb)),
+            "other_income": _to_q2(_cell_val(cells, col_other)),
+            "reimbursements": _to_q2(_cell_val(cells, col_reimb)),
+            "ez_pass": _to_q2(_cell_val(cells, col_ez)),
+            "tickets": _to_q2(_cell_val(cells, col_tix)),
+            "medallion_expenses": _to_q2(_cell_val(cells, col_med_exp)),
+            "overhead": _to_q2(_cell_val(cells, col_ovh)),
+            "loans": _to_q2(_cell_val(cells, col_loans)),
+            "self_insurance": _to_q2(_cell_val(cells, col_self)),
+            "insider_lease_payments": _to_q2(_cell_val(cells, col_ins)),
+            "cash_flow": _to_q2(_cell_val(cells, col_cf)),
+            "meds_paid_out": meds_paid,
+            "actual_lease_charged": (
+                _to_decimal(_cell_val(cells, col_act_lease), Decimal("0")) or Decimal("0")
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+            "cc_rate": cc_rate_raw.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
+            "current_medallions": max(0, _to_int(_cell_val(cells, col_cur_meds), meds_paid)),
+            "avg_total_fares": (
+                _to_decimal(_cell_val(cells, col_avg_fares), Decimal("0")) or Decimal("0")
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+            "govt_fees_per_med": (
+                _to_decimal(_cell_val(cells, col_govt), Decimal("0")) or Decimal("0")
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+        }
+
+    return [by_end[d] for d in sorted(by_end.keys())]
 
 
 def _apply_parsed_payload(
@@ -918,6 +1208,8 @@ def _apply_parsed_payload(
     ownerships: list[dict],
     recurring_lines: list[dict],
     settings_updates: dict,
+    curb_settlements: list[dict] | None = None,
+    weekly_history: list[dict] | None = None,
     actor=None,
 ) -> None:
     """Atomically replace/upsert C-Suite datasets inside an active transaction."""
@@ -966,6 +1258,30 @@ def _apply_parsed_payload(
             [RecurringLineItem(**row, updated_by=actor) for row in recurring_lines]
         )
 
+    if curb_settlements:
+        api_dates = set(
+            CurbSettlementDay.objects.filter(
+                source=CurbSettlementDay.Source.CURB_API
+            ).values_list("receipt_date", flat=True)
+        )
+        CurbSettlementDay.objects.filter(
+            source=CurbSettlementDay.Source.WORKBOOK
+        ).delete()
+        to_insert = [
+            CurbSettlementDay(**row)
+            for row in curb_settlements
+            if row["receipt_date"] not in api_dates
+        ]
+        if to_insert:
+            CurbSettlementDay.objects.bulk_create(to_insert, batch_size=500)
+
+    if weekly_history:
+        WeeklyFinancialHistory.objects.all().delete()
+        WeeklyFinancialHistory.objects.bulk_create(
+            [WeeklyFinancialHistory(**row) for row in weekly_history],
+            batch_size=500,
+        )
+
 
 def import_csuite_workbook(
     file_or_path: str | Path | IO[bytes],
@@ -975,7 +1291,8 @@ def import_csuite_workbook(
 ) -> dict:
     """
     Stream-parse QML - CSUITE FINANCIALS.xlsx using zipfile + ET.iterparse.
-    Skips massive sheets (Payments, Credit Cards Incoming, Pivot Tables, Helper).
+    Skips massive sheets (Payments, Pivot Tables, Helper) while loading Credit Cards Incoming
+    and Weekly history alongside Phase 1 balance-sheet, loan, ownership, and P&L sheets.
     Supports dry_run=True (exact post-import projection rolled back via savepoint)
     and idempotent atomic commit (dry_run=False).
     """
@@ -1004,6 +1321,7 @@ def import_csuite_workbook(
         winfo_raw = _load_target("weeklyinfo2") or _load_target("weekly_info2")
         summary_raw = _load_target("summary")
         weekly_raw = _load_target("weekly")
+        cc_incoming_raw = _load_target("credit_cards_incoming")
 
         loaded_set = set(loaded_sheets)
         skipped_sheets = [name for name in ordered_names if name not in loaded_set]
@@ -1013,9 +1331,13 @@ def import_csuite_workbook(
     sba_loans = _parse_sba_loans(sba_loan_raw)
     distributions = _parse_distributions(dist_raw)
     ownerships = _parse_ownership(own_raw)
+    curb_settlements = _parse_credit_cards_incoming(cc_incoming_raw)
+    weekly_history = _parse_weekly_history(weekly_raw)
 
     known_lenders = {r["lender"] for r in med_loans if r["lender"]}
-    recurring_lines = _parse_recurring_expenses(rec_raw, known_lenders=known_lenders)
+    recurring_lines, wb_cached_annuals = _parse_recurring_expenses(
+        rec_raw, known_lenders=known_lenders
+    )
     settings_updates, workbook_summary = _extract_settings_and_summary(
         growth_raw, winfo_raw, summary_raw, weekly_raw
     )
@@ -1030,7 +1352,12 @@ def import_csuite_workbook(
         "distributions": len(distributions),
         "ownerships": len(ownerships),
         "recurring_lines": len(recurring_lines),
+        "curb_settlements": len(curb_settlements),
+        "weekly_history": len(weekly_history),
     }
+
+    line_variances: list[dict] = []
+    summary_comparison: list[dict] = []
 
     with transaction.atomic():
         _apply_parsed_payload(
@@ -1041,6 +1368,8 @@ def import_csuite_workbook(
             ownerships=ownerships,
             recurring_lines=recurring_lines,
             settings_updates=settings_updates,
+            curb_settlements=curb_settlements,
+            weekly_history=weekly_history,
             actor=actor,
         )
         projected = compute_csuite_snapshot()
@@ -1051,6 +1380,51 @@ def import_csuite_workbook(
             "current_net_profit": projected["summary"]["current_net_profit"],
             "total_debt_balance": projected["loans"]["total_debt_balance"],
         }
+
+        for row in projected["budget"]["rows"]:
+            acct_key = row["account"].strip().lower()
+            if acct_key not in wb_cached_annuals:
+                continue
+            wb_val = wb_cached_annuals[acct_key]
+            diff = (row["annual"] - wb_val).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            if abs(diff) > Decimal("1.00"):
+                line_variances.append(
+                    {
+                        "account": row["account"],
+                        "category": row["category"],
+                        "calc_mode": row["calc_mode_label"],
+                        "projected_annual": row["annual"],
+                        "workbook_annual": wb_val,
+                        "diff": diff,
+                        "abs_diff": abs(diff),
+                    }
+                )
+        line_variances.sort(key=lambda r: -r["abs_diff"])
+
+        metric_specs = (
+            ("gross_income_yearly", "Gross Income (Yearly)"),
+            ("total_expenses_yearly", "Expenses (Yearly)"),
+            ("excess_cash_flow_yearly", "Excess Free Cash Flow"),
+            ("current_net_profit", "Current Net Profit"),
+            ("total_debt_balance", "Total Debt Balance"),
+        )
+        for key, label in metric_specs:
+            proj_val = projected_summary[key]
+            wb_val = workbook_summary.get(key)
+            diff_val = (
+                (proj_val - wb_val).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+                if wb_val is not None
+                else None
+            )
+            summary_comparison.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "projected": proj_val,
+                    "workbook": wb_val,
+                    "diff": diff_val,
+                }
+            )
 
         if dry_run:
             transaction.set_rollback(True)
@@ -1067,6 +1441,7 @@ def import_csuite_workbook(
                     "projected_gross_income": str(projected_summary["gross_income_yearly"]),
                     "projected_net_profit": str(projected_summary["current_net_profit"]),
                     "projected_total_debt": str(projected_summary["total_debt_balance"]),
+                    "line_variance_count": len(line_variances),
                 },
             )
 
@@ -1078,4 +1453,6 @@ def import_csuite_workbook(
         "settings_updates": {k: str(v) for k, v in settings_updates.items()},
         "projected_summary": projected_summary,
         "workbook_summary": workbook_summary,
+        "summary_comparison": summary_comparison,
+        "line_variances": line_variances,
     }

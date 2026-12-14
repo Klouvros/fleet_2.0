@@ -15,12 +15,12 @@
                     </svg>
                     Finance Gate
                 </span>
-                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                    Phase 2 Roadmap: Weekly P&amp;L &amp; Per-Medallion P&amp;L queued
+                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold {% if snapshot.baselines.mode == 'LIVE' %}bg-indigo-50 text-indigo-800 border border-indigo-200{% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}">
+                    {{ snapshot.baselines.label }}
                 </span>
             </div>
             <p class="mt-1 text-sm text-slate-500">
-                Executive P&amp;L, debt portfolio, medallion distributions &amp; cap table, run-rate budget, and fleet growth model.
+                Executive P&amp;L, weekly performance, driver health, per-medallion P&amp;L, debt portfolio, cap table, and fleet growth model.
                 {% if cfg.last_workbook_import_at %}
                     <span class="text-xs text-slate-400 ml-1">&middot; Last workbook sync: {{ cfg.last_workbook_import_at|date:"M j, Y g:i A T" }}</span>
                 {% endif %}
@@ -36,36 +36,60 @@
         </div>
     </div>
 
-    <!-- 5-Tab Navigation -->
+    <!-- Unified 9-Tab Navigation -->
     <div class="border-b border-slate-200">
         <nav class="-mb-px flex flex-wrap gap-1" aria-label="C-Suite Financials Tabs">
             <a href="{% url 'csuite:dashboard' %}?tab=summary"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'summary' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'summary' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Executive Summary
             </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=weekly_report"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'weekly_report' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Weekly Report
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=weekly_pnl"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'weekly_pnl' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Weekly P&amp;L
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=driver_health"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'driver_health' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Driver Health
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallion_pnl"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'medallion_pnl' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Per-Medallion P&amp;L
+            </a>
             <a href="{% url 'csuite:dashboard' %}?tab=budget"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'budget' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'budget' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Run-Rate P&amp;L
                 <span class="ml-1 text-xs font-normal text-slate-400">({{ snapshot.budget.count }})</span>
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'loans' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'loans' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Loans
                 <span class="ml-1 text-xs font-normal text-slate-400">({{ snapshot.loans.medallion_count|add:snapshot.loans.vehicle_count|add:snapshot.loans.sba_count }})</span>
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=ownership"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ownership' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ownership' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Distributions &amp; Ownership
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=growth"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'growth' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-                Growth Model &amp; Assumptions
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'growth' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Growth Model
             </a>
         </nav>
     </div>
 
     {% if active_tab == 'summary' %}
         {% include "csuite/_tab_summary.html" %}
+    {% elif active_tab == 'weekly_report' %}
+        {% include "csuite/_tab_weekly_report.html" %}
+    {% elif active_tab == 'weekly_pnl' %}
+        {% include "csuite/_tab_weekly_pnl.html" %}
+    {% elif active_tab == 'driver_health' %}
+        {% include "csuite/_tab_driver_health.html" %}
+    {% elif active_tab == 'medallion_pnl' %}
+        {% include "csuite/_tab_medallion_pnl.html" %}
     {% elif active_tab == 'budget' %}
         {% include "csuite/_tab_budget.html" %}
     {% elif active_tab == 'loans' %}
