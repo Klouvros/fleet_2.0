@@ -3,7 +3,12 @@ from datetime import timedelta
 from django.core.management.base import BaseCommand, CommandError
 
 from apps.core.time_utils import eastern_today
-from apps.tif.services import parse_quarter_code, quarter_date_bounds, sync_tif_trips
+from apps.tif.services import (
+    parse_quarter_code,
+    quarter_date_bounds,
+    safe_sync_tif_enrollments_from_bekmans,
+    sync_tif_trips,
+)
 
 
 class Command(BaseCommand):
@@ -36,6 +41,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        safe_sync_tif_enrollments_from_bekmans()
         today_ny = eastern_today()
         quarter_code = (options.get("quarter") or "").strip()
         if quarter_code:

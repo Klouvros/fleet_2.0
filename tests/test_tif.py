@@ -30,6 +30,7 @@ from apps.tif.services import (
     is_wav_model,
     parse_ach_payment_rows,
     rollup_quarter_trips_and_statuses,
+    sync_tif_enrollments_from_bekmans,
 )
 
 
@@ -512,23 +513,24 @@ def test_tif_forecast_math_all_active_wav_only_and_exclusions(sync_writer_conn):
 # ============================================================================
 
 @pytest.mark.django_db
-def test_tif_rbac_settings_and_management_command(client):
+def test_tif_rbac_settings_and_management_command(client, seeded_pos_mirror):
     admin = _make_user("tif_admin_rbac", "Admin", modules=["tif"])
     ops = _make_user("tif_ops_rbac", "Operations", modules=["tif"])
     ro = _make_user("tif_ro_rbac", "Read-Only", modules=["tif"])
     no_access = _make_user("tif_no_access", "Operations", modules=["contracts"])
 
+    # Use active WAV medallion 2B14 from seeded_pos_mirror so auto-sync keeps it active
     enr = TifEnrollment.objects.create(
-        medallion_no="6R01",
-        vehicle_model="SIENNA",
+        medallion_no="2B14",
+        vin="5TDKRKEC8PS100102",
+        vehicle_model="2023 TOYOTA SIENNA",
         status=TifEnrollment.Status.PENDING_APP,
         initial_hack_up_date=date(2026, 1, 5),
     )
-    generate_enrollment_quarters(enr)
     q1 = enr.quarters.first()
     pay = TifPayment.objects.create(
         payment_date=date(2026, 2, 1),
-        medallion_no="6R01",
+        medallion_no="2B14",
         amount=Decimal("625.00"),
         payment_type=TifPayment.PaymentType.OPERATIONAL,
         quarter_year=2026,
@@ -553,15 +555,18 @@ def test_tif_rbac_settings_and_management_command(client):
     assert client.get(reverse("tif:export_payments")).status_code == 200
     assert client.get(reverse("tif_settings:tif_settings")).status_code == 403
 
+    assert client.post(reverse("tif:sync_wavs")).status_code == 403
+    assert client.post(reverse("tif:confirm_hack_up_paid", args=[enr.pk])).status_code == 403
     assert client.post(reverse("tif:mark_app_sent", args=[enr.pk])).status_code == 403
     assert client.post(reverse("tif:quarter_update", args=[q1.pk]), {"status": "PAID"}).status_code == 403
     assert client.post(reverse("tif:sync_trips"), {"quarter": "2026Q1"}).status_code == 403
-    assert client.post(reverse("tif:payment_single"), {"medallion_no": "6R01"}).status_code == 403
+    assert client.post(reverse("tif:payment_single"), {"medallion_no": "2B14"}).status_code == 403
     assert client.post(reverse("tif:forecast_save_defaults"), {"miss_rate_pct": "20"}).status_code == 403
     assert client.post(reverse("tif:enrollment_delete", args=[enr.pk])).status_code == 403
 
-    # 3. Operations can mark app sent, update quarter status (but NOT trip_count_override), gets 403 on settings & deletes
+    # 3. Operations can sync WAVs, mark app sent, update quarter status (but NOT trip_count_override), gets 403 on settings & deletes
     client.force_login(ops)
+    assert client.post(reverse("tif:sync_wavs")).status_code == 302
     assert client.post(reverse("tif:mark_app_sent", args=[enr.pk])).status_code == 302
     enr.refresh_from_db()
     assert enr.status == TifEnrollment.Status.APP_SENT
@@ -613,7 +618,7 @@ def test_tif_rbac_settings_and_management_command(client):
     _configure_curb()
     out = StringIO()
     with patch("apps.tif.curb_trips.requests.post", return_value=_trips_soap_response("<TRIPS/>")):
-        call_command("sync_tif_trips", "--days", "2", "--medallion", "6R01", "--workers", "1", stdout=out)
+        call_command("sync_tif_trips", "--days", "2", "--medallion", "2B14", "--workers", "1", stdout=out)
     assert "[OK] TIF trips sync" in out.getvalue()
 
 
@@ -622,25 +627,22 @@ def test_tif_rbac_settings_and_management_command(client):
 # ============================================================================
 
 @pytest.mark.django_db
-def test_ops_dashboard_tif_card_visibility_and_severity(client):
+def test_ops_dashboard_tif_card_visibility_and_severity(client, seeded_pos_mirror):
     ops = _make_user("tif_ops_scorecard", "Operations", modules=["tif"])
     client.force_login(ops)
     today_ny = eastern_today()
 
-    # 1. Clean state -> TIF Payments card hidden completely
+    # 1. Clean state -> baseline sync imports seeded active WAVs as ACTIVE; TIF Payments card stays hidden!
     resp_clean = client.get(reverse("ops_dashboard"))
     assert resp_clean.status_code == 200
     assert "pending TIF application" not in resp_clean.content.decode("utf-8")
     assert "missing quarterly payment" not in resp_clean.content.decode("utf-8")
 
-    # 2. Pending Application -> card appears (amber)
-    enr = TifEnrollment.objects.create(
-        medallion_no="7P01",
-        vehicle_model="SIENNA",
-        status=TifEnrollment.Status.PENDING_APP,
-        initial_hack_up_date=today_ny,
-    )
-    generate_enrollment_quarters(enr)
+    # 2. Pending Application on active WAV 2B14 -> card appears (amber)
+    enr = TifEnrollment.objects.get(medallion_no="2B14")
+    enr.status = TifEnrollment.Status.PENDING_APP
+    enr.initial_hack_up_date = today_ny
+    enr.save()
     resp_pending = client.get(reverse("ops_dashboard"))
     html_p = resp_pending.content.decode("utf-8")
     assert "TIF Payments" in html_p
@@ -659,3 +661,196 @@ def test_ops_dashboard_tif_card_visibility_and_severity(client):
     html_r = resp_red.content.decode("utf-8")
     assert "1 missing quarterly payment (&gt;=750 trips)" in html_r or "1 missing quarterly payment (>=750 trips)" in html_r
     assert "1 overdue hack-up payout (&gt;45d)" in html_r or "1 overdue hack-up payout (>45d)" in html_r
+
+
+# ============================================================================
+# 8. Bekman's WAV Auto-Population, VIN Re-Hack, Guard & 1-Click Confirmations
+# ============================================================================
+
+def _replace_pos_medallions(pg_conn, rows: list[tuple]) -> None:
+    """Replace pos_mirror.pos_medallions cleanly for isolated sync tests."""
+    with pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_medallions;")
+        if rows:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, vin, make_year, maker, model,
+                    status_id, status, owner_id, owner_name, synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 99100, 'TIF Sync LLC', NOW());
+                """,
+                rows,
+            )
+    pg_conn.commit()
+
+
+@pytest.mark.django_db
+def test_bekmans_baseline_sync_ongoing_new_wav_rehack_removal_preserves_and_empty_guard(
+    sync_writer_conn,
+):
+    from sync_worker.seed_mock_pos import seed_mock_pos
+
+    cfg = TifSettings.get_solo()
+    cfg.app_email_enabled = True
+    cfg.app_notification_recipients = "tif-alerts@qmltaxi.com"
+    cfg.save()
+
+    today_ny = eastern_today()
+    expired_hu_date = today_ny - timedelta(days=1600)
+
+    try:
+        # 1. Baseline sync (0 existing TifEnrollments):
+        #    - 1W01: TOYOTA SIENNA (active WAV, no hack-up -> ACTIVE)
+        #    - 1W02: FORD TRANSIT (linked completed HackUp > 1462d old -> EXPIRED)
+        #    - 1W03: NISSAN NV200 (active WAV -> ACTIVE)
+        #    - 1C99: TOYOTA CAMRY (non-WAV -> ignored)
+        HackUpVehicle.objects.create(
+            medallion_no="1W02",
+            vehicle_type=HackUpVehicle.VehicleType.WAV,
+            vehicle_model="TRANSIT",
+            vin="VIN_1W02_OLD",
+            hack_up=True,
+            hack_up_date=expired_hu_date,
+        )
+        _replace_pos_medallions(
+            sync_writer_conn,
+            [
+                (9101, "1W01", "VIN_1W01_A", "2025", "TOYOTA", "SIENNA", 0, "ACTIVE"),
+                (9102, "1W02", "VIN_1W02_OLD", "2021", "FORD", "TRANSIT", 0, "ACTIVE"),
+                (9103, "1W03", "VIN_1W03_A", "2024", "NISSAN", "NV200", 0, "ACTIVE"),
+                (9104, "1C99", "VIN_1C99_A", "2025", "TOYOTA", "CAMRY", 0, "ACTIVE"),
+            ],
+        )
+
+        with patch("apps.tif.services.send_configured_email", return_value=1) as mock_email:
+            base_res = sync_tif_enrollments_from_bekmans(send_emails=True)
+
+        assert base_res["skipped"] is False
+        assert base_res["is_baseline"] is True
+        assert base_res["active_count"] == 3
+        assert base_res["created_count"] == 3
+        assert base_res["emails_sent"] == 0
+        mock_email.assert_not_called()
+
+        assert not TifEnrollment.objects.filter(medallion_no="1C99").exists()
+        enr_1w01 = TifEnrollment.objects.get(medallion_no="1W01")
+        enr_1w02 = TifEnrollment.objects.get(medallion_no="1W02")
+        enr_1w03 = TifEnrollment.objects.get(medallion_no="1W03")
+        assert enr_1w01.status == TifEnrollment.Status.ACTIVE
+        assert enr_1w01.initial_hack_up_date is None
+        assert enr_1w01.quarters.count() == 0  # waits until initial_hack_up_date is set
+        assert enr_1w02.status == TifEnrollment.Status.EXPIRED
+        assert enr_1w02.quarters.count() == 16  # hack_up_date was enriched from HackUpVehicle
+
+        # Staff mark 1W01 as OWNER_DIRECT and confirm app/payment on 1W03; give 1W03 a hack-up date
+        enr_1w01.status = TifEnrollment.Status.OWNER_DIRECT
+        enr_1w01.application_sent_date = date(2026, 2, 1)
+        enr_1w01.hack_up_paid_amount = Decimal("20000.00")
+        enr_1w01.save()
+
+        enr_1w03.initial_hack_up_date = date(2026, 1, 10)
+        enr_1w03.save()
+        assert enr_1w03.quarters.count() == 16
+
+        # 2. Ongoing sync:
+        #    - 1W01 stays active with same VIN -> OWNER_DIRECT, app_sent, hack_up_paid MUST be preserved
+        #    - 1W03 removed from active Bekman's -> marked REMOVED, unpaid UPCOMING quarters -> NOT_EXPECTED
+        #    - 1W04 newly added active SIENNA -> created as PENDING_APP + triggers 1 email
+        #    - 1W05 created first with VIN_OLD, then VIN changes to VIN_NEW -> old REMOVED, new PENDING_APP
+        enr_rehack = TifEnrollment.objects.create(
+            medallion_no="1W05",
+            vin="VIN_1W05_OLD",
+            vehicle_model="2022 TOYOTA SIENNA",
+            status=TifEnrollment.Status.ACTIVE,
+            initial_hack_up_date=date(2025, 1, 1),
+        )
+        _replace_pos_medallions(
+            sync_writer_conn,
+            [
+                (9101, "1W01", "VIN_1W01_A", "2025", "TOYOTA", "SIENNA", 0, "ACTIVE"),
+                (9102, "1W02", "VIN_1W02_OLD", "2021", "FORD", "TRANSIT", 0, "ACTIVE"),
+                (9105, "1W04", "VIN_1W04_NEW", "2026", "TOYOTA", "SIENNA", 0, "ACTIVE"),
+                (9106, "1W05", "VIN_1W05_NEW", "2026", "TOYOTA", "SIENNA", 0, "ACTIVE"),
+            ],
+        )
+
+        with patch("apps.tif.services.send_configured_email", return_value=1) as mock_email2:
+            inc_res = sync_tif_enrollments_from_bekmans(send_emails=True)
+
+        assert inc_res["is_baseline"] is False
+        assert inc_res["created_count"] == 2  # 1W04 new + 1W05 re-hack
+        assert inc_res["removed_count"] == 1  # 1W03 removed
+        assert inc_res["rehack_count"] == 1   # 1W05 VIN changed
+        assert inc_res["emails_sent"] == 2
+        assert mock_email2.call_count == 2
+
+        # Staff confirmations on 1W01 preserved untouched
+        enr_1w01.refresh_from_db()
+        assert enr_1w01.status == TifEnrollment.Status.OWNER_DIRECT
+        assert enr_1w01.application_sent_date == date(2026, 2, 1)
+        assert enr_1w01.hack_up_paid_amount == Decimal("20000.00")
+
+        # 1W03 auto-removed and unpaid upcoming quarters -> NOT_EXPECTED
+        enr_1w03.refresh_from_db()
+        assert enr_1w03.status == TifEnrollment.Status.REMOVED
+        assert enr_1w03.quarters.filter(status=TifQuarterRecord.Status.NOT_EXPECTED).count() == 16
+
+        # 1W04 auto-created as PENDING_APP
+        enr_1w04 = TifEnrollment.objects.get(medallion_no="1W04")
+        assert enr_1w04.status == TifEnrollment.Status.PENDING_APP
+        assert enr_1w04.application_email_sent_at is not None
+
+        # 1W05 old cycle REMOVED, fresh cycle PENDING_APP with new VIN
+        enr_rehack.refresh_from_db()
+        assert enr_rehack.status == TifEnrollment.Status.REMOVED
+        new_1w05 = TifEnrollment.objects.filter(medallion_no="1W05", vin="VIN_1W05_NEW").first()
+        assert new_1w05 is not None
+        assert new_1w05.status == TifEnrollment.Status.PENDING_APP
+
+        # 3. Empty-mirror safety guard: 0 ACTIVE PosMedallions -> aborts cleanly, ZERO removals
+        _replace_pos_medallions(sync_writer_conn, [])
+        empty_res = sync_tif_enrollments_from_bekmans(send_emails=True)
+        assert empty_res["skipped"] is True
+        enr_1w04.refresh_from_db()
+        assert enr_1w04.status == TifEnrollment.Status.PENDING_APP
+    finally:
+        _replace_pos_medallions(sync_writer_conn, [])
+        seed_mock_pos(sync_writer_conn)
+
+
+@pytest.mark.django_db
+def test_setting_hack_up_date_generates_16_quarters_and_confirm_hack_up_paid_action(client, seeded_pos_mirror):
+    ops = _make_user("tif_ops_confirm", "Operations", modules=["tif"])
+    client.force_login(ops)
+
+    # Create auto-populated-style enrollment with initial_hack_up_date=None
+    enr = TifEnrollment.objects.create(
+        medallion_no="2B14",
+        vin="5TDKRKEC8PS100102",
+        vehicle_model="2023 TOYOTA SIENNA",
+        status=TifEnrollment.Status.PENDING_APP,
+        initial_hack_up_date=None,
+    )
+    assert enr.quarters.count() == 0
+
+    # Setting initial_hack_up_date later auto-computes expiration_date (+1462d) and generates 16 quarters
+    enr.initial_hack_up_date = date(2026, 2, 15)
+    enr.save()
+    enr.refresh_from_db()
+    assert enr.expiration_date == date(2026, 2, 15) + timedelta(days=1462)
+    assert enr.quarters.count() == 16
+
+    # 1-click Confirm Hack-Up Paid posts $20,000 TifPayment and promotes PENDING_APP -> ACTIVE
+    resp = client.post(reverse("tif:confirm_hack_up_paid", args=[enr.pk]))
+    assert resp.status_code == 302
+    enr.refresh_from_db()
+    assert enr.status == TifEnrollment.Status.ACTIVE
+    assert enr.hack_up_paid_amount == Decimal("20000.00")
+    assert enr.hack_up_balance_due == Decimal("0.00")
+    assert TifPayment.objects.filter(
+        enrollment=enr,
+        payment_type=TifPayment.PaymentType.HACK_UP,
+        amount=Decimal("20000.00"),
+    ).exists()
+

@@ -194,9 +194,21 @@ class TifEnrollment(models.Model):
         self.vin = (self.vin or "").strip().upper()[:40]
         self.vehicle_model = (self.vehicle_model or "").strip()[:100]
         self.former_medallion = (self.former_medallion or "").strip().upper()[:20]
+        update_fields = kwargs.get("update_fields")
         if self.initial_hack_up_date and not self.expiration_date:
             self.expiration_date = self.initial_hack_up_date + timedelta(days=1462)
+            if update_fields is not None and "expiration_date" not in update_fields:
+                kwargs["update_fields"] = list(update_fields) + ["expiration_date"]
         super().save(*args, **kwargs)
+        # Auto-generate all 16 quarterly slots as soon as initial_hack_up_date is populated
+        if (
+            self.initial_hack_up_date is not None
+            and (update_fields is None or "initial_hack_up_date" in update_fields)
+            and not self.quarters.exists()
+        ):
+            from apps.tif.services import generate_enrollment_quarters
+
+            generate_enrollment_quarters(self)
 
     @property
     def hack_up_balance_due(self) -> Decimal:

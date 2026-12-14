@@ -39,8 +39,10 @@ from apps.tif.services import (
     parse_ach_payment_rows,
     parse_quarter_code,
     quarter_date_bounds,
+    safe_sync_tif_enrollments_from_bekmans,
     sanitize_csv_cell,
     send_tif_application_email,
+    sync_tif_enrollments_from_bekmans,
     sync_tif_trips,
 )
 
@@ -96,6 +98,9 @@ def _build_tracker_rows(year: int, *, q_search: str = "", status_filter: str = "
         )
         year_q_list = [by_q.get(1), by_q.get(2), by_q.get(3), by_q.get(4)]
 
+        if pill == "needs_hack_up_date":
+            if enr.initial_hack_up_date is not None or not enr.is_eligible_for_ops:
+                continue
         if pill == "pending_apps" and enr.status != TifEnrollment.Status.PENDING_APP:
             continue
         if pill == "hack_up_due" and enr.hack_up_balance_due <= Decimal("0.00"):
@@ -263,6 +268,7 @@ def _payments_tab_context(request) -> dict:
 @require_GET
 def dashboard(request):
     """Main TIF Payments dashboard with Tracker, 750-Trip Pace, Bank ACH Payments, and Forecast tabs."""
+    safe_sync_tif_enrollments_from_bekmans()
     tab = (request.GET.get("tab") or "tracker").strip().lower()
     if tab not in VALID_TIF_TABS:
         tab = "tracker"
@@ -499,6 +505,57 @@ def enrollment_detail(request, pk: int):
             "threshold": cfg.trip_threshold,
         },
     )
+
+
+@require_module_access("tif")
+@tif_write_required
+@require_POST
+def sync_wavs_view(request):
+    """Manually trigger Bekman's WAV enrollment auto-sync and flash summary."""
+    res = sync_tif_enrollments_from_bekmans(actor=request.user)
+    if res.get("skipped"):
+        messages.warning(request, f"Bekman's WAV sync skipped: {res.get('reason')}")
+    else:
+        messages.success(
+            request,
+            f"Synced Bekman's WAVs: {res['active_count']} active, "
+            f"{res['created_count']} new, {res['removed_count']} removed.",
+        )
+    return redirect(reverse("tif:dashboard") + "?tab=tracker")
+
+
+@require_module_access("tif")
+@tif_write_required
+@require_POST
+def confirm_hack_up_paid(request, pk: int):
+    """1-click confirmation posting the remaining hack-up grant payout and promoting enrollment to ACTIVE."""
+    enr = get_object_or_404(TifEnrollment, pk=pk)
+    balance_due = enr.hack_up_balance_due
+    next_url = request.POST.get("next") or (reverse("tif:dashboard") + "?tab=tracker")
+
+    if balance_due <= Decimal("0.00"):
+        messages.info(request, f"Medallion {enr.medallion_no} has no remaining hack-up balance due.")
+        return redirect(next_url)
+
+    today_ny = eastern_today()
+    commit_ach_payments(
+        [
+            {
+                "payment_date": today_ny,
+                "medallion_no": enr.medallion_no,
+                "amount": balance_due,
+                "payment_type": TifPayment.PaymentType.HACK_UP,
+                "enrollment_id": enr.pk,
+                "notes": "Confirmed via 1-click Hack-Up Paid",
+            }
+        ],
+        actor=request.user,
+    )
+    messages.success(
+        request,
+        f"Confirmed ${balance_due:,.2f} Hack-Up Grant paid for medallion {enr.medallion_no} (status: Active).",
+    )
+    return redirect(next_url)
 
 
 @require_module_access("tif")

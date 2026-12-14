@@ -47,7 +47,10 @@ from apps.hack_ups.services import get_hack_ups_kpis
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
-from apps.tif.services import get_tif_ops_scorecard_summary
+from apps.tif.services import (
+    get_tif_ops_scorecard_summary,
+    safe_sync_tif_enrollments_from_bekmans,
+)
 
 
 @require_GET
@@ -382,6 +385,7 @@ def ops_dashboard(request):
             )
 
     if can_access_tif:
+        safe_sync_tif_enrollments_from_bekmans()
         try:
             tif_summary = get_tif_ops_scorecard_summary()
         except DatabaseError:
