@@ -58,12 +58,14 @@ def week_bounds_for_date(d: date) -> tuple[date, date]:
     return monday, monday + timedelta(days=6)
 
 
-def _safe_load_receipts_by_week() -> dict[date, dict]:
+def _safe_load_receipts_by_week() -> tuple[dict[date, dict], date | None]:
     """
-    Aggregate PosReceiptSummary rows into Monday..Sunday weekly buckets keyed by `week_end`.
-    Defensively returns `{}` if pos_mirror.pos_receipt_summaries does not exist yet.
+    Aggregate PosReceiptSummary rows into Monday..Sunday weekly buckets keyed by `week_end`,
+    plus `min_receipt_date` so partial mid-week cutoff edges never overwrite archived weeks.
+    Defensively returns `({}, None)` if pos_mirror.pos_receipt_summaries does not exist yet.
     """
     buckets: dict[date, dict] = {}
+    min_receipt_date: date | None = None
     try:
         with transaction.atomic():
             rows = list(
@@ -79,11 +81,13 @@ def _safe_load_receipts_by_week() -> dict[date, dict]:
                 )
             )
     except DatabaseError:
-        return {}
+        return {}, None
 
     for rec_date, med, pmt, cc_amt, lease_amt, ez_amt, tix_amt, sav_amt in rows:
         if rec_date is None:
             continue
+        if min_receipt_date is None or rec_date < min_receipt_date:
+            min_receipt_date = rec_date
         w_start, w_end = week_bounds_for_date(rec_date)
         b = buckets.get(w_end)
         if b is None:
@@ -113,7 +117,7 @@ def _safe_load_receipts_by_week() -> dict[date, dict]:
 
     for b in buckets.values():
         b["meds_paid_out"] = len(b["medallions"])
-    return buckets
+    return buckets, min_receipt_date
 
 
 def _safe_load_weekly_fares() -> dict[date, Decimal]:
@@ -256,7 +260,10 @@ def _compute_weekly_rows_core(
     history_by_end = {
         h.week_end: h for h in WeeklyFinancialHistory.objects.all().order_by("week_end")
     }
-    receipts_by_week = _safe_load_receipts_by_week() if include_live_only_fallback else {}
+    if include_live_only_fallback:
+        receipts_by_week, min_receipt_date = _safe_load_receipts_by_week()
+    else:
+        receipts_by_week, min_receipt_date = {}, None
     fares_by_week = _safe_load_weekly_fares()
     curb_by_date = _load_curb_by_date()
 
@@ -272,7 +279,15 @@ def _compute_weekly_rows_core(
         w_start = w_end - timedelta(days=6)
         hist = history_by_end.get(w_end)
         rec = receipts_by_week.get(w_end)
-        has_live_receipts = bool(rec and rec["meds_paid_out"] > 0)
+        # Never overwrite a complete archived week with a truncated mid-week receipt window
+        # (e.g., when --receipt-days 14 starts on a Thursday, leaving the oldest synced week partial).
+        is_truncated_edge_week = bool(
+            hist is not None
+            and hist.meds_paid_out > 0
+            and min_receipt_date is not None
+            and min_receipt_date > w_start
+        )
+        has_live_receipts = bool(rec and rec["meds_paid_out"] > 0 and not is_truncated_edge_week)
 
         if has_live_receipts:
             source = "LIVE"

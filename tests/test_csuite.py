@@ -1258,3 +1258,173 @@ def test_csuite_phase2_tabs_print_exports_and_curb_sync_rbac(client, seeded_pos_
     assert resp_sync.status_code == 302
     assert "tab=weekly_pnl" in resp_sync["Location"]
 
+
+@pytest.mark.django_db
+def test_exact_545_car_workbook_parity_and_preview_immunity_to_partial_live_receipts(
+    tmp_path, seeded_pos_mirror
+):
+    """
+    Regression test asserting exact QML - CSUITE FINANCIALS.xlsx parity for:
+    - current_cars=545, inventory_cars=5, cars_running=540
+    - Medallion Lease Income = $27,320,629.19
+    - Inventory of Cars = -$250,647.97
+    - Claim Service ($648,000), Parts (-$1,490,400), Claims Paid out To Drivers (-$97,200),
+      Parking Tickets Consulting (-$74,520), Towing (-$51,840), Garage Parts (-$32,400),
+      Driver Referral Fees (-$22,680)
+    - Credit Card Processing Fees = -$2,639,071.96
+    - Future Cars = -$2,422,960.00 (retirement_years=8 inferred from Cars Retiring formula even if DB had 7)
+    - Dry-run preview stays 100% immune to partial mid-week pos_receipt_summaries in pos_mirror.
+    """
+    # Pre-pollute CsuiteSettings with stale retirement_years=7 and live baselines ON
+    cfg = CsuiteSettings.get_solo()
+    cfg.retirement_years = Decimal("7.00")
+    cfg.use_live_weekly_baselines = True
+    cfg.save()
+
+    # Pre-seed a partial live receipt week in pos_mirror (only 2 cabs out of 545!)
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES
+            (998001, '2026-12-11', '001A', '5318178', 'Partial Cab 1', 100.00, 1500.00, 900.00, 10.00, 0.00, 0.00, NOW()),
+            (998002, '2026-12-12', '002A', '5760683', 'Partial Cab 2', 100.00, 1500.00, 900.00, 10.00, 0.00, 0.00, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # Build 545-medallion synthetic workbook with exact Week 50 Growth Financials & Recurring_Expenses
+    dist_rows = [[("Medallion", None), ("Corporation", None), ("Monthly Distribution", None), ("Lender", None)]]
+    for i in range(1, 546):
+        dist_rows.append([(f"{i:03d}A", None), ("Corp", None), (600, None), ("", None)])
+
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            ("Distributions", dist_rows),
+            (
+                "Growth Financials",
+                [
+                    [
+                        ("Current Cars", None),
+                        ("1 Year Ago", None),
+                        ("Target Growth Rate", None),
+                        ("Inventory Rate", None),
+                        ("Average Lease", None),
+                        ("Hybrid Cost", None),
+                        ("WAV Cost", None),
+                        ("Cars Retiring", None),
+                        ("CarLoan Interest Rate", None),
+                    ],
+                    [
+                        (545, None),
+                        (550, None),
+                        (0.1, None),
+                        (0.009833203358051237, None),
+                        (964.0306702312155, None),
+                        (64000, None),
+                        (64000, None),
+                        (68.125, "GrowthFinancials[Current Cars]/8"),
+                        (0.0875, None),
+                    ],
+                ],
+            ),
+            (
+                "WeeklyInfo2",
+                [
+                    [("Header", None)],
+                    [(None, None)],
+                    [("Week Ending:", None), (46369.0, None)],
+                    [(None, None)],
+                    [("CC/Medallion AVG:", None), (2844.03527, None), ("CC Processing Rate:", None), (-0.03398982764447547, None)],
+                ],
+            ),
+            (
+                "Weekly",
+                [
+                    [
+                        ("Week", None),
+                        ("Start Date", None),
+                        ("End Date", None),
+                        ("Med Paid Out", None),
+                        ("Actual Lease Charged", None),
+                        ("Average Lease", None),
+                        ("CC/Med AVG", None),
+                        ("CC RATE", None),
+                        ("Current Medallions", None),
+                        ("Total Curb", None),
+                    ],
+                    [
+                        (50, None),
+                        (46363.0, None),
+                        (46369.0, None),
+                        (537, None),
+                        (952.8299, None),
+                        (964.0306702312155, None),
+                        (2765.063864709585, None),
+                        (-0.03398982764447547, None),
+                        (545, None),
+                        (1527246.94, None),
+                    ],
+                ],
+            ),
+            (
+                "Recurring_Expenses",
+                [
+                    [("Account", None), ("Per_Car", None), ("Monthly", None), ("Annual", None), ("Description", None), ("Occurance", None), ("Type", None)],
+                    [("Medallion Lease Income", None), (4177.4662, None), (2276719.10, None), (27320629.19, None), ("Lease", None), ("Monthly", None), ("Medallion Income", None)],
+                    [("TIF & Hack Ups", None), (0.0, None), (238552.08, None), (2862625.00, None), ("TIF", None), ("Annual", None), ("Medallion Income", None)],
+                    [("Claim Service", None), (100.0, None), (54000.00, "B4*'Growth Financials'!$G$2"), (648000.00, None), ("Claims", None), ("Monthly", None), ("Medallion Income", None)],
+                    [("Claims Paid out To Drivers", None), (0.0, None), (-8100.00, "-C4*0.15"), (-97200.00, None), ("Claims Out", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Inventory of Cars", None), (-4177.4662, None), (-20887.33, None), (-250647.97, None), ("Inv", None), ("Monthly", None), ("Inventory", None)],
+                    [("Parts", None), (-230.0, None), (-124200.00, "B7*'Growth Financials'!$G$2"), (-1490400.00, None), ("Parts", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Parking Tickets Consulting", None), (-11.5, None), (-6210.00, "B8*'Growth Financials'!$G$2"), (-74520.00, None), ("Tickets", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Towing", None), (-8.0, None), (-4320.00, "B9*'Growth Financials'!$G$2"), (-51840.00, None), ("Towing", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Garage Parts", None), (-5.0, None), (-2700.00, "B10*'Growth Financials'!$G$2"), (-32400.00, None), ("Garage", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Driver Referral Fees", None), (-3.5, None), (-1890.00, "B11*'Growth Financials'!$G$2"), (-22680.00, None), ("Referral", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Credit Card Processing Fees", None), (-407.2642, None), (-219922.66, None), (-2639071.96, None), ("CC Fees", None), ("Monthly", None), ("Curb", None)],
+                    [("Executive Distributions", None), (0.0, None), (-156000.00, "D13/12"), (-1872000.00, "-18000*2*52"), ("Exec Dist", None), ("Weekly", None), ("Executive Distributions", None)],
+                    [("Future Cars", None), (0.0, None), (-201913.33, "D14/12"), (-2422960.00, None), ("Capex", None), ("Annual", None), ("Medallion Expense", None)],
+                ],
+            ),
+        ]
+    )
+
+    wb_file = tmp_path / "qml_exact_545.xlsx"
+    wb_file.write_bytes(xlsx_bytes)
+
+    # 1. Dry-run preview must have ZERO line variances > $1.00 even with partial live receipts present
+    preview = import_csuite_workbook(wb_file, dry_run=True)
+    assert preview["line_variances"] == []
+
+    # 2. Commit and verify exact growth counts and every single dollar figure
+    import_csuite_workbook(wb_file, dry_run=False)
+    cfg_after = CsuiteSettings.get_solo()
+    assert cfg_after.retirement_years == Decimal("8.00")
+    assert cfg_after.use_live_weekly_baselines is False
+    assert cfg_after.link_live_tif_forecast is False
+
+    snap = compute_csuite_snapshot()
+    assert snap["growth"]["current_cars"] == 545
+    assert snap["growth"]["inventory_cars"] == 5
+    assert snap["growth"]["cars_running"] == 540
+
+    by_acct = {r["account"]: r for r in snap["budget"]["rows"]}
+    assert by_acct["Medallion Lease Income"]["annual"] == Decimal("27320629.19")
+    assert by_acct["Inventory of Cars"]["annual"] == Decimal("-250647.97")
+    assert by_acct["TIF & Hack Ups"]["annual"] == Decimal("2862625.00")
+    assert by_acct["Claim Service"]["annual"] == Decimal("648000.00")
+    assert by_acct["Claims Paid out To Drivers"]["annual"] == Decimal("-97200.00")
+    assert by_acct["Parts"]["annual"] == Decimal("-1490400.00")
+    assert by_acct["Parking Tickets Consulting"]["annual"] == Decimal("-74520.00")
+    assert by_acct["Towing"]["annual"] == Decimal("-51840.00")
+    assert by_acct["Garage Parts"]["annual"] == Decimal("-32400.00")
+    assert by_acct["Driver Referral Fees"]["annual"] == Decimal("-22680.00")
+    assert by_acct["Credit Card Processing Fees"]["annual"] == Decimal("-2639071.96")
+    assert by_acct["Executive Distributions"]["annual"] == Decimal("-1872000.00")
+    assert by_acct["Future Cars"]["annual"] == Decimal("-2422960.00")
+
+

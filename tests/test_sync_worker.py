@@ -6,7 +6,12 @@ import pytest
 
 from sync_worker.sync_pos import (
     ALL_SYNC_QUERIES,
+    DEFAULT_FARES_DAYS,
+    DEFAULT_RECEIPT_DAYS,
     HEARTBEAT_JOB_NAME,
+    QUERY_TIMEOUT_SECONDS,
+    fetch_receipt_summaries_chunked,
+    fetch_weekly_fares_chunked,
     normalize_driver_balance_row,
     normalize_driver_lease_card_row,
     normalize_driver_live_metric_row,
@@ -14,7 +19,9 @@ from sync_worker.sync_pos import (
     normalize_medallion_row,
     normalize_owner_row,
     normalize_preset_row,
+    normalize_receipt_summary_row,
     normalize_savings_transaction_row,
+    normalize_weekly_fare_row,
     record_sync_error,
     upsert_pos_mirror,
 )
@@ -35,6 +42,9 @@ FORBIDDEN_COLUMNS = (
 
 
 def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
+    assert QUERY_TIMEOUT_SECONDS == 45
+    assert DEFAULT_RECEIPT_DAYS == 14
+    assert DEFAULT_FARES_DAYS == 35
     assert set(ALL_SYNC_QUERIES.keys()) == {
         "pos_owners",
         "pos_medallions",
@@ -44,8 +54,10 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_driver_balances",
         "pos_driver_live_metrics",
         "pos_driver_lease_cards",
-        "pos_receipt_summaries",
+        "pos_receipt_headers",
+        "pos_receipt_expenses_chunk",
         "pos_weekly_fares",
+        "pos_weekly_fares_range",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -80,10 +92,16 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert "rc.lease_cardid = dlc.lease_cardid" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
     assert "dlc.active = 1" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
     assert "LEASE_CARD_STATUS = 'SE'" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
-    assert "dbo.V_RECEIPT" in ALL_SYNC_QUERIES["pos_receipt_summaries"]
-    assert "dbo.DRIVERPAYMENT" in ALL_SYNC_QUERIES["pos_receipt_summaries"]
-    assert "dbo.V_triplog" in ALL_SYNC_QUERIES["pos_weekly_fares"]
-    assert "DRIVERLIC <> 111333" in ALL_SYNC_QUERIES["pos_weekly_fares"]
+    assert "dbo.V_RECEIPT" in ALL_SYNC_QUERIES["pos_receipt_headers"]
+    assert "dbo.DRIVERPAYMENT" in ALL_SYNC_QUERIES["pos_receipt_expenses_chunk"]
+    assert "RECEIPTID BETWEEN ? AND ?" in ALL_SYNC_QUERIES["pos_receipt_expenses_chunk"]
+    assert "EXPTYPE IN (1, 5, 67, 1093, 1101)" in ALL_SYNC_QUERIES["pos_receipt_expenses_chunk"]
+    for key in ("pos_weekly_fares", "pos_weekly_fares_range"):
+        assert "SET DATEFIRST 1;" in ALL_SYNC_QUERIES[key]
+        assert "dbo.V_triplog" in ALL_SYNC_QUERIES[key]
+        assert "amount < 100000000" in ALL_SYNC_QUERIES[key]
+        assert "DRIVERLIC <> 111333" in ALL_SYNC_QUERIES[key]
+        assert "Eastern Standard Time" in ALL_SYNC_QUERIES[key]
 
 
 def test_row_normalization_trims_whitespace_and_coerces_types():
@@ -523,4 +541,173 @@ def test_upsert_pos_mirror_skips_unchanged_rows_on_second_pass(sync_writer_conn)
             cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 8101;")
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 8111;")
             cur.execute("DELETE FROM pos_mirror.pos_owners WHERE owner_id = 811;")
+        sync_writer_conn.commit()
+
+
+def test_fetch_receipt_summaries_chunked_skips_empty_and_merges_1000_id_chunks():
+    class _FakeCursor:
+        def __init__(self, headers, exp_by_chunk):
+            self.headers = headers
+            self.exp_by_chunk = exp_by_chunk
+            self.calls = []
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            self.calls.append((sql, params))
+            if "dbo.V_RECEIPT" in sql:
+                self._rows = list(self.headers)
+            elif "dbo.DRIVERPAYMENT" in sql:
+                self._rows = list(self.exp_by_chunk.get(params, []))
+
+        def fetchall(self):
+            return self._rows
+
+    # 1. Empty V_RECEIPT result skips Step B completely
+    empty_cur = _FakeCursor([], {})
+    assert fetch_receipt_summaries_chunked(empty_cur, receipt_days=14) == []
+    assert len(empty_cur.calls) == 1
+    assert empty_cur.calls[0][1] == (14,)
+
+    # 2. Receipts spanning IDs 1001..3205 execute 3 exact 1,000-ID BETWEEN chunks
+    headers = [
+        (1001, date(2026, 12, 10), "2B64", "5318178", "John Driver", Decimal("500.00")),
+        (2500, date(2026, 12, 11), "9F99", "5760683", "Jane Driver", Decimal("300.00")),
+        (3205, date(2026, 12, 12), "7C11", "5920173", "No Expense Driver", Decimal("100.00")),
+    ]
+    exp_by_chunk = {
+        (1001, 2000): [(1001, Decimal("2100.00"), Decimal("950.00"), Decimal("45.00"), Decimal("10.00"), Decimal("25.00"))],
+        (2001, 3000): [(2500, Decimal("1400.00"), Decimal("800.00"), Decimal("30.00"), Decimal("0.00"), Decimal("0.00"))],
+        (3001, 3205): [],
+    }
+    cur = _FakeCursor(headers, exp_by_chunk)
+    merged = fetch_receipt_summaries_chunked(cur, receipt_days=14, chunk_size=1000)
+
+    assert [c[1] for c in cur.calls] == [
+        (14,),
+        (1001, 2000),
+        (2001, 3000),
+        (3001, 3205),
+    ]
+    by_rid = {r[0]: r for r in merged}
+    assert by_rid[1001][5:] == (
+        Decimal("500.00"),
+        Decimal("2100.00"),
+        Decimal("950.00"),
+        Decimal("45.00"),
+        Decimal("10.00"),
+        Decimal("25.00"),
+    )
+    assert by_rid[2500][6] == Decimal("1400.00")
+    # Missing DRIVERPAYMENT sums default cleanly to 0.00
+    assert by_rid[3205][6:] == (
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+        Decimal("0.00"),
+    )
+
+
+def test_fetch_weekly_fares_single_query_and_chunked_backfill():
+    class _FakeFaresCursor:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = []
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            self.calls.append((sql, params))
+            self._rows = self.responses.pop(0) if self.responses else []
+
+        def fetchall(self):
+            return self._rows
+
+    # 1. Default <= 45 days runs single query with (35,)
+    single_cur = _FakeFaresCursor(
+        [[(date(2026, 12, 13), 500, 520, 40000, Decimal("1500000.00"))]]
+    )
+    rows = fetch_weekly_fares_chunked(single_cur, fares_days=35)
+    assert len(single_cur.calls) == 1
+    assert single_cur.calls[0][1] == (35,)
+    assert len(rows) == 1
+    assert rows[0][0] == date(2026, 12, 13)
+    assert rows[0][5] == Decimal("3000.0000")
+
+    # 2. > 45 days chunks into <= 30-day Monday-aligned windows and combines by week_end
+    chunk_cur = _FakeFaresCursor(
+        [
+            [(date(2026, 10, 18), 490, 500, 10000, Decimal("490000.00"))],
+            [(date(2026, 11, 15), 500, 510, 12000, Decimal("600000.00"))],
+            [(date(2026, 12, 13), 510, 520, 15000, Decimal("765000.00"))],
+            [],
+        ]
+    )
+    backfill = fetch_weekly_fares_chunked(
+        chunk_cur,
+        fares_days=90,
+        today_et=date(2026, 12, 14),
+    )
+    assert len(chunk_cur.calls) >= 3
+    for _, (start_d, end_d) in chunk_cur.calls:
+        assert (end_d - start_d).days <= 30
+        assert start_d.weekday() == 0  # Monday-aligned
+    assert [r[0] for r in backfill] == [
+        date(2026, 10, 18),
+        date(2026, 11, 15),
+        date(2026, 12, 13),
+    ]
+
+
+@pytest.mark.django_db
+def test_batched_upsert_pos_receipt_summaries_and_weekly_fares(sync_writer_conn):
+    receipts = [
+        normalize_receipt_summary_row(
+            (991001, date(2026, 12, 10), "2B64", "5318178", "John Driver", 500, 2100, 950, 45, 10, 25)
+        ),
+        normalize_receipt_summary_row(
+            (991002, date(2026, 12, 11), "9F99", "5760683", "Jane Driver", 300, 1400, 800, 30, 0, 0)
+        ),
+    ]
+    fares = [
+        normalize_weekly_fare_row((date(2026, 12, 6), 500, 520, 40000, Decimal("1500000.00"))),
+        normalize_weekly_fare_row((date(2026, 12, 13), 510, 530, 41000, Decimal("1530000.00"))),
+    ]
+
+    try:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries WHERE receipt_id IN (991001, 991002);")
+            cur.execute("DELETE FROM pos_mirror.pos_weekly_fares WHERE week_end IN ('2026-12-06', '2026-12-13');")
+        sync_writer_conn.commit()
+
+        # Pass 1: inserts both batches
+        p1 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[],
+            medallions=[],
+            drivers=[],
+            presets=[],
+            receipt_summaries=receipts,
+            weekly_fares=fares,
+        )
+        assert p1["receipt_summaries"] == 2
+        assert p1["receipt_summaries_modified"] == 2
+        assert p1["weekly_fares"] == 2
+        assert p1["weekly_fares_modified"] == 2
+
+        # Pass 2: identical rows modify 0 tuples via IS DISTINCT FROM
+        p2 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[],
+            medallions=[],
+            drivers=[],
+            presets=[],
+            receipt_summaries=receipts,
+            weekly_fares=fares,
+        )
+        assert p2["receipt_summaries_modified"] == 0
+        assert p2["weekly_fares_modified"] == 0
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries WHERE receipt_id IN (991001, 991002);")
+            cur.execute("DELETE FROM pos_mirror.pos_weekly_fares WHERE week_end IN ('2026-12-06', '2026-12-13');")
         sync_writer_conn.commit()

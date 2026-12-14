@@ -694,12 +694,12 @@ def compute_csuite_snapshot(
             raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_LEASE_INCOME:
             per_car = (eff_avg_lease_weekly * FIFTY_TWO) / TWELVE
-            raw_monthly = per_car * Decimal(current_cars)
-            raw_annual = raw_monthly * TWELVE
+            raw_annual = eff_avg_lease_weekly * FIFTY_TWO * Decimal(current_cars)
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_INVENTORY_LOSS:
             per_car = -(eff_avg_lease_weekly * FIFTY_TWO) / TWELVE
-            raw_monthly = per_car * Decimal(inventory_cars)
-            raw_annual = raw_monthly * TWELVE
+            raw_annual = -(eff_avg_lease_weekly * FIFTY_TWO) * Decimal(inventory_cars)
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_TIF:
             raw_annual = (
                 Decimal(live_tif_annual)
@@ -729,8 +729,13 @@ def compute_csuite_snapshot(
                 * (FIFTY_TWO / TWELVE)
                 * eff_cc_processing_rate
             )
-            raw_monthly = per_car * Decimal(cars_running)
-            raw_annual = raw_monthly * TWELVE
+            raw_annual = (
+                eff_cc_per_med_6wk_avg
+                * FIFTY_TWO
+                * eff_cc_processing_rate
+                * Decimal(cars_running)
+            )
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_FUTURE_CARS:
             raw_annual = future_cars_annual
             raw_monthly = raw_annual / TWELVE

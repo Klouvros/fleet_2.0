@@ -853,7 +853,10 @@ def _extract_settings_and_summary(
     Extract authoritative CsuiteSettings overrides and SUMMARY sheet comparison benchmarks.
     Prefers exact table values from Growth Financials row 2 & WeeklyInfo2 over single-week Weekly rows.
     """
-    settings_updates: dict = {"link_live_tif_forecast": False}
+    settings_updates: dict = {
+        "link_live_tif_forecast": False,
+        "use_live_weekly_baselines": False,
+    }
     workbook_summary: dict = {}
 
     def _scan_kv(rows: list[tuple[int, dict[str, dict]]]) -> list[tuple[str, Decimal]]:
@@ -879,8 +882,17 @@ def _extract_settings_and_summary(
             if c["value"] not in (None, "")
         }
         gf_vals = growth_rows[1][1]
+        gf_current_cars: Decimal | None = None
+        gf_cars_retiring: Decimal | None = None
+        gf_cars_retiring_formula = ""
         for col, htext in gf_headers.items():
             num = _to_decimal(_cell_val(gf_vals, col), default=None)
+            if htext == "current cars" and num is not None and num > 0:
+                gf_current_cars = num
+            elif "cars retiring" in htext:
+                gf_cars_retiring = num
+                meta = _cell_meta(gf_vals, col)
+                gf_cars_retiring_formula = (meta.get("formula") or "") if meta else ""
             if num is None:
                 continue
             if "growth rate" in htext:
@@ -905,6 +917,22 @@ def _extract_settings_and_summary(
                 settings_updates["car_loan_interest_rate_pct"] = (
                     num * Decimal("100") if num <= Decimal("1") else num
                 ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            elif "retirement" in htext and num > 0:
+                settings_updates["retirement_years"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+        # Infer retirement_years from `Cars Retiring` formula (`.../8`) or ratio (`545 / 68.125 = 8.00`)
+        if "retirement_years" not in settings_updates:
+            m_ret = re.search(r"/\s*(\d+(?:\.\d+)?)", gf_cars_retiring_formula)
+            if m_ret:
+                parsed_ret = _to_decimal(m_ret.group(1), default=None)
+                if parsed_ret is not None and parsed_ret > 0:
+                    settings_updates["retirement_years"] = parsed_ret.quantize(
+                        TWO_PLACES, rounding=ROUND_HALF_UP
+                    )
+            elif gf_current_cars and gf_cars_retiring and gf_cars_retiring > 0:
+                settings_updates["retirement_years"] = (
+                    gf_current_cars / gf_cars_retiring
+                ).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
     # Also support key-value layout in Growth Financials (e.g. synthetic test workbooks)
     for label, num in _scan_kv(growth_rows):
@@ -1372,7 +1400,7 @@ def import_csuite_workbook(
             weekly_history=weekly_history,
             actor=actor,
         )
-        projected = compute_csuite_snapshot()
+        projected = compute_csuite_snapshot(use_live_baselines=False)
         projected_summary = {
             "gross_income_yearly": projected["summary"]["gross_income_yearly"],
             "total_expenses_yearly": projected["summary"]["total_expenses_yearly"],
