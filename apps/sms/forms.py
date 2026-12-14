@@ -82,20 +82,6 @@ class SmsAutomationRuleForm(forms.Form):
         return body
 
 
-class SmsOptOutForm(forms.Form):
-    phone = forms.CharField(max_length=25, required=True)
-    driver_name = forms.CharField(max_length=150, required=False)
-    hack_license = forms.CharField(max_length=40, required=False)
-    medallion_no = forms.CharField(max_length=20, required=False)
-    reason = forms.CharField(max_length=200, required=False)
-
-    def clean_phone(self) -> str:
-        cleaned = clean_phone(self.cleaned_data.get("phone"))
-        if not cleaned:
-            raise forms.ValidationError("Enter a valid 10- or 11-digit US phone number.")
-        return cleaned
-
-
 class DirectSmsForm(forms.Form):
     to_phone = forms.CharField(max_length=25, required=True)
     message = forms.CharField(max_length=MAX_SMS_LENGTH, required=True)

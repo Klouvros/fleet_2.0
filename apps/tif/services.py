@@ -113,7 +113,10 @@ def generate_enrollment_quarters(enrollment: TifEnrollment) -> list[TifQuarterRe
     to_create: list[TifQuarterRecord] = []
     default_status = (
         TifQuarterRecord.Status.NOT_EXPECTED
-        if enrollment.status in (TifEnrollment.Status.OWNER_DIRECT, TifEnrollment.Status.REMOVED)
+        if (
+            enrollment.is_owner_direct_override
+            or enrollment.status in (TifEnrollment.Status.OWNER_DIRECT, TifEnrollment.Status.REMOVED)
+        )
         else TifQuarterRecord.Status.UPCOMING
     )
     for idx in range(total_slots):
@@ -353,6 +356,107 @@ def handle_hack_up_completed(hack_up, actor=None) -> TifEnrollment | None:
     return enrollment
 
 
+def set_owner_direct_override(
+    enrollment: TifEnrollment,
+    enabled: bool,
+    *,
+    reason: str = "",
+    actor=None,
+) -> TifEnrollment:
+    """
+    Admin-only Owner Direct TIF Override toggle.
+    - enabled=True: sets is_owner_direct_override=True, status=OWNER_DIRECT, stamps reason/actor/at,
+      marks all unpaid TifQuarterRecords as NOT_EXPECTED, writes AuditLog(TIF_OWNER_DIRECT_ENABLED).
+    - enabled=False: clears override, restores appropriate status, re-evaluates quarters,
+      writes AuditLog(TIF_OWNER_DIRECT_CLEARED).
+    """
+    today_ny = eastern_today()
+    now = timezone.now()
+    old_status = enrollment.status
+    old_override = enrollment.is_owner_direct_override
+
+    with transaction.atomic():
+        if enabled:
+            clean_reason = (reason or "").strip()[:200] or "Owner receives TIF directly"
+            enrollment.is_owner_direct_override = True
+            enrollment.status = TifEnrollment.Status.OWNER_DIRECT
+            enrollment.owner_direct_reason = clean_reason
+            enrollment.owner_direct_set_by = actor
+            enrollment.owner_direct_set_at = now
+            if actor is not None:
+                enrollment.updated_by = actor
+            enrollment.save(
+                update_fields=[
+                    "is_owner_direct_override",
+                    "status",
+                    "owner_direct_reason",
+                    "owner_direct_set_by",
+                    "owner_direct_set_at",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            enrollment.quarters.filter(paid_amount=Decimal("0.00")).update(
+                status=TifQuarterRecord.Status.NOT_EXPECTED
+            )
+            AuditLog.objects.create(
+                actor=actor,
+                module="tif",
+                record_id=str(enrollment.pk),
+                action="TIF_OWNER_DIRECT_ENABLED",
+                diff_json={
+                    "medallion_no": enrollment.medallion_no,
+                    "status": {"old": old_status, "new": enrollment.status},
+                    "reason": clean_reason,
+                },
+            )
+        else:
+            enrollment.is_owner_direct_override = False
+            if enrollment.expiration_date and enrollment.expiration_date < today_ny:
+                restored_status = TifEnrollment.Status.EXPIRED
+            elif enrollment.is_hack_up_paid or (
+                enrollment.initial_hack_up_date and enrollment.initial_hack_up_date < today_ny
+            ):
+                restored_status = TifEnrollment.Status.ACTIVE
+            elif enrollment.application_sent_date:
+                restored_status = TifEnrollment.Status.APP_SENT
+            else:
+                restored_status = TifEnrollment.Status.PENDING_APP
+
+            enrollment.status = restored_status
+            if actor is not None:
+                enrollment.updated_by = actor
+            enrollment.save(
+                update_fields=[
+                    "is_owner_direct_override",
+                    "status",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            enrollment.quarters.filter(
+                status=TifQuarterRecord.Status.NOT_EXPECTED,
+                paid_amount=Decimal("0.00"),
+            ).update(status=TifQuarterRecord.Status.UPCOMING)
+            AuditLog.objects.create(
+                actor=actor,
+                module="tif",
+                record_id=str(enrollment.pk),
+                action="TIF_OWNER_DIRECT_CLEARED",
+                diff_json={
+                    "medallion_no": enrollment.medallion_no,
+                    "is_owner_direct_override": {"old": old_override, "new": False},
+                    "status": {"old": old_status, "new": restored_status},
+                },
+            )
+
+    if not enabled:
+        rollup_quarter_trips_and_statuses(today=today_ny)
+        enrollment.refresh_from_db()
+
+    return enrollment
+
+
 # ============================================================================
 # Bekman's WAV Auto-Population & Sync Engine
 # ============================================================================
@@ -483,12 +587,12 @@ def sync_tif_enrollments_from_bekmans(*, send_emails: bool = True, actor=None) -
     emails_to_send: list[TifEnrollment] = []
 
     with transaction.atomic():
-        # A. Handle Removals / Non-WAV Conversions (preserve OWNER_DIRECT)
+        # A. Handle Removals / Non-WAV Conversions (preserve OWNER_DIRECT / override)
         for med_no, enr_list in open_by_med.items():
             if med_no in active_wav_map:
                 continue
             for enr in enr_list:
-                if enr.status == TifEnrollment.Status.OWNER_DIRECT:
+                if enr.is_owner_direct_override or enr.status == TifEnrollment.Status.OWNER_DIRECT:
                     continue
                 old_status = enr.status
                 enr.status = TifEnrollment.Status.REMOVED
@@ -528,8 +632,25 @@ def sync_tif_enrollments_from_bekmans(*, send_emails: bool = True, actor=None) -
             if existing_open:
                 primary_enr = existing_open[0]
                 enr_vin = (primary_enr.vin or "").strip().upper()
+                is_owner_direct = (
+                    primary_enr.is_owner_direct_override
+                    or primary_enr.status == TifEnrollment.Status.OWNER_DIRECT
+                )
 
-                if enr_vin and pm_vin and enr_vin != pm_vin:
+                if is_owner_direct:
+                    # Owner Direct override is protected: refresh VIN/model in place and NEVER revert status
+                    changed_fields: list[str] = []
+                    if pm_model and primary_enr.vehicle_model != pm_model:
+                        primary_enr.vehicle_model = pm_model
+                        changed_fields.append("vehicle_model")
+                    if pm_vin and enr_vin != pm_vin:
+                        primary_enr.vin = pm_vin
+                        changed_fields.append("vin")
+                    if changed_fields:
+                        changed_fields.append("updated_at")
+                        primary_enr.save(update_fields=changed_fields)
+                        updated_count += 1
+                elif enr_vin and pm_vin and enr_vin != pm_vin:
                     # Case 2: VIN Re-Hack on the same medallion!
                     rehack_prior_vin = enr_vin
                     for old_enr in existing_open:
@@ -731,16 +852,32 @@ def sync_tif_trips(
         }
 
     if medallions is not None:
-        targets = sorted({(m or "").strip().upper() for m in medallions if (m or "").strip()})
+        owner_direct_meds = set(
+            TifEnrollment.objects.filter(
+                is_owner_direct_override=True
+            ).values_list("medallion_no", flat=True)
+        ) | set(
+            TifEnrollment.objects.filter(
+                status=TifEnrollment.Status.OWNER_DIRECT
+            ).values_list("medallion_no", flat=True)
+        )
+        targets = sorted(
+            {
+                (m or "").strip().upper()
+                for m in medallions
+                if (m or "").strip() and (m or "").strip().upper() not in owner_direct_meds
+            }
+        )
     else:
         targets = sorted(
             set(
                 TifEnrollment.objects.filter(
+                    is_owner_direct_override=False,
                     status__in=[
                         TifEnrollment.Status.PENDING_APP,
                         TifEnrollment.Status.APP_SENT,
                         TifEnrollment.Status.ACTIVE,
-                    ]
+                    ],
                 ).values_list("medallion_no", flat=True)
             )
         )
@@ -1312,11 +1449,12 @@ def compute_tif_forecast(
             current_cars = 0
     else:
         current_cars = TifEnrollment.objects.filter(
+            is_owner_direct_override=False,
             status__in=[
                 TifEnrollment.Status.PENDING_APP,
                 TifEnrollment.Status.APP_SENT,
                 TifEnrollment.Status.ACTIVE,
-            ]
+            ],
         ).count()
 
     current_cars_dec = Decimal(current_cars)
@@ -1339,11 +1477,12 @@ def compute_tif_forecast(
     pending_hack_ups = [
         e
         for e in TifEnrollment.objects.filter(
+            is_owner_direct_override=False,
             status__in=[
                 TifEnrollment.Status.PENDING_APP,
                 TifEnrollment.Status.APP_SENT,
                 TifEnrollment.Status.ACTIVE,
-            ]
+            ],
         )
         if e.hack_up_balance_due > Decimal("0.00")
     ]
@@ -1388,7 +1527,11 @@ def compute_tif_forecast(
                 q_paid += amt
                 ytd_operational_paid += amt
                 q_paid_count += 1
-            elif enr.status in eligible_statuses and qrec.status in remaining_q_statuses:
+            elif (
+                not enr.is_owner_direct_override
+                and enr.status in eligible_statuses
+                and qrec.status in remaining_q_statuses
+            ):
                 rate = Decimal(enr.expected_quarterly_rate or Decimal("0.00"))
                 q_gross += rate
                 remaining_expected_gross += rate
@@ -1467,10 +1610,12 @@ def get_tif_ops_scorecard_summary(today: date | None = None) -> dict:
         today_ny = today or eastern_today()
         cutoff_45 = today_ny - timedelta(days=45)
         pending_app_count = TifEnrollment.objects.filter(
-            status=TifEnrollment.Status.PENDING_APP
+            is_owner_direct_override=False,
+            status=TifEnrollment.Status.PENDING_APP,
         ).count()
         missing_payment_count = TifQuarterRecord.objects.filter(
             status=TifQuarterRecord.Status.MISSING_PAYMENT,
+            enrollment__is_owner_direct_override=False,
             enrollment__status__in=[
                 TifEnrollment.Status.PENDING_APP,
                 TifEnrollment.Status.APP_SENT,
@@ -1478,6 +1623,7 @@ def get_tif_ops_scorecard_summary(today: date | None = None) -> dict:
             ],
         ).count()
         overdue_hack_up_count = TifEnrollment.objects.filter(
+            is_owner_direct_override=False,
             status=TifEnrollment.Status.APP_SENT,
             hack_up_paid_amount=Decimal("0.00"),
             application_sent_date__isnull=False,

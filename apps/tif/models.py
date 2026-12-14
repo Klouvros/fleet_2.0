@@ -166,6 +166,18 @@ class TifEnrollment(models.Model):
     former_medallion = models.CharField(max_length=20, blank=True, default="")
     notes = models.TextField(blank=True, default="")
 
+    # Admin-only Owner Direct TIF Override
+    is_owner_direct_override = models.BooleanField(default=False, db_index=True)
+    owner_direct_reason = models.CharField(max_length=200, blank=True, default="")
+    owner_direct_set_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    owner_direct_set_at = models.DateTimeField(null=True, blank=True)
+
     # Audit metadata
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -212,7 +224,10 @@ class TifEnrollment(models.Model):
 
     @property
     def hack_up_balance_due(self) -> Decimal:
-        if self.status in (self.Status.OWNER_DIRECT, self.Status.REMOVED):
+        if self.is_owner_direct_override or self.status in (
+            self.Status.OWNER_DIRECT,
+            self.Status.REMOVED,
+        ):
             return Decimal("0.00")
         expected = self.expected_hack_up_amount or Decimal("0.00")
         paid = self.hack_up_paid_amount or Decimal("0.00")
@@ -226,6 +241,8 @@ class TifEnrollment(models.Model):
 
     @property
     def is_eligible_for_ops(self) -> bool:
+        if self.is_owner_direct_override or self.status == self.Status.OWNER_DIRECT:
+            return False
         return self.status in (
             self.Status.PENDING_APP,
             self.Status.APP_SENT,

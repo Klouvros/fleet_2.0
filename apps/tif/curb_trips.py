@@ -2,6 +2,7 @@
 
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
@@ -110,6 +111,17 @@ def _parse_trip_start_date(raw: str) -> date | None:
     return None
 
 
+def _has_positive_imptax(raw_val: str) -> bool:
+    """Return True strictly when IMPTAX is a valid number > 0 (TLC Improvement Surcharge)."""
+    cleaned = (raw_val or "").strip()
+    if not cleaned:
+        return False
+    try:
+        return Decimal(cleaned) > Decimal("0")
+    except (InvalidOperation, ValueError):
+        return False
+
+
 def parse_trips_log11_xml(raw_payload: str) -> tuple[bool, list[dict], str]:
     """
     Parse Taxitronic <TRIPS><RECORD .../></TRIPS> XML payload.
@@ -143,6 +155,7 @@ def parse_trips_log11_xml(raw_payload: str) -> tuple[bool, list[dict], str]:
         cab = attrs.get("CABNUMBER") or ""
         driver = attrs.get("DRIVER") or attrs.get("DRIVERID") or ""
         start_raw = attrs.get("START_DATE") or ""
+        imptax_raw = attrs.get("IMPTAX") or ""
         trip_date = _parse_trip_start_date(start_raw)
         records.append(
             {
@@ -150,6 +163,7 @@ def parse_trips_log11_xml(raw_payload: str) -> tuple[bool, list[dict], str]:
                 "cabnumber": cab.upper(),
                 "driver": driver,
                 "start_date": start_raw,
+                "imptax": imptax_raw,
                 "trip_date": trip_date,
             }
         )
@@ -291,6 +305,8 @@ def fetch_cab_trips_range(
 
     trip_ids: dict[str, date] = {}
     for idx, rec in enumerate(records):
+        if not _has_positive_imptax(rec.get("imptax", "")):
+            continue
         driver_norm = normalize_curb_hack(rec["driver"])
         if driver_norm and driver_norm in CURB_IGNORED_DRIVER_IDS:
             continue

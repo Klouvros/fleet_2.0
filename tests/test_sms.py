@@ -20,7 +20,6 @@ from apps.sms.models import (
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
-    SmsOptOut,
     SmsTemplate,
 )
 from apps.sms.services import (
@@ -451,15 +450,13 @@ def test_call_justcall_api_429_exhausted_fails_cleanly():
 def test_get_active_fleet_sms_drivers_splits_and_filters(sync_writer_conn, client):
     today_ny = _seed_sms_mirror(sync_writer_conn)
     try:
-        SmsOptOut.objects.create(phone="+16465551004", driver_name="Dana OptOut")
-
         res = get_active_fleet_sms_drivers(
             tokens=["7S01", "7S02", "7S99", "NOPE99"],
             today=today_ny,
         )
-        assert {r["hack_license"] for r in res["matched"]} == {"7801001", "7801002"}
+        assert {r["hack_license"] for r in res["matched"]} == {"7801001", "7801002", "7801004"}
         assert [r["hack_license"] for r in res["missing_phone"]] == ["7801003"]
-        assert [r["hack_license"] for r in res["opted_out"]] == ["7801004"]
+        assert "opted_out" not in res
         # 7S99 is INACTIVE so unmatched; NOPE99 doesn't exist; inactive driver 9805 excluded completely
         assert "7S99" in res["unmatched"]
         assert "NOPE99" in res["unmatched"]
@@ -472,7 +469,7 @@ def test_get_active_fleet_sms_drivers_splits_and_filters(sync_writer_conn, clien
         res_wkly = get_active_fleet_sms_drivers(tokens=["7S01"], lease_type="WKLY", today=today_ny)
         assert [r["hack_license"] for r in res_wkly["matched"]] == ["7801002"]
 
-        # Due filter TLC_7D matches 7S01 (3 days away) but not 7S02 (20 days away)
+        # Due filter TLC_7D matches 7S01 (7 days away) but not 7S02 (20 days away)
         res_tlc = get_active_fleet_sms_drivers(tokens=["7S01", "7S02"], due_filter="TLC_7D", today=today_ny)
         assert {r["medallion"] for r in res_tlc["matched"]} == {"7S01"}
         assert res_tlc["missing_phone"] == []
@@ -483,7 +480,7 @@ def test_get_active_fleet_sms_drivers_splits_and_filters(sync_writer_conn, clien
         resp = client.get(reverse("sms:resolve_recipients"), {"mode": "list", "tokens": "7S01, 7S02"})
         assert resp.status_code == 200
         payload = resp.json()
-        assert len(payload["matched"]) == 2
+        assert len(payload["matched"]) == 3
         for row in payload["matched"]:
             assert "driver_id" not in row
             assert "owner_id" not in row
@@ -585,47 +582,41 @@ def test_process_sms_queue_pacing_cancel_and_retry_failed(client):
 
 
 # ============================================================================
-# 6. Daily Automations Preview, Shared Medallion, Opt-Out & Idempotency
+# 6. Daily Automations Preview, Shared Medallion & Idempotency
 # ============================================================================
 
 @pytest.mark.django_db
-def test_daily_automations_preview_run_optout_shared_medallion_and_idempotency(sync_writer_conn):
+def test_daily_automations_preview_run_shared_medallion_and_idempotency(sync_writer_conn):
     today_ny = _seed_sms_mirror(sync_writer_conn)
     try:
-        _configure_justcall(is_enabled=True, daily_automation_enabled=False, daily_trigger_hour=9)
-        SmsOptOut.objects.create(phone="+16465551004", driver_name="Dana OptOut")
+        _configure_justcall(is_enabled=True, daily_automation_enabled=False, daily_trigger_hour=8)
 
         # Preview matches:
-        # - 7S01 (Alice + Bob): TLC 3-Day (both), Mile Run 7-Day (both), State 14-Day (both) = 6 matches
-        # - 7S02 (Charlie missing phone + Dana opted out): Mile Run 7-Day = 2 matches
+        # - 7S01 (Alice + Bob): TLC 7d (both), Mile Run 7d (both), State 15d (both) = 6 matches
+        # - 7S02 (Charlie missing phone + Dana valid phone): Mile Run 7d = 2 matches
         preview = preview_daily_automations(today=today_ny)
         meds_7s01 = [m for m in preview if m["medallion"] == "7S01"]
         assert len(meds_7s01) == 6
         assert {m["phone"] for m in meds_7s01} == {"+12125551001", "+19175551002"}
 
-        # Check Charlie (missing phone) and Dana (opted out) on 7S02
         meds_7s02 = [m for m in preview if m["medallion"] == "7S02"]
         assert len(meds_7s02) == 2
         assert any(m["missing_phone"] for m in meds_7s02)
-        assert any(m["is_opted_out"] for m in meds_7s02)
 
         # Without force=True and daily_automation_enabled=False -> skipped cleanly
         skipped_res = run_daily_automations(force=False, today=today_ny, sleep_fn=lambda _: None)
         assert skipped_res["skipped"] is True
 
-        # Run with force=True -> sends 6 to 7S01 (Alice & Bob x 3 rules), logs 1 FAILED (Charlie), 1 SKIPPED_OPT_OUT (Dana)
+        # Run with force=True -> sends 7 (6 on 7S01 + Dana on 7S02), logs 1 FAILED (Charlie missing phone)
         with patch("apps.sms.services.requests.post") as mock_post:
             mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "auto_1"}})
             run1 = run_daily_automations(force=True, today=today_ny, sleep_fn=lambda _: None)
 
         assert run1["skipped"] is False
-        assert run1["sent"] == 6
+        assert run1["sent"] == 7
         assert run1["failed"] == 1
-        assert run1["skipped_count"] == 1
-        assert mock_post.call_count == 6
-        assert SmsMessageLog.objects.filter(
-            source=SmsMessageLog.Source.AUTO, status=SmsMessageLog.Status.SKIPPED_OPT_OUT, phone="+16465551004"
-        ).exists()
+        assert run1["skipped_count"] == 0
+        assert mock_post.call_count == 7
 
         # Re-run same day -> 100% idempotent, ZERO new JustCall API calls!
         with patch("apps.sms.services.requests.post") as mock_post2:
@@ -645,11 +636,11 @@ def test_daily_automations_preview_run_optout_shared_medallion_and_idempotency(s
 
 
 # ============================================================================
-# 7. RBAC, Settings Guard, CRUD & CSV Export
+# 7. RBAC, Settings Guard, Opt-Out Removal & CSV Export
 # ============================================================================
 
 @pytest.mark.django_db
-def test_sms_rbac_readonly_no_access_and_settings_admin_only(client):
+def test_sms_rbac_readonly_no_access_settings_admin_only_and_optout_removed(client):
     _configure_justcall()
     ro = _make_user("sms_readonly", "Read-Only", modules=["sms"])
     ops = _make_user("sms_ops_rbac", "Operations", modules=["sms"])
@@ -663,15 +654,25 @@ def test_sms_rbac_readonly_no_access_and_settings_admin_only(client):
     ops_home = client.get(reverse("ops_dashboard"))
     assert "/ops/sms/" not in ops_home.content.decode("utf-8")
 
-    # Operations gets 403 on Admin Settings -> JustCall SMS
+    # Operations gets 403 on Admin Settings -> JustCall SMS; Opt-Out UI is completely removed
     client.force_login(ops)
-    assert client.get(reverse("sms:dashboard")).status_code == 200
+    dash_resp = client.get(reverse("sms:dashboard"))
+    assert dash_resp.status_code == 200
+    dash_html = dash_resp.content.decode("utf-8")
+    assert "Opt-Outs" not in dash_html
+    assert "Do-Not-Text" not in dash_html
+    assert "sms-opted-out-box" not in dash_html
+    # Legacy ?tab=optouts falls back cleanly to Delivery Log
+    fallback_resp = client.get(reverse("sms:dashboard"), {"tab": "optouts"})
+    assert fallback_resp.status_code == 200
+    assert fallback_resp.context["active_tab"] == "logs"
+
     assert client.get(reverse("sms_settings:justcall_settings")).status_code == 403
     assert client.post(reverse("sms_settings:justcall_settings_test"), {"to_phone": "2125551234", "message": "Hi"}).status_code == 403
 
     # Read-Only gets 200 on all tabs & CSV export, 403 on all POST mutations
     client.force_login(ro)
-    for tab in ("batch", "direct", "upcoming", "templates", "automations", "logs", "optouts"):
+    for tab in ("batch", "direct", "upcoming", "templates", "automations", "logs"):
         assert client.get(reverse("sms:dashboard"), {"tab": tab}).status_code == 200
     assert client.get(reverse("sms:export_logs")).status_code == 200
     assert client.get(reverse("sms_settings:justcall_settings")).status_code == 403
@@ -680,7 +681,6 @@ def test_sms_rbac_readonly_no_access_and_settings_admin_only(client):
     assert client.post(reverse("sms:batch_create"), {"message_template": "Hi", "recipients_json": "[]"}).status_code == 403
     assert client.post(reverse("sms:template_create"), {"title": "T", "body": "B"}).status_code == 403
     assert client.post(reverse("sms:rule_create"), {"title": "R", "rule_type": "MILE_RUN", "days_before": "3", "template_body": "B"}).status_code == 403
-    assert client.post(reverse("sms:optout_create"), {"phone": "2125551234"}).status_code == 403
     assert client.post(reverse("sms:automations_run")).status_code == 403
 
 

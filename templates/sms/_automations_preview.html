@@ -37,8 +37,6 @@
                             <td class="px-4 py-2.5 whitespace-nowrap">
                                 {% if m.already_sent %}
                                     <span class="px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-700 border border-slate-200">Already Sent</span>
-                                {% elif m.is_opted_out %}
-                                    <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">Opted Out</span>
                                 {% elif m.missing_phone %}
                                     <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Missing Phone</span>
                                 {% else %}

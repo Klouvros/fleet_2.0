@@ -9,7 +9,7 @@
         <div>
             <h1 class="text-2xl font-bold text-slate-900">JustCall SMS</h1>
             <p class="mt-0.5 text-sm text-slate-500">
-                Fleet batch SMS dispatch, direct texts, upcoming inspection radar, reusable templates, automated reminders, and opt-out protection.
+                Fleet batch SMS dispatch, direct texts, upcoming inspection radar, reusable templates, and automated reminders.
             </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -88,13 +88,6 @@
             <a href="{% url 'sms:dashboard' %}?tab=logs"
                class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'logs' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Delivery Log
-            </a>
-            <a href="{% url 'sms:dashboard' %}?tab=optouts"
-               class="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'optouts' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
-                Opt-Outs
-                {% if optout_count > 0 %}
-                    <span class="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-700">{{ optout_count }}</span>
-                {% endif %}
             </a>
         </nav>
     </div>
@@ -196,13 +189,6 @@
                             Missing / Invalid Phone (<span id="sms-missing-phone-count">0</span>)
                         </h3>
                         <ul id="sms-missing-phone-list" class="text-xs text-amber-900 space-y-0.5 max-h-32 overflow-y-auto"></ul>
-                    </div>
-
-                    <div id="sms-opted-out-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
-                        <h3 class="text-xs font-bold text-amber-900">
-                            Skipped — Opted Out (<span id="sms-opted-out-count">0</span>)
-                        </h3>
-                        <ul id="sms-opted-out-list" class="text-xs text-amber-900 space-y-0.5 max-h-32 overflow-y-auto"></ul>
                     </div>
                 </div>
 
@@ -393,9 +379,6 @@
             const missingBox = document.getElementById("sms-missing-phone-box");
             const missingCountEl = document.getElementById("sms-missing-phone-count");
             const missingListEl = document.getElementById("sms-missing-phone-list");
-            const optedBox = document.getElementById("sms-opted-out-box");
-            const optedCountEl = document.getElementById("sms-opted-out-count");
-            const optedListEl = document.getElementById("sms-opted-out-list");
             const templateSel = document.getElementById("sms-template-select");
             const labelInput = document.getElementById("sms-batch-label");
             const msgInput = document.getElementById("sms-batch-message");
@@ -571,7 +554,6 @@
                     selectedIndices = new Set(currentMatched.map((_, i) => i));
                     currentUnmatched = data.unmatched || [];
                     const missing = data.missing_phone || [];
-                    const opted = data.opted_out || [];
 
                     let anyWarn = false;
                     if (currentUnmatched.length) {
@@ -592,17 +574,6 @@
                         missingBox.classList.remove("hidden");
                     } else {
                         missingBox.classList.add("hidden");
-                    }
-
-                    if (opted.length) {
-                        anyWarn = true;
-                        optedCountEl.textContent = String(opted.length);
-                        optedListEl.innerHTML = opted.map(d =>
-                            '<li><span class="font-mono font-semibold">' + escapeHtml(d.medallion) + '</span> — ' + escapeHtml(d.full_name) + ' (' + escapeHtml(d.phone) + ')</li>'
-                        ).join("");
-                        optedBox.classList.remove("hidden");
-                    } else {
-                        optedBox.classList.add("hidden");
                     }
 
                     if (anyWarn) warningsWrap.classList.remove("hidden");
@@ -691,7 +662,7 @@
                 <div>
                     <h2 class="text-base font-semibold text-slate-900">Send Direct / Test SMS</h2>
                     <p class="text-xs text-slate-500">
-                        Sends immediately via JustCall v2.1 and logs to the permanent Delivery Log. Respects the Opt-Out (Do-Not-Text) list.
+                        Sends immediately via JustCall v2.1 and logs to the permanent Delivery Log.
                     </p>
                 </div>
 
@@ -878,9 +849,6 @@
                                     <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
                                         {% if row.phone %}
                                             {{ row.phone }}
-                                            {% if row.is_opted_out %}
-                                                <span class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-sans font-semibold">Opted Out</span>
-                                            {% endif %}
                                         {% else %}
                                             <span class="text-red-600 font-sans">Missing Phone</span>
                                         {% endif %}
@@ -1444,113 +1412,6 @@
                     {% endif %}
                 {% else %}
                     <div class="px-5 py-10 text-center text-sm text-slate-500">No SMS delivery log entries match these filters.</div>
-                {% endif %}
-            </div>
-        </div>
-
-    {% comment %} ==================== TAB 7: OPT-OUTS ==================== {% endcomment %}
-    {% elif active_tab == "optouts" %}
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {% if can_write %}
-                <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
-                    <div>
-                        <h2 class="text-base font-semibold text-slate-900">Add Opt-Out (Do-Not-Text)</h2>
-                        <p class="text-xs text-slate-500">
-                            Numbers added here are automatically skipped across Batch, Direct, and Daily Automated SMS sends.
-                        </p>
-                    </div>
-                    <form method="post" action="{% url 'sms:optout_create' %}" class="space-y-3">
-                        {% csrf_token %}
-                        <div>
-                            <label for="id_opt_phone" class="block text-xs font-semibold text-slate-700 mb-1">Phone Number *</label>
-                            <input type="text" name="phone" id="id_opt_phone" required placeholder="(212) 555-0199"
-                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900">
-                        </div>
-                        <div>
-                            <label for="id_opt_name" class="block text-xs font-semibold text-slate-700 mb-1">Driver Name</label>
-                            <input type="text" name="driver_name" id="id_opt_name" maxlength="150"
-                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
-                        </div>
-                        <div class="grid grid-cols-2 gap-3">
-                            <div>
-                                <label for="id_opt_med" class="block text-xs font-semibold text-slate-700 mb-1">Medallion</label>
-                                <input type="text" name="medallion_no" id="id_opt_med" maxlength="20"
-                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
-                            </div>
-                            <div>
-                                <label for="id_opt_hack" class="block text-xs font-semibold text-slate-700 mb-1">Hack License</label>
-                                <input type="text" name="hack_license" id="id_opt_hack" maxlength="40"
-                                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900">
-                            </div>
-                        </div>
-                        <div>
-                            <label for="id_opt_reason" class="block text-xs font-semibold text-slate-700 mb-1">Reason</label>
-                            <input type="text" name="reason" id="id_opt_reason" maxlength="200" value="Driver opted out"
-                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
-                        </div>
-                        <button type="submit"
-                                class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
-                            Add to Opt-Out List
-                        </button>
-                    </form>
-                </div>
-            {% endif %}
-
-            <div class="{% if can_write %}lg:col-span-8{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-                <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
-                    <h2 class="text-sm font-semibold text-slate-900">Do-Not-Text List ({{ optouts|length }})</h2>
-                    <form method="get" action="{% url 'sms:dashboard' %}" class="flex items-center gap-2">
-                        <input type="hidden" name="tab" value="optouts">
-                        <input type="text" name="q" value="{{ optout_q }}" placeholder="Search phone, driver, medallion..."
-                               class="rounded-lg border border-slate-300 px-3 py-1 text-xs text-slate-900">
-                        <button type="submit" class="px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold">Search</button>
-                    </form>
-                </div>
-                {% if optouts %}
-                    <div class="overflow-x-auto">
-                        <table class="min-w-full divide-y divide-slate-200 text-xs">
-                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
-                                <tr>
-                                    <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
-                                    <th class="px-4 py-2.5 text-left font-semibold">Driver / Medallion</th>
-                                    <th class="px-4 py-2.5 text-left font-semibold">Reason</th>
-                                    <th class="px-4 py-2.5 text-left font-semibold">Added (ET)</th>
-                                    {% if can_write %}
-                                        <th class="px-4 py-2.5 text-right font-semibold">Action</th>
-                                    {% endif %}
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-slate-100">
-                                {% for opt in optouts %}
-                                    <tr>
-                                        <td class="px-4 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">{{ opt.phone }}</td>
-                                        <td class="px-4 py-2.5 text-slate-700">
-                                            {{ opt.driver_name|default:"—" }}
-                                            {% if opt.medallion_no %}
-                                                <span class="font-mono text-slate-500">({{ opt.medallion_no }})</span>
-                                            {% endif %}
-                                        </td>
-                                        <td class="px-4 py-2.5 text-slate-600">{{ opt.reason }}</td>
-                                        <td class="px-4 py-2.5 text-slate-500 whitespace-nowrap">{{ opt.created_at|date:"M j, Y g:i A T" }}</td>
-                                        {% if can_write %}
-                                            <td class="px-4 py-2.5 text-right whitespace-nowrap">
-                                                <form method="post" action="{% url 'sms:optout_delete' opt.pk %}"
-                                                      onsubmit="return confirm('Remove {{ opt.phone }} from Opt-Out list?');">
-                                                    {% csrf_token %}
-                                                    <button type="submit"
-                                                            class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                                                        Remove
-                                                    </button>
-                                                </form>
-                                            </td>
-                                        {% endif %}
-                                    </tr>
-                                {% endfor %}
-                            </tbody>
-                        </table>
-                    </div>
-                {% else %}
-                    <div class="px-5 py-8 text-center text-sm text-slate-500">No opted-out phone numbers recorded.</div>
                 {% endif %}
             </div>
         </div>
