@@ -417,8 +417,8 @@ def test_operations_user_can_change_own_password_and_stays_logged_in(client, see
 
 @pytest.mark.django_db
 def test_module_level_access_control_admin_ops_readonly_and_promotions(client, seeded_pos_mirror):
-    # 1. Admin automatically accesses /ops/contracts/ even with ZERO StaffModuleAccess rows
-    admin = _make_staff_user("admin_mod_ctrl", "Admin")
+    # 1. Superuser automatically accesses /ops/contracts/ even with ZERO StaffModuleAccess rows
+    admin = _make_staff_user("admin_mod_ctrl", "Admin", is_superuser=True)
     assert StaffModuleAccess.objects.filter(user=admin).count() == 0
     assert client.login(username=admin.username, password="StrongPass#2026!")
 
@@ -426,7 +426,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
     ops_admin = client.get("/ops/")
     assert ops_admin.status_code == 200
     assert 'data-attention-card="missing_contracts"' in ops_admin.content.decode()
-    assert "All Modules (Admin)" in client.get(reverse("staff_directory")).content.decode()
+    assert "All Modules (Superuser)" in client.get(reverse("staff_directory")).content.decode()
 
     # 2. Admin creates an Operations user WITH NO modules checked
     ops_no_mod_pass = "OpsNoModPass#2026!"
@@ -479,10 +479,10 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
     mod_log = AuditLog.objects.get(
         module="core",
         record_id=str(ops_nomod.pk),
-        action="STAFF_MODULES_UPDATED",
+        action="USER_PERMISSIONS_UPDATED",
     )
-    assert mod_log.diff_json["old_modules"] == []
-    assert mod_log.diff_json["new_modules"] == ["contracts"]
+    assert mod_log.diff_json["old_operations_modules"] == {}
+    assert mod_log.diff_json["new_operations_modules"] == {"contracts": "EDIT"}
 
     client.logout()
     assert client.login(username="ops_nomod", password=ops_no_mod_pass)
@@ -524,7 +524,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
             "last_name": "NoMod",
             "email": "nora@fleet.example",
             "role": "Operations",
-            "modules": [],
+            "mod_contracts": "NONE",
         },
     ).status_code == 302
 
@@ -562,7 +562,7 @@ def test_module_level_access_control_admin_ops_readonly_and_promotions(client, s
             "last_name": "NoMod",
             "email": "nora@fleet.example",
             "role": "Operations",
-            "modules": [],
+            "mod_contracts": "NONE",
         },
     ).status_code == 302
 

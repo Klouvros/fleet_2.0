@@ -18,7 +18,6 @@ from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
-from apps.core.modules import is_admin_user
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime
 from apps.sms.forms import (
@@ -37,7 +36,12 @@ from apps.sms.models import (
     SmsMessageLog,
     SmsTemplate,
 )
-from apps.sms.permissions import sms_write_required, user_can_write_sms
+from apps.sms.permissions import (
+    sms_admin_required,
+    sms_write_required,
+    user_can_write_sms,
+    user_is_sms_admin,
+)
 from apps.sms.services import (
     call_justcall_api,
     clean_phone,
@@ -199,7 +203,7 @@ def dashboard(request):
 
     config = JustCallSettings.get_solo()
     can_write = user_can_write_sms(request.user)
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_sms_admin(request.user)
 
     context = {
         "active_tab": tab,
@@ -792,7 +796,7 @@ def automations_run(request):
     return redirect(reverse("sms:dashboard") + "?tab=automations")
 
 
-@admin_required
+@sms_admin_required
 @require_POST
 def automations_schedule_update(request):
     """Admin-only inline schedule control on /ops/sms/?tab=automations."""

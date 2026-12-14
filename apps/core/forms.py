@@ -4,7 +4,16 @@ from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.db.models import Q
 
 from apps.core.models import User
-from apps.core.modules import get_live_modules, get_valid_module_keys
+from apps.core.modules import (
+    ACCESS_EDIT,
+    ACCESS_NONE,
+    ACCESS_READ_ONLY,
+    VALID_ACCESS_LEVELS,
+    get_finance_module_keys,
+    get_live_modules,
+    get_operations_module_keys,
+    get_valid_module_keys,
+)
 from apps.core.permissions import ADMIN_GROUP_NAME
 
 STAFF_ROLE_ADMIN = "Admin"
@@ -68,6 +77,97 @@ def count_other_active_admins(exclude_user_id: int) -> int:
     )
 
 
+def parse_module_matrix_from_post(
+    post_data,
+    *,
+    role: str,
+    actor_is_superuser: bool,
+    existing_ops_map: dict[str, str] | None = None,
+    existing_finance_access: bool = False,
+    existing_finance_map: dict[str, str] | None = None,
+) -> tuple[dict[str, str], bool, dict[str, str]]:
+    """
+    Parse per-module 3-state permissions (NONE / READ_ONLY / EDIT) and Finance Gate from POST.
+
+    Supports both:
+    - Modern 3-state matrix inputs: `mod_<key>` in {NONE, READ_ONLY, EDIT} + `has_finance_access`
+    - Legacy checkbox fallback (`modules=[...]` when no `mod_<key>` keys are submitted)
+
+    Enforces strict anti-escalation:
+    - Non-superusers can NEVER change `has_finance_access` or any Finance module permissions
+      (existing values are preserved untouched on edit; False / {} on create).
+    - When `has_finance_access` is False, all Finance module permissions are cleared to {}.
+    """
+    ops_keys = get_operations_module_keys()
+    fin_keys = get_finance_module_keys()
+
+    has_matrix_ops_inputs = any(f"mod_{k}" in post_data for k in ops_keys)
+    has_legacy_modules = "modules" in post_data
+
+    ops_map: dict[str, str] = {}
+    if has_matrix_ops_inputs:
+        for key in sorted(ops_keys):
+            raw = (post_data.get(f"mod_{key}") or ACCESS_NONE).strip().upper()
+            if raw not in VALID_ACCESS_LEVELS:
+                raw = ACCESS_NONE
+            if raw in (ACCESS_READ_ONLY, ACCESS_EDIT):
+                ops_map[key] = raw
+    elif has_legacy_modules:
+        if role == STAFF_ROLE_ADMIN:
+            ops_map = {k: ACCESS_EDIT for k in sorted(ops_keys)}
+        else:
+            default_level = (
+                ACCESS_READ_ONLY if role == STAFF_ROLE_READ_ONLY else ACCESS_EDIT
+            )
+            selected = set(post_data.getlist("modules")) & ops_keys
+            for key in sorted(selected):
+                ops_map[key] = default_level
+    else:
+        if role == STAFF_ROLE_ADMIN:
+            ops_map = {k: ACCESS_EDIT for k in sorted(ops_keys)}
+        elif existing_ops_map is not None:
+            # Preserve existing ops modules when only profile/role changed without matrix inputs
+            if role == STAFF_ROLE_READ_ONLY:
+                ops_map = {
+                    k: ACCESS_READ_ONLY
+                    for k in sorted(set(existing_ops_map.keys()) & ops_keys)
+                }
+            else:
+                ops_map = {
+                    k: v
+                    for k, v in existing_ops_map.items()
+                    if k in ops_keys and v in (ACCESS_READ_ONLY, ACCESS_EDIT)
+                }
+        else:
+            ops_map = {}
+
+    if not actor_is_superuser:
+        # Strict anti-escalation: preserve existing finance state untouched
+        preserved_fin_access = bool(existing_finance_access)
+        preserved_fin_map = (
+            {
+                k: v
+                for k, v in (existing_finance_map or {}).items()
+                if k in fin_keys and v in (ACCESS_READ_ONLY, ACCESS_EDIT)
+            }
+            if preserved_fin_access
+            else {}
+        )
+        return ops_map, preserved_fin_access, preserved_fin_map
+
+    # Superuser may grant or revoke Finance Gate and Finance module levels
+    raw_fin_flag = (post_data.get("has_finance_access") or "").strip().lower()
+    new_finance_access = raw_fin_flag in ("1", "true", "on", "yes")
+    fin_map: dict[str, str] = {}
+    if new_finance_access:
+        for key in sorted(fin_keys):
+            raw = (post_data.get(f"mod_{key}") or ACCESS_NONE).strip().upper()
+            if raw in (ACCESS_READ_ONLY, ACCESS_EDIT):
+                fin_map[key] = raw
+
+    return ops_map, new_finance_access, fin_map
+
+
 class StaffCreateForm(forms.Form):
     username = forms.CharField(max_length=150)
     first_name = forms.CharField(max_length=150, required=False)
@@ -85,10 +185,6 @@ class StaffCreateForm(forms.Form):
         super().__init__(*args, **kwargs)
         live_modules = get_live_modules()
         self.fields["modules"].choices = [(m["key"], m["label"]) for m in live_modules]
-        if not self.is_bound and "modules" not in self.initial:
-            self.initial["modules"] = [
-                m["key"] for m in live_modules if m["key"] == "contracts"
-            ]
 
     def clean_modules(self):
         selected = self.cleaned_data.get("modules") or []

@@ -1,7 +1,17 @@
 from django.db import OperationalError, ProgrammingError
 from django.utils import timezone
 
-from apps.core.modules import get_user_module_keys, is_admin_user
+from apps.core.modules import (
+    ACCESS_READ_ONLY,
+    can_manage_tif_settings,
+    get_allowed_finance_modules,
+    get_allowed_modules,
+    get_allowed_operations_modules,
+    get_editable_modules,
+    get_finance_modules,
+    is_admin_user,
+    user_has_finance_access,
+)
 from apps.core.time_utils import format_est_datetime
 from apps.pos_mirror.models import PosSyncHeartbeat
 
@@ -56,20 +66,50 @@ def pos_sync_status(request):
 
 
 def staff_access_context(request):
-    """Expose allowed_modules and is_admin_staff to all templates without extra DB queries."""
+    """Expose centralized RBAC, Finance Gate, and per-module access flags to all templates."""
     user = getattr(request, "user", None)
+    module_level = getattr(request, "module_access_level", None)
+    base_ctx = {
+        "allowed_modules": set(),
+        "editable_modules": set(),
+        "allowed_operations_modules": set(),
+        "allowed_finance_modules": set(),
+        "finance_nav_modules": [],
+        "has_finance_access": False,
+        "can_manage_tif_settings": False,
+        "is_admin_staff": False,
+        "current_module_access_level": module_level,
+        "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
+        "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
+    }
     if not user or not getattr(user, "is_authenticated", False):
-        return {
-            "allowed_modules": set(),
-            "is_admin_staff": False,
-        }
+        return base_ctx
     try:
         admin_flag = is_admin_user(user)
-        modules = get_user_module_keys(user)
+        finance_flag = user_has_finance_access(user)
+        allowed = get_allowed_modules(user)
+        editable = get_editable_modules(user)
+        allowed_ops = get_allowed_operations_modules(user)
+        allowed_fin = get_allowed_finance_modules(user)
+        manage_tif = can_manage_tif_settings(user)
+        fin_nav = (
+            [m for m in get_finance_modules() if m["key"] in allowed_fin]
+            if finance_flag and allowed_fin
+            else []
+        )
     except (OperationalError, ProgrammingError):
-        admin_flag = False
-        modules = set()
-    return {
-        "allowed_modules": modules,
-        "is_admin_staff": admin_flag,
-    }
+        return base_ctx
+
+    base_ctx.update(
+        {
+            "allowed_modules": allowed,
+            "editable_modules": editable,
+            "allowed_operations_modules": allowed_ops,
+            "allowed_finance_modules": allowed_fin,
+            "finance_nav_modules": fin_nav,
+            "has_finance_access": finance_flag,
+            "can_manage_tif_settings": manage_tif,
+            "is_admin_staff": admin_flag,
+        }
+    )
+    return base_ctx

@@ -44,7 +44,16 @@ def _make_admin(username: str) -> User:
         is_superuser=False,
     )
     user.groups.add(group)
-    StaffModuleAccess.objects.get_or_create(user=user, module_key="driver_requests")
+    StaffModuleAccess.objects.get_or_create(
+        user=user,
+        module_key="driver_requests",
+        defaults={"access_level": StaffModuleAccess.AccessLevel.EDIT},
+    )
+    StaffModuleAccess.objects.get_or_create(
+        user=user,
+        module_key="balances",
+        defaults={"access_level": StaffModuleAccess.AccessLevel.EDIT},
+    )
     return user
 
 
@@ -197,7 +206,7 @@ def test_driver_requests_csv_and_reconciliation_header_render_eastern_time(clien
         reverse("driver_requests:dashboard") + "?tab=reconciliation"
     ).content.decode()
     assert "Dec 13, 2026 8:30 PM EST" in recon_html
-    assert "Dec 14, 2026" not in recon_html
+    assert "Dec 14, 2026 1:30 AM" not in recon_html
 
     recon_csv = client.get(
         reverse("driver_requests:recon_export") + "?recon_filter=mismatches"

@@ -17,8 +17,10 @@ from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
-from apps.core.modules import is_admin_user
-from apps.core.permissions import admin_required, require_module_access
+from apps.core.permissions import (
+    require_module_access,
+    require_tif_settings_access,
+)
 from apps.core.time_utils import eastern_today
 from apps.tif.forms import (
     TifEnrollmentForm,
@@ -33,7 +35,12 @@ from apps.tif.models import (
     TifQuarterRecord,
     TifSettings,
 )
-from apps.tif.permissions import tif_write_required, user_can_write_tif
+from apps.tif.permissions import (
+    tif_admin_required,
+    tif_write_required,
+    user_can_write_tif,
+    user_is_tif_admin,
+)
 from apps.tif.services import (
     close_prior_enrollments_for_rehack,
     commit_ach_payments,
@@ -290,7 +297,7 @@ def dashboard(request):
     cur_year, cur_quarter = date_to_quarter(today_ny)
     selected_year = _parse_int_param(request.GET.get("year"), cur_year)
     can_write = user_can_write_tif(request.user)
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_tif_admin(request.user)
 
     year_choices = sorted(
         set(
@@ -424,7 +431,7 @@ def dashboard(request):
 def enrollment_create(request):
     """Manually add a WAV TIF enrollment and generate its 16 quarterly slots."""
     cfg = TifSettings.get_solo()
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_tif_admin(request.user)
     if request.method == "POST":
         form = TifEnrollmentForm(request.POST)
         if form.is_valid():
@@ -484,7 +491,7 @@ def enrollment_detail(request, pk: int):
     """Full 16-quarter timeline, edit form, linked HackUp, and payment history for one TIF enrollment."""
     enr = get_object_or_404(TifEnrollment.objects.select_related("hack_up", "owner_direct_set_by"), pk=pk)
     can_write = user_can_write_tif(request.user)
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_tif_admin(request.user)
 
     if request.method == "POST":
         if not can_write:
@@ -592,7 +599,7 @@ def confirm_hack_up_paid(request, pk: int):
     return redirect(next_url)
 
 
-@admin_required
+@tif_admin_required
 @require_POST
 def toggle_owner_direct(request, pk: int):
     """Admin-only Owner Direct TIF Override toggle (403 for Operations & Read-Only)."""
@@ -628,7 +635,7 @@ def _staged_workbook_dir() -> Path:
     return d
 
 
-@admin_required
+@tif_admin_required
 def import_workbook_view(request):
     """Admin-only 2-step TIF Payments.xlsx preloader (Step 1: Dry-Run Preview, Step 2: Confirm & Commit)."""
     preview_data = None
@@ -801,8 +808,7 @@ def mark_enrollment_removed(request, pk: int):
     return redirect("tif:enrollment_detail", pk=enr.pk)
 
 
-@require_module_access("tif")
-@admin_required
+@tif_admin_required
 @require_POST
 def enrollment_delete(request, pk: int):
     enr = get_object_or_404(TifEnrollment, pk=pk)
@@ -832,7 +838,7 @@ def quarter_update(request, q_pk: int):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect("tif:enrollment_detail", pk=qrec.enrollment_id)
 
-    is_admin = is_admin_user(request.user)
+    is_admin = user_is_tif_admin(request.user)
     data = form.cleaned_data
     old_status = qrec.status
     old_override = qrec.trip_count_override
@@ -989,7 +995,7 @@ def payment_import_preview(request):
         "active_tab": "payments",
         "config": cfg,
         "can_write": True,
-        "is_admin": is_admin_user(request.user),
+        "is_admin": user_is_tif_admin(request.user),
         "selected_year": cur_yr,
         "year_choices": list(range(cur_yr - 2, cur_yr + 3)),
         "today_ny": today_ny,
@@ -1052,8 +1058,7 @@ def payment_import_commit(request):
     return redirect(reverse("tif:dashboard") + "?tab=payments")
 
 
-@require_module_access("tif")
-@admin_required
+@tif_admin_required
 @require_POST
 def payment_delete(request, pk: int):
     """Admin-only deletion of a TifPayment row, reversing amounts on linked enrollment/quarter cleanly."""
@@ -1264,7 +1269,7 @@ def export_payments_csv(request):
 # Admin Settings -> TIF Settings (/ops/settings/tif/)
 # ============================================================================
 
-@admin_required
+@require_tif_settings_access
 def tif_settings_view(request):
     """Admin-only configuration page for TIF WAV keywords, email alerts, program & forecast defaults."""
     cfg = TifSettings.get_solo()

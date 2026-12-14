@@ -41,6 +41,7 @@ from apps.tif.services import (
 
 def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
     group, _ = Group.objects.get_or_create(name=role)
+    grant_finance = role == "Admin" or ("tif" in (modules or []))
     user = User.objects.create_user(
         username=username,
         password="StrongPass#2026!",
@@ -48,10 +49,25 @@ def _make_user(username: str, role: str, *, modules: list[str] | None = None) ->
         is_active=True,
         is_staff=False,
         is_superuser=False,
+        has_finance_access=grant_finance,
     )
     user.groups.add(group)
-    for key in modules or []:
-        StaffModuleAccess.objects.get_or_create(user=user, module_key=key)
+    level = (
+        StaffModuleAccess.AccessLevel.EDIT
+        if role in ("Admin", "Operations")
+        else StaffModuleAccess.AccessLevel.READ_ONLY
+    )
+    keys = (
+        ["tif", "contracts", "driver_audit", "savings", "hack_ups", "balances", "check_ins", "driver_requests", "sms"]
+        if role == "Admin" and modules is None
+        else (modules or [])
+    )
+    for key in keys:
+        StaffModuleAccess.objects.update_or_create(
+            user=user,
+            module_key=key,
+            defaults={"access_level": level},
+        )
     return user
 
 

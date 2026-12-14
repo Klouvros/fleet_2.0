@@ -19,6 +19,7 @@ def _make_user(
     role: str,
     *,
     modules: list[str] | None = None,
+    is_superuser: bool = False,
 ) -> User:
     group, _ = Group.objects.get_or_create(name=role)
     user = User.objects.create_user(
@@ -26,12 +27,26 @@ def _make_user(
         password="StrongPass#2026!",
         user_type=User.UserType.STAFF,
         is_active=True,
-        is_staff=False,
-        is_superuser=False,
+        is_staff=is_superuser,
+        is_superuser=is_superuser,
     )
     user.groups.add(group)
-    for mod in modules or []:
-        StaffModuleAccess.objects.get_or_create(user=user, module_key=mod)
+    level = (
+        StaffModuleAccess.AccessLevel.EDIT
+        if role in ("Admin", "Operations")
+        else StaffModuleAccess.AccessLevel.READ_ONLY
+    )
+    keys = (
+        ["driver_audit", "contracts", "savings", "hack_ups", "balances", "check_ins", "driver_requests", "sms"]
+        if role == "Admin" and modules is None and not is_superuser
+        else (modules or [])
+    )
+    for mod in keys:
+        StaffModuleAccess.objects.update_or_create(
+            user=user,
+            module_key=mod,
+            defaults={"access_level": level},
+        )
     return user
 
 
@@ -359,7 +374,7 @@ def test_driver_audit_module_rbac_for_non_admin_roles(
 def test_admin_driver_audit_issue_filters_csv_export_and_clean_state(
     client, isolated_driver_audit_data
 ):
-    admin = _make_user("admin_driver_audit", "Admin")
+    admin = _make_user("admin_driver_audit", "Admin", is_superuser=True)
     assert client.login(username=admin.username, password="StrongPass#2026!")
 
     dashboard_url = reverse("driver_audit:dashboard")
