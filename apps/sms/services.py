@@ -24,7 +24,6 @@ from apps.sms.models import (
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
-    SmsOptOut,
 )
 
 JUSTCALL_SEND_URL = "https://api.justcall.io/v2.1/texts/new"
@@ -462,8 +461,8 @@ def get_active_fleet_sms_drivers(
     today: date | None = None,
 ) -> dict:
     """
-    Resolve active fleet SMS recipients from pos_mirror joined with SmsOptOut.
-    Splits results cleanly into matched, unmatched, missing_phone, and opted_out.
+    Resolve active fleet SMS recipients from pos_mirror.
+    Splits results cleanly into matched, unmatched, and missing_phone.
     """
     all_rows = _load_active_medallion_and_driver_rows()
     today_ny = today or eastern_today()
@@ -546,17 +545,12 @@ def get_active_fleet_sms_drivers(
         unmatched.extend([t for t in combined_tokens if t not in matched_combined_tokens])
     unmatched = list(dict.fromkeys(unmatched))
 
-    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
-
     matched: list[dict] = []
     missing_phone: list[dict] = []
-    opted_out: list[dict] = []
 
     for row in filtered:
         if not row["phone"]:
             missing_phone.append(row)
-        elif row["phone"] in opted_out_phones:
-            opted_out.append(row)
         else:
             matched.append(row)
 
@@ -564,7 +558,6 @@ def get_active_fleet_sms_drivers(
         "matched": matched,
         "unmatched": unmatched,
         "missing_phone": missing_phone,
-        "opted_out": opted_out,
     }
 
 
@@ -580,7 +573,6 @@ def get_upcoming_due_drivers(
     """
     today_ny = today or eastern_today()
     all_rows = _load_active_medallion_and_driver_rows()
-    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
     due_type_norm = (due_type or "ALL").strip().upper()
 
     results: list[dict] = []
@@ -612,7 +604,6 @@ def get_upcoming_due_drivers(
                     "full_name": row["full_name"],
                     "role_label": row["role_label"],
                     "phone": row["phone"],
-                    "is_opted_out": bool(row["phone"] and row["phone"] in opted_out_phones),
                     "due_type": type_key,
                     "due_type_label": type_label,
                     "target_date": target_date,
@@ -628,7 +619,7 @@ def get_upcoming_due_drivers(
 def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
     """
     Drain QUEUED or interrupted RUNNING SmsBatchJob rows oldest-first.
-    Respects cancel_requested mid-batch, re-checks SmsOptOut and AUTO dedup keys,
+    Respects cancel_requested mid-batch, re-checks AUTO dedup keys,
     writes SmsMessageLog per recipient, updates counters live, and paces sends.
     """
     config = JustCallSettings.get_solo()
@@ -689,34 +680,7 @@ def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
 
             step_now = timezone.now()
 
-            # 1. Re-check Opt-Out protection before calling JustCall
-            if rec.phone and SmsOptOut.objects.filter(phone=rec.phone).exists():
-                rec.status = SmsBatchRecipient.Status.SKIPPED
-                rec.error_message = "Recipient phone is on Opt-Out list."
-                rec.processed_at = step_now
-                rec.save(update_fields=["status", "error_message", "processed_at"])
-
-                SmsMessageLog.objects.create(
-                    source=log_source,
-                    label=job.label,
-                    batch_job=job,
-                    medallion_no=rec.medallion_no,
-                    hack_license=rec.hack_license,
-                    driver_name=rec.driver_name,
-                    phone=rec.phone,
-                    status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
-                    error_details="Opted out",
-                    dedup_key=rec.dedup_key,
-                    message_body=rec.rendered_body,
-                    media_urls=rec.media_urls,
-                    sent_by=job.created_by,
-                )
-                job.skipped_count += 1
-                total_skipped += 1
-                job.save(update_fields=["skipped_count"])
-                continue
-
-            # 2. Re-check dedup key (AUTO jobs or any keyed recipient) so retries never double-text
+            # 1. Re-check dedup key (AUTO jobs or any keyed recipient) so retries never double-text
             if rec.dedup_key and SmsMessageLog.objects.filter(
                 dedup_key=rec.dedup_key,
                 status=SmsMessageLog.Status.SENT,
@@ -868,7 +832,6 @@ def preview_daily_automations(today: date | None = None) -> list[dict]:
         return []
 
     all_rows = _load_active_medallion_and_driver_rows()
-    opted_out_phones = set(SmsOptOut.objects.values_list("phone", flat=True))
     sent_dedup_keys = set(
         SmsMessageLog.objects.filter(
             dedup_key__startswith=f"{today_key}|",
@@ -906,7 +869,6 @@ def preview_daily_automations(today: date | None = None) -> list[dict]:
                     "role_label": row["role_label"],
                     "phone": phone,
                     "missing_phone": not bool(phone),
-                    "is_opted_out": bool(phone and phone in opted_out_phones),
                     "already_sent": dedup_key in sent_dedup_keys,
                     "dedup_key": dedup_key,
                     "rendered_body": rendered_body,
@@ -1001,25 +963,6 @@ def run_daily_automations(
                     phone="",
                     status=SmsMessageLog.Status.FAILED,
                     error_details="Missing or invalid cell phone number in Bekman's",
-                    dedup_key=m["dedup_key"],
-                    message_body=m["rendered_body"],
-                    media_urls=m.get("media_urls", ""),
-                    sent_by=actor,
-                )
-                existing_log_keys.add(m["dedup_key"])
-            continue
-        if m["is_opted_out"]:
-            skipped_count += 1
-            if m["dedup_key"] not in existing_log_keys:
-                SmsMessageLog.objects.create(
-                    source=SmsMessageLog.Source.AUTO,
-                    label=m["rule_title"],
-                    medallion_no=m["medallion"],
-                    hack_license=m["hack_license"],
-                    driver_name=m["driver_name"],
-                    phone=m["phone"],
-                    status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
-                    error_details="Opted out",
                     dedup_key=m["dedup_key"],
                     message_body=m["rendered_body"],
                     media_urls=m.get("media_urls", ""),

@@ -24,7 +24,7 @@ class Command(BaseCommand):
             sendable = sum(
                 1
                 for m in matches
-                if not m["already_sent"] and not m["is_opted_out"] and not m["missing_phone"]
+                if not m["already_sent"] and not m["missing_phone"]
             )
             self.stdout.write(
                 f"[DRY-RUN] Daily SMS automations preview: matched={len(matches)}, "

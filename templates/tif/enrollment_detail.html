@@ -18,7 +18,7 @@
             </div>
             <p class="mt-0.5 text-xs text-slate-500">
                 VIN: <span class="font-mono">{{ enrollment.vin|default:"—" }}</span> ·
-                Hack-Up: {{ enrollment.initial_hack_up_date|date:"M j, Y"|default:"TBD" }} ·
+                TLC Hack-Up Date: {{ enrollment.initial_hack_up_date|date:"M j, Y"|default:"TBD" }} ·
                 Expires: {{ enrollment.expiration_date|date:"M j, Y"|default:"TBD" }}
                 {% if enrollment.hack_up %}
                     · Linked Hack-Up #{{ enrollment.hack_up_id }}
@@ -83,6 +83,50 @@
             {% endif %}
         </div>
     </div>
+
+    {% if enrollment.is_owner_direct_override or enrollment.status == "OWNER_DIRECT" %}
+        <div class="rounded-xl border border-indigo-200 bg-indigo-50 px-5 py-3.5 text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <span class="px-2 py-0.5 rounded-full font-bold bg-indigo-700 text-white mr-2">Owner Direct — Excluded from Tracking</span>
+                <span>{{ enrollment.owner_direct_reason|default:"Owner receives TIF directly" }}</span>
+                {% if enrollment.owner_direct_set_at %}
+                    <span class="text-indigo-700 ml-1">(Set {{ enrollment.owner_direct_set_at|date:"M j, Y g:i A T" }}{% if enrollment.owner_direct_set_by %} by {{ enrollment.owner_direct_set_by.username }}{% endif %})</span>
+                {% endif %}
+            </div>
+        </div>
+    {% endif %}
+
+    {% if is_admin %}
+        <!-- Admin-Only Owner Direct TIF Override Panel -->
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-end justify-between gap-4">
+            <div>
+                <h2 class="text-sm font-semibold text-slate-900">Admin Override: Owner Direct TIF</h2>
+                <p class="text-xs text-slate-500">
+                    When enabled, this medallion is excluded from quarterly tracking, Hack-Ups Due, Curb trip syncs, forecasts, and /ops/ alerts, and protected from Bekman's sync resets.
+                </p>
+            </div>
+            <form method="post" action="{% url 'tif:toggle_owner_direct' enrollment.pk %}" class="flex flex-wrap items-end gap-2.5">
+                {% csrf_token %}
+                {% if enrollment.is_owner_direct_override or enrollment.status == "OWNER_DIRECT" %}
+                    <input type="hidden" name="enabled" value="false">
+                    <button type="submit"
+                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                        Clear Owner Direct Override
+                    </button>
+                {% else %}
+                    <input type="hidden" name="enabled" value="true">
+                    <input type="text" name="reason" maxlength="200"
+                           value="{{ enrollment.owner_direct_reason }}"
+                           placeholder="Reason (e.g. Owner is getting the TIF directly)"
+                           class="w-72 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900">
+                    <button type="submit"
+                            class="px-3.5 py-2 rounded-lg bg-indigo-700 text-white text-xs font-semibold hover:bg-indigo-800 transition">
+                        Mark Owner Direct (Exclude)
+                    </button>
+                {% endif %}
+            </form>
+        </div>
+    {% endif %}
 
     <!-- 16-Quarter Timeline -->
     <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
@@ -188,7 +232,7 @@
                 <h2 class="text-base font-semibold text-slate-900">Enrollment Details</h2>
                 {% if not enrollment.initial_hack_up_date %}
                     <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                        Enter Initial Hack-Up Date to auto-generate 16 quarters
+                        Enter TLC Hack-Up Date to auto-generate 16 quarters
                     </span>
                 {% endif %}
             </div>
@@ -216,14 +260,17 @@
                         <label class="block text-xs font-semibold text-slate-700 mb-1">Status</label>
                         <select name="status" {% if not can_write %}disabled{% endif %} class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
                             {% for val, label in form.fields.status.choices %}
-                                <option value="{{ val }}" {% if form.status.value == val %}selected{% endif %}>{{ label }}</option>
+                                {% if is_admin or val != "OWNER_DIRECT" or form.status.value == "OWNER_DIRECT" %}
+                                    <option value="{{ val }}" {% if form.status.value == val %}selected{% endif %}>{{ label }}</option>
+                                {% endif %}
                             {% endfor %}
                         </select>
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Initial Hack-Up</label>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">TLC Hack-Up Date</label>
                         <input type="date" name="initial_hack_up_date" value="{{ enrollment.initial_hack_up_date|date:'Y-m-d'|default:'' }}" {% if not can_write %}disabled{% endif %}
                                class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                        <p class="mt-0.5 text-[10px] text-slate-500">Date this VIN went live in the TLC (starts the 16-quarter / 4-year TIF clock)</p>
                     </div>
                     <div>
                         <label class="block text-xs font-semibold text-slate-700 mb-1">Expiration Date</label>

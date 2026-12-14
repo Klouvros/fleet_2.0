@@ -25,7 +25,6 @@ from apps.sms.forms import (
     DirectSmsForm,
     JustCallSettingsForm,
     SmsAutomationRuleForm,
-    SmsOptOutForm,
     SmsTemplateForm,
 )
 from apps.sms.models import (
@@ -36,7 +35,6 @@ from apps.sms.models import (
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
-    SmsOptOut,
     SmsTemplate,
 )
 from apps.sms.permissions import sms_write_required, user_can_write_sms
@@ -53,7 +51,7 @@ from apps.sms.services import (
     save_uploaded_mms_files,
 )
 
-VALID_SMS_TABS = ("batch", "direct", "upcoming", "templates", "automations", "logs", "optouts")
+VALID_SMS_TABS = ("batch", "direct", "upcoming", "templates", "automations", "logs")
 MERGE_TAGS = ("{NAME}", "{MEDALLION}", "{INSPECTION}", "{MILERUN}", "{STATE_INSPECTION}")
 
 
@@ -192,9 +190,11 @@ def _recent_batch_jobs_context():
 @require_module_access("sms")
 @require_GET
 def dashboard(request):
-    """Main JustCall SMS console with Batch, Direct, Upcoming Due, Templates, Automations, Logs & Opt-Outs tabs."""
+    """Main JustCall SMS console with Batch, Direct, Upcoming Due, Templates, Automations, and Delivery Log tabs."""
     tab = (request.GET.get("tab") or "batch").strip().lower()
-    if tab not in VALID_SMS_TABS:
+    if tab == "optouts":
+        tab = "logs"
+    elif tab not in VALID_SMS_TABS:
         tab = "batch"
 
     config = JustCallSettings.get_solo()
@@ -208,7 +208,6 @@ def dashboard(request):
         "is_admin": is_admin,
         "merge_tags": MERGE_TAGS,
         "max_sms_length": MAX_SMS_LENGTH,
-        "optout_count": SmsOptOut.objects.count(),
         "active_jobs_count": SmsBatchJob.objects.filter(
             status__in=[SmsBatchJob.Status.QUEUED, SmsBatchJob.Status.RUNNING]
         ).count(),
@@ -300,19 +299,6 @@ def dashboard(request):
                 "logs_export_url": f"{reverse('sms:export_logs')}?{urlencode(filter_params)}",
             }
         )
-    elif tab == "optouts":
-        q_opt = (request.GET.get("q") or "").strip()
-        opt_qs = SmsOptOut.objects.select_related("created_by").all()
-        if q_opt:
-            opt_qs = opt_qs.filter(
-                Q(phone__icontains=q_opt)
-                | Q(driver_name__icontains=q_opt)
-                | Q(hack_license__icontains=q_opt)
-                | Q(medallion_no__icontains=q_opt)
-                | Q(reason__icontains=q_opt)
-            )
-        context["optouts"] = list(opt_qs)
-        context["optout_q"] = q_opt
 
     return render(request, "sms/dashboard.html", context)
 
@@ -366,7 +352,6 @@ def resolve_recipients(request):
                     "matched": [],
                     "unmatched": [],
                     "missing_phone": [],
-                    "opted_out": [],
                 }
             )
 
@@ -400,7 +385,6 @@ def resolve_recipients(request):
             "matched": [_serialize(r) for r in res["matched"]],
             "unmatched": res["unmatched"],
             "missing_phone": [_serialize(r) for r in res["missing_phone"]],
-            "opted_out": [_serialize(r) for r in res["opted_out"]],
         }
     )
 
@@ -628,20 +612,6 @@ def send_direct_sms(request):
         messages.error(request, str(exc))
         return redirect(reverse("sms:dashboard") + "?tab=direct")
 
-    if SmsOptOut.objects.filter(phone=to_phone).exists():
-        SmsMessageLog.objects.create(
-            source=SmsMessageLog.Source.DIRECT,
-            label="Direct / Test SMS",
-            phone=to_phone,
-            status=SmsMessageLog.Status.SKIPPED_OPT_OUT,
-            error_details="Phone is on Opt-Out list",
-            message_body=body,
-            media_urls=media_urls,
-            sent_by=request.user,
-        )
-        messages.error(request, f"Blocked: {to_phone} is on the SMS Opt-Out (Do-Not-Text) list.")
-        return redirect(reverse("sms:dashboard") + "?tab=direct")
-
     res = call_justcall_api(to_phone, body, media_urls=media_urls)
     status = SmsMessageLog.Status.SENT if res["success"] else SmsMessageLog.Status.FAILED
     log = SmsMessageLog.objects.create(
@@ -786,7 +756,7 @@ def automations_preview(request):
     sendable_count = sum(
         1
         for m in matches
-        if not m["already_sent"] and not m["is_opted_out"] and not m["missing_phone"]
+        if not m["already_sent"] and not m["missing_phone"]
     )
     return render(
         request,
@@ -1007,58 +977,6 @@ def rule_delete(request, pk: int):
     )
     messages.success(request, f"Deleted automation rule '{title}'.")
     return redirect(reverse("sms:dashboard") + "?tab=automations")
-
-
-# ============================================================================
-# Opt-Outs (Do-Not-Text) Management
-# ============================================================================
-
-@sms_write_required
-@require_POST
-def optout_create(request):
-    form = SmsOptOutForm(request.POST)
-    if not form.is_valid():
-        messages.error(request, next(iter(form.errors.values()))[0])
-        return redirect(reverse("sms:dashboard") + "?tab=optouts")
-
-    phone = form.cleaned_data["phone"]
-    obj, created = SmsOptOut.objects.update_or_create(
-        phone=phone,
-        defaults={
-            "driver_name": form.cleaned_data.get("driver_name") or "",
-            "hack_license": form.cleaned_data.get("hack_license") or "",
-            "medallion_no": form.cleaned_data.get("medallion_no") or "",
-            "reason": form.cleaned_data.get("reason") or "Driver opted out",
-            "created_by": request.user,
-        },
-    )
-    AuditLog.objects.create(
-        actor=request.user,
-        module="sms",
-        record_id=str(obj.pk),
-        action="SMS_OPTOUT_ADDED" if created else "SMS_OPTOUT_UPDATED",
-        diff_json={"phone": obj.phone, "reason": obj.reason},
-    )
-    messages.success(request, f"Added {obj.phone} to the SMS Opt-Out (Do-Not-Text) list.")
-    return redirect(reverse("sms:dashboard") + "?tab=optouts")
-
-
-@sms_write_required
-@require_POST
-def optout_delete(request, pk: int):
-    obj = get_object_or_404(SmsOptOut, pk=pk)
-    phone = obj.phone
-    obj_id = str(obj.pk)
-    obj.delete()
-    AuditLog.objects.create(
-        actor=request.user,
-        module="sms",
-        record_id=obj_id,
-        action="SMS_OPTOUT_REMOVED",
-        diff_json={"phone": phone},
-    )
-    messages.success(request, f"Removed {phone} from the SMS Opt-Out list.")
-    return redirect(reverse("sms:dashboard") + "?tab=optouts")
 
 
 # ============================================================================

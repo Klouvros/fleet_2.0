@@ -31,6 +31,10 @@
                 </a>
             {% endif %}
             {% if is_admin %}
+                <a href="{% url 'tif:import_workbook' %}"
+                   class="px-3.5 py-2 rounded-lg border border-indigo-300 bg-indigo-50 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 transition">
+                    Import Workbook (.xlsx)
+                </a>
                 <a href="{% url 'tif_settings:tif_settings' %}"
                    class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                     TIF Settings
@@ -140,7 +144,7 @@
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=all"
                    class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">All</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=needs_hack_up_date"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'needs_hack_up_date' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Needs Hack-Up Date</a>
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'needs_hack_up_date' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Needs TLC Hack-Up Date</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=pending_apps"
                    class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'pending_apps' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Pending Apps</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=hack_up_due"
@@ -150,7 +154,7 @@
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=short_trips"
                    class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'short_trips' %}bg-orange-600 text-white border-orange-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Short Trips</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=owner_direct"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'owner_direct' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Owner Direct</a>
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'owner_direct' %}bg-indigo-700 text-white border-indigo-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Owner Direct ({{ owner_direct_count }})</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=removed"
                    class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'removed' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Removed</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=expired"
@@ -167,7 +171,7 @@
                             <tr>
                                 <th class="px-4 py-3 text-left font-semibold">Medallion / Model</th>
                                 <th class="px-3 py-3 text-left font-semibold">Status</th>
-                                <th class="px-3 py-3 text-left font-semibold">Hack-Up &amp; Exp</th>
+                                <th class="px-3 py-3 text-left font-semibold">TLC Hack-Up Date &amp; Exp</th>
                                 <th class="px-3 py-3 text-left font-semibold">Application</th>
                                 <th class="px-3 py-3 text-left font-semibold">Hack-Up Grant</th>
                                 <th class="px-2 py-3 text-center font-semibold">Q1 {{ selected_year }}</th>
@@ -198,7 +202,7 @@
                                         {% else %}
                                             <a href="{% url 'tif:enrollment_detail' enr.pk %}#enrollment-details"
                                                class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 transition">
-                                                Set Hack-Up Date
+                                                Set TLC Hack-Up Date
                                             </a>
                                         {% endif %}
                                     </td>
@@ -286,6 +290,11 @@
 
             <div class="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
                 <div class="h-full bg-slate-800 transition-all" style="width: {{ quarter_pct }}%;"></div>
+            </div>
+
+            <div class="flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">IMPTAX &gt; $0</span>
+                <span>Qualifying trips: Curb metered trips with TLC Improvement Surcharge (IMPTAX &gt; $0) only. Owner Direct medallions are excluded.</span>
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

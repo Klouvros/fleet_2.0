@@ -1,9 +1,12 @@
 import csv
 import json
+import uuid
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import transaction
@@ -23,6 +26,7 @@ from apps.tif.forms import (
     TifSettingsForm,
     TifSinglePaymentForm,
 )
+from apps.tif.importer import import_tif_workbook
 from apps.tif.models import (
     TifEnrollment,
     TifPayment,
@@ -42,6 +46,7 @@ from apps.tif.services import (
     safe_sync_tif_enrollments_from_bekmans,
     sanitize_csv_cell,
     send_tif_application_email,
+    set_owner_direct_override,
     sync_tif_enrollments_from_bekmans,
     sync_tif_trips,
 )
@@ -98,20 +103,26 @@ def _build_tracker_rows(year: int, *, q_search: str = "", status_filter: str = "
         )
         year_q_list = [by_q.get(1), by_q.get(2), by_q.get(3), by_q.get(4)]
 
+        is_owner_direct = enr.is_owner_direct_override or enr.status == TifEnrollment.Status.OWNER_DIRECT
+        # Default Tracker view hides OWNER_DIRECT and REMOVED unless explicitly filtered or searched
+        if pill == "all" and not status_filter and not q_search:
+            if is_owner_direct or enr.status == TifEnrollment.Status.REMOVED:
+                continue
+
         if pill == "needs_hack_up_date":
             if enr.initial_hack_up_date is not None or not enr.is_eligible_for_ops:
                 continue
-        if pill == "pending_apps" and enr.status != TifEnrollment.Status.PENDING_APP:
+        if pill == "pending_apps" and (enr.status != TifEnrollment.Status.PENDING_APP or is_owner_direct):
             continue
         if pill == "hack_up_due" and enr.hack_up_balance_due <= Decimal("0.00"):
             continue
         if pill == "missing_payment":
-            if not any(q and q.status == TifQuarterRecord.Status.MISSING_PAYMENT for q in all_quarters):
+            if is_owner_direct or not any(q and q.status == TifQuarterRecord.Status.MISSING_PAYMENT for q in all_quarters):
                 continue
         if pill == "short_trips":
-            if not any(q and q.status == TifQuarterRecord.Status.SHORT_TRIPS for q in all_quarters):
+            if is_owner_direct or not any(q and q.status == TifQuarterRecord.Status.SHORT_TRIPS for q in all_quarters):
                 continue
-        if pill == "owner_direct" and enr.status != TifEnrollment.Status.OWNER_DIRECT:
+        if pill == "owner_direct" and not is_owner_direct:
             continue
         if pill == "removed" and enr.status != TifEnrollment.Status.REMOVED:
             continue
@@ -152,6 +163,7 @@ def _build_trips_pace_context(year: int, quarter: int, today_ny: date, cfg: TifS
         .filter(
             year=year,
             quarter=quarter,
+            enrollment__is_owner_direct_override=False,
             enrollment__status__in=[
                 TifEnrollment.Status.PENDING_APP,
                 TifEnrollment.Status.APP_SENT,
@@ -311,15 +323,20 @@ def dashboard(request):
             pill=pill,
         )
         pending_apps_count = TifEnrollment.objects.filter(
-            status=TifEnrollment.Status.PENDING_APP
+            is_owner_direct_override=False,
+            status=TifEnrollment.Status.PENDING_APP,
+        ).count()
+        owner_direct_count = TifEnrollment.objects.filter(
+            Q(is_owner_direct_override=True) | Q(status=TifEnrollment.Status.OWNER_DIRECT)
         ).count()
         eligible_enrs = list(
             TifEnrollment.objects.filter(
+                is_owner_direct_override=False,
                 status__in=[
                     TifEnrollment.Status.PENDING_APP,
                     TifEnrollment.Status.APP_SENT,
                     TifEnrollment.Status.ACTIVE,
-                ]
+                ],
             )
         )
         hack_ups_due_list = [e for e in eligible_enrs if e.hack_up_balance_due > Decimal("0.00")]
@@ -330,6 +347,7 @@ def dashboard(request):
         )
         missing_payment_count = TifQuarterRecord.objects.filter(
             status=TifQuarterRecord.Status.MISSING_PAYMENT,
+            enrollment__is_owner_direct_override=False,
             enrollment__status__in=[
                 TifEnrollment.Status.PENDING_APP,
                 TifEnrollment.Status.APP_SENT,
@@ -353,6 +371,7 @@ def dashboard(request):
                 "status_filter": status_filter,
                 "active_pill": pill,
                 "status_choices": TifEnrollment.Status.choices,
+                "owner_direct_count": owner_direct_count,
                 "kpi_pending_apps": pending_apps_count,
                 "kpi_hack_ups_due_count": hack_ups_due_count,
                 "kpi_hack_ups_due_amount": hack_ups_due_amount,
@@ -405,11 +424,18 @@ def dashboard(request):
 def enrollment_create(request):
     """Manually add a WAV TIF enrollment and generate its 16 quarterly slots."""
     cfg = TifSettings.get_solo()
+    is_admin = is_admin_user(request.user)
     if request.method == "POST":
         form = TifEnrollmentForm(request.POST)
         if form.is_valid():
+            if not is_admin and form.cleaned_data.get("status") == TifEnrollment.Status.OWNER_DIRECT:
+                return render(request, "403.html", status=403)
             with transaction.atomic():
                 enr = form.save(commit=False)
+                if enr.status == TifEnrollment.Status.OWNER_DIRECT:
+                    enr.is_owner_direct_override = True
+                    enr.owner_direct_reason = "Owner receives TIF directly"
+                    enr.owner_direct_set_by = request.user
                 enr.created_by = request.user
                 enr.updated_by = request.user
                 if request.POST.get("close_prior") == "on" and enr.medallion_no:
@@ -431,7 +457,7 @@ def enrollment_create(request):
                         "vehicle_model": enr.vehicle_model,
                     },
                 )
-            messages.success(request, f"Created TIF enrollment for medallion {enr.medallion_no} (16 quarters generated).")
+            messages.success(request, f"Created TIF enrollment for medallion {enr.medallion_no}.")
             return redirect("tif:enrollment_detail", pk=enr.pk)
     else:
         form = TifEnrollmentForm(
@@ -448,7 +474,7 @@ def enrollment_create(request):
         "tif/enrollment_form.html",
         {
             "form": form,
-            "is_admin": is_admin_user(request.user),
+            "is_admin": is_admin,
         },
     )
 
@@ -456,7 +482,7 @@ def enrollment_create(request):
 @require_module_access("tif")
 def enrollment_detail(request, pk: int):
     """Full 16-quarter timeline, edit form, linked HackUp, and payment history for one TIF enrollment."""
-    enr = get_object_or_404(TifEnrollment.objects.select_related("hack_up"), pk=pk)
+    enr = get_object_or_404(TifEnrollment.objects.select_related("hack_up", "owner_direct_set_by"), pk=pk)
     can_write = user_can_write_tif(request.user)
     is_admin = is_admin_user(request.user)
 
@@ -464,8 +490,16 @@ def enrollment_detail(request, pk: int):
         if not can_write:
             return render(request, "403.html", status=403)
         old_status = enr.status
+        was_owner_direct = enr.is_owner_direct_override or old_status == TifEnrollment.Status.OWNER_DIRECT
         form = TifEnrollmentForm(request.POST, instance=enr)
         if form.is_valid():
+            new_status = form.cleaned_data.get("status")
+            # Block non-Admins from switching status to/from OWNER_DIRECT
+            if not is_admin and (
+                (not was_owner_direct and new_status == TifEnrollment.Status.OWNER_DIRECT)
+                or (was_owner_direct and new_status != TifEnrollment.Status.OWNER_DIRECT)
+            ):
+                return render(request, "403.html", status=403)
             with transaction.atomic():
                 updated = form.save(commit=False)
                 updated.updated_by = request.user
@@ -556,6 +590,123 @@ def confirm_hack_up_paid(request, pk: int):
         f"Confirmed ${balance_due:,.2f} Hack-Up Grant paid for medallion {enr.medallion_no} (status: Active).",
     )
     return redirect(next_url)
+
+
+@admin_required
+@require_POST
+def toggle_owner_direct(request, pk: int):
+    """Admin-only Owner Direct TIF Override toggle (403 for Operations & Read-Only)."""
+    enr = get_object_or_404(TifEnrollment, pk=pk)
+    raw_enabled = (request.POST.get("enabled") or "").strip().lower()
+    if raw_enabled in ("1", "true", "on", "yes"):
+        target = True
+    elif raw_enabled in ("0", "false", "off", "no"):
+        target = False
+    else:
+        target = not (enr.is_owner_direct_override or enr.status == TifEnrollment.Status.OWNER_DIRECT)
+
+    reason = (request.POST.get("reason") or "").strip()
+    set_owner_direct_override(enr, target, reason=reason, actor=request.user)
+
+    if target:
+        messages.success(
+            request,
+            f"Enabled Owner Direct TIF override for medallion {enr.medallion_no} (excluded from tracking, Curb trips & forecasts).",
+        )
+    else:
+        messages.success(
+            request,
+            f"Cleared Owner Direct TIF override for medallion {enr.medallion_no} (restored status: {enr.get_status_display()}).",
+        )
+    next_url = request.POST.get("next") or reverse("tif:enrollment_detail", args=[enr.pk])
+    return redirect(next_url)
+
+
+def _staged_workbook_dir() -> Path:
+    d = Path(settings.MEDIA_ROOT) / "tmp_tif_imports"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@admin_required
+def import_workbook_view(request):
+    """Admin-only 2-step TIF Payments.xlsx preloader (Step 1: Dry-Run Preview, Step 2: Confirm & Commit)."""
+    preview_data = None
+    staged_token = ""
+    staged_filename = ""
+
+    if request.method == "POST":
+        step = (request.POST.get("step") or "preview").strip().lower()
+
+        if step == "commit":
+            token = (request.POST.get("staged_token") or "").strip()
+            session_token = request.session.get("tif_import_staged_token", "")
+            if not token or token != session_token:
+                messages.error(request, "Upload preview expired or invalid. Please upload the workbook again.")
+                return redirect("tif:import_workbook")
+            staged_path = _staged_workbook_dir() / f"{token}.xlsx"
+            if not staged_path.is_file():
+                messages.error(request, "Staged workbook file not found. Please upload again.")
+                return redirect("tif:import_workbook")
+            try:
+                res = import_tif_workbook(str(staged_path), dry_run=False, actor=request.user)
+            except Exception as exc:  # noqa: BLE001
+                messages.error(request, f"Workbook import failed: {exc}")
+                return redirect("tif:import_workbook")
+            finally:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                request.session.pop("tif_import_staged_token", None)
+                request.session.pop("tif_import_staged_filename", None)
+
+            c = res["counts"]
+            messages.success(
+                request,
+                f"Imported TIF workbook: {c['total_medallions']} medallions "
+                f"({res['created_enrollments']} created, {res['updated_enrollments']} merged, "
+                f"{c['owner_direct']} Owner Direct, {c['removed']} Removed, {c['expired']} Expired, "
+                f"{res['created_payments']} new payment record(s)).",
+            )
+            return redirect(reverse("tif:dashboard") + "?tab=tracker")
+
+        # Step 1: Preview uploaded .xlsx
+        uploaded = request.FILES.get("workbook_file")
+        if uploaded is None:
+            messages.error(request, "Choose a .xlsx workbook file to preview.")
+            return redirect("tif:import_workbook")
+        if not uploaded.name.lower().endswith(".xlsx"):
+            messages.error(request, "Only .xlsx Excel workbooks are supported.")
+            return redirect("tif:import_workbook")
+
+        token = uuid.uuid4().hex
+        staged_path = _staged_workbook_dir() / f"{token}.xlsx"
+        with staged_path.open("wb") as fh:
+            for chunk in uploaded.chunks():
+                fh.write(chunk)
+
+        try:
+            preview_data = import_tif_workbook(str(staged_path), dry_run=True, actor=request.user)
+        except Exception as exc:  # noqa: BLE001
+            staged_path.unlink(missing_ok=True)
+            messages.error(request, f"Could not parse workbook: {exc}")
+            return redirect("tif:import_workbook")
+
+        request.session["tif_import_staged_token"] = token
+        request.session["tif_import_staged_filename"] = uploaded.name[:150]
+        staged_token = token
+        staged_filename = uploaded.name[:150]
+
+    return render(
+        request,
+        "tif/import_workbook.html",
+        {
+            "preview": preview_data,
+            "staged_token": staged_token,
+            "staged_filename": staged_filename,
+        },
+    )
 
 
 @require_module_access("tif")
@@ -1020,7 +1171,7 @@ def export_tracker_csv(request):
             "Model",
             "VIN",
             "Status",
-            "Initial Hack-Up",
+            "TLC Hack-Up Date",
             "Expiration Date",
             "App Sent Date",
             "Expected Hack-Up",

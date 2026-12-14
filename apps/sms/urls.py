@@ -22,7 +22,5 @@ urlpatterns = [
     path("automations/<int:pk>/edit/", views.rule_edit, name="rule_edit"),
     path("automations/<int:pk>/toggle/", views.rule_toggle, name="rule_toggle"),
     path("automations/<int:pk>/delete/", views.rule_delete, name="rule_delete"),
-    path("optouts/create/", views.optout_create, name="optout_create"),
-    path("optouts/<int:pk>/delete/", views.optout_delete, name="optout_delete"),
     path("logs/export/", views.export_logs_csv, name="export_logs"),
 ]

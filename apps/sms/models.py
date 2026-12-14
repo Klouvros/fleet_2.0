@@ -245,40 +245,6 @@ class SmsAutomationRule(models.Model):
         return f"{self.title} ({self.days_before}d before {self.get_rule_type_display()})"
 
 
-class SmsOptOut(models.Model):
-    """Do-Not-Text opt-out protection list keyed by normalized E.164 phone number."""
-
-    phone = models.CharField(max_length=25, unique=True)
-    driver_name = models.CharField(max_length=150, blank=True, default="")
-    hack_license = models.CharField(max_length=40, blank=True, default="")
-    medallion_no = models.CharField(max_length=20, blank=True, default="")
-    reason = models.CharField(max_length=200, blank=True, default="Driver opted out")
-    created_at = models.DateTimeField(auto_now_add=True)
-    created_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-        related_name="+",
-    )
-
-    class Meta:
-        ordering = ["-created_at", "phone"]
-        verbose_name = "SMS Opt-Out"
-        verbose_name_plural = "SMS Opt-Outs"
-
-    def save(self, *args, **kwargs):
-        self.phone = (self.phone or "").strip()
-        self.driver_name = (self.driver_name or "").strip()[:150]
-        self.hack_license = (self.hack_license or "").strip().upper()[:40]
-        self.medallion_no = (self.medallion_no or "").strip().upper()[:20]
-        self.reason = (self.reason or "").strip()[:200] or "Driver opted out"
-        super().save(*args, **kwargs)
-
-    def __str__(self) -> str:
-        return f"{self.phone} ({self.driver_name or 'Opted Out'})"
-
-
 class SmsBatchJob(models.Model):
     """Queued / running / completed SMS batch dispatch job."""
 
@@ -403,7 +369,6 @@ class SmsMessageLog(models.Model):
     class Status(models.TextChoices):
         SENT = "SENT", "Sent"
         FAILED = "FAILED", "Failed"
-        SKIPPED_OPT_OUT = "SKIPPED_OPT_OUT", "Skipped (Opt-Out)"
         SKIPPED_DUPLICATE = "SKIPPED_DUPLICATE", "Skipped (Duplicate)"
         SKIPPED_DISABLED = "SKIPPED_DISABLED", "Skipped (Disabled)"
 

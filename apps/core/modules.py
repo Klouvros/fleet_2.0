@@ -55,7 +55,7 @@ MODULE_REGISTRY = (
     {
         "key": "sms",
         "label": "JustCall SMS",
-        "description": "Fleet batch SMS dispatch, direct texts, templates, opt-outs, upcoming inspection radar, and automated daily reminders.",
+        "description": "Fleet batch SMS dispatch, direct texts, templates, upcoming inspection radar, and automated daily reminders.",
         "url_name": "sms:dashboard",
         "is_live": True,
     },

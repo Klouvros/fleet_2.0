@@ -7,7 +7,6 @@ from apps.sms.models import (
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
-    SmsOptOut,
     SmsTemplate,
 )
 
@@ -37,12 +36,6 @@ class SmsAutomationRuleAdmin(admin.ModelAdmin):
     list_display = ("title", "rule_type", "days_before", "is_active", "updated_at")
     list_filter = ("rule_type", "is_active")
     search_fields = ("title", "template_body")
-
-
-@admin.register(SmsOptOut)
-class SmsOptOutAdmin(admin.ModelAdmin):
-    list_display = ("phone", "driver_name", "hack_license", "medallion_no", "reason", "created_at")
-    search_fields = ("phone", "driver_name", "hack_license", "medallion_no")
 
 
 @admin.register(SmsBatchJob)

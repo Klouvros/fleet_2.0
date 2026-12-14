@@ -1,20 +1,23 @@
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from io import StringIO
+from io import BytesIO, StringIO
 from unittest.mock import MagicMock, patch
 from xml.sax.saxutils import escape as xml_escape
 
+import openpyxl
 import pytest
 from django.contrib.auth.models import Group
 from django.core.management import call_command
 from django.urls import reverse
+from openpyxl.styles import PatternFill
 
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.time_utils import eastern_today
 from apps.driver_requests.models import CurbApiSettings
 from apps.hack_ups.models import HackUpVehicle
 from apps.tif.curb_trips import fetch_cab_trips_range, parse_trips_log11_xml
+from apps.tif.importer import import_tif_workbook
 from apps.tif.models import (
     TifDailyTripCount,
     TifEnrollment,
@@ -30,7 +33,9 @@ from apps.tif.services import (
     is_wav_model,
     parse_ach_payment_rows,
     rollup_quarter_trips_and_statuses,
+    set_owner_direct_override,
     sync_tif_enrollments_from_bekmans,
+    sync_tif_trips,
 )
 
 
@@ -220,46 +225,55 @@ def test_rehack_closes_prior_enrollment_and_opens_fresh_16_quarters():
 # ============================================================================
 
 @pytest.mark.django_db
-def test_curb_get_trips_log11_parsing_dedup_ignore_111333_and_auto_bisect():
+def test_curb_get_trips_log11_parsing_imptax_dedup_ignore_111333_and_auto_bisect():
     cfg = _configure_curb()
 
-    # 1. Sample XML parsing: dedup ID='T1', filter out DRIVER='111333', filter out-of-range date
+    # 1. Sample XML parsing:
+    #    - T1 (IMPTAX=1.0000, dup -> counted once)
+    #    - T2 (IMPTAX=1.0000 -> counted)
+    #    - T3 (DRIVER=111333, IMPTAX=1.0000 -> excluded)
+    #    - T_ZERO (IMPTAX=0.0000 -> excluded!)
+    #    - T_MISSING (no IMPTAX attribute -> excluded!)
+    #    - T4 (IMPTAX=1.0000 on 10/02 -> counted)
+    #    - T5 (IMPTAX=1.0000 on 10/03 -> out of exclusive range)
     sample_xml = (
         "<TRIPS>"
-        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:15:00" />'
-        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:15:00" />'
-        '<RECORD ID="T2" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 14:20:00" />'
-        '<RECORD ID="T3" CABNUMBER="8B71" DRIVER="111333" START_DATE="10/01/2026 16:00:00" />'
-        '<RECORD ID="T4" CABNUMBER="8B71" DRIVER="5431814" START_DATE="10/02/2026 09:00:00" />'
-        '<RECORD ID="T5" CABNUMBER="8B71" DRIVER="5431814" START_DATE="10/03/2026 00:05:00" />'
+        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/01/2026 08:15:00" />'
+        '<RECORD ID="T1" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/01/2026 08:15:00" />'
+        '<RECORD ID="T2" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/01/2026 14:20:00" />'
+        '<RECORD ID="T3" CABNUMBER="8B71" DRIVER="111333" IMPTAX="1.0000" START_DATE="10/01/2026 16:00:00" />'
+        '<RECORD ID="T_ZERO" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="0.0000" START_DATE="10/01/2026 17:00:00" />'
+        '<RECORD ID="T_MISSING" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 18:00:00" />'
+        '<RECORD ID="T4" CABNUMBER="8B71" DRIVER="5431814" IMPTAX="1.0000" START_DATE="10/02/2026 09:00:00" />'
+        '<RECORD ID="T5" CABNUMBER="8B71" DRIVER="5431814" IMPTAX="1.0000" START_DATE="10/03/2026 00:05:00" />'
         "</TRIPS>"
     )
     ok, recs, err = parse_trips_log11_xml(sample_xml)
-    assert ok is True and err == "" and len(recs) == 6
+    assert ok is True and err == "" and len(recs) == 8
 
     with patch("apps.tif.curb_trips.requests.post") as mock_post:
         mock_post.return_value = _trips_soap_response(sample_xml)
         res = fetch_cab_trips_range("8B71", date(2026, 10, 1), date(2026, 10, 3), settings_obj=cfg)
 
     assert res["ok"] is True
-    # 10/01 has T1 (deduped) + T2 (T3 ignored because driver 111333) = 2; 10/02 has T4 = 1; 10/03 excluded (exclusive end)
+    # 10/01: T1 (deduped) + T2 = 2 (T3 ignored 111333, T_ZERO skipped IMPTAX=0, T_MISSING skipped); 10/02: T4 = 1
     assert res["daily_counts"] == {date(2026, 10, 1): 2, date(2026, 10, 2): 1}
 
     # 2. Auto-bisect when >= 4,900 rows returned on initial 4-day range
     big_xml = "<TRIPS>" + "".join(
-        f'<RECORD ID="B{i}" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 08:00:00" />'
+        f'<RECORD ID="B{i}" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/01/2026 08:00:00" />'
         for i in range(4900)
     ) + "</TRIPS>"
     left_xml = (
         "<TRIPS>"
-        '<RECORD ID="L1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/01/2026 09:00:00" />'
-        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/02/2026 23:59:00" />'
+        '<RECORD ID="L1" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/01/2026 09:00:00" />'
+        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/02/2026 23:59:00" />'
         "</TRIPS>"
     )
     right_xml = (
         "<TRIPS>"
-        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/02/2026 23:59:00" />'
-        '<RECORD ID="R1" CABNUMBER="8B71" DRIVER="5318178" START_DATE="10/03/2026 11:00:00" />'
+        '<RECORD ID="SHARED" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/02/2026 23:59:00" />'
+        '<RECORD ID="R1" CABNUMBER="8B71" DRIVER="5318178" IMPTAX="1.0000" START_DATE="10/03/2026 11:00:00" />'
         "</TRIPS>"
     )
     with patch("apps.tif.curb_trips.requests.post") as mock_post:
@@ -853,4 +867,266 @@ def test_setting_hack_up_date_generates_16_quarters_and_confirm_hack_up_paid_act
         payment_type=TifPayment.PaymentType.HACK_UP,
         amount=Decimal("20000.00"),
     ).exists()
+
+
+# ============================================================================
+# 9. Admin-Only Owner Direct Override & Full Exclusions
+# ============================================================================
+
+@pytest.mark.django_db
+def test_owner_direct_override_rbac_exclusions_and_sync_protection(client, seeded_pos_mirror):
+    admin = _make_user("tif_admin_od", "Admin", modules=["tif"])
+    ops = _make_user("tif_ops_od", "Operations", modules=["tif"])
+    ro = _make_user("tif_ro_od", "Read-Only", modules=["tif"])
+    _configure_curb()
+
+    # Seed baseline active WAVs from seeded_pos_mirror
+    sync_tif_enrollments_from_bekmans(send_emails=False)
+    baseline_wav_count = TifEnrollment.objects.filter(
+        is_owner_direct_override=False,
+        status__in=[
+            TifEnrollment.Status.PENDING_APP,
+            TifEnrollment.Status.APP_SENT,
+            TifEnrollment.Status.ACTIVE,
+        ],
+    ).count()
+    assert baseline_wav_count >= 2
+    enr = TifEnrollment.objects.get(medallion_no="2B14")
+    enr.status = TifEnrollment.Status.PENDING_APP
+    enr.initial_hack_up_date = date(2026, 1, 10)
+    enr.save()
+    assert enr.quarters.count() == 16
+    before_forecast = compute_tif_forecast(year=2026, fleet_scope="WAV_ONLY")
+
+    toggle_url = reverse("tif:toggle_owner_direct", args=[enr.pk])
+
+    # Non-Admins get 403 on toggle-owner-direct AND cannot switch status to OWNER_DIRECT via edit form
+    for non_admin in (ops, ro):
+        client.force_login(non_admin)
+        assert client.post(toggle_url, {"enabled": "true", "reason": "Unauthorized"}).status_code == 403
+
+    client.force_login(ops)
+    resp_form_block = client.post(
+        reverse("tif:enrollment_detail", args=[enr.pk]),
+        {
+            "medallion_no": "2B14",
+            "vin": enr.vin,
+            "vehicle_model": enr.vehicle_model,
+            "status": TifEnrollment.Status.OWNER_DIRECT,
+            "expected_hack_up_amount": "20000.00",
+            "hack_up_paid_amount": "0.00",
+            "expected_quarterly_rate": "625.00",
+            "max_quarters": "16",
+        },
+    )
+    assert resp_form_block.status_code == 403
+
+    # Admin enables Owner Direct override ON
+    client.force_login(admin)
+    resp_on = client.post(toggle_url, {"enabled": "true", "reason": "Owner is getting the TIF directly"})
+    assert resp_on.status_code == 302
+
+    enr.refresh_from_db()
+    assert enr.is_owner_direct_override is True
+    assert enr.status == TifEnrollment.Status.OWNER_DIRECT
+    assert enr.owner_direct_reason == "Owner is getting the TIF directly"
+    assert enr.owner_direct_set_by == admin
+    assert enr.owner_direct_set_at is not None
+    assert enr.is_eligible_for_ops is False
+    assert enr.hack_up_balance_due == Decimal("0.00")
+    assert enr.quarters.filter(status=TifQuarterRecord.Status.NOT_EXPECTED).count() == 16
+
+    # Excluded from default Tracker view, visible under pill=owner_direct
+    tracker_default_html = client.get(reverse("tif:dashboard"), {"tab": "tracker", "year": "2026"}).content.decode("utf-8")
+    assert ">2B14<" not in tracker_default_html
+    assert "Owner Direct (1)" in tracker_default_html
+    tracker_od_html = client.get(reverse("tif:dashboard"), {"tab": "tracker", "year": "2026", "pill": "owner_direct"}).content.decode("utf-8")
+    assert ">2B14<" in tracker_od_html
+
+    # Excluded from ?tab=trips (750-Trip Pace)
+    trips_html = client.get(reverse("tif:dashboard"), {"tab": "trips", "quarter": "2026Q1"}).content.decode("utf-8")
+    assert ">2B14<" not in trips_html
+    assert "IMPTAX" in trips_html
+
+    # Excluded from sync_tif_trips (Curb never called for 2B14)
+    with patch("apps.tif.curb_trips.requests.post") as mock_curb:
+        sync_res = sync_tif_trips(date(2026, 10, 1), date(2026, 10, 2), medallions=["2B14"], max_workers=1)
+        assert sync_res["medallions_checked"] == 0
+        mock_curb.assert_not_called()
+
+    # Excluded from compute_tif_forecast (WAV_ONLY excludes 2B14; remaining_expected_gross excludes 2B14)
+    f_wav = compute_tif_forecast(year=2026, fleet_scope="WAV_ONLY")
+    assert f_wav["current_cars"] == baseline_wav_count - 1
+    assert f_wav["remaining_expected_gross"] < before_forecast["remaining_expected_gross"]
+
+    # Excluded from /ops/ scorecard (no pending app alert even though it used to be PENDING_APP)
+    ops_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "pending TIF application" not in ops_html
+
+    # Survives sync_tif_enrollments_from_bekmans unchanged
+    sync_tif_enrollments_from_bekmans(send_emails=False)
+    enr.refresh_from_db()
+    assert enr.is_owner_direct_override is True
+    assert enr.status == TifEnrollment.Status.OWNER_DIRECT
+
+    # Admin clears Owner Direct override OFF -> restores status cleanly
+    resp_off = client.post(toggle_url, {"enabled": "false"})
+    assert resp_off.status_code == 302
+    enr.refresh_from_db()
+    assert enr.is_owner_direct_override is False
+    assert enr.status == TifEnrollment.Status.ACTIVE
+    assert AuditLog.objects.filter(module="tif", action="TIF_OWNER_DIRECT_CLEARED", actor=admin).exists()
+
+
+# ============================================================================
+# 10. Idempotent TIF Payments.xlsx Preloader (Importer, CLI & Admin-Only UI)
+# ============================================================================
+
+def _build_synthetic_tif_workbook() -> BytesIO:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Current Year"
+
+    # Put header at Row 9 matching real TIF Payments.xlsx layout
+    headers = [
+        "MED#",                      # A (1)
+        "Initial Hack Up",           # B (2)
+        "Expiration",                # C (3)
+        "Q4-2025 03/10/2026",        # D (4)
+        "Q1-2026-6/02/2026",         # E (5)
+        datetime(2026, 2, 15),       # F (6) hack-up date col
+        "Hack Ups Due",              # G (7)
+        "Note",                      # H (8)
+    ]
+    for col_i, h in enumerate(headers, start=1):
+        ws.cell(9, col_i, h)
+
+    orange_fill = PatternFill(start_color="FFFF9900", end_color="FFFF9900", fill_type="solid")
+    gray_fill = PatternFill(start_color="FF999999", end_color="FF999999", fill_type="solid")
+
+    # Row 10: 2B14 — pre-existing Bekman's row (2025-04-01, $625 Q4-2025 paid, Q1-2026 Orange Short Trips)
+    ws.cell(10, 1, "2B14")
+    ws.cell(10, 2, date(2025, 4, 1))
+    ws.cell(10, 3, date(2029, 4, 2))
+    ws.cell(10, 4, 625)
+    c_short = ws.cell(10, 5, None)
+    c_short.fill = orange_fill
+    ws.cell(10, 8, "Former 9A99")
+
+    # Row 11: 9D01 — Owner Direct ("Owner is getting the TIF directly")
+    ws.cell(11, 1, "9D01")
+    ws.cell(11, 2, date(2025, 6, 1))
+    ws.cell(11, 8, "Owner is getting the TIF directly")
+
+    # Row 12: 9R01 — Removed ("Medallion Removed") + Gray fill on Q1-2026
+    ws.cell(12, 1, "9R01")
+    ws.cell(12, 2, date(2024, 1, 15))
+    ws.cell(12, 4, 1000)
+    c_gray = ws.cell(12, 5, None)
+    c_gray.fill = gray_fill
+    ws.cell(12, 8, "Medallion Removed")
+
+    # Row 13: 9A01 — App Sent typo ("Application setn 03/12/2026") + $20,000 Hack Ups Due
+    ws.cell(13, 1, "9A01")
+    ws.cell(13, 2, date(2026, 3, 1))
+    ws.cell(13, 7, 20000)
+    ws.cell(13, 8, "Application setn 03/12/2026")
+
+    # Row 14: 9P01 — Paid $20,000 hack-up on 2026-02-15 + $1,000 Q4-2025 operational
+    ws.cell(14, 1, "9P01")
+    ws.cell(14, 2, date(2024, 11, 1))
+    ws.cell(14, 4, 1000)
+    ws.cell(14, 6, 20000)
+
+    # Row 15: Total terminator
+    ws.cell(15, 1, "Total")
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@pytest.mark.django_db
+def test_tif_workbook_importer_classification_merge_idempotency_and_rbac(client, tmp_path):
+    admin = _make_user("tif_admin_imp", "Admin", modules=["tif"])
+    ops = _make_user("tif_ops_imp", "Operations", modules=["tif"])
+    ro = _make_user("tif_ro_imp", "Read-Only", modules=["tif"])
+
+    # Pre-create Bekman's-synced enrollment for 2B14 (blank hack-up date, populated VIN & model)
+    bekmans_2b14 = TifEnrollment.objects.create(
+        medallion_no="2B14",
+        vin="5TDKRKEC8PS100102",
+        vehicle_model="2023 TOYOTA SIENNA",
+        status=TifEnrollment.Status.ACTIVE,
+        initial_hack_up_date=None,
+    )
+
+    # 1. RBAC on /ops/tif/import-workbook/ -> Admin 200, Operations & Read-Only 403
+    import_url = reverse("tif:import_workbook")
+    for non_admin in (ops, ro):
+        client.force_login(non_admin)
+        assert client.get(import_url).status_code == 403
+    client.force_login(admin)
+    assert client.get(import_url).status_code == 200
+
+    # 2. First import run
+    buf1 = _build_synthetic_tif_workbook()
+    res1 = import_tif_workbook(buf1, dry_run=False, actor=admin)
+    assert res1["counts"]["total_medallions"] == 5
+    assert res1["counts"]["merging_existing"] == 1
+    assert res1["created_enrollments"] == 4
+    assert res1["updated_enrollments"] == 1
+    assert res1["created_payments"] == 4  # 3 ops ($625, $1000, $1000) + 1 hack-up ($20,000)
+
+    # Verify Bekman's 2B14 merged cleanly WITHOUT erasing VIN/vehicle_model
+    bekmans_2b14.refresh_from_db()
+    assert bekmans_2b14.vin == "5TDKRKEC8PS100102"
+    assert bekmans_2b14.vehicle_model == "2023 TOYOTA SIENNA"
+    assert bekmans_2b14.initial_hack_up_date == date(2025, 4, 1)
+    assert bekmans_2b14.former_medallion == "9A99"
+    assert bekmans_2b14.expected_quarterly_rate == Decimal("625.00")
+    assert bekmans_2b14.quarters.get(year=2025, quarter=4).status == TifQuarterRecord.Status.PAID
+    assert bekmans_2b14.quarters.get(year=2026, quarter=1).status == TifQuarterRecord.Status.SHORT_TRIPS
+
+    # Verify Owner Direct (9D01)
+    e_od = TifEnrollment.objects.get(medallion_no="9D01")
+    assert e_od.is_owner_direct_override is True
+    assert e_od.status == TifEnrollment.Status.OWNER_DIRECT
+
+    # Verify Removed (9R01) + $1,000 rate + Gray NOT_EXPECTED
+    e_rem = TifEnrollment.objects.get(medallion_no="9R01")
+    assert e_rem.status == TifEnrollment.Status.REMOVED
+    assert e_rem.expected_quarterly_rate == Decimal("1000.00")
+    assert e_rem.quarters.get(year=2026, quarter=1).status == TifQuarterRecord.Status.NOT_EXPECTED
+
+    # Verify App Sent typo parsing + $20,000 Hack-Up Due (9A01)
+    e_app = TifEnrollment.objects.get(medallion_no="9A01")
+    assert e_app.status == TifEnrollment.Status.APP_SENT
+    assert e_app.application_sent_date == date(2026, 3, 12)
+    assert e_app.hack_up_balance_due == Decimal("20000.00")
+
+    # Verify Paid Hack-Up (9P01)
+    e_paid = TifEnrollment.objects.get(medallion_no="9P01")
+    assert e_paid.hack_up_paid_amount == Decimal("20000.00")
+    assert e_paid.hack_up_paid_date == date(2026, 2, 15)
+    assert e_paid.expected_quarterly_rate == Decimal("1000.00")
+
+    # 3. Running import a SECOND time is strictly idempotent (0 duplicate enrollments, 0 duplicate payments!)
+    total_enr_before = TifEnrollment.objects.count()
+    total_pay_before = TifPayment.objects.count()
+    buf2 = _build_synthetic_tif_workbook()
+    res2 = import_tif_workbook(buf2, dry_run=False, actor=admin)
+    assert res2["created_enrollments"] == 0
+    assert res2["created_payments"] == 0
+    assert TifEnrollment.objects.count() == total_enr_before
+    assert TifPayment.objects.count() == total_pay_before
+
+    # 4. Management command --dry-run runs cleanly on saved .xlsx file
+    xlsx_path = tmp_path / "TIF_Payments.xlsx"
+    xlsx_path.write_bytes(_build_synthetic_tif_workbook().getvalue())
+    out = StringIO()
+    call_command("import_tif_workbook", str(xlsx_path), "--dry-run", stdout=out)
+    assert "[DRY-RUN] TIF workbook: total=5" in out.getvalue()
+
 
