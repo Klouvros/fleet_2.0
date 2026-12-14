@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 
 from apps.core.time_utils import eastern_today
 from apps.csuite.finance_math import (
@@ -13,6 +13,7 @@ from apps.csuite.finance_math import (
     edate,
     excel_fv_raw,
     excel_pmt,
+    excel_pmt_raw,
     excel_pv,
     excel_pv_raw,
 )
@@ -44,24 +45,27 @@ def _load_pos_vin_to_medallion() -> dict[str, str]:
     """Defensively map normalized VIN -> medallion_no from pos_mirror.pos_medallions."""
     mapping: dict[str, str] = {}
     try:
-        rows = PosMedallion.objects.exclude(vin__isnull=True).exclude(vin="").values_list(
-            "vin", "medallion_no", "status_id", "status"
-        )
-        # Prefer active medallions over inactive when duplicate VINs exist
-        ordered = sorted(
-            rows,
-            key=lambda r: (
-                0 if (r[2] == 0 or (r[3] or "").strip().upper() == "ACTIVE") else 1,
-                r[1] or "",
-            ),
-        )
-        for vin, med, _, _ in ordered:
-            norm_vin = (vin or "").strip().upper()
-            norm_med = (med or "").strip().upper()
-            if norm_vin and norm_med and norm_vin not in mapping:
-                mapping[norm_vin] = norm_med
+        with transaction.atomic():
+            rows = list(
+                PosMedallion.objects.exclude(vin__isnull=True).exclude(vin="").values_list(
+                    "vin", "medallion_no", "status_id", "status"
+                )
+            )
     except DatabaseError:
-        pass
+        return mapping
+    # Prefer active medallions over inactive when duplicate VINs exist
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            0 if (r[2] == 0 or (r[3] or "").strip().upper() == "ACTIVE") else 1,
+            r[1] or "",
+        ),
+    )
+    for vin, med, _, _ in ordered:
+        norm_vin = (vin or "").strip().upper()
+        norm_med = (med or "").strip().upper()
+        if norm_vin and norm_med and norm_vin not in mapping:
+            mapping[norm_vin] = norm_med
     return mapping
 
 
@@ -95,12 +99,15 @@ def compute_medallion_loan_snapshot(loan: MedallionLoan, as_of: date | None = No
     note_a_balloon = _q2(note_a_balloon_raw)
 
     if loan.manual_balance_override is not None:
-        current_balance = _q2(loan.manual_balance_override)
+        current_balance_raw = Decimal(loan.manual_balance_override)
+        current_balance = _q2(current_balance_raw)
     elif loan.term_length > 0 and payments_left > 0:
-        current_balance = _q2(
-            excel_pv_raw(monthly_rate, payments_left, pmt, note_a_balloon_raw)
+        current_balance_raw = Decimal(
+            str(excel_pv_raw(monthly_rate, payments_left, pmt, note_a_balloon_raw))
         )
+        current_balance = _q2(current_balance_raw)
     else:
+        current_balance_raw = ZERO
         current_balance = ZERO
 
     daily_interest = (current_balance * rate) / Decimal("365")
@@ -146,6 +153,7 @@ def compute_medallion_loan_snapshot(loan: MedallionLoan, as_of: date | None = No
         "note_a_balloon": note_a_balloon,
         "total_balloon": total_balloon,
         "current_balance": current_balance,
+        "_raw_balance": current_balance_raw,
         "daily_interest": daily_interest,
         "next_payment_date": next_payment_date,
         "last_payment_date": last_payment_date,
@@ -175,10 +183,15 @@ def compute_vehicle_loan_snapshot(
     monthly_rate = float(rate) / 12.0
 
     if loan.manual_payment_override is not None:
-        monthly_payment = _q2(loan.manual_payment_override)
+        monthly_payment_raw = Decimal(loan.manual_payment_override)
+        monthly_payment = _q2(monthly_payment_raw)
     elif loan.term_length > 0 and loan.loan_amount:
-        monthly_payment = excel_pmt(monthly_rate, loan.term_length, loan.loan_amount, 0.0)
+        monthly_payment_raw = Decimal(
+            str(excel_pmt_raw(monthly_rate, loan.term_length, loan.loan_amount, 0.0))
+        )
+        monthly_payment = _q2(monthly_payment_raw)
     else:
+        monthly_payment_raw = ZERO
         monthly_payment = ZERO
 
     if loan.term_length > 0 and maturity and today < maturity:
@@ -187,10 +200,15 @@ def compute_vehicle_loan_snapshot(
         payments_left = 0
 
     if loan.manual_balance_override is not None:
-        current_balance = _q2(loan.manual_balance_override)
+        current_balance_raw = Decimal(loan.manual_balance_override)
+        current_balance = _q2(current_balance_raw)
     elif payments_left > 0:
-        current_balance = excel_pv(monthly_rate, payments_left, monthly_payment, 0.0)
+        current_balance_raw = Decimal(
+            str(excel_pv_raw(monthly_rate, payments_left, float(monthly_payment_raw), 0.0))
+        )
+        current_balance = _q2(current_balance_raw)
     else:
+        current_balance_raw = ZERO
         current_balance = ZERO
 
     pos_med = (vin_to_medallion or {}).get(loan.vin.upper(), "")
@@ -220,9 +238,11 @@ def compute_vehicle_loan_snapshot(
         "maturity_date": maturity,
         "payments_left": payments_left,
         "monthly_payment": monthly_payment,
+        "_raw_monthly_payment": monthly_payment_raw,
         "rate": rate,
         "rate_pct": _q2(rate * HUNDRED),
         "current_balance": current_balance,
+        "_raw_balance": current_balance_raw,
         "has_manual_override": (
             loan.manual_balance_override is not None
             or loan.manual_payment_override is not None
@@ -249,10 +269,15 @@ def compute_sba_loan_snapshot(loan: SbaLoan, as_of: date | None = None) -> dict:
     pmt = _q2(loan.monthly_payment)
 
     if loan.manual_balance_override is not None:
-        current_balance = _q2(loan.manual_balance_override)
+        current_balance_raw = Decimal(loan.manual_balance_override)
+        current_balance = _q2(current_balance_raw)
     elif payments_left > 0:
-        current_balance = excel_pv(monthly_rate, payments_left, pmt, loan.balloon)
+        current_balance_raw = Decimal(
+            str(excel_pv_raw(monthly_rate, payments_left, pmt, loan.balloon))
+        )
+        current_balance = _q2(current_balance_raw)
     else:
+        current_balance_raw = ZERO
         current_balance = ZERO
 
     maturing_soon = bool(
@@ -274,6 +299,7 @@ def compute_sba_loan_snapshot(loan: SbaLoan, as_of: date | None = None) -> dict:
         "rate_pct": _q2(rate * HUNDRED),
         "balloon": _q2(loan.balloon),
         "current_balance": current_balance,
+        "_raw_balance": current_balance_raw,
         "has_manual_override": loan.manual_balance_override is not None,
         "maturing_soon": maturing_soon,
     }
@@ -313,9 +339,13 @@ def _get_live_tif_annual_estimate(year: int) -> Decimal:
         return ZERO
 
 
-def compute_csuite_snapshot(as_of: date | None = None) -> dict:
+def compute_csuite_snapshot(
+    as_of: date | None = None,
+    *,
+    use_live_baselines: bool | None = None,
+) -> dict:
     """
-    Master dependency-ordered financial model evaluator for C-Suite Financials Phase 1:
+    Master dependency-ordered financial model evaluator for C-Suite Financials:
     1. Loans (Medallion, Vehicle, SBA) + Lender summaries
     2. Distributions & Ownership Cap Table + Excess/Base Lease
     3. Growth Financials & 3-Year Car Loan Sizing
@@ -324,6 +354,55 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
     """
     today = as_of or eastern_today()
     cfg = CsuiteSettings.get_solo()
+
+    # Resolve trailing weekly baselines (Live Week XX vs. Manual CsuiteSettings)
+    want_live = (
+        bool(cfg.use_live_weekly_baselines)
+        if use_live_baselines is None
+        else bool(use_live_baselines)
+    )
+    live_bl = None
+    if want_live:
+        from apps.csuite.weekly_services import get_latest_live_weekly_baselines
+
+        live_bl = get_latest_live_weekly_baselines(as_of=today)
+
+    if live_bl is not None:
+        eff_avg_lease_weekly = Decimal(live_bl["average_lease_weekly"])
+        eff_inventory_rate = Decimal(live_bl["inventory_rate"])
+        eff_cc_per_med_6wk_avg = Decimal(live_bl["cc_per_med_6wk_avg"])
+        eff_cc_processing_rate = Decimal(live_bl["cc_processing_rate"])
+        eff_medallions_1_year_ago = int(live_bl["medallions_1_year_ago"])
+        baseline_info = {
+            "mode": "LIVE",
+            "label": f"Live Week {live_bl['week_number']} Baselines",
+            "week_number": live_bl["week_number"],
+            "week_end": live_bl["week_end"],
+            "source": live_bl["source"],
+            "average_lease_weekly": eff_avg_lease_weekly,
+            "inventory_rate": eff_inventory_rate,
+            "cc_per_med_6wk_avg": eff_cc_per_med_6wk_avg,
+            "cc_processing_rate": eff_cc_processing_rate,
+            "medallions_1_year_ago": eff_medallions_1_year_ago,
+        }
+    else:
+        eff_avg_lease_weekly = Decimal(cfg.average_lease_weekly)
+        eff_inventory_rate = Decimal(cfg.inventory_rate)
+        eff_cc_per_med_6wk_avg = Decimal(cfg.cc_per_med_6wk_avg)
+        eff_cc_processing_rate = Decimal(cfg.cc_processing_rate)
+        eff_medallions_1_year_ago = int(cfg.medallions_1_year_ago)
+        baseline_info = {
+            "mode": "MANUAL",
+            "label": "Manual Baselines",
+            "week_number": None,
+            "week_end": None,
+            "source": "MANUAL",
+            "average_lease_weekly": eff_avg_lease_weekly,
+            "inventory_rate": eff_inventory_rate,
+            "cc_per_med_6wk_avg": eff_cc_per_med_6wk_avg,
+            "cc_processing_rate": eff_cc_processing_rate,
+            "medallions_1_year_ago": eff_medallions_1_year_ago,
+        }
 
     # ------------------------------------------------------------------
     # 1. Loans
@@ -381,18 +460,22 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
         k.strip().lower(): v["monthly_payment"] for k, v in med_lender_map.items()
     }
 
-    total_med_loan_balance = _q2(sum((r["current_balance"] for r in med_loan_rows), ZERO))
+    total_med_loan_balance_raw = sum((r["_raw_balance"] for r in med_loan_rows), ZERO)
+    total_med_loan_balance = _q2(total_med_loan_balance_raw)
     total_med_loan_monthly = _q2(sum((r["monthly_payment"] for r in med_loan_rows), ZERO))
-    total_veh_loan_balance = _q2(sum((r["current_balance"] for r in veh_loan_rows), ZERO))
-    total_veh_loan_monthly = _q2(sum((r["monthly_payment"] for r in veh_loan_rows), ZERO))
-    total_sba_loan_balance = _q2(sum((r["current_balance"] for r in sba_loan_rows), ZERO))
+    total_veh_loan_balance_raw = sum((r["_raw_balance"] for r in veh_loan_rows), ZERO)
+    total_veh_loan_balance = _q2(total_veh_loan_balance_raw)
+    total_veh_loan_monthly_raw = sum((r["_raw_monthly_payment"] for r in veh_loan_rows), ZERO)
+    total_veh_loan_monthly = _q2(total_veh_loan_monthly_raw)
+    total_sba_loan_balance_raw = sum((r["_raw_balance"] for r in sba_loan_rows), ZERO)
+    total_sba_loan_balance = _q2(total_sba_loan_balance_raw)
     total_sba_loan_monthly = _q2(sum((r["monthly_payment"] for r in sba_loan_rows), ZERO))
 
     total_debt_balance = _q2(
-        total_med_loan_balance + total_veh_loan_balance + total_sba_loan_balance
+        total_med_loan_balance_raw + total_veh_loan_balance_raw + total_sba_loan_balance_raw
     )
     total_debt_monthly = _q2(
-        total_med_loan_monthly + total_veh_loan_monthly + total_sba_loan_monthly
+        total_med_loan_monthly + total_veh_loan_monthly_raw + total_sba_loan_monthly
     )
 
     veh_lender_map: dict[str, dict] = {}
@@ -545,7 +628,7 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
     # ------------------------------------------------------------------
     growth_rate = Decimal(cfg.target_growth_rate_pct) / HUNDRED
     target_cars = int(Decimal(current_cars) * (Decimal("1") + growth_rate))
-    inventory_cars = int(Decimal(current_cars) * Decimal(cfg.inventory_rate))
+    inventory_cars = int(Decimal(current_cars) * eff_inventory_rate)
     cars_running = max(0, current_cars - inventory_cars)
 
     wav_weight = Decimal(cfg.wav_weight_pct) / HUNDRED
@@ -554,16 +637,14 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
         + Decimal(cfg.hybrid_cost) * (Decimal("1") - wav_weight)
     )
     ret_years = Decimal(cfg.retirement_years)
-    cars_retiring = (
-        (Decimal(current_cars) / ret_years).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
-        if ret_years > 0
-        else ZERO
-    )
+    cars_retiring_raw = (Decimal(current_cars) / ret_years) if ret_years > 0 else ZERO
+    cars_retiring = cars_retiring_raw.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
     cars_to_grow = max(0, target_cars - current_cars)
-    yearly_cost_to_grow = _q2(avg_car_cost * (cars_retiring + Decimal(cars_to_grow)))
+    yearly_cost_to_grow_raw = avg_car_cost * (cars_retiring_raw + Decimal(cars_to_grow))
+    yearly_cost_to_grow = _q2(yearly_cost_to_grow_raw)
     cost_left_to_grow = _q2(avg_car_cost * Decimal(cars_to_grow))
     future_cars_annual = _q2(
-        -yearly_cost_to_grow * (Decimal(cfg.future_cars_down_pct) / HUNDRED)
+        -yearly_cost_to_grow_raw * (Decimal(cfg.future_cars_down_pct) / HUNDRED)
     )
 
     car_loan_value = _q2(avg_car_cost * (Decimal(cfg.car_loan_ltv_pct) / HUNDRED))
@@ -591,73 +672,75 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
     def _eval_base_line(item: RecurringLineItem) -> dict:
         mode = item.calc_mode
         per_car = ZERO
-        monthly = ZERO
-        annual = ZERO
+        raw_monthly = ZERO
+        raw_annual = ZERO
 
         if mode == RecurringLineItem.CalcMode.FIXED_MONTHLY:
-            monthly = _q2(item.monthly_amount)
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = Decimal(item.monthly_amount)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.FIXED_ANNUAL:
-            annual = _q2(item.annual_amount)
-            monthly = _q2(annual / TWELVE)
+            raw_annual = Decimal(item.annual_amount)
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.FIXED_WEEKLY:
-            annual = _q2(Decimal(item.weekly_amount) * FIFTY_TWO)
-            monthly = _q2(annual / TWELVE)
+            raw_annual = Decimal(item.weekly_amount) * FIFTY_TWO
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.PER_CURRENT_CAR:
             per_car = Decimal(item.per_car_amount)
-            monthly = _q2(per_car * Decimal(current_cars))
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = per_car * Decimal(current_cars)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.PER_RUNNING_CAR:
             per_car = Decimal(item.per_car_amount)
-            monthly = _q2(per_car * Decimal(cars_running))
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = per_car * Decimal(cars_running)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_LEASE_INCOME:
-            per_car = (Decimal(cfg.average_lease_weekly) * FIFTY_TWO) / TWELVE
-            monthly = _q2(per_car * Decimal(current_cars))
-            annual = _q2(monthly * TWELVE)
+            per_car = (eff_avg_lease_weekly * FIFTY_TWO) / TWELVE
+            raw_monthly = per_car * Decimal(current_cars)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_INVENTORY_LOSS:
-            per_car = -(Decimal(cfg.average_lease_weekly) * FIFTY_TWO) / TWELVE
-            monthly = _q2(per_car * Decimal(inventory_cars))
-            annual = _q2(monthly * TWELVE)
+            per_car = -(eff_avg_lease_weekly * FIFTY_TWO) / TWELVE
+            raw_monthly = per_car * Decimal(inventory_cars)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_TIF:
-            annual = (
-                live_tif_annual
+            raw_annual = (
+                Decimal(live_tif_annual)
                 if (cfg.link_live_tif_forecast and live_tif_annual is not None)
-                else _q2(item.annual_amount)
+                else Decimal(item.annual_amount)
             )
-            monthly = _q2(annual / TWELVE)
+            raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER:
             lk = (item.linked_lender or "").strip().lower()
-            monthly = med_lender_pmt_by_lower.get(lk, ZERO)
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = med_lender_pmt_by_lower.get(lk, ZERO)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_VEHICLE_LOANS:
-            monthly = total_veh_loan_monthly
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = total_veh_loan_monthly_raw
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_SBA_LOAN:
-            monthly = total_sba_loan_monthly
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = total_sba_loan_monthly
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE:
-            monthly = excess_lease_monthly
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = excess_lease_monthly
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_BASE_LEASE:
-            monthly = base_lease_third_party_monthly
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = base_lease_third_party_monthly
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_CC_PROCESSING:
             per_car = (
-                Decimal(cfg.cc_per_med_6wk_avg)
+                eff_cc_per_med_6wk_avg
                 * (FIFTY_TWO / TWELVE)
-                * Decimal(cfg.cc_processing_rate)
+                * eff_cc_processing_rate
             )
-            monthly = _q2(per_car * Decimal(cars_running))
-            annual = _q2(monthly * TWELVE)
+            raw_monthly = per_car * Decimal(cars_running)
+            raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.LINKED_FUTURE_CARS:
-            annual = future_cars_annual
-            monthly = _q2(annual / TWELVE)
+            raw_annual = future_cars_annual
+            raw_monthly = raw_annual / TWELVE
 
+        monthly = _q2(raw_monthly)
+        annual = _q2(raw_annual)
         display_per_car = (
             _q2(per_car)
             if per_car != ZERO
-            else (_q2(monthly / Decimal(current_cars)) if current_cars > 0 else ZERO)
+            else (_q2(raw_monthly / Decimal(current_cars)) if current_cars > 0 else ZERO)
         )
         return {
             "obj": item,
@@ -671,6 +754,7 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
             "calc_mode_label": item.get_calc_mode_display(),
             "per_car": display_per_car,
             "_raw_per_car": per_car,
+            "_raw_monthly": raw_monthly,
             "monthly": monthly,
             "annual": annual,
             "note": item.note,
@@ -690,19 +774,30 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
         ref = computed_by_account.get((item.reference_account or "").strip().lower())
         factor = Decimal(item.percent_factor or Decimal("0"))
         if ref is not None:
-            raw_ref_per_car = ref["_raw_per_car"]
-            if raw_ref_per_car != ZERO:
-                per_car = raw_ref_per_car * factor
-                monthly = _q2(per_car * Decimal(current_cars))
-                annual = _q2(monthly * TWELVE)
+            # Per-car percentage reference (e.g. Parts Rebates: B6 = B61 * -0.167, C6 = B6 * current_cars)
+            # vs monthly percentage reference (e.g. Claims Paid out To Drivers: C8 = -C5 * 0.15)
+            use_per_car_ref = (
+                ref["_raw_per_car"] != ZERO
+                and (
+                    Decimal(item.per_car_amount or ZERO) != ZERO
+                    or (item.reference_account or "").strip().lower() == "parts"
+                )
+            )
+            if use_per_car_ref:
+                per_car = ref["_raw_per_car"] * factor
+                raw_monthly = per_car * Decimal(current_cars)
+                raw_annual = raw_monthly * TWELVE
                 display_per_car = _q2(per_car)
             else:
-                monthly = _q2(ref["monthly"] * factor)
-                annual = _q2(monthly * TWELVE)
+                raw_monthly = ref["_raw_monthly"] * factor
+                raw_annual = raw_monthly * TWELVE
                 display_per_car = (
-                    _q2(monthly / Decimal(current_cars)) if current_cars > 0 else ZERO
+                    _q2(raw_monthly / Decimal(current_cars)) if current_cars > 0 else ZERO
                 )
+            monthly = _q2(raw_monthly)
+            annual = _q2(raw_annual)
         else:
+            raw_monthly = ZERO
             monthly = ZERO
             annual = ZERO
             display_per_car = ZERO
@@ -719,6 +814,7 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
             "calc_mode_label": item.get_calc_mode_display(),
             "per_car": display_per_car,
             "_raw_per_car": ZERO,
+            "_raw_monthly": raw_monthly,
             "monthly": monthly,
             "annual": annual,
             "note": item.note,
@@ -836,6 +932,7 @@ def compute_csuite_snapshot(as_of: date | None = None) -> dict:
     return {
         "as_of": today,
         "settings": cfg,
+        "baselines": baseline_info,
         "loans": {
             "medallion_rows": med_loan_rows,
             "vehicle_rows": veh_loan_rows,

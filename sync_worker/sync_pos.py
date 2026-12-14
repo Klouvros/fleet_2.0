@@ -35,6 +35,9 @@ load_dotenv(BASE_DIR / ".env")
 
 QUERY_TIMEOUT_SECONDS = 30
 HEARTBEAT_JOB_NAME = "pos_full_sync"
+WEEKLY_FARES_JOB_NAME = "pos_weekly_fares"
+WEEKLY_FARES_THROTTLE_SECONDS = 3600
+DEFAULT_RECEIPT_DAYS = 45
 
 # ============================================================================
 # Explicit Allowlisted Read-Only SQL Server Queries (WITH (NOLOCK))
@@ -290,6 +293,73 @@ LEFT JOIN driver_lic dl
 WHERE rc.rn = 1
 """.strip()
 
+SQL_RECEIPT_SUMMARIES = """
+WITH rec AS (
+    SELECT
+        RECEIPTID,
+        CAST(RECEIPTDATE AS date) AS receipt_date,
+        UPPER(LTRIM(RTRIM(ISNULL(MEDALLION, '')))) AS medallion_no,
+        UPPER(LTRIM(RTRIM(ISNULL(PROF_LIC, '')))) AS hack_license,
+        LTRIM(RTRIM(ISNULL(DRNAME, ''))) AS driver_name,
+        ISNULL(PAYMENT, 0) AS payment_amount
+    FROM dbo.V_RECEIPT WITH (NOLOCK)
+    WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+),
+dp_agg AS (
+    SELECT
+        dp.RECEIPTID,
+        SUM(CASE WHEN dp.EXPTYPE = 1093 THEN -dp.PAYMENT ELSE 0 END) AS cc_card_amount,
+        SUM(CASE WHEN dp.EXPTYPE = 1    THEN  dp.PAYMENT ELSE 0 END) AS medallion_lease_amount,
+        SUM(CASE WHEN dp.EXPTYPE = 5    THEN  dp.PAYMENT ELSE 0 END) AS ez_pass_amount,
+        SUM(CASE WHEN dp.EXPTYPE = 67   THEN  dp.PAYMENT ELSE 0 END) AS ticket_amount,
+        SUM(CASE WHEN dp.EXPTYPE = 1101 THEN  dp.PAYMENT ELSE 0 END) AS savings_amount
+    FROM dbo.DRIVERPAYMENT dp WITH (NOLOCK)
+    INNER JOIN rec ON rec.RECEIPTID = dp.RECEIPTID
+    WHERE dp.EXPTYPE IN (1, 5, 67, 1093, 1101)
+    GROUP BY dp.RECEIPTID
+)
+SELECT
+    rec.RECEIPTID,
+    rec.receipt_date,
+    rec.medallion_no,
+    rec.hack_license,
+    rec.driver_name,
+    rec.payment_amount,
+    ISNULL(dp.cc_card_amount, 0) AS cc_card_amount,
+    ISNULL(dp.medallion_lease_amount, 0) AS medallion_lease_amount,
+    ISNULL(dp.ez_pass_amount, 0) AS ez_pass_amount,
+    ISNULL(dp.ticket_amount, 0) AS ticket_amount,
+    ISNULL(dp.savings_amount, 0) AS savings_amount
+FROM rec
+LEFT JOIN dp_agg dp ON dp.RECEIPTID = rec.RECEIPTID
+""".strip()
+
+SQL_WEEKLY_FARES = """
+SET DATEFIRST 1;
+WITH cte AS (
+    SELECT
+        Medallion,
+        DRIVERLIC,
+        AMOUNT,
+        CAST(picktime AS date) AS DROPDATE,
+        DATEADD(dd, 7 - (DATEPART(dw, CAST(picktime AS date))), CAST(picktime AS date)) AS weekend
+    FROM dbo.V_triplog WITH (NOLOCK)
+    WHERE picktime > CAST(DATEADD(day, -750, GETDATE()) AS date)
+      AND amount < 100000000
+      AND DRIVERLIC <> 111333
+)
+SELECT
+    weekend AS week_end,
+    COUNT(DISTINCT MEDALLION) AS medallions_running,
+    COUNT(DISTINCT DRIVERLIC) AS drivers,
+    COUNT(*) AS trips,
+    SUM(amount) AS total_amount
+FROM cte
+WHERE weekend < CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date)
+GROUP BY weekend
+ORDER BY weekend
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -299,6 +369,8 @@ ALL_SYNC_QUERIES = {
     "pos_driver_balances": SQL_DRIVER_BALANCES,
     "pos_driver_live_metrics": SQL_DRIVER_LIVE_METRICS,
     "pos_driver_lease_cards": SQL_DRIVER_LEASE_CARDS,
+    "pos_receipt_summaries": SQL_RECEIPT_SUMMARIES,
+    "pos_weekly_fares": SQL_WEEKLY_FARES,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -370,6 +442,39 @@ CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_medallion_no
     ON pos_mirror.pos_driver_lease_cards (medallion_no);
 CREATE INDEX IF NOT EXISTS idx_pos_driver_lease_cards_hack_license
     ON pos_mirror.pos_driver_lease_cards (hack_license);
+"""
+
+DDL_ENSURE_RECEIPT_SUMMARIES = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_summaries (
+    receipt_id BIGINT PRIMARY KEY,
+    receipt_date DATE NOT NULL,
+    medallion_no VARCHAR(20) NOT NULL DEFAULT '',
+    hack_license VARCHAR(50) NOT NULL DEFAULT '',
+    driver_name VARCHAR(150) NOT NULL DEFAULT '',
+    payment_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    cc_card_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    medallion_lease_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    ez_pass_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    ticket_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    savings_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_summaries_date
+    ON pos_mirror.pos_receipt_summaries (receipt_date);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_summaries_medallion
+    ON pos_mirror.pos_receipt_summaries (medallion_no);
+"""
+
+DDL_ENSURE_WEEKLY_FARES = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_weekly_fares (
+    week_end DATE PRIMARY KEY,
+    medallions_running INTEGER NOT NULL DEFAULT 0,
+    drivers INTEGER NOT NULL DEFAULT 0,
+    trips INTEGER NOT NULL DEFAULT 0,
+    total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+    avg_total_fares NUMERIC(12, 4) NOT NULL DEFAULT 0.0000,
+    synced_at TIMESTAMPTZ DEFAULT NOW()
+);
 """
 
 
@@ -691,6 +796,94 @@ def ensure_pos_driver_lease_cards_table(cur) -> None:
             cur.execute(cleaned + ";")
 
 
+def normalize_receipt_summary_row(row: Iterable[Any]) -> tuple:
+    """Normalize a V_RECEIPT + DRIVERPAYMENT aggregated row for pos_receipt_summaries."""
+    vals = list(row)
+    receipt_id = _clean_int(vals[0], default=0) or 0
+    rec_date = vals[1]
+    if hasattr(rec_date, "date"):
+        rec_date = rec_date.date()
+    med = (_clean_str(vals[2], 20, default="") or "").upper()
+    hack = (_clean_str(vals[3], 50, default="") or "").upper()
+    name = " ".join((_clean_str(vals[4], 150, default="") or "").split())[:150]
+
+    def _q2(idx: int) -> Decimal:
+        d = _clean_decimal(vals[idx], default=Decimal("0.00"))
+        return (d if d is not None else Decimal("0.00")).quantize(Decimal("0.01"))
+
+    return (
+        receipt_id,
+        rec_date,
+        med,
+        hack,
+        name,
+        _q2(5),   # payment_amount
+        _q2(6),   # cc_card_amount
+        _q2(7),   # medallion_lease_amount
+        _q2(8),   # ez_pass_amount
+        _q2(9),   # ticket_amount
+        _q2(10),  # savings_amount
+    )
+
+
+def normalize_weekly_fare_row(row: Iterable[Any]) -> tuple:
+    """Normalize a V_triplog weekly fare row for pos_weekly_fares."""
+    vals = list(row)
+    week_end = vals[0]
+    if hasattr(week_end, "date"):
+        week_end = week_end.date()
+    meds_running = _clean_int(vals[1], default=0) or 0
+    drivers = _clean_int(vals[2], default=0) or 0
+    trips = _clean_int(vals[3], default=0) or 0
+    total_amt = _clean_decimal(vals[4], default=Decimal("0.00"))
+    total_amt = (total_amt if total_amt is not None else Decimal("0.00")).quantize(Decimal("0.01"))
+    avg_fares = (
+        (total_amt / Decimal(meds_running)).quantize(Decimal("0.0001"))
+        if meds_running > 0
+        else Decimal("0.0000")
+    )
+    return (
+        week_end,
+        meds_running,
+        drivers,
+        trips,
+        total_amt,
+        avg_fares,
+    )
+
+
+def ensure_pos_csuite_tables(cur) -> None:
+    """Auto-create pos_receipt_summaries and pos_weekly_fares in pos_mirror as sync_writer."""
+    for ddl in (DDL_ENSURE_RECEIPT_SUMMARIES, DDL_ENSURE_WEEKLY_FARES):
+        for stmt in ddl.strip().split(";"):
+            cleaned = stmt.strip()
+            if cleaned:
+                cur.execute(cleaned + ";")
+
+
+def should_sync_weekly_fares(pg_conn: psycopg.Connection, *, force: bool = False) -> bool:
+    """Return True if weekly fares should run (forced, never synced, or older than 60 minutes)."""
+    if force:
+        return True
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT last_success_at
+                FROM pos_mirror.pos_sync_heartbeat
+                WHERE job_name = %s;
+                """,
+                (WEEKLY_FARES_JOB_NAME,),
+            )
+            row = cur.fetchone()
+    except Exception:
+        return True
+    if not row or not row[0]:
+        return True
+    age = (datetime.now(dt_timezone.utc) - row[0]).total_seconds()
+    return age >= WEEKLY_FARES_THROTTLE_SECONDS
+
+
 # ============================================================================
 # Database Connections
 # ============================================================================
@@ -742,8 +935,13 @@ def get_postgres_sync_connection(dbname: str | None = None) -> psycopg.Connectio
     )
 
 
-def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
-    """Fetch and normalize all 8 allowlisted datasets from SQL Server."""
+def fetch_pos_data(
+    sql_conn,
+    *,
+    receipt_days: int = DEFAULT_RECEIPT_DAYS,
+    include_weekly_fares: bool = True,
+) -> dict[str, list[tuple] | None]:
+    """Fetch and normalize all allowlisted datasets from SQL Server."""
     cur = sql_conn.cursor()
     cur.execute(SQL_OWNERS)
     owners = [normalize_owner_row(r) for r in cur.fetchall()]
@@ -777,6 +975,22 @@ def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
         if row[0] and row[1]
     ]
 
+    cur.execute(SQL_RECEIPT_SUMMARIES, (max(1, int(receipt_days)),))
+    receipt_summaries = [
+        row
+        for row in (normalize_receipt_summary_row(r) for r in cur.fetchall())
+        if row[0] and row[1] is not None
+    ]
+
+    weekly_fares: list[tuple] | None = None
+    if include_weekly_fares:
+        cur.execute(SQL_WEEKLY_FARES)
+        weekly_fares = [
+            row
+            for row in (normalize_weekly_fare_row(r) for r in cur.fetchall())
+            if row[0] is not None
+        ]
+
     cur.close()
     return {
         "owners": owners,
@@ -787,6 +1001,8 @@ def fetch_pos_data(sql_conn) -> dict[str, list[tuple]]:
         "driver_balances": driver_balances,
         "driver_live_metrics": driver_live_metrics,
         "driver_lease_cards": driver_lease_cards,
+        "receipt_summaries": receipt_summaries,
+        "weekly_fares": weekly_fares,
     }
 
 
@@ -860,12 +1076,15 @@ def upsert_pos_mirror(
     driver_balances: list[tuple] | None = None,
     driver_live_metrics: list[tuple] | None = None,
     driver_lease_cards: list[tuple] | None = None,
+    receipt_summaries: list[tuple] | None = None,
+    weekly_fares: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
     IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
     missing from the active POS list, refresh savings/balance/live-metric/lease-card
-    mirror tables only when changed, and update pos_sync_heartbeat in one transaction.
+    mirror tables only when changed, upsert receipt summaries & weekly fares cleanly,
+    and update pos_sync_heartbeat in one transaction.
     """
     owners_modified = 0
     medallions_modified = 0
@@ -876,16 +1095,21 @@ def upsert_pos_mirror(
     balances_modified = 0
     live_metrics_modified = 0
     lease_cards_modified = 0
+    receipts_modified = 0
+    weekly_fares_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
     lease_cards_count = len(driver_lease_cards) if driver_lease_cards is not None else 0
+    receipts_count = len(receipt_summaries) if receipt_summaries is not None else 0
+    weekly_fares_count = len(weekly_fares) if weekly_fares is not None else 0
 
     with pg_conn.cursor() as cur:
         ensure_pos_medallions_inspection_columns(cur)
         ensure_pos_savings_transactions_table(cur)
         ensure_pos_balance_tables(cur)
         ensure_pos_driver_lease_cards_table(cur)
+        ensure_pos_csuite_tables(cur)
         if owners:
             cur.executemany(
                 """
@@ -1408,6 +1632,107 @@ def upsert_pos_mirror(
                     )
                 lease_cards_modified = max(len(incoming_lease_cards), len(existing_lease_cards))
 
+        if receipt_summaries:
+            cur.executemany(
+                """
+                INSERT INTO pos_mirror.pos_receipt_summaries (
+                    receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                    payment_amount, cc_card_amount, medallion_lease_amount,
+                    ez_pass_amount, ticket_amount, savings_amount, synced_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, NOW()
+                )
+                ON CONFLICT (receipt_id) DO UPDATE SET
+                    receipt_date = EXCLUDED.receipt_date,
+                    medallion_no = EXCLUDED.medallion_no,
+                    hack_license = EXCLUDED.hack_license,
+                    driver_name = EXCLUDED.driver_name,
+                    payment_amount = EXCLUDED.payment_amount,
+                    cc_card_amount = EXCLUDED.cc_card_amount,
+                    medallion_lease_amount = EXCLUDED.medallion_lease_amount,
+                    ez_pass_amount = EXCLUDED.ez_pass_amount,
+                    ticket_amount = EXCLUDED.ticket_amount,
+                    savings_amount = EXCLUDED.savings_amount,
+                    synced_at = NOW()
+                WHERE (
+                    pos_mirror.pos_receipt_summaries.receipt_date,
+                    pos_mirror.pos_receipt_summaries.medallion_no,
+                    pos_mirror.pos_receipt_summaries.hack_license,
+                    pos_mirror.pos_receipt_summaries.driver_name,
+                    pos_mirror.pos_receipt_summaries.payment_amount,
+                    pos_mirror.pos_receipt_summaries.cc_card_amount,
+                    pos_mirror.pos_receipt_summaries.medallion_lease_amount,
+                    pos_mirror.pos_receipt_summaries.ez_pass_amount,
+                    pos_mirror.pos_receipt_summaries.ticket_amount,
+                    pos_mirror.pos_receipt_summaries.savings_amount
+                ) IS DISTINCT FROM (
+                    EXCLUDED.receipt_date,
+                    EXCLUDED.medallion_no,
+                    EXCLUDED.hack_license,
+                    EXCLUDED.driver_name,
+                    EXCLUDED.payment_amount,
+                    EXCLUDED.cc_card_amount,
+                    EXCLUDED.medallion_lease_amount,
+                    EXCLUDED.ez_pass_amount,
+                    EXCLUDED.ticket_amount,
+                    EXCLUDED.savings_amount
+                );
+                """,
+                receipt_summaries,
+            )
+            receipts_modified = max(0, cur.rowcount)
+
+        if weekly_fares is not None:
+            if weekly_fares:
+                cur.executemany(
+                    """
+                    INSERT INTO pos_mirror.pos_weekly_fares (
+                        week_end, medallions_running, drivers, trips,
+                        total_amount, avg_total_fares, synced_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (week_end) DO UPDATE SET
+                        medallions_running = EXCLUDED.medallions_running,
+                        drivers = EXCLUDED.drivers,
+                        trips = EXCLUDED.trips,
+                        total_amount = EXCLUDED.total_amount,
+                        avg_total_fares = EXCLUDED.avg_total_fares,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_weekly_fares.medallions_running,
+                        pos_mirror.pos_weekly_fares.drivers,
+                        pos_mirror.pos_weekly_fares.trips,
+                        pos_mirror.pos_weekly_fares.total_amount,
+                        pos_mirror.pos_weekly_fares.avg_total_fares
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.medallions_running,
+                        EXCLUDED.drivers,
+                        EXCLUDED.trips,
+                        EXCLUDED.total_amount,
+                        EXCLUDED.avg_total_fares
+                    );
+                    """,
+                    weekly_fares,
+                )
+                weekly_fares_modified = max(0, cur.rowcount)
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_sync_heartbeat (
+                    job_name, last_success_at, rows_synced, status, error_message
+                )
+                VALUES (%s, NOW(), %s, 'OK', NULL)
+                ON CONFLICT (job_name) DO UPDATE SET
+                    last_success_at = NOW(),
+                    rows_synced = EXCLUDED.rows_synced,
+                    status = 'OK',
+                    error_message = NULL;
+                """,
+                (WEEKLY_FARES_JOB_NAME, weekly_fares_count),
+            )
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -1417,6 +1742,8 @@ def upsert_pos_mirror(
             + balances_count
             + live_metrics_count
             + lease_cards_count
+            + receipts_count
+            + weekly_fares_count
         )
         total_modified = (
             owners_modified
@@ -1428,6 +1755,8 @@ def upsert_pos_mirror(
             + balances_modified
             + live_metrics_modified
             + lease_cards_modified
+            + receipts_modified
+            + weekly_fares_modified
         )
         cur.execute(
             """
@@ -1458,6 +1787,8 @@ def upsert_pos_mirror(
         "driver_balances": balances_count,
         "driver_live_metrics": live_metrics_count,
         "driver_lease_cards": lease_cards_count,
+        "receipt_summaries": receipts_count,
+        "weekly_fares": weekly_fares_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -1467,6 +1798,8 @@ def upsert_pos_mirror(
         "driver_balances_modified": balances_modified,
         "driver_live_metrics_modified": live_metrics_modified,
         "driver_lease_cards_modified": lease_cards_modified,
+        "receipt_summaries_modified": receipts_modified,
+        "weekly_fares_modified": weekly_fares_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -1499,16 +1832,32 @@ def record_sync_error(pg_conn: psycopg.Connection, error_message: str) -> None:
     pg_conn.commit()
 
 
-def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
+def run_sync(
+    *,
+    dry_run: bool = False,
+    dbname: str | None = None,
+    receipt_days: int = DEFAULT_RECEIPT_DAYS,
+    force_weekly_fares: bool = True,
+) -> int:
     started_at = time.monotonic()
     pg_conn = None
     sql_conn = None
     try:
+        include_weekly_fares = force_weekly_fares
+        if not dry_run and not force_weekly_fares:
+            pg_conn = get_postgres_sync_connection(dbname=dbname)
+            include_weekly_fares = should_sync_weekly_fares(pg_conn, force=False)
+
         sql_conn = get_sqlserver_connection()
-        data = fetch_pos_data(sql_conn)
+        data = fetch_pos_data(
+            sql_conn,
+            receipt_days=receipt_days,
+            include_weekly_fares=include_weekly_fares,
+        )
         fetch_elapsed = time.monotonic() - started_at
 
         if dry_run:
+            wf_count = len(data["weekly_fares"]) if data["weekly_fares"] is not None else 0
             total = (
                 len(data["owners"])
                 + len(data["medallions"])
@@ -1518,6 +1867,8 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 + len(data["driver_balances"])
                 + len(data["driver_live_metrics"])
                 + len(data["driver_lease_cards"])
+                + len(data["receipt_summaries"])
+                + wf_count
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
@@ -1528,13 +1879,16 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
                 f"savings_transactions={len(data['savings_transactions'])}, "
                 f"driver_balances={len(data['driver_balances'])}, "
                 f"driver_live_metrics={len(data['driver_live_metrics'])}, "
-                f"driver_lease_cards={len(data['driver_lease_cards'])} (total={total}). "
+                f"driver_lease_cards={len(data['driver_lease_cards'])}, "
+                f"receipt_summaries={len(data['receipt_summaries'])}, "
+                f"weekly_fares={wf_count} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
 
         upsert_started_at = time.monotonic()
-        pg_conn = get_postgres_sync_connection(dbname=dbname)
+        if pg_conn is None or pg_conn.closed:
+            pg_conn = get_postgres_sync_connection(dbname=dbname)
         counts = upsert_pos_mirror(
             pg_conn,
             owners=data["owners"],
@@ -1545,6 +1899,8 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             driver_balances=data["driver_balances"],
             driver_live_metrics=data["driver_live_metrics"],
             driver_lease_cards=data["driver_lease_cards"],
+            receipt_summaries=data["receipt_summaries"],
+            weekly_fares=data["weekly_fares"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -1558,7 +1914,9 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             f"savings_transactions={counts['savings_transactions']}, "
             f"driver_balances={counts['driver_balances']}, "
             f"driver_live_metrics={counts['driver_live_metrics']}, "
-            f"driver_lease_cards={counts['driver_lease_cards']}], "
+            f"driver_lease_cards={counts['driver_lease_cards']}, "
+            f"receipt_summaries={counts['receipt_summaries']}, "
+            f"weekly_fares={counts['weekly_fares']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
@@ -1566,7 +1924,9 @@ def run_sync(*, dry_run: bool = False, dbname: str | None = None) -> int:
             f"savings_transactions={counts['savings_transactions_modified']}, "
             f"driver_balances={counts['driver_balances_modified']}, "
             f"driver_live_metrics={counts['driver_live_metrics_modified']}, "
-            f"driver_lease_cards={counts['driver_lease_cards_modified']}]."
+            f"driver_lease_cards={counts['driver_lease_cards_modified']}, "
+            f"receipt_summaries={counts['receipt_summaries_modified']}, "
+            f"weekly_fares={counts['weekly_fares_modified']}]."
         )
         return 0
 
@@ -1617,8 +1977,26 @@ def main() -> None:
         default=None,
         help="Optional target Postgres database override (defaults to POSTGRES_DB).",
     )
+    parser.add_argument(
+        "--receipt-days",
+        type=int,
+        default=DEFAULT_RECEIPT_DAYS,
+        help=f"Rolling day window for pos_receipt_summaries (default: {DEFAULT_RECEIPT_DAYS}).",
+    )
+    parser.add_argument(
+        "--throttle-weekly-fares",
+        action="store_true",
+        help="Skip V_triplog weekly fares query when synced within the last 60 minutes.",
+    )
     args = parser.parse_args()
-    sys.exit(run_sync(dry_run=args.dry_run, dbname=args.database))
+    sys.exit(
+        run_sync(
+            dry_run=args.dry_run,
+            dbname=args.database,
+            receipt_days=args.receipt_days,
+            force_weekly_fares=not args.throttle_weekly_fares,
+        )
+    )
 
 
 if __name__ == "__main__":

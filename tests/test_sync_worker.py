@@ -44,6 +44,8 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_driver_balances",
         "pos_driver_live_metrics",
         "pos_driver_lease_cards",
+        "pos_receipt_summaries",
+        "pos_weekly_fares",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -78,6 +80,10 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert "rc.lease_cardid = dlc.lease_cardid" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
     assert "dlc.active = 1" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
     assert "LEASE_CARD_STATUS = 'SE'" in ALL_SYNC_QUERIES["pos_driver_lease_cards"]
+    assert "dbo.V_RECEIPT" in ALL_SYNC_QUERIES["pos_receipt_summaries"]
+    assert "dbo.DRIVERPAYMENT" in ALL_SYNC_QUERIES["pos_receipt_summaries"]
+    assert "dbo.V_triplog" in ALL_SYNC_QUERIES["pos_weekly_fares"]
+    assert "DRIVERLIC <> 111333" in ALL_SYNC_QUERIES["pos_weekly_fares"]
 
 
 def test_row_normalization_trims_whitespace_and_coerces_types():

@@ -340,6 +340,51 @@ class PosDriverLeaseCard(models.Model):
         return f"{self.medallion_no} | {self.hack_license} | {self.driver_name or ''}".strip(" |")
 
 
+class PosReceiptSummary(models.Model):
+    receipt_id = models.BigIntegerField(primary_key=True)
+    receipt_date = models.DateField(db_index=True)
+    medallion_no = models.CharField(max_length=20, db_index=True, default="")
+    hack_license = models.CharField(max_length=50, default="")
+    driver_name = models.CharField(max_length=150, default="")
+    payment_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    cc_card_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    medallion_lease_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    ez_pass_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    ticket_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    savings_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_summaries"
+        ordering = ["-receipt_date", "-receipt_id"]
+        verbose_name = "POS Receipt Summary"
+        verbose_name_plural = "POS Receipt Summaries"
+
+    def __str__(self) -> str:
+        return f"Receipt #{self.receipt_id} ({self.receipt_date} {self.medallion_no})"
+
+
+class PosWeeklyFare(models.Model):
+    week_end = models.DateField(primary_key=True)
+    medallions_running = models.IntegerField(default=0)
+    drivers = models.IntegerField(default=0)
+    trips = models.IntegerField(default=0)
+    total_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    avg_total_fares = models.DecimalField(max_digits=12, decimal_places=4, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_weekly_fares"
+        ordering = ["-week_end"]
+        verbose_name = "POS Weekly Fare"
+        verbose_name_plural = "POS Weekly Fares"
+
+    def __str__(self) -> str:
+        return f"Week Ending {self.week_end}: ${self.total_amount} ({self.medallions_running} meds)"
+
+
 class PosSyncHeartbeat(models.Model):
     id = models.AutoField(primary_key=True)
     job_name = models.CharField(max_length=100, unique=True)

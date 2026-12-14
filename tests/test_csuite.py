@@ -13,6 +13,11 @@ from django.urls import reverse
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import get_operations_module_keys
 from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
+from apps.csuite.curb_payments import (
+    parse_curb_manual_payments_xml,
+    parse_curb_payments_xml,
+    sync_csuite_curb_payments,
+)
 from apps.csuite.finance_math import (
     datedif_months,
     edate,
@@ -23,12 +28,15 @@ from apps.csuite.finance_math import (
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
     CsuiteSettings,
+    CurbChargeback,
+    CurbSettlementDay,
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
+    WeeklyFinancialHistory,
 )
 from apps.csuite.services import (
     compute_csuite_snapshot,
@@ -37,6 +45,13 @@ from apps.csuite.services import (
     compute_sba_loan_snapshot,
     compute_vehicle_loan_snapshot,
 )
+from apps.csuite.weekly_services import (
+    build_driver_health_context,
+    build_weekly_report_context,
+    build_weekly_series,
+    compute_per_medallion_weekly_pnl,
+)
+from apps.driver_requests.models import CurbApiSettings
 
 
 def _make_user(
@@ -688,3 +703,558 @@ def test_csuite_finance_gate_readonly_edit_and_superuser_import_rbac(client, see
     assert commit_resp.status_code == 302
     assert MedallionDistribution.objects.filter(medallion_no="5Z55").exists()
     assert AuditLog.objects.filter(module="csuite", action="CSUITE_WORKBOOK_IMPORTED", actor=superuser).exists()
+
+
+@pytest.mark.django_db
+def test_reconciliation_regressions_weekly_formulas_running_cars_summary_and_variances(tmp_path):
+    """
+    Regression test for exact QML - CSUITE FINANCIALS.xlsx reconciliation:
+    - Executive Distributions (-18000*2*52 -> -36000/wk -> -1,872,000/yr) & Payroll (-59500*52/12 -> -59500/wk -> -3,094,000/yr)
+    - Claims Paid out To Drivers (-C5*0.15 negative factor on running-car Claim Service)
+    - Growth Financials $G$2 -> PER_RUNNING_CAR vs $A$2 -> PER_CURRENT_CAR
+    - Growth Financials!F2 inventory_rate preferred over single-week Weekly!AB and #DIV/0! rows skipped
+    - SUMMARY populates all 5 executive metrics (incl. Current Income + summed 3-facility Total Debt) + line_variances
+    """
+    # Seed 100 distributions so inventory = int(100 * 0.01) = 1, cars_running = 99
+    dist_rows = [[("Medallion", None), ("Corporation", None), ("Monthly Distribution", None), ("Lender", None)]]
+    for i in range(1, 101):
+        dist_rows.append([(f"{i:02d}A1", None), ("Corp", None), (1000, None), ("", None)])
+
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            ("Distributions", dist_rows),
+            (
+                "Growth Financials",
+                [
+                    [
+                        ("Current Cars", None), ("1 Year Ago", None), ("Target Growth Rate", None),
+                        ("Inventory Rate", None), ("Average Lease", None),
+                        ("Hybrid Cost", None), ("WAV Cost", None), ("CarLoan Interest Rate", None),
+                    ],
+                    [
+                        (100, None), (98, None), (0.1, None),
+                        (0.01, None), (964.0306702, None),
+                        (64000, None), (64000, None), (0.0875, None),
+                    ],
+                ],
+            ),
+            (
+                "WeeklyInfo2",
+                [
+                    [("Header", None)],
+                    [(None, None)],
+                    [("Week Ending:", None), (46369.0, None)],
+                    [(None, None)],
+                    [("CC/Medallion AVG:", None), (2800.0, None), ("CC Processing Rate:", None), (-0.03398982764, None)],
+                ],
+            ),
+            (
+                "Weekly",
+                [
+                    [
+                        ("Week", None), ("End Date", None), ("Med Paid Out", None),
+                        ("Average Lease", None), ("CC/Med AVG", None), ("CC RATE", None), ("Inventory Rate", None),
+                    ],
+                    # Completed Week 50 matching WeeklyInfo2!B3
+                    [(50, None), (46369.0, None), (99, None), (964.0306702, None), (2765.063865, None), (-0.03398982764, None), (0.05, None)],
+                    # Incomplete future Week 51 with Med Paid Out = 0 and #DIV/0!
+                    [(51, None), (46376.0, None), (0, None), ("#DIV/0!", None), ("#DIV/0!", None), ("#DIV/0!", None), (0.09, None)],
+                ],
+            ),
+            (
+                "Recurring_Expenses",
+                [
+                    [("Account", None), ("Per_Car", None), ("Monthly", None), ("Annual", None), ("Description", None), ("Occurance", None), ("Type", None)],
+                    [("Exterior Advertising", None), (95.0, None), (9500.0, "B2*'Growth Financials'!$A$2"), (114000.0, None), ("Ext Adv", None), ("Monthly", None), ("Medallion Income", None)],
+                    [("Claim Service", None), (100.0, None), (9900.0, "B3*'Growth Financials'!$G$2"), (118800.0, "C3*12"), ("Claims", None), ("Monthly", None), ("Medallion Income", None)],
+                    [("Claims Paid out To Drivers", None), (0.0, None), (-1485.0, "-C3*0.15"), (-17820.0, None), ("Claims Paid", None), ("Monthly", None), ("Medallion Expense", None)],
+                    [("Executive Distributions", None), (0.0, None), (-156000.0, "D5/12"), (-1872000.0, "-18000*2*52"), ("Exec Dist", None), ("Weekly", None), ("Executive Distributions", None)],
+                    [("Payroll", None), (0.0, None), (-257833.3333, "-59500*52/12"), (-3094000.0, "C6*12"), ("Payroll", None), ("Weekly", None), ("Overhead", None)],
+                    [("Intentionally Mismatched Line", None), (-10.0, None), (-1000.0, "B7*'Growth Financials'!$A$2"), (-9000.0, None), ("Test Variance", None), ("Monthly", None), ("Overhead", None)],
+                ],
+            ),
+            (
+                "SUMMARY",
+                [
+                    [("QML", None), ("Amount", None)],
+                    [("Current Vehicle Loan Balance", None), (100000.00, None)],
+                    [("Current Medallion Loan Balance", None), (200000.00, None)],
+                    [("Gross Income - Yearly", None), (232800.00, None)],
+                    [("Expenses - Yearly", None), (-4985020.00, None)],
+                    [("Excess Cash Flow - Yearly", None), (-4752220.00, None)],
+                    [("Current SBA Loan Balance", None), (50000.00, None)],
+                    [("Current Income", None), (-2141820.00, None)],
+                ],
+            ),
+        ]
+    )
+
+    wb_file = tmp_path / "qml_reconcile_regression.xlsx"
+    wb_file.write_bytes(xlsx_bytes)
+
+    preview = import_csuite_workbook(wb_file, dry_run=True)
+
+    # All 5 SUMMARY benchmark values populated (incl. Current Income & 3-facility summed Total Debt)
+    wb_sum = preview["workbook_summary"]
+    assert wb_sum["gross_income_yearly"] == Decimal("232800.00")
+    assert wb_sum["total_expenses_yearly"] == Decimal("-4985020.00")
+    assert wb_sum["excess_cash_flow_yearly"] == Decimal("-4752220.00")
+    assert wb_sum["current_net_profit"] == Decimal("-2141820.00")
+    assert wb_sum["total_debt_balance"] == Decimal("350000.00")
+    assert len(preview["summary_comparison"]) == 5
+
+    # Commit and verify exact classification & math
+    import_csuite_workbook(wb_file, dry_run=False)
+    cfg = CsuiteSettings.get_solo()
+    # Growth Financials!F2 (0.01) preserved, NOT overwritten by Weekly!AB (0.05 or 0.09)
+    assert cfg.inventory_rate == Decimal("0.0100000000")
+    assert cfg.cc_per_med_6wk_avg == Decimal("2765.06386500")
+    assert cfg.cc_processing_rate == Decimal("-0.0339898276")
+
+    exec_dist = RecurringLineItem.objects.get(account="Executive Distributions")
+    assert exec_dist.calc_mode == RecurringLineItem.CalcMode.FIXED_WEEKLY
+    assert exec_dist.weekly_amount == Decimal("-36000.00")
+
+    payroll = RecurringLineItem.objects.get(account="Payroll")
+    assert payroll.calc_mode == RecurringLineItem.CalcMode.FIXED_WEEKLY
+    assert payroll.weekly_amount == Decimal("-59500.00")
+
+    claim_svc = RecurringLineItem.objects.get(account="Claim Service")
+    assert claim_svc.calc_mode == RecurringLineItem.CalcMode.PER_RUNNING_CAR
+
+    ext_adv = RecurringLineItem.objects.get(account="Exterior Advertising")
+    assert ext_adv.calc_mode == RecurringLineItem.CalcMode.PER_CURRENT_CAR
+
+    claims_paid = RecurringLineItem.objects.get(account="Claims Paid out To Drivers")
+    assert claims_paid.calc_mode == RecurringLineItem.CalcMode.PCT_OF_ACCOUNT
+    assert claims_paid.percent_factor == Decimal("-0.15000")
+
+    snap = compute_csuite_snapshot()
+    by_acct = {r["account"]: r for r in snap["budget"]["rows"]}
+    assert by_acct["Exterior Advertising"]["annual"] == Decimal("114000.00")  # 95 * 100 * 12
+    assert by_acct["Claim Service"]["annual"] == Decimal("118800.00")  # 100 * 99 * 12
+    assert by_acct["Claims Paid out To Drivers"]["annual"] == Decimal("-17820.00")  # -15% * 118800
+    assert by_acct["Executive Distributions"]["annual"] == Decimal("-1872000.00")
+    assert by_acct["Payroll"]["annual"] == Decimal("-3094000.00")
+    # Intentional variance line (-10 * 100 * 12 = -12,000 vs workbook cached -9,000 -> diff = -3,000) is flagged
+    assert len(preview["line_variances"]) == 1
+    assert preview["line_variances"][0]["account"] == "Intentionally Mismatched Line"
+    assert preview["line_variances"][0]["diff"] == Decimal("-3000.00")
+
+
+# ============================================================================
+# Phase 2 Tests: Curb SOAP Payments, Live Weekly Engine, Medallion P&L & RBAC
+# ============================================================================
+
+SAMPLE_GET_PAYMENTS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <Get_PaymentsResponse xmlns="https://www.taxitronic.org/VTS_SERVICE/">
+      <Get_PaymentsResult>
+        <Payments>
+          <Payment>
+            <PaymentId>CURB-UUID-20261207-001</PaymentId>
+            <PaymentDate>2026-12-07T08:15:00</PaymentDate>
+            <SubTotal>550983.75</SubTotal>
+            <ProcessingFees>-18775.46</ProcessingFees>
+            <Deductions>-114023.75</Deductions>
+            <ServiceFee>-105.00</ServiceFee>
+            <DisbursementFee>-0.25</DisbursementFee>
+            <ManualPayments>0.00</ManualPayments>
+            <Total>413674.54</Total>
+            <Status>Paid</Status>
+          </Payment>
+        </Payments>
+      </Get_PaymentsResult>
+    </Get_PaymentsResponse>
+  </soap:Body>
+</soap:Envelope>"""
+
+SAMPLE_GET_MANUAL_PAYMENTS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <Get_Manual_PaymentsResponse xmlns="https://www.taxitronic.org/VTS_SERVICE/">
+      <Get_Manual_PaymentsResult>
+        <ManualPayments>
+          <ManualPayment>
+            <ManualPaymentId>MP-9001</ManualPaymentId>
+            <Category>Chargeback</Category>
+            <StatusName>Settled</StatusName>
+            <Date>2026-12-07</Date>
+            <OriginalTransDate>2026-11-28</OriginalTransDate>
+            <Amount>-42.50</Amount>
+            <CabNumber>2b64</CabNumber>
+            <DriverId>5318178</DriverId>
+            <TripNumber>T-88812</TripNumber>
+            <CaseNumber>CB-4401</CaseNumber>
+            <Note>Passenger dispute</Note>
+          </ManualPayment>
+        </ManualPayments>
+      </Get_Manual_PaymentsResult>
+    </Get_Manual_PaymentsResponse>
+  </soap:Body>
+</soap:Envelope>"""
+
+
+def test_curb_payments_xml_parser_exact_deductions_vector():
+    ok, rows, err = parse_curb_payments_xml(SAMPLE_GET_PAYMENTS_XML)
+    assert ok is True
+    assert err == ""
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["payment_id"] == "CURB-UUID-20261207-001"
+    assert r["receipt_date"] == date(2026, 12, 7)
+    assert r["sub_total"] == Decimal("550983.75")
+    assert r["processing_fees"] == Decimal("-18775.46")
+    # Exact reconciliation: 413674.54 - (550983.75 - 18775.46 - 105.00 - 0.25 + 0.00) = -118428.50
+    assert r["deductions"] == Decimal("-118428.50")
+    assert r["raw_api_deductions"] == Decimal("-114023.75")
+    assert r["total"] == Decimal("413674.54")
+
+    ok_m, mrows, err_m = parse_curb_manual_payments_xml(SAMPLE_GET_MANUAL_PAYMENTS_XML)
+    assert ok_m is True
+    assert err_m == ""
+    assert len(mrows) == 1
+    assert mrows[0]["manual_payment_id"] == "MP-9001"
+    assert mrows[0]["medallion_no"] == "2B64"
+    assert mrows[0]["amount"] == Decimal("-42.50")
+
+
+@pytest.mark.django_db
+def test_sync_csuite_curb_payments_deduplicates_xlsx_row_and_syncs_chargebacks(monkeypatch):
+    # Preload workbook row for 2026-12-07
+    CurbSettlementDay.objects.create(
+        payment_id="XLSX-2026-12-07",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("550000.00"),
+        processing_fees=Decimal("-18000.00"),
+        deductions=Decimal("-118000.00"),
+        total=Decimal("414000.00"),
+        source=CurbSettlementDay.Source.WORKBOOK,
+    )
+
+    curb_cfg = CurbApiSettings.get_solo()
+    curb_cfg.is_enabled = True
+    curb_cfg.endpoint_url = "https://api.taxitronic.org/VTS_SERVICE/Taxi_Service.asmx"
+    curb_cfg.user_id = "qml_user"
+    curb_cfg.merchant = "QML"
+    curb_cfg.set_password("secret-pw")
+    curb_cfg.save()
+
+    class _FakeResp:
+        def __init__(self, text):
+            self.text = text
+            self.status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+    def _fake_post(url, data, headers, timeout):
+        action = headers.get("SOAPAction", "")
+        if "Get_Manual_Payments" in action:
+            return _FakeResp(SAMPLE_GET_MANUAL_PAYMENTS_XML)
+        return _FakeResp(SAMPLE_GET_PAYMENTS_XML)
+
+    monkeypatch.setattr("apps.csuite.curb_payments.requests.post", _fake_post)
+
+    res = sync_csuite_curb_payments(
+        start_date=date(2026, 12, 7),
+        end_date=date(2026, 12, 7),
+    )
+    assert res["skipped"] is False
+    assert res["errors"] == []
+    assert res["settlements_synced"] == 1
+    assert res["chargebacks_synced"] == 1
+
+    # No double-counting: XLSX-2026-12-07 was replaced cleanly by CURB-UUID-20261207-001
+    day_rows = list(CurbSettlementDay.objects.filter(receipt_date=date(2026, 12, 7)))
+    assert len(day_rows) == 1
+    assert day_rows[0].payment_id == "CURB-UUID-20261207-001"
+    assert day_rows[0].source == CurbSettlementDay.Source.CURB_API
+    assert day_rows[0].deductions == Decimal("-118428.50")
+
+    cb = CurbChargeback.objects.get(manual_payment_id="MP-9001")
+    assert cb.medallion_no == "2B64"
+    assert cb.amount == Decimal("-42.50")
+    assert AuditLog.objects.filter(module="csuite", action="CSUITE_CURB_PAYMENTS_SYNCED").exists()
+
+
+@pytest.mark.django_db
+def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_mirror):
+    """
+    Verify live Phase 2 Weekly P&L (+2d settlement, +1d govt fees, 0d cc rate),
+    Driver Health waterfall, Per-Medallion Weekly P&L math, and live baseline wiring.
+    Week under test: Mon 2026-12-07 .. Sun 2026-12-13 (Week 50).
+    """
+    # Seed 3 active distributions + 1 vehicle loan + ownership
+    MedallionDistribution.objects.create(medallion_no="2B64", monthly_distribution=Decimal("1300.00"), lender_override="Alma Bank")
+    MedallionDistribution.objects.create(medallion_no="9F99", monthly_distribution=Decimal("1300.00"), lender_override="Field Point")
+    MedallionDistribution.objects.create(medallion_no="7C11", monthly_distribution=Decimal("1000.00"), lender_override="PenFed")
+    MedallionOwnership.objects.create(medallion_no="2B64", owner="Billy M", shares=Decimal("1.0000"))
+    VehicleLoan.objects.create(
+        vin="5TDYRKEC000003P97",
+        medallion_override="2B64",
+        make="Toyota",
+        model="Sienna",
+        loan_amount=Decimal("40000.00"),
+        term_length=36,
+        origination_date=date(2026, 1, 1),
+        maturity_date=date(2029, 1, 1),
+        interest_rate=Decimal("0.08750"),
+        manual_payment_override=Decimal("-1300.00"),  # weekly = -1300 * 12 / 52 = -300.00
+    )
+
+    # Seed pos_mirror.pos_receipt_summaries & pos_weekly_fares via sync_writer_conn
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute("DELETE FROM pos_mirror.pos_weekly_fares;")
+        # 2B64 profitable cab on 2026-12-09 (Week 50)
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES
+            (90001, '2026-12-09', '2B64', '5318178', 'John Driver',
+             1200.00, 3000.00, 950.00, 80.00, 20.00, 50.00, NOW()),
+            (90002, '2026-12-10', '9F99', '5760683', 'Jane Driver',
+             900.00, 1000.00, 400.00, 100.00, 50.00, 0.00, NOW());
+            """
+        )
+        # Prior week (2026-12-06) fares from V_triplog -> avg_total_fares = 2900.00
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_weekly_fares (
+                week_end, medallions_running, drivers, trips, total_amount, avg_total_fares, synced_at
+            ) VALUES ('2026-12-06', 2, 2, 100, 5800.00, 2900.0000, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # Curb Settlement Days testing exact date-offset windows:
+    # - 2026-12-07 (Mon, inside 0d ONLY -> sets CC rate = -100 / 2500 = -0.04)
+    CurbSettlementDay.objects.create(
+        payment_id="CURB-D0",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("2500.00"),
+        processing_fees=Decimal("-100.00"),
+        deductions=Decimal("-50.00"),
+        total=Decimal("2350.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - 2026-12-14 (Mon +1d after Sun 12/13 -> inside +1d govt fees AND +2d settlement!)
+    CurbSettlementDay.objects.create(
+        payment_id="CURB-D1",
+        receipt_date=date(2026, 12, 14),
+        sub_total=Decimal("3000.00"),
+        processing_fees=Decimal("-120.00"),
+        deductions=Decimal("-400.00"),
+        total=Decimal("2480.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - 2026-12-15 (Tue +2d after Sun 12/13 -> inside +2d settlement ONLY, NOT +1d govt fees!)
+    CurbSettlementDay.objects.create(
+        payment_id="CURB-D2",
+        receipt_date=date(2026, 12, 15),
+        sub_total=Decimal("2000.00"),
+        processing_fees=Decimal("-80.00"),
+        deductions=Decimal("-999.00"),
+        total=Decimal("1920.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    series = build_weekly_series(as_of=date(2026, 12, 16))
+    assert len(series["all_rows"]) == 1
+    wk = series["all_rows"][0]
+    assert wk["source"] == "LIVE"
+    assert wk["week_end"] == date(2026, 12, 13)
+    assert wk["meds_paid_out"] == 2
+    # +2d settlement window (12/09..12/15) includes 12/14 + 12/15, excludes 12/07
+    assert wk["curb_net"] == Decimal("4400.00")  # 2480 + 1920
+    assert wk["total_curb"] == Decimal("5000.00")  # 3000 + 2000
+    assert wk["cc_per_med"] == Decimal("2500.0000")  # 5000 / 2
+    # +1d govt fees window (12/08..12/14) includes 12/14 (-400), excludes 12/07 & 12/15
+    assert wk["govt_fees_per_med"] == Decimal("-200.0000")  # -400 / 2
+    # 0d CC rate window (12/07..12/13) includes 12/07 (-100 / 2500 = -0.04)
+    assert wk["cc_rate"] == Decimal("-0.0400000000")
+    assert wk["reimbursements"] == Decimal("-2100.00")  # -(1200 + 900)
+    assert wk["ez_pass"] == Decimal("-180.00")  # -(80 + 100)
+    assert wk["tickets"] == Decimal("-70.00")  # -(20 + 50)
+    # Actual lease = (4400 - 2100 - 180 - 70 - (-200)) / 2 = 2250 / 2 = 1125.00
+    assert wk["actual_lease_charged"] == Decimal("1125.0000")
+
+    # Live baselines picked up automatically by compute_csuite_snapshot
+    snap = compute_csuite_snapshot(as_of=date(2026, 12, 16))
+    assert snap["baselines"]["mode"] == "LIVE"
+    assert snap["baselines"]["label"] == f"Live Week {wk['week_number']} Baselines"
+    assert snap["baselines"]["average_lease_weekly"] == Decimal("1125.0000")
+
+    # Weekly Report & Driver Health contexts build cleanly
+    wr = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=date(2026, 12, 16), snapshot=snap)
+    assert wr["has_data"] is True
+    assert wr["week"]["meds_paid_out"] == 2
+
+    dh = build_driver_health_context(week_end=date(2026, 12, 13), as_of=date(2026, 12, 16), snapshot=snap)
+    assert dh["has_data"] is True
+    assert dh["metrics"]["credit_cards"] == Decimal("2500.00")
+    assert dh["metrics"]["govt_fees"] == Decimal("-200.00")
+    assert dh["metrics"]["lease_cost"] == Decimal("-1125.00")
+    assert dh["metrics"]["driver_net"] == (
+        dh["metrics"]["total_fares"]
+        + dh["metrics"]["lease_cost"]
+        + dh["metrics"]["govt_fees"]
+        + dh["metrics"]["ez_pass"]
+        + dh["metrics"]["tickets"]
+    )
+
+    # Per-Medallion Weekly P&L exact math
+    mp = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), as_of=date(2026, 12, 16), snapshot=snap)
+    by_med = {r["medallion_no"]: r for r in mp["rows"]}
+    assert set(by_med.keys()) == {"2B64", "9F99"}
+    # 2B64: CC=3000, pmt=1200, ez=80, tix=20, cc_proc=3000*-0.04=-120, car=-300, med_lease=-300 -> 3000-1200-80-20-120-300-300 = 980.00
+    r_2b64 = by_med["2B64"]
+    assert r_2b64["cc_processing"] == Decimal("-120.00")
+    assert r_2b64["car_payment"] == Decimal("-300.00")
+    assert r_2b64["medallion_lease"] == Decimal("-300.00")
+    assert r_2b64["grand_total"] == Decimal("980.00")
+    assert r_2b64["owners"] == "Billy M"
+
+    # 9F99: CC=1000, pmt=900, ez=100, tix=50, cc_proc=-40, car=0, med_lease=-300 -> -390.00 (negative)
+    assert by_med["9F99"]["grand_total"] == Decimal("-390.00")
+
+    # Quick filters: negative & no_receipts
+    mp_neg = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), filter_mode="negative", as_of=date(2026, 12, 16), snapshot=snap)
+    assert [r["medallion_no"] for r in mp_neg["rows"]] == ["9F99"]
+
+    mp_none = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), filter_mode="no_receipts", as_of=date(2026, 12, 16), snapshot=snap)
+    assert [r["medallion_no"] for r in mp_none["rows"]] == ["7C11"]
+
+
+@pytest.mark.django_db
+def test_workbook_phase2_preload_preserves_curb_api_rows(tmp_path):
+    # Pre-existing CURB_API record for 2026-12-07 MUST NOT be overwritten by workbook XLSX row
+    CurbSettlementDay.objects.create(
+        payment_id="CURB-LIVE-API-1207",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("550983.75"),
+        processing_fees=Decimal("-18775.46"),
+        deductions=Decimal("-118428.50"),
+        total=Decimal("413674.54"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            (
+                "Credit Cards Incoming",
+                [
+                    [("Receipt Date", None), ("Sub Total", None), ("Processing Fees", None), ("Deductions", None), ("Service Fee", None), ("Disbursement Fee", None), ("Total", None), ("Chargebacks", None), ("Rate", None)],
+                    [(46363.0, None), (100000.0, None), (-3300.0, None), (-20000.0, None), (-50.0, None), (-0.25, None), (76649.75, None), (0.0, None), (-0.033, None)],
+                    [(46364.0, None), (120000.0, None), (-4000.0, None), (-21000.0, None), (-40.0, None), (-0.25, None), (94959.75, None), (-10.0, None), (-0.033333, None)],
+                ],
+            ),
+            (
+                "Weekly",
+                [
+                    [("Week", None), ("Start Date", None), ("End Date", None), ("Curb", None), ("Total Curb", None), ("Med Paid Out", None), ("Actual Lease Charged", None), ("CC RATE", None), ("Current Medallions", None), ("Cash Flow", None)],
+                    [(50, None), (46363.0, None), (46369.0, None), (1220861.61, None), (1527246.94, None), (537, None), (952.83, None), (-0.03399, None), (545, None), (11954.74, None)],
+                    [(51, None), (46370.0, None), (46376.0, None), (0, None), (0, None), (0, None), ("#DIV/0!", None), ("#DIV/0!", None), (545, None), (0, None)],
+                ],
+            ),
+            (
+                "Payments",
+                [
+                    [("Row", None), ("Amount", None)],
+                    [(1, None), (999999, None)],
+                ],
+            ),
+        ]
+    )
+    wb_file = tmp_path / "qml_phase2_preload.xlsx"
+    wb_file.write_bytes(xlsx_bytes)
+
+    res = import_csuite_workbook(wb_file, dry_run=False)
+    assert "Payments" in res["skipped_sheets"]
+    assert res["counts"]["curb_settlements"] == 2
+    assert res["counts"]["weekly_history"] == 1  # Week 51 (Med Paid Out = 0) skipped
+
+    # 2026-12-07 kept CURB_API row untouched; 2026-12-08 added WORKBOOK row
+    assert CurbSettlementDay.objects.get(receipt_date=date(2026, 12, 7)).payment_id == "CURB-LIVE-API-1207"
+    assert CurbSettlementDay.objects.get(receipt_date=date(2026, 12, 8)).payment_id == "XLSX-2026-12-08"
+    assert WeeklyFinancialHistory.objects.filter(week_end=date(2026, 12, 13)).exists()
+
+
+@pytest.mark.django_db
+def test_csuite_phase2_tabs_print_exports_and_curb_sync_rbac(client, seeded_pos_mirror, monkeypatch):
+    admin_no_fin = _make_user("cs2_admin_nofin", "Admin", grant_all_ops=True)
+    fin_ro = _make_user("cs2_fin_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    fin_edit = _make_user("cs2_fin_edit", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT)
+
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 12, 7),
+        week_end=date(2026, 12, 13),
+        week_number=50,
+        curb_net=Decimal("1220861.61"),
+        total_curb=Decimal("1527246.94"),
+        meds_paid_out=537,
+        actual_lease_charged=Decimal("952.8300"),
+        cc_rate=Decimal("-0.033990"),
+        current_medallions=545,
+        cash_flow=Decimal("11954.74"),
+        avg_total_fares=Decimal("2985.8300"),
+        govt_fees_per_med=Decimal("-466.6200"),
+    )
+
+    dash_url = reverse("csuite:dashboard")
+    sync_url = reverse("csuite:sync_curb_payments")
+    print_url = reverse("csuite:weekly_report_print")
+    phase2_tabs = ("weekly_report", "weekly_pnl", "driver_health", "medallion_pnl")
+    phase2_exports = (
+        reverse("csuite:export_weekly_pnl"),
+        reverse("csuite:export_curb_settlements"),
+        reverse("csuite:export_medallion_pnl"),
+    )
+
+    # 1. Non-superuser Admin without Finance Gate -> 403 everywhere
+    client.force_login(admin_no_fin)
+    for tab in phase2_tabs:
+        assert client.get(dash_url, {"tab": tab}).status_code == 403
+    assert client.get(print_url).status_code == 403
+    for exp_url in phase2_exports:
+        assert client.get(exp_url).status_code == 403
+    assert client.post(sync_url, {"days": "14"}).status_code == 403
+
+    # 2. Finance READ_ONLY -> 200 on all 4 tabs, Print Brief, and 3 CSVs; 403 on Sync Curb POST
+    client.force_login(fin_ro)
+    for tab in phase2_tabs:
+        r = client.get(dash_url, {"tab": tab})
+        assert r.status_code == 200
+        html = r.content.decode()
+        assert 'data-readonly-banner="true"' in html
+        assert "Sync Curb Payments" not in html
+    assert client.get(print_url).status_code == 200
+    for exp_url in phase2_exports:
+        assert client.get(exp_url).status_code == 200
+    assert client.post(sync_url, {"days": "14"}).status_code == 403
+
+    # 3. Finance EDIT -> can trigger Sync Curb Payments POST
+    monkeypatch.setattr(
+        "apps.csuite.views.sync_csuite_curb_payments",
+        lambda days=14, actor=None: {
+            "skipped": False,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-14",
+            "settlements_synced": 5,
+            "chargebacks_synced": 1,
+            "errors": [],
+        },
+    )
+    client.force_login(fin_edit)
+    resp_sync = client.post(sync_url, {"days": "14", "next_tab": "weekly_pnl", "sub": "settlements"})
+    assert resp_sync.status_code == 302
+    assert "tab=weekly_pnl" in resp_sync["Location"]
+

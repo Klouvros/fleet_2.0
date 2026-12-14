@@ -499,6 +499,9 @@ def seed_mock_pos(conn: psycopg.Connection) -> tuple[int, int, int, int]:
             presets,
         )
 
+        from sync_worker.sync_pos import ensure_pos_csuite_tables
+        ensure_pos_csuite_tables(cur)
+
         total_rows = len(owners) + len(medallions) + len(drivers) + len(presets)
         cur.execute(
             """

@@ -1,0 +1,120 @@
+{% with dh=driver_health %}
+{% if not dh.has_data %}
+    <div class="bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
+        <h2 class="text-base font-semibold text-slate-900">No Driver Health Data Yet</h2>
+        <p class="mt-1 text-sm text-slate-500">
+            Import the C-Suite workbook or sync Bekman's receipt summaries &amp; weekly fares to view per-driver weekly earnings waterfalls.
+        </p>
+    </div>
+{% else %}
+    {% with m=dh.metrics w=dh.week %}
+    <!-- Week Selector -->
+    <div class="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+        <form method="get" action="{% url 'csuite:dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="tab" value="driver_health">
+            <label for="dh_week_end" class="text-xs font-semibold uppercase tracking-wider text-slate-500">Week Ending</label>
+            <select id="dh_week_end"
+                    name="week_end"
+                    onchange="this.form.submit()"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800">
+                {% for opt in dh.available_weeks %}
+                    <option value="{{ opt.week_end|date:'Y-m-d' }}" {% if opt.week_end == w.week_end %}selected{% endif %}>
+                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({{ opt.source }})
+                    </option>
+                {% endfor %}
+            </select>
+        </form>
+        <div class="text-xs text-slate-500">
+            Average per active medallion ({{ m.meds_paid_out }} cabs paid out)
+        </div>
+    </div>
+
+    <!-- Top KPI Cards -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avg Total Fares / Wk</div>
+            <div class="mt-1.5 text-2xl font-bold text-slate-900">${{ m.total_fares|floatformat:"2g" }}</div>
+            <div class="mt-1 text-xs text-slate-500">CC {{ m.credit_cards_pct|floatformat:1 }}% &middot; Cash {{ m.cash_pct|floatformat:1 }}%</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avg Lease Cost</div>
+            <div class="mt-1.5 text-2xl font-bold text-red-700">${{ m.lease_cost|floatformat:"2g" }}</div>
+            <div class="mt-1 text-xs text-slate-500">{{ m.lease_cost_pct|floatformat:1 }}% of total fares</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Govt Fees + Tolls + Tix</div>
+            <div class="mt-1.5 text-2xl font-bold text-red-700">${{ m.govt_fees|add:m.ez_pass|add:m.tickets|floatformat:"2g" }}</div>
+            <div class="mt-1 text-xs text-slate-500">Govt ${{ m.govt_fees|floatformat:"0g" }} &middot; EZ ${{ m.ez_pass|floatformat:"0g" }}</div>
+        </div>
+        <div class="bg-emerald-50 rounded-xl border border-emerald-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-emerald-800">Avg Driver Take-Home</div>
+            <div class="mt-1.5 text-2xl font-bold text-emerald-900">${{ m.driver_net|floatformat:"2g" }}</div>
+            <div class="mt-1 text-xs font-semibold text-emerald-800">{{ m.driver_net_pct|floatformat:2 }}% of total fares</div>
+        </div>
+    </div>
+
+    <!-- Waterfall + 6-Week Trend -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200">
+                <h2 class="text-sm font-semibold text-slate-900">Driver Financial Health Waterfall (Week {{ w.week_number }})</h2>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full divide-y divide-slate-200 text-sm">
+                    <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-5 py-2.5">Component</th>
+                            <th class="px-4 py-2.5 text-right">Weekly Avg</th>
+                            <th class="px-5 py-2.5 text-right">% of Total Fares</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for item in dh.waterfall %}
+                            <tr class="{% if item.kind == 'net' %}bg-emerald-50 font-bold text-emerald-900{% elif item.kind == 'subtotal' %}bg-slate-50 font-semibold{% endif %}">
+                                <td class="px-5 py-2.5">{{ item.label }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs {% if item.kind == 'deduction' %}text-red-700{% endif %}">
+                                    ${{ item.amount|floatformat:"2g" }}
+                                </td>
+                                <td class="px-5 py-2.5 text-right font-mono text-xs">{{ item.pct|floatformat:2 }}%</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="lg:col-span-6 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200">
+                <h2 class="text-sm font-semibold text-slate-900">6-Week Driver Take-Home Trend</h2>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-4 py-2.5">Week</th>
+                            <th class="px-3 py-2.5 text-right">Total Fares</th>
+                            <th class="px-3 py-2.5 text-right">Lease</th>
+                            <th class="px-3 py-2.5 text-right">Govt Fees</th>
+                            <th class="px-3 py-2.5 text-right">Driver Net</th>
+                            <th class="px-4 py-2.5 text-right">Take-Home %</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for tr in dh.trend_rows %}
+                            <tr class="hover:bg-slate-50 {% if tr.week_end == w.week_end %}bg-indigo-50/40 font-semibold{% endif %}">
+                                <td class="px-4 py-2 text-slate-900 whitespace-nowrap">Wk {{ tr.week_number }} ({{ tr.week_end|date:"M j" }})</td>
+                                <td class="px-3 py-2 text-right font-mono">${{ tr.total_fares|floatformat:"2g" }}</td>
+                                <td class="px-3 py-2 text-right font-mono text-red-700">${{ tr.lease_cost|floatformat:"2g" }}</td>
+                                <td class="px-3 py-2 text-right font-mono text-red-700">${{ tr.govt_fees|floatformat:"2g" }}</td>
+                                <td class="px-3 py-2 text-right font-mono font-semibold text-emerald-700">${{ tr.driver_net|floatformat:"2g" }}</td>
+                                <td class="px-4 py-2 text-right font-mono">{{ tr.driver_net_pct|floatformat:1 }}%</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+    {% endwith %}
+{% endif %}
+{% endwith %}

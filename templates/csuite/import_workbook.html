@@ -60,7 +60,7 @@
             </div>
 
             <!-- Row Counts -->
-            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
                 <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
                     <div class="text-[11px] font-semibold text-slate-500">Medallion Loans</div>
                     <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.medallion_loans }}</div>
@@ -86,6 +86,14 @@
                     <div class="text-[11px] font-semibold text-slate-500">Recurring P&amp;L</div>
                     <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.recurring_lines }}</div>
                 </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Curb Settlements</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.curb_settlements }}</div>
+                </div>
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div class="text-[11px] font-semibold text-slate-500">Weekly History</div>
+                    <div class="mt-1 text-lg font-bold text-slate-900">{{ preview_data.counts.weekly_history }}</div>
+                </div>
             </div>
 
             <!-- Projected vs. Workbook SUMMARY Comparison -->
@@ -96,47 +104,79 @@
                             <th class="px-4 py-2.5">Executive Metric</th>
                             <th class="px-4 py-2.5 text-right">Fleet 2.0 Projected</th>
                             <th class="px-4 py-2.5 text-right">Workbook SUMMARY Sheet</th>
+                            <th class="px-4 py-2.5 text-right">Variance</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">
-                        <tr>
-                            <td class="px-4 py-2.5 font-medium text-slate-900">Gross Income (Yearly)</td>
-                            <td class="px-4 py-2.5 text-right font-mono">${{ preview_data.projected_summary.gross_income_yearly|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
-                                {% if preview_data.workbook_summary.gross_income_yearly != None %}${{ preview_data.workbook_summary.gross_income_yearly|floatformat:"2g" }}{% else %}-{% endif %}
-                            </td>
-                        </tr>
-                        <tr>
-                            <td class="px-4 py-2.5 font-medium text-slate-900">Expenses (Yearly)</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-red-700">${{ preview_data.projected_summary.total_expenses_yearly|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
-                                {% if preview_data.workbook_summary.total_expenses_yearly != None %}${{ preview_data.workbook_summary.total_expenses_yearly|floatformat:"2g" }}{% else %}-{% endif %}
-                            </td>
-                        </tr>
-                        <tr>
-                            <td class="px-4 py-2.5 font-medium text-slate-900">Excess Free Cash Flow</td>
-                            <td class="px-4 py-2.5 text-right font-mono font-semibold">${{ preview_data.projected_summary.excess_cash_flow_yearly|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
-                                {% if preview_data.workbook_summary.excess_cash_flow_yearly != None %}${{ preview_data.workbook_summary.excess_cash_flow_yearly|floatformat:"2g" }}{% else %}-{% endif %}
-                            </td>
-                        </tr>
-                        <tr>
-                            <td class="px-4 py-2.5 font-medium text-slate-900">Current Net Profit</td>
-                            <td class="px-4 py-2.5 text-right font-mono font-semibold text-emerald-700">${{ preview_data.projected_summary.current_net_profit|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
-                                {% if preview_data.workbook_summary.current_net_profit != None %}${{ preview_data.workbook_summary.current_net_profit|floatformat:"2g" }}{% else %}-{% endif %}
-                            </td>
-                        </tr>
-                        <tr>
-                            <td class="px-4 py-2.5 font-medium text-slate-900">Total Debt Balance</td>
-                            <td class="px-4 py-2.5 text-right font-mono font-semibold">${{ preview_data.projected_summary.total_debt_balance|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-slate-600">
-                                {% if preview_data.workbook_summary.total_debt_balance != None %}${{ preview_data.workbook_summary.total_debt_balance|floatformat:"2g" }}{% else %}-{% endif %}
-                            </td>
-                        </tr>
+                        {% for item in preview_data.summary_comparison %}
+                            <tr>
+                                <td class="px-4 py-2.5 font-medium text-slate-900">{{ item.label }}</td>
+                                <td class="px-4 py-2.5 text-right font-mono {% if item.key == 'total_expenses_yearly' %}text-red-700{% elif item.key == 'current_net_profit' %}font-semibold text-emerald-700{% elif item.key == 'excess_cash_flow_yearly' or item.key == 'total_debt_balance' %}font-semibold text-slate-900{% endif %}">
+                                    ${{ item.projected|floatformat:"2g" }}
+                                </td>
+                                <td class="px-4 py-2.5 text-right font-mono text-slate-600">
+                                    {% if item.workbook != None %}${{ item.workbook|floatformat:"2g" }}{% else %}-{% endif %}
+                                </td>
+                                <td class="px-4 py-2.5 text-right font-mono text-xs {% if item.diff != None and item.diff|floatformat:2 == '0.00' %}text-emerald-700{% else %}text-slate-600{% endif %}">
+                                    {% if item.diff != None %}
+                                        {% if item.diff > 0 %}+{% endif %}${{ item.diff|floatformat:"2g" }}
+                                    {% else %}-{% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
                     </tbody>
                 </table>
             </div>
+
+            <!-- Collapsible Line-by-Line Variance Check -->
+            <details class="rounded-lg border border-slate-200 bg-slate-50/70 p-4" {% if preview_data.line_variances %}open{% endif %}>
+                <summary class="cursor-pointer text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center justify-between">
+                    <span>Line-by-Line Variance Check (Top Differences &gt; $1.00)</span>
+                    {% if preview_data.line_variances %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[11px] font-semibold">
+                            {{ preview_data.line_variances|length }} line{{ preview_data.line_variances|length|pluralize }} &gt; $1.00
+                        </span>
+                    {% else %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold">
+                            All {{ preview_data.counts.recurring_lines }} lines within $1.00
+                        </span>
+                    {% endif %}
+                </summary>
+                <div class="mt-3">
+                    {% if preview_data.line_variances %}
+                        <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                            <table class="w-full divide-y divide-slate-200 text-xs">
+                                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                                    <tr>
+                                        <th class="px-3 py-2">Account</th>
+                                        <th class="px-3 py-2">Calc Mode</th>
+                                        <th class="px-3 py-2 text-right">Fleet 2.0 Annual</th>
+                                        <th class="px-3 py-2 text-right">Workbook Annual</th>
+                                        <th class="px-3 py-2 text-right">Diff</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-100">
+                                    {% for v in preview_data.line_variances %}
+                                        <tr>
+                                            <td class="px-3 py-2 font-medium text-slate-900">{{ v.account }}</td>
+                                            <td class="px-3 py-2 text-slate-600">{{ v.calc_mode }}</td>
+                                            <td class="px-3 py-2 text-right font-mono">${{ v.projected_annual|floatformat:"2g" }}</td>
+                                            <td class="px-3 py-2 text-right font-mono">${{ v.workbook_annual|floatformat:"2g" }}</td>
+                                            <td class="px-3 py-2 text-right font-mono font-semibold text-amber-800">
+                                                {% if v.diff > 0 %}+{% endif %}${{ v.diff|floatformat:"2g" }}
+                                            </td>
+                                        </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                    {% else %}
+                        <p class="text-xs text-emerald-800 font-medium">
+                            Exact reconciliation achieved: every active Recurring P&amp;L line matches the workbook cached Annual total within $1.00.
+                        </p>
+                    {% endif %}
+                </div>
+            </details>
         </section>
     {% endif %}
 </div>

@@ -1,6 +1,7 @@
 import csv
 import uuid
 import zipfile
+from datetime import date
 from pathlib import Path
 
 from django.conf import settings
@@ -9,11 +10,13 @@ from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
 from apps.core.permissions import require_module_access, require_superuser
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import eastern_today, format_est_datetime
+from apps.csuite.curb_payments import sync_csuite_curb_payments
 from apps.csuite.forms import (
     CsuiteSettingsForm,
     MedallionDistributionForm,
@@ -26,6 +29,7 @@ from apps.csuite.forms import (
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
     CsuiteSettings,
+    CurbSettlementDay,
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
@@ -35,11 +39,39 @@ from apps.csuite.models import (
 )
 from apps.csuite.permissions import csuite_edit_required, user_can_edit_csuite
 from apps.csuite.services import compute_csuite_snapshot
+from apps.csuite.weekly_services import (
+    build_driver_health_context,
+    build_weekly_report_context,
+    build_weekly_series,
+    compute_per_medallion_weekly_pnl,
+    get_curb_settlements_and_chargebacks,
+)
 
-VALID_TABS = ("summary", "budget", "loans", "ownership", "growth")
+VALID_TABS = (
+    "summary",
+    "weekly_report",
+    "weekly_pnl",
+    "driver_health",
+    "medallion_pnl",
+    "budget",
+    "loans",
+    "ownership",
+    "growth",
+)
+VALID_WEEKLY_PNL_SUBS = ("ledger", "settlements", "chargebacks")
 VALID_LOAN_SUBS = ("medallion", "vehicle", "sba")
 VALID_OWNERSHIP_SUBS = ("cap_table", "distributions", "splits")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
 
 
 def _sanitize_csv(value) -> str:
@@ -58,7 +90,7 @@ def _staged_workbook_dir() -> Path:
 @require_module_access("csuite")
 @require_GET
 def dashboard(request):
-    """Main 5-tab C-Suite Financials console."""
+    """Unified 9-tab C-Suite Financials console (Phase 1 + Phase 2 live weekly analytics)."""
     tab = (request.GET.get("tab") or "summary").strip().lower()
     if tab not in VALID_TABS:
         tab = "summary"
@@ -68,6 +100,7 @@ def dashboard(request):
     is_superuser = bool(request.user.is_superuser)
     query = (request.GET.get("q") or "").strip()
     q_lower = query.lower()
+    req_week_end = _parse_iso_date(request.GET.get("week_end"))
 
     context = {
         "active_tab": tab,
@@ -78,7 +111,46 @@ def dashboard(request):
         "query": query,
     }
 
-    if tab == "budget":
+    if tab == "weekly_report":
+        context["weekly_report"] = build_weekly_report_context(
+            week_end=req_week_end,
+            snapshot=snapshot,
+        )
+
+    elif tab == "weekly_pnl":
+        sub = (request.GET.get("sub") or "ledger").strip().lower()
+        if sub not in VALID_WEEKLY_PNL_SUBS:
+            sub = "ledger"
+        raw_year = (request.GET.get("year") or "").strip()
+        req_year = int(raw_year) if raw_year.isdigit() else None
+        series = build_weekly_series(year=req_year, snapshot=snapshot)
+        curb_data = get_curb_settlements_and_chargebacks()
+        context.update(
+            {
+                "weekly_pnl_sub": sub,
+                "weekly_series": series,
+                "curb_data": curb_data,
+            }
+        )
+
+    elif tab == "driver_health":
+        context["driver_health"] = build_driver_health_context(
+            week_end=req_week_end,
+            snapshot=snapshot,
+        )
+
+    elif tab == "medallion_pnl":
+        filter_mode = (request.GET.get("filter") or "all").strip().lower()
+        lender_filter = (request.GET.get("lender") or "").strip()
+        context["medallion_pnl"] = compute_per_medallion_weekly_pnl(
+            week_end=req_week_end,
+            filter_mode=filter_mode,
+            lender=lender_filter,
+            query=query,
+            snapshot=snapshot,
+        )
+
+    elif tab == "budget":
         cat_filter = (request.GET.get("category") or "").strip()
         all_rows = snapshot["budget"]["rows"]
         categories = sorted({r["category"] for r in all_rows if r["category"]})
@@ -238,6 +310,7 @@ def save_settings(request):
                     "medallion_market_value": str(obj.medallion_market_value),
                     "exec_payroll_annual": str(obj.exec_payroll_annual),
                     "link_live_tif_forecast": obj.link_live_tif_forecast,
+                    "use_live_weekly_baselines": obj.use_live_weekly_baselines,
                 },
             )
         messages.success(request, "Saved C-Suite growth model & financial assumptions.")
@@ -311,7 +384,8 @@ def import_workbook_view(request):
                 f"Imported C-Suite workbook: {c['medallion_loans']} Medallion Loans, "
                 f"{c['vehicle_loans']} Vehicle Loans, {c['sba_loans']} SBA Loans, "
                 f"{c['distributions']} Distributions, {c['ownerships']} Ownership Splits, "
-                f"{c['recurring_lines']} Recurring P&L Lines.",
+                f"{c['recurring_lines']} Recurring P&L Lines, "
+                f"{c['curb_settlements']} Curb Settlements, {c['weekly_history']} Weekly History rows.",
             )
             return redirect(reverse("csuite:dashboard") + "?tab=summary")
 
@@ -868,4 +942,233 @@ def export_ownership_csv(request):
                     _sanitize_csv(r["note"]),
                 ]
             )
+    return response
+
+
+# ============================================================================
+# Phase 2: Curb Sync Action, Printable Weekly Brief & Phase 2 CSV Exports
+# ============================================================================
+
+@csuite_edit_required
+@require_POST
+def sync_curb_payments_view(request):
+    """On-demand Curb Get_Payments + Get_Manual_Payments sync (EDIT Finance users only)."""
+    raw_days = (request.POST.get("days") or "14").strip()
+    try:
+        days = max(1, min(90, int(raw_days)))
+    except ValueError:
+        days = 14
+
+    res = sync_csuite_curb_payments(days=days, actor=request.user)
+    if res.get("skipped"):
+        messages.warning(request, f"Curb sync skipped: {res.get('reason', 'not configured')}.")
+    elif res.get("errors"):
+        messages.warning(
+            request,
+            f"Curb sync finished with warnings ({res['settlements_synced']} settlements, "
+            f"{res['chargebacks_synced']} chargebacks): {res['errors'][0]}",
+        )
+    else:
+        messages.success(
+            request,
+            f"Synced Curb settlements ({res['start_date']} to {res['end_date']}): "
+            f"{res['settlements_synced']} settlement days upserted, "
+            f"{res['chargebacks_synced']} chargebacks synced.",
+        )
+
+    next_tab = (request.POST.get("next_tab") or "weekly_pnl").strip().lower()
+    if next_tab not in VALID_TABS:
+        next_tab = "weekly_pnl"
+    sub = (request.POST.get("sub") or "").strip().lower()
+    url = reverse("csuite:dashboard") + f"?tab={next_tab}"
+    if next_tab == "weekly_pnl" and sub in VALID_WEEKLY_PNL_SUBS:
+        url += f"&sub={sub}"
+    return redirect(url)
+
+
+@require_module_access("csuite")
+@require_GET
+def weekly_report_print_view(request):
+    """Clean standalone printable Executive Weekly Brief (WeeklyInfo2)."""
+    req_week_end = _parse_iso_date(request.GET.get("week_end"))
+    snapshot = compute_csuite_snapshot()
+    report = build_weekly_report_context(week_end=req_week_end, snapshot=snapshot)
+    return render(
+        request,
+        "csuite/weekly_report_print.html",
+        {
+            "snapshot": snapshot,
+            "weekly_report": report,
+            "printed_at": format_est_datetime(timezone.now()),
+        },
+    )
+
+
+@require_module_access("csuite")
+@require_GET
+def export_weekly_pnl_csv(request):
+    raw_year = (request.GET.get("year") or "").strip()
+    req_year = int(raw_year) if raw_year.isdigit() else None
+    series = build_weekly_series(year=req_year)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="csuite_weekly_pnl_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Week #",
+            "Start Date",
+            "End Date",
+            "Source",
+            "Curb Net",
+            "Other Income",
+            "Reimbursements",
+            "EZPass",
+            "Tickets",
+            "Medallion Expenses",
+            "Overhead",
+            "Loans",
+            "Self Insurance",
+            "Insider Lease",
+            "Exec Distributions",
+            "Cash Flow",
+            "Net Profit",
+            "Meds Paid",
+            "Actual Lease",
+            "6-Wk Avg Lease",
+            "Total Curb",
+            "CC/Med",
+            "CC Rate %",
+            "Inventory Rate %",
+            "YTD Cash Flow",
+        ]
+    )
+    for r in series["rows_desc"]:
+        writer.writerow(
+            [
+                r["week_number"],
+                r["week_start"].isoformat(),
+                r["week_end"].isoformat(),
+                r["source"],
+                f"{r['curb_net']:.2f}",
+                f"{r['other_income']:.2f}",
+                f"{r['reimbursements']:.2f}",
+                f"{r['ez_pass']:.2f}",
+                f"{r['tickets']:.2f}",
+                f"{r['medallion_expenses']:.2f}",
+                f"{r['overhead']:.2f}",
+                f"{r['loans']:.2f}",
+                f"{r['self_insurance']:.2f}",
+                f"{r['insider_lease_payments']:.2f}",
+                f"{r['exec_distributions']:.2f}",
+                f"{r['cash_flow']:.2f}",
+                f"{r['net_profit']:.2f}",
+                r["meds_paid_out"],
+                f"{r['actual_lease_charged']:.2f}",
+                f"{r['average_lease']:.2f}",
+                f"{r['total_curb']:.2f}",
+                f"{r['cc_per_med']:.2f}",
+                f"{(r['cc_rate'] * 100):.3f}%",
+                f"{(r['inventory_rate'] * 100):.2f}%",
+                f"{r['net_cash_flow_ytd']:.2f}",
+            ]
+        )
+    return response
+
+
+@require_module_access("csuite")
+@require_GET
+def export_curb_settlements_csv(request):
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="csuite_curb_settlements_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Receipt Date",
+            "Payment ID",
+            "Source",
+            "Sub Total",
+            "Processing Fees",
+            "Deductions (Govt Fees)",
+            "Service Fee",
+            "Disbursement Fee",
+            "Chargebacks",
+            "Net Total",
+            "Processing Rate %",
+            "Status",
+        ]
+    )
+    for s in CurbSettlementDay.objects.all().order_by("-receipt_date"):
+        writer.writerow(
+            [
+                s.receipt_date.isoformat(),
+                _sanitize_csv(s.payment_id),
+                s.source,
+                f"{s.sub_total:.2f}",
+                f"{s.processing_fees:.2f}",
+                f"{s.deductions:.2f}",
+                f"{s.service_fee:.2f}",
+                f"{s.disbursement_fee:.2f}",
+                f"{s.chargebacks:.2f}",
+                f"{s.total:.2f}",
+                f"{(s.processing_rate * 100):.4f}%",
+                _sanitize_csv(s.status),
+            ]
+        )
+    return response
+
+
+@require_module_access("csuite")
+@require_GET
+def export_medallion_pnl_csv(request):
+    req_week_end = _parse_iso_date(request.GET.get("week_end"))
+    filter_mode = (request.GET.get("filter") or "all").strip().lower()
+    lender_filter = (request.GET.get("lender") or "").strip()
+    query = (request.GET.get("q") or "").strip()
+    data = compute_per_medallion_weekly_pnl(
+        week_end=req_week_end,
+        filter_mode=filter_mode,
+        lender=lender_filter,
+        query=query,
+    )
+    wk_str = data["week_end"].isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="csuite_medallion_pnl_{wk_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Medallion",
+            "Lender",
+            "Owners",
+            "Receipts",
+            "Credit Cards",
+            "Driver Payouts",
+            "EZ-Pass",
+            "Tickets",
+            "Savings",
+            "CC Processing",
+            "Car Loan (Wk)",
+            "Medallion Lease (Wk)",
+            "Grand Total",
+        ]
+    )
+    for r in data["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv(r["medallion_no"]),
+                _sanitize_csv(r["lender"]),
+                _sanitize_csv(r["owners"]),
+                r["receipt_count"],
+                f"{r['cc_card_amount']:.2f}",
+                f"{r['payment_amount']:.2f}",
+                f"{r['ez_pass_amount']:.2f}",
+                f"{r['ticket_amount']:.2f}",
+                f"{r['savings_amount']:.2f}",
+                f"{r['cc_processing']:.2f}",
+                f"{r['car_payment']:.2f}",
+                f"{r['medallion_lease']:.2f}",
+                f"{r['grand_total']:.2f}",
+            ]
+        )
     return response

@@ -60,17 +60,18 @@ class CsuiteSettings(models.Model):
 
     # TIF & Weekly Trailing Baselines (Phase 1 editable; Phase 2 connects weekly inputs live)
     link_live_tif_forecast = models.BooleanField(default=False)
+    use_live_weekly_baselines = models.BooleanField(default=True)
     average_lease_weekly = models.DecimalField(
-        max_digits=10, decimal_places=4, default=Decimal("964.0307")
+        max_digits=14, decimal_places=8, default=Decimal("964.03067020")
     )
     inventory_rate = models.DecimalField(
-        max_digits=8, decimal_places=6, default=Decimal("0.009833")
+        max_digits=12, decimal_places=10, default=Decimal("0.0098332034")
     )
     cc_per_med_6wk_avg = models.DecimalField(
-        max_digits=10, decimal_places=4, default=Decimal("2765.0639")
+        max_digits=14, decimal_places=8, default=Decimal("2765.06386500")
     )
     cc_processing_rate = models.DecimalField(
-        max_digits=8, decimal_places=6, default=Decimal("-0.033990")
+        max_digits=12, decimal_places=10, default=Decimal("-0.0339898276")
     )
     medallions_1_year_ago = models.PositiveIntegerField(default=550)
 
@@ -414,3 +415,93 @@ class RecurringLineItem(models.Model):
 
     def __str__(self) -> str:
         return f"{self.account} ({self.category})"
+
+
+class CurbSettlementDay(models.Model):
+    """Daily Curb credit card settlement ledger (Credit Cards Incoming)."""
+
+    class Source(models.TextChoices):
+        CURB_API = "CURB_API", "Curb API"
+        WORKBOOK = "WORKBOOK", "Workbook"
+        MANUAL = "MANUAL", "Manual"
+
+    payment_id = models.CharField(max_length=80, unique=True)
+    receipt_date = models.DateField(db_index=True)
+    payment_timestamp = models.DateTimeField(null=True, blank=True)
+    sub_total = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    processing_fees = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    deductions = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    raw_api_deductions = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    service_fee = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    disbursement_fee = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    chargebacks = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    processing_rate = models.DecimalField(max_digits=8, decimal_places=6, default=Decimal("0.000000"))
+    status = models.CharField(max_length=30, default="Paid")
+    source = models.CharField(max_length=20, choices=Source.choices, default=Source.CURB_API)
+    synced_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-receipt_date", "-id"]
+
+    def __str__(self) -> str:
+        return f"{self.receipt_date} ({self.payment_id}): ${self.total}"
+
+
+class CurbChargeback(models.Model):
+    """Item-level manual payment / chargeback detail from Curb Get_Manual_Payments."""
+
+    manual_payment_id = models.CharField(max_length=60, unique=True)
+    category = models.CharField(max_length=60, blank=True, default="")
+    status_name = models.CharField(max_length=40, blank=True, default="")
+    chargeback_date = models.DateField(db_index=True)
+    original_trans_date = models.DateField(null=True, blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    driver_hack = models.CharField(max_length=40, blank=True, default="")
+    trip_number = models.CharField(max_length=40, blank=True, default="")
+    case_number = models.CharField(max_length=60, blank=True, default="")
+    note = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        ordering = ["-chargeback_date", "-id"]
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = (self.medallion_no or "").strip().upper()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.chargeback_date} {self.medallion_no} ({self.amount})"
+
+
+class WeeklyFinancialHistory(models.Model):
+    """Archived historical Weekly P&L rows (2024-2026) preloaded from workbook."""
+
+    week_start = models.DateField(unique=True)
+    week_end = models.DateField(unique=True, db_index=True)
+    week_number = models.PositiveSmallIntegerField()
+    curb_net = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    total_curb = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    other_income = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    reimbursements = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    ez_pass = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    tickets = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    medallion_expenses = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    overhead = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    loans = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    self_insurance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    insider_lease_payments = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    cash_flow = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    meds_paid_out = models.PositiveIntegerField(default=0)
+    actual_lease_charged = models.DecimalField(max_digits=10, decimal_places=4, default=Decimal("0.0000"))
+    cc_rate = models.DecimalField(max_digits=8, decimal_places=6, default=Decimal("0.000000"))
+    current_medallions = models.PositiveIntegerField(default=0)
+    avg_total_fares = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    govt_fees_per_med = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    source = models.CharField(max_length=20, default="WORKBOOK")
+
+    class Meta:
+        ordering = ["-week_end"]
+
+    def __str__(self) -> str:
+        return f"Week {self.week_number} ({self.week_start} - {self.week_end})"

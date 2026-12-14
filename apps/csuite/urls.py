@@ -7,6 +7,11 @@ app_name = "csuite"
 urlpatterns = [
     path("", views.dashboard, name="dashboard"),
     path("import-workbook/", views.import_workbook_view, name="import_workbook"),
+    path("sync-curb/", views.sync_curb_payments_view, name="sync_curb_payments"),
+    path("weekly-report/print/", views.weekly_report_print_view, name="weekly_report_print"),
+    path("export/weekly-pnl/", views.export_weekly_pnl_csv, name="export_weekly_pnl"),
+    path("export/curb-settlements/", views.export_curb_settlements_csv, name="export_curb_settlements"),
+    path("export/medallion-pnl/", views.export_medallion_pnl_csv, name="export_medallion_pnl"),
     path("settings/save/", views.save_settings, name="save_settings"),
     path("settings/toggle-tif/", views.toggle_live_tif, name="toggle_live_tif"),
     # Recurring Run-Rate P&L CRUD & Export
