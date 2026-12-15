@@ -1,0 +1,157 @@
+{% with k=ddc.kpis %}
+<div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Open DDCs</div>
+        <div class="mt-1 text-2xl font-bold text-amber-800">{{ k.open_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Receipt Only</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.receipt_only_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Message / No Answer</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.contacted_no_answer_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Completed</div>
+        <div class="mt-1 text-2xl font-bold text-emerald-700">{{ k.completed_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Left Fleet (Open)</div>
+        <div class="mt-1 text-2xl font-bold text-slate-600">{{ k.left_fleet_count }}</div>
+    </div>
+</div>
+
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'open' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Open ({{ k.open_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=receipt_only{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'receipt_only' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
+                Receipt Only ({{ k.receipt_only_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=message_no_answer{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'message_no_answer' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Msg / No Answer ({{ k.contacted_no_answer_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=does_not_drive{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'does_not_drive' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Does Not Drive ({{ k.does_not_drive_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=completed{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'completed' %}bg-emerald-700 text-white{% else %}bg-emerald-50 text-emerald-800 hover:bg-emerald-100{% endif %}">
+                Completed ({{ k.completed_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ k.total_count }})
+            </a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="ddc">
+                <input type="hidden" name="filter" value="{{ ddc.filter_mode }}">
+                <input type="search" name="q" value="{{ query }}" placeholder="Search driver, hack, med..."
+                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs">
+                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700">Search</button>
+            </form>
+            {% if can_edit %}
+                <a href="{% url 'insurance:ddc_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add DDC Follow-Up</a>
+            {% endif %}
+            <a href="{% url 'insurance:export_ddc' %}?filter={{ ddc.filter_mode }}&q={{ query|urlencode }}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-4 py-2.5">Driver / Hack</th>
+                    <th class="px-4 py-2.5">Medallion &amp; Phone</th>
+                    <th class="px-4 py-2.5">Status</th>
+                    <th class="px-4 py-2.5">Outreach History</th>
+                    <th class="px-4 py-2.5">Notes / Surcharge</th>
+                    {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in ddc.rows %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-4 py-2.5 align-top">
+                            <div class="font-semibold text-slate-900">{{ row.driver_name }}</div>
+                            <div class="text-xs font-mono text-slate-500">
+                                {{ row.driver_hack|default:"—" }}
+                                {% if row.is_active_driver %}
+                                    <span class="ml-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-sans text-[10px] font-semibold">Active</span>
+                                {% elif row.driver_hack %}
+                                    <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-sans text-[10px]">Inactive</span>
+                                {% endif %}
+                            </div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            <div class="font-mono font-semibold text-slate-800">{{ row.live_medallion|default:"—" }}</div>
+                            {% if row.phone %}<div class="text-slate-500">{{ row.phone }}</div>{% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.status == 'COMPLETED' %}bg-emerald-50 text-emerald-700{% elif row.status == 'RECEIPT_ONLY' %}bg-amber-100 text-amber-900{% elif row.status == 'DOES_NOT_DRIVE' %}bg-slate-100 text-slate-600{% else %}bg-sky-50 text-sky-800{% endif %}">
+                                {{ row.status_label }}
+                            </span>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs text-slate-700">
+                            <div>{{ row.contact_history|default:"—" }}</div>
+                            {% if row.last_contacted_date %}
+                                <div class="text-[11px] text-slate-400">Last: {{ row.last_contacted_date|date:"M j, Y" }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs text-slate-600">
+                            <div>{{ row.notes|default:"—" }}</div>
+                            {% if row.has_no_ddc_surcharge %}
+                                <span class="inline-block mt-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 text-[10px] font-semibold">NO_DDC Surcharge Active</span>
+                            {% endif %}
+                        </td>
+                        {% if can_edit %}
+                            <td class="px-4 py-2.5 align-top text-right text-xs">
+                                <div class="flex flex-wrap justify-end gap-1.5">
+                                    {% if row.is_open %}
+                                        <form method="post" action="{% url 'insurance:ddc_log_outreach' row.id %}">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="status" value="MESSAGE_SENT">
+                                            <button type="submit" class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold">Log Outreach</button>
+                                        </form>
+                                        <form method="post" action="{% url 'insurance:ddc_mark_received' row.id %}">
+                                            {% csrf_token %}
+                                            <button type="submit" class="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">Mark Received</button>
+                                        </form>
+                                    {% endif %}
+                                    {% if row.live_medallion and not row.has_no_ddc_surcharge and row.is_open %}
+                                        <button type="button"
+                                                hx-get="{% url 'insurance:surcharge_drawer' row.live_medallion %}"
+                                                hx-target="#surcharge-drawer-body"
+                                                hx-swap="innerHTML"
+                                                onclick="window.openSurchargeDrawer()"
+                                                class="px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold">
+                                            + No DDC Surcharge
+                                        </button>
+                                    {% endif %}
+                                    <a href="{% url 'insurance:ddc_edit' row.id %}" class="px-2 py-1 rounded border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50">Edit</a>
+                                </div>
+                            </td>
+                        {% endif %}
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No DDC follow-up items match this filter.</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endwith %}

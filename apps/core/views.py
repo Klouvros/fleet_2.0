@@ -54,6 +54,7 @@ from apps.driver_requests.services import (
     safe_reconcile_open_driver_requests,
 )
 from apps.hack_ups.services import get_hack_ups_kpis
+from apps.insurance.services import get_insurance_ops_scorecard_summary
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
@@ -89,6 +90,7 @@ def ops_dashboard(request):
     can_access_sms = has_module_access(request.user, "sms")
     can_access_tif = has_module_access(request.user, "tif")
     can_access_csuite = has_module_access(request.user, "csuite")
+    can_access_insurance_ops = has_module_access(request.user, "insurance_ops")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -480,6 +482,56 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_insurance_ops:
+        ins_ops_summary = get_insurance_ops_scorecard_summary()
+        declined_active = int(ins_ops_summary.get("declined_still_active_count", 0))
+        open_ddc = int(ins_ops_summary.get("open_ddc_count", 0))
+        watch_new = int(ins_ops_summary.get("watch_list_new_accidents_count", 0))
+
+        if declined_active > 0:
+            attention_cards.append(
+                {
+                    "key": "insurance_declined_active",
+                    "module_label": "Insurance & Surcharges",
+                    "title": "Declined Drivers Active in Fleet",
+                    "count": declined_active,
+                    "severity": "red",
+                    "details": [
+                        f"{declined_active} carrier-declined driver{'s' if declined_active != 1 else ''} still driving in Bekman's"
+                    ],
+                    "url": reverse("insurance:ops_dashboard") + "?tab=not_approved&filter=still_active",
+                    "cta_label": "Review",
+                }
+            )
+
+        if open_ddc > 0 or watch_new > 0:
+            ins_details: list[str] = []
+            if open_ddc > 0:
+                ins_details.append(
+                    f"{open_ddc} open DDC follow-up{'s' if open_ddc != 1 else ''}"
+                )
+            if watch_new > 0:
+                ins_details.append(
+                    f"{watch_new} watch-list driver{'s' if watch_new != 1 else ''} with new accidents"
+                )
+            target_url = (
+                reverse("insurance:ops_dashboard") + "?tab=peters_list&filter=new_accidents"
+                if watch_new > 0
+                else reverse("insurance:ops_dashboard") + "?tab=ddc&filter=open"
+            )
+            attention_cards.append(
+                {
+                    "key": "insurance_ops_alerts",
+                    "module_label": "Insurance & Surcharges",
+                    "title": "Insurance Ops Alerts",
+                    "count": open_ddc + watch_new,
+                    "severity": "amber",
+                    "details": ins_details,
+                    "url": target_url,
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -493,6 +545,7 @@ def ops_dashboard(request):
         "can_access_sms": can_access_sms,
         "can_access_tif": can_access_tif,
         "can_access_csuite": can_access_csuite,
+        "can_access_insurance_ops": can_access_insurance_ops,
     }
     return render(request, "ops/dashboard.html", context)
 

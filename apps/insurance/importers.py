@@ -1,5 +1,5 @@
 import csv
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import io
 from pathlib import Path
@@ -11,16 +11,22 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.core.models import AuditLog
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
+    AccidentRecord,
+    DdcComplianceItem,
+    DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
     MedallionSurcharge,
+    NotApprovedDriver,
     WorkersCompDueItem,
     WorkersCompPolicy,
     normalize_derived_policy,
+    normalize_hack_license,
     normalize_lease_type,
+    normalize_medallion_excel,
 )
 
 ZERO = Decimal("0.00")
@@ -93,6 +99,410 @@ def _to_date(raw) -> date | None:
         except ValueError:
             continue
     return None
+
+
+def _to_eastern_datetime(raw) -> tuple[datetime | None, date | None]:
+    """
+    Convert Excel float serial timestamps (e.g. 46123.5625) or date/datetime strings
+    into timezone-aware UTC datetime + NY Eastern calendar date.
+    """
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None:
+            local_dt = raw.replace(tzinfo=EASTERN_TZ)
+        else:
+            local_dt = raw.astimezone(EASTERN_TZ)
+        return local_dt.astimezone(dt_timezone.utc), local_dt.date()
+    if isinstance(raw, date):
+        local_dt = datetime.combine(raw, dt_time(12, 0), tzinfo=EASTERN_TZ)
+        return local_dt.astimezone(dt_timezone.utc), raw
+
+    # Numeric Excel serial timestamp (days + fractional time)
+    num_val: float | None = None
+    if isinstance(raw, (int, float)):
+        num_val = float(raw)
+    else:
+        txt_try = str(raw).strip()
+        try:
+            num_val = float(txt_try)
+        except ValueError:
+            num_val = None
+    if num_val is not None and 20000 <= num_val <= 70000:
+        days_int = int(num_val)
+        frac = num_val - days_int
+        seconds = int(round(frac * 86400))
+        naive = datetime.combine(EXCEL_EPOCH, dt_time(0, 0)) + timedelta(days=days_int, seconds=seconds)
+        local_dt = naive.replace(tzinfo=EASTERN_TZ)
+        return local_dt.astimezone(dt_timezone.utc), local_dt.date()
+
+    text = str(raw).strip()
+    if not text or text.startswith("#"):
+        return None, None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%y %H:%M",
+        "%Y-%m-%d",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+    ):
+        try:
+            naive = datetime.strptime(text[:22].strip(), fmt)
+            local_dt = naive.replace(tzinfo=EASTERN_TZ)
+            return local_dt.astimezone(dt_timezone.utc), local_dt.date()
+        except ValueError:
+            continue
+    return None, None
+
+
+def _extract_embedded_hack_from_name(raw_name: str | None) -> tuple[str, str]:
+    """
+    Split trailing 5-7 digit hack license embedded in driver name cell, e.g.:
+    'JERRY ABDELAZIZI 6021986' -> ('JERRY ABDELAZIZI', '6021986').
+    """
+    text = " ".join(str(raw_name or "").split()).strip()
+    if not text:
+        return "", ""
+    m = re.search(r"(?:^|\s)(\d{5,7})\s*$", text)
+    if m:
+        hack = m.group(1)
+        clean_name = text[: m.start()].strip(" -–,/()")
+        return clean_name or text, hack
+    return text, ""
+
+
+def _parse_ddc_status(status_text: str, extra_text: str = "") -> str:
+    combined = f"{status_text or ''} {extra_text or ''}".strip().lower()
+    if any(k in combined for k in ("doesnt drive", "doesn't drive", "does not drive", "not driving", "left")):
+        return DdcComplianceItem.Status.DOES_NOT_DRIVE
+    if any(k in combined for k in ("complete", "received", "done", "on file - ok", "submitted")):
+        return DdcComplianceItem.Status.COMPLETED
+    if "receipt" in combined:
+        return DdcComplianceItem.Status.RECEIPT_ONLY
+    if any(k in combined for k in ("no answer", "voicemail", "vm", "didn't answer")):
+        return DdcComplianceItem.Status.NO_ANSWER
+    if any(k in combined for k in ("sent", "message", "text", "sms", "called", "emailed")):
+        return DdcComplianceItem.Status.MESSAGE_SENT
+    return DdcComplianceItem.Status.PENDING
+
+
+def _extract_outreach_dates(raw_text) -> tuple[str, date | None, date | None]:
+    """Extract raw outreach trail plus (first_date, last_date) from multi-date cells like '11/5/26, 11/26/26'."""
+    if raw_text is None or raw_text == "":
+        return "", None, None
+    single = _to_date(raw_text)
+    if single is not None and not isinstance(raw_text, str):
+        label = single.strftime("%m/%d/%y")
+        return label, single, single
+    text = str(raw_text).strip()
+    if not text:
+        return "", None, None
+    found: list[date] = []
+    for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", text):
+        try:
+            mm, dd, yy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if yy < 100:
+                yy += 2000
+            if 1 <= mm <= 12 and 1 <= dd <= 31 and 2020 <= yy <= 2040:
+                found.append(date(yy, mm, dd))
+        except ValueError:
+            continue
+    if not found and single is not None:
+        found.append(single)
+    if not found:
+        return text, None, None
+    found.sort()
+    return text, found[0], found[-1]
+
+
+def _normalize_accident_status(raw: str | None) -> str:
+    low = (raw or "").strip().lower()
+    if not low or "no claim" in low or "noclaim" in low:
+        return AccidentRecord.AccidentStatus.NO_CLAIM
+    if "settl" in low:
+        return AccidentRecord.AccidentStatus.SETTLED
+    if "draft" in low:
+        return AccidentRecord.AccidentStatus.DRAFT
+    if "dead" in low or "closed" in low:
+        return AccidentRecord.AccidentStatus.DEAD
+    if "claim" in low or "open" in low:
+        return AccidentRecord.AccidentStatus.CLAIM
+    return AccidentRecord.AccidentStatus.NO_CLAIM
+
+
+def _normalize_driver_role(raw: str | None) -> str:
+    low = (raw or "").strip().lower()
+    if not low:
+        return ""
+    if "prim" in low:
+        return "Primary"
+    if "sec" in low:
+        return "Secondary"
+    return (raw or "").strip()[:24]
+
+
+def _parse_ddc_rows(rows: list[list]) -> list[dict]:
+    if not rows:
+        return []
+    h_idx, hmap = _locate_header_row(rows, ("driver", "name", "medallion", "status", "ddc"))
+    c_med = _find_col(hmap, "medallion", "medallion no", "cab")
+    c_name = _find_col(hmap, "driver name", "driver", "name")
+    c_hack = _find_col(hmap, "hack", "prof lic", "tlc")
+    c_dates = _find_col(hmap, "contact", "date", "sent", "outreach", "requested")
+    c_status = _find_col(hmap, "status", "receipt", "result")
+    c_extra = _find_col(hmap, "driving", "active", "doesnt drive", "note", "notes", "comments")
+
+    parsed: list[dict] = []
+    for row in rows[h_idx + 1 :]:
+        raw_name = _row_val(row, c_name if c_name is not None else (2 if len(row) > 2 else 0))
+        if not raw_name:
+            continue
+        name_clean, embedded_hack = _extract_embedded_hack_from_name(str(raw_name))
+        if not name_clean or name_clean.upper() in ("DRIVER", "NAME", "DRIVER NAME", "TOTAL"):
+            continue
+        raw_hack = str(_row_val(row, c_hack) or "").strip() if c_hack is not None else ""
+        hack = normalize_hack_license(raw_hack) or embedded_hack
+        med = normalize_medallion_excel(
+            str(_row_val(row, c_med if c_med is not None else 0) or "")
+        )
+        raw_dates = _row_val(row, c_dates if c_dates is not None else (4 if len(row) > 4 else None))
+        history, first_dt, last_dt = _extract_outreach_dates(raw_dates)
+        st_txt = str(_row_val(row, c_status if c_status is not None else (5 if len(row) > 5 else None)) or "").strip()
+        ex_txt = str(_row_val(row, c_extra if c_extra is not None else (7 if len(row) > 7 else None)) or "").strip()
+        # Also scan remaining trailing columns for DOESNT DRIVE hints
+        trailing = " ".join(str(c or "") for c in row[6:]) if len(row) > 6 else ""
+        status = _parse_ddc_status(st_txt, f"{ex_txt} {trailing}")
+        note_parts = [p for p in (st_txt, ex_txt) if p]
+        parsed.append(
+            {
+                "medallion_no": med,
+                "driver_hack": hack,
+                "driver_name": name_clean[:150],
+                "status": status,
+                "first_requested_date": first_dt,
+                "last_contacted_date": last_dt,
+                "contact_history": history,
+                "notes": " | ".join(dict.fromkeys(note_parts)),
+            }
+        )
+    return parsed
+
+
+def _parse_not_approved_rows(rows: list[list]) -> list[dict]:
+    if not rows:
+        return []
+    h_idx, hmap = _locate_header_row(rows, ("hack", "prof lic", "driver", "reason", "medallion"))
+    c_med = _find_col(hmap, "medallion", "medallion no", "cab")
+    c_hack = _find_col(hmap, "hack", "prof lic", "tlc", "license")
+    c_name = _find_col(hmap, "driver name", "driver", "name")
+    c_date = _find_col(hmap, "declined date", "date")
+    c_reason = _find_col(hmap, "reason", "decline", "why")
+    c_disp = _find_col(hmap, "disposition", "status", "removed", "action")
+    c_notes = _find_col(hmap, "notes", "note", "comment")
+
+    parsed_by_hack: dict[str, dict] = {}
+    for row in rows[h_idx + 1 :]:
+        raw_name = str(_row_val(row, c_name if c_name is not None else (1 if len(row) > 1 else 0)) or "").strip()
+        clean_name, embedded_hack = _extract_embedded_hack_from_name(raw_name)
+        raw_hack = _row_val(row, c_hack if c_hack is not None else (2 if len(row) > 2 else None))
+        hack = normalize_hack_license(str(raw_hack or "")) or embedded_hack
+        if not hack or hack in ("HACK", "PROF_LIC", "TOTAL"):
+            continue
+        raw_med = _row_val(row, c_med if c_med is not None else 0)
+        med = normalize_medallion_excel(str(raw_med or ""))
+        disp_raw = str(_row_val(row, c_disp if c_disp is not None else (5 if len(row) > 5 else None)) or "").strip().lower()
+        if "not approv" in disp_raw or "unapprov" in disp_raw or "declin" in disp_raw or "block" in disp_raw:
+            disp = NotApprovedDriver.Disposition.ACTIVE_BLOCK
+        elif "reinstat" in disp_raw or "clear" in disp_raw or "approv" in disp_raw:
+            disp = NotApprovedDriver.Disposition.REINSTATED
+        elif "remov" in disp_raw:
+            disp = NotApprovedDriver.Disposition.REMOVED
+        else:
+            disp = NotApprovedDriver.Disposition.ACTIVE_BLOCK
+
+        parsed_by_hack[hack] = {
+            "driver_hack": hack,
+            "driver_name": (clean_name or hack)[:150],
+            "medallion_no": med,
+            "declined_date": _to_date(_row_val(row, c_date)),
+            "reason": str(_row_val(row, c_reason) or "").strip()[:255],
+            "disposition": disp,
+            "notes": str(_row_val(row, c_notes) or "").strip(),
+        }
+    return list(parsed_by_hack.values())
+
+
+def _parse_accident_rows(rows: list[list], *, source: str = AccidentRecord.Source.WORKBOOK) -> list[dict]:
+    if not rows:
+        return []
+    h_idx, hmap = _locate_header_row(rows, ("accidentdate", "accident date", "date time", "datetime", "medallion", "prof lic", "accidentstatus"))
+    c_dt = _find_col(hmap, "accidentdate", "accident date", "date time", "datetime", "date")
+    c_med = _find_col(hmap, "medallion", "medallion no", "cab")
+    c_hack = _find_col(hmap, "prof lic", "hack", "driver hack", "tlc")
+    c_name = _find_col(hmap, "drname", "driver name", "driver")
+    if c_hack is None and "driver" in hmap and c_name is not None and hmap["driver"] != c_name:
+        c_hack = hmap["driver"]
+    c_status = _find_col(hmap, "accidentstatus", "accident status", "status")
+    c_note = _find_col(hmap, "note", "incident type", "type", "cause")
+    c_sec = _find_col(hmap, "secondary note", "secondary_note", "details")
+    c_lt = _find_col(hmap, "lease type txt", "lease_type_txt", "lease type", "lease")
+    c_role = _find_col(hmap, "driver role", "driver_role", "role")
+
+    if c_dt is None:
+        raise ValueError("Accidents file must include an ACCIDENTDATE / Accident Date column.")
+
+    parsed: list[dict] = []
+    seen_keys: dict[str, int] = {}
+    for row in rows[h_idx + 1 :]:
+        raw_dt = _row_val(row, c_dt)
+        acc_dt, acc_date = _to_eastern_datetime(raw_dt)
+        if acc_dt is None or acc_date is None:
+            continue
+        med = normalize_medallion_excel(str(_row_val(row, c_med) or ""))
+        hack = normalize_hack_license(str(_row_val(row, c_hack) or ""))
+        dname = str(_row_val(row, c_name) or "").strip()[:150]
+        status = _normalize_accident_status(str(_row_val(row, c_status) or ""))
+        inc_type = str(_row_val(row, c_note) or "").strip()[:120]
+        sec_note = str(_row_val(row, c_sec) or "").strip()[:255]
+        lt = normalize_lease_type(str(_row_val(row, c_lt) or ""))
+        role = _normalize_driver_role(str(_row_val(row, c_role) or ""))
+
+        base_key = f"XLSX-{acc_dt.strftime('%Y%m%dT%H%M%S')}-{med}-{hack}-{status}"[:110]
+        dup_n = seen_keys.get(base_key, 0)
+        seen_keys[base_key] = dup_n + 1
+        ext_key = base_key if dup_n == 0 else f"{base_key}-{dup_n}"
+
+        parsed.append(
+            {
+                "external_key": ext_key[:120],
+                "accident_datetime": acc_dt,
+                "accident_date": acc_date,
+                "medallion_no": med,
+                "driver_hack": hack,
+                "driver_name": dname,
+                "accident_status": status,
+                "incident_type": inc_type,
+                "secondary_note": sec_note,
+                "lease_type": lt,
+                "driver_role": role,
+                "source": source,
+            }
+        )
+    return parsed
+
+
+def _parse_peters_list_rows(rows: list[list]) -> list[dict]:
+    if not rows:
+        return []
+    h_idx, hmap = _locate_header_row(rows, ("prof lic", "drname", "accidents when copied", "baseline"))
+    c_hack = _find_col(hmap, "prof lic", "hack", "driver hack")
+    c_name = _find_col(hmap, "drname", "driver name", "name")
+    c_base = _find_col(hmap, "accidents when copied", "baseline", "copied")
+    c_n1 = _find_col(hmap, "note 1", "note1", "note")
+    c_n2 = _find_col(hmap, "note 2", "note2")
+    c_n3 = _find_col(hmap, "note 3", "note3")
+    c_role = _find_col(hmap, "driver role", "role", "primary")
+    c_status = _find_col(hmap, "status")
+
+    parsed_by_hack: dict[str, dict] = {}
+    for row in rows[h_idx + 1 :]:
+        raw_hack = _row_val(row, c_hack if c_hack is not None else 0)
+        hack = normalize_hack_license(str(raw_hack or ""))
+        if not hack or hack in ("PROF_LIC", "HACK", "TOTAL"):
+            continue
+        name = str(_row_val(row, c_name if c_name is not None else (1 if len(row) > 1 else None)) or "").strip()[:150]
+        raw_base = _row_val(row, c_base if c_base is not None else (2 if len(row) > 2 else None))
+        try:
+            baseline = max(0, int(float(str(raw_base).strip()))) if raw_base not in (None, "") else 0
+        except ValueError:
+            baseline = 0
+
+        # Check explicit role column OR col G (index 6) for PRIMARY / SECONDARY
+        role_raw = str(_row_val(row, c_role if c_role is not None else (6 if len(row) > 6 else None)) or "").strip().upper()
+        role = "PRIMARY" if "PRIM" in role_raw else ("SECONDARY" if "SEC" in role_raw else "")
+
+        st_raw = str(_row_val(row, c_status) or "").strip().upper()
+        if "REMOV" in st_raw:
+            status = DriverWatchListEntry.Status.REMOVED
+        elif "CLEAR" in st_raw:
+            status = DriverWatchListEntry.Status.CLEARED
+        elif "SURCH" in st_raw:
+            status = DriverWatchListEntry.Status.SURCHARGED
+        else:
+            status = DriverWatchListEntry.Status.WATCHING
+
+        parsed_by_hack[hack] = {
+            "driver_hack": hack,
+            "driver_name": name or hack,
+            "driver_role": role,
+            "baseline_accidents": baseline,
+            "baseline_date": eastern_today(),
+            "status": status,
+            "note_1": str(_row_val(row, c_n1) or "").strip()[:255],
+            "note_2": str(_row_val(row, c_n2) or "").strip()[:255],
+            "note_3": str(_row_val(row, c_n3) or "").strip()[:255],
+        }
+    return list(parsed_by_hack.values())
+
+
+def import_accidents_file(
+    file_source,
+    filename: str,
+    *,
+    dry_run: bool = True,
+    actor=None,
+) -> dict:
+    """
+    Upload fresh Bekman's Accidents CSV/XLSX exports inside /ops/insurance/?tab=accidents.
+    Deduplicates idempotently via `external_key`.
+    """
+    rows = _read_tabular_rows(file_source, filename)
+    if not rows:
+        raise ValueError("Uploaded Accidents file is empty.")
+    parsed = _parse_accident_rows(rows, source=AccidentRecord.Source.CSV_UPLOAD)
+    if not parsed:
+        raise ValueError("No valid Accident rows found in uploaded file.")
+
+    keys = [r["external_key"] for r in parsed]
+    existing_keys = set(
+        AccidentRecord.objects.filter(external_key__in=keys).values_list("external_key", flat=True)
+    )
+    new_rows = [r for r in parsed if r["external_key"] not in existing_keys]
+
+    if not dry_run:
+        with transaction.atomic():
+            if new_rows:
+                AccidentRecord.objects.bulk_create(
+                    [AccidentRecord(**r, created_by=actor) for r in new_rows],
+                    ignore_conflicts=True,
+                )
+            AuditLog.objects.create(
+                actor=actor,
+                module="insurance_ops",
+                record_id="accidents_upload",
+                action="INSURANCE_ACCIDENTS_IMPORTED",
+                diff_json={
+                    "filename": filename,
+                    "parsed": len(parsed),
+                    "created": len(new_rows),
+                    "duplicates_skipped": len(parsed) - len(new_rows),
+                },
+            )
+
+    return {
+        "dry_run": dry_run,
+        "parsed_count": len(parsed),
+        "new_count": len(new_rows),
+        "duplicate_count": len(parsed) - len(new_rows),
+        "sample_rows": new_rows[:10] if new_rows else parsed[:10],
+    }
 
 
 def _col_ref_to_idx(ref: str) -> int:
@@ -826,6 +1236,10 @@ def preload_insurance_workbook(
         drivers_rows: list[list] = []
         surcharges_rows: list[list] = []
         sheet37_rows: list[list] = []
+        ddc_rows: list[list] = []
+        not_approved_rows: list[list] = []
+        accidents_rows: list[list] = []
+        peters_rows: list[list] = []
 
         for label, prefixes, bucket in (
             ("liability", ("insurance policies",), liab_rows),
@@ -834,6 +1248,10 @@ def preload_insurance_workbook(
             ("drivers", ("all current drivers", "current drivers"), drivers_rows),
             ("surcharges", ("surcharges_qml", "surcharge worksheet"), surcharges_rows),
             ("sheet37", ("sheet37",), sheet37_rows),
+            ("ddc", ("ddc list",), ddc_rows),
+            ("not_approved", ("not approved drivers", "not approved"), not_approved_rows),
+            ("accidents", ("accidents raw",), accidents_rows),
+            ("peters_list", ("peterslist", "peter's list", "peters list"), peters_rows),
         ):
             found = _find_sheet(sheet_map, *prefixes)
             if found:
@@ -1037,6 +1455,16 @@ def preload_insurance_workbook(
                     }
                 )
 
+    # Phase 2 sheets parsing
+    ddc_parsed = _parse_ddc_rows(ddc_rows) if ddc_rows else []
+    not_approved_parsed = _parse_not_approved_rows(not_approved_rows) if not_approved_rows else []
+    accidents_parsed = (
+        _parse_accident_rows(accidents_rows, source=AccidentRecord.Source.WORKBOOK)
+        if accidents_rows
+        else []
+    )
+    peters_parsed = _parse_peters_list_rows(peters_rows) if peters_rows else []
+
     # Extract optional Sheet37 workbook benchmark values
     wb_benchmark: dict[str, Decimal | None] = {
         "total_annual_premium": None,
@@ -1136,6 +1564,67 @@ def preload_insurance_workbook(
                 cfg.updated_by = actor
             cfg.save(update_fields=["last_liability_upload_at", "last_wc_due_upload_at", "updated_by", "updated_at"])
 
+            # Phase 2 commits (idempotent)
+            for item in ddc_parsed:
+                existing_ddc = None
+                if item["driver_hack"]:
+                    existing_ddc = DdcComplianceItem.objects.filter(
+                        driver_hack=item["driver_hack"]
+                    ).first()
+                if existing_ddc is None:
+                    existing_ddc = DdcComplianceItem.objects.filter(
+                        driver_name__iexact=item["driver_name"],
+                        medallion_no=item["medallion_no"],
+                    ).first()
+                if existing_ddc is None:
+                    DdcComplianceItem.objects.create(
+                        **item,
+                        created_by=actor,
+                        updated_by=actor,
+                    )
+                else:
+                    for fld in ("medallion_no", "driver_hack", "driver_name", "status", "first_requested_date", "last_contacted_date", "contact_history", "notes"):
+                        if item[fld]:
+                            setattr(existing_ddc, fld, item[fld])
+                    existing_ddc.updated_by = actor
+                    existing_ddc.save()
+
+            for item in not_approved_parsed:
+                NotApprovedDriver.objects.update_or_create(
+                    driver_hack=item["driver_hack"],
+                    defaults={
+                        "driver_name": item["driver_name"],
+                        "medallion_no": item["medallion_no"],
+                        "declined_date": item["declined_date"],
+                        "reason": item["reason"],
+                        "disposition": item["disposition"],
+                        "notes": item["notes"],
+                        "updated_by": actor,
+                    },
+                )
+
+            if accidents_parsed:
+                AccidentRecord.objects.bulk_create(
+                    [AccidentRecord(**item, created_by=actor) for item in accidents_parsed],
+                    ignore_conflicts=True,
+                )
+
+            for item in peters_parsed:
+                DriverWatchListEntry.objects.update_or_create(
+                    driver_hack=item["driver_hack"],
+                    defaults={
+                        "driver_name": item["driver_name"],
+                        "driver_role": item["driver_role"],
+                        "baseline_accidents": item["baseline_accidents"],
+                        "baseline_date": item["baseline_date"],
+                        "status": item["status"],
+                        "note_1": item["note_1"],
+                        "note_2": item["note_2"],
+                        "note_3": item["note_3"],
+                        "updated_by": actor,
+                    },
+                )
+
             AuditLog.objects.create(
                 actor=actor,
                 module="insurance_finance",
@@ -1147,6 +1636,10 @@ def preload_insurance_workbook(
                     "medallion_links": len(links_parsed),
                     "wc_due_items": len(wc_due_parsed),
                     "surcharges": len(surcharges_parsed),
+                    "ddc_items": len(ddc_parsed),
+                    "not_approved_drivers": len(not_approved_parsed),
+                    "accidents": len(accidents_parsed),
+                    "peters_watch_list": len(peters_parsed),
                     "total_annual_premium": str(proj_total),
                 },
             )
@@ -1160,6 +1653,10 @@ def preload_insurance_workbook(
             "medallion_links": len(links_parsed),
             "wc_due_items": len(wc_due_parsed),
             "surcharges": len(surcharges_parsed),
+            "ddc_items": len(ddc_parsed),
+            "not_approved_drivers": len(not_approved_parsed),
+            "accidents": len(accidents_parsed),
+            "peters_watch_list": len(peters_parsed),
         },
         "projected": {
             "total_annual_premium": proj_total,

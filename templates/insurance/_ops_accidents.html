@@ -1,0 +1,343 @@
+{% with k=accidents.kpis %}
+<!-- Top KPI Strip -->
+<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Accidents</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.total_accidents }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-red-700">Open Claims</div>
+        <div class="mt-1 text-2xl font-bold text-red-700">{{ k.open_claims }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Settled</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.settled_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">No Claim</div>
+        <div class="mt-1 text-2xl font-bold text-emerald-700">{{ k.no_claim_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Claim Rate</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">{{ k.claim_rate_pct }}%</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Unique Drivers</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.unique_drivers }}</div>
+    </div>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents"
+       class="rounded-xl border p-3.5 shadow-sm {% if k.watch_list_new_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-800">Watch List New Acc</div>
+        <div class="mt-1 text-2xl font-bold text-amber-900">{{ k.watch_list_new_count }}</div>
+    </a>
+</div>
+
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <!-- Controls Toolbar -->
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=summary&range={{ range_preset }}"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'summary' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Summary &amp; Breakdowns
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=worst_drivers&range={{ range_preset }}"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'worst_drivers' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Worst Drivers
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}"
+               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'log' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Accident Log ({{ k.total_accidents }})
+            </a>
+
+            <span class="mx-1 text-slate-300">|</span>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=90d"
+               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == '90d' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">Last 90d</a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=12m"
+               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == '12m' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">Last 12m</a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=ytd"
+               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == 'ytd' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">2026 YTD</a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=all"
+               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == 'all' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">All Time</a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            {% if can_edit %}
+                <a href="{% url 'insurance:accident_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Log Accident</a>
+                <a href="{% url 'insurance:accidents_upload' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Upload CSV/XLSX</a>
+            {% endif %}
+            <a href="{% url 'insurance:export_accidents' %}?range={{ range_preset }}&status={{ status_filter|urlencode }}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    {% if acc_sub == 'summary' %}
+        <div class="p-5 space-y-6">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Monthly Trend -->
+                <div class="rounded-xl border border-slate-200 overflow-hidden">
+                    <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        Monthly Trend (YYYY-MM)
+                    </div>
+                    <div class="overflow-x-auto max-h-80">
+                        <table class="w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-left text-slate-500">
+                                <tr>
+                                    <th class="px-3 py-2">Month</th>
+                                    <th class="px-3 py-2 text-right">Total</th>
+                                    <th class="px-3 py-2 text-right">Claim</th>
+                                    <th class="px-3 py-2 text-right">Settled</th>
+                                    <th class="px-3 py-2 text-right">No Claim</th>
+                                    <th class="px-3 py-2 text-right">Claim %</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for m in accidents.monthly_trend %}
+                                    <tr>
+                                        <td class="px-3 py-2 font-mono font-semibold text-slate-900">{{ m.month }}</td>
+                                        <td class="px-3 py-2 text-right font-mono font-bold">{{ m.total }}</td>
+                                        <td class="px-3 py-2 text-right font-mono text-red-700">{{ m.claim }}</td>
+                                        <td class="px-3 py-2 text-right font-mono">{{ m.settled }}</td>
+                                        <td class="px-3 py-2 text-right font-mono text-emerald-700">{{ m.no_claim }}</td>
+                                        <td class="px-3 py-2 text-right font-mono">{{ m.claim_pct }}%</td>
+                                    </tr>
+                                {% empty %}
+                                    <tr><td colspan="6" class="px-3 py-6 text-center text-slate-400">No accident records in range.</td></tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- By Incident Type / Cause -->
+                <div class="rounded-xl border border-slate-200 overflow-hidden">
+                    <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        By Incident Type / Cause
+                    </div>
+                    <div class="overflow-x-auto max-h-80">
+                        <table class="w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-left text-slate-500">
+                                <tr>
+                                    <th class="px-3 py-2">Cause / Incident Type</th>
+                                    <th class="px-3 py-2 text-right">Count</th>
+                                    <th class="px-3 py-2 text-right">Claims</th>
+                                    <th class="px-3 py-2 text-right">% of Total</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for c in accidents.by_incident_type %}
+                                    <tr>
+                                        <td class="px-3 py-2 font-medium text-slate-800">{{ c.incident_type }}</td>
+                                        <td class="px-3 py-2 text-right font-mono font-bold">{{ c.count }}</td>
+                                        <td class="px-3 py-2 text-right font-mono text-red-700">{{ c.claims }}</td>
+                                        <td class="px-3 py-2 text-right font-mono">{{ c.pct }}%</td>
+                                    </tr>
+                                {% empty %}
+                                    <tr><td colspan="4" class="px-3 py-6 text-center text-slate-400">No causes recorded.</td></tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- By Lease Type vs Fleet Mix -->
+                <div class="rounded-xl border border-slate-200 overflow-hidden">
+                    <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        By Lease Type vs. Fleet Mix
+                    </div>
+                    <table class="w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-left text-slate-500">
+                            <tr>
+                                <th class="px-3 py-2">Lease Type</th>
+                                <th class="px-3 py-2 text-right">Accidents</th>
+                                <th class="px-3 py-2 text-right">% of Accidents</th>
+                                <th class="px-3 py-2 text-right">% of Fleet Mix</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for lt in accidents.by_lease_type %}
+                                <tr>
+                                    <td class="px-3 py-2 font-semibold text-slate-800">{{ lt.lease_type }}</td>
+                                    <td class="px-3 py-2 text-right font-mono font-bold">{{ lt.count }}</td>
+                                    <td class="px-3 py-2 text-right font-mono">{{ lt.pct }}%</td>
+                                    <td class="px-3 py-2 text-right font-mono text-slate-500">{{ lt.fleet_pct }}%</td>
+                                </tr>
+                            {% empty %}
+                                <tr><td colspan="4" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- By Driver Role -->
+                <div class="rounded-xl border border-slate-200 overflow-hidden">
+                    <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        By Driver Role
+                    </div>
+                    <table class="w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-left text-slate-500">
+                            <tr>
+                                <th class="px-3 py-2">Driver Role</th>
+                                <th class="px-3 py-2 text-right">Accidents</th>
+                                <th class="px-3 py-2 text-right">% of Total</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for dr in accidents.by_driver_role %}
+                                <tr>
+                                    <td class="px-3 py-2 font-semibold text-slate-800">{{ dr.role }}</td>
+                                    <td class="px-3 py-2 text-right font-mono font-bold">{{ dr.count }}</td>
+                                    <td class="px-3 py-2 text-right font-mono">{{ dr.pct }}%</td>
+                                </tr>
+                            {% empty %}
+                                <tr><td colspan="3" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    {% elif acc_sub == 'worst_drivers' %}
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Driver / Hack</th>
+                        <th class="px-4 py-2.5">Current Medallion</th>
+                        <th class="px-4 py-2.5 text-right">Total Accidents</th>
+                        <th class="px-4 py-2.5 text-right">Claims</th>
+                        <th class="px-4 py-2.5">Last Accident</th>
+                        <th class="px-4 py-2.5">Status Signals</th>
+                        {% if can_edit %}<th class="px-4 py-2.5 text-right">Quick Actions</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for d in accidents.worst_drivers %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2.5">
+                                <div class="font-semibold text-slate-900">{{ d.driver_name }}</div>
+                                <div class="text-xs font-mono text-slate-500">{{ d.driver_hack }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 font-mono text-xs text-slate-800">{{ d.current_medallion|default:"—" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono font-bold text-slate-900">{{ d.total_accidents }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-red-700 font-semibold">{{ d.claims }}</td>
+                            <td class="px-4 py-2.5 text-xs text-slate-600">{{ d.last_accident_date|date:"M j, Y"|default:"—" }}</td>
+                            <td class="px-4 py-2.5 text-xs space-x-1">
+                                {% if d.on_peters_list %}<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold text-[10px]">Watch List</span>{% endif %}
+                                {% if d.has_active_surcharge %}<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 font-semibold text-[10px]">Surcharged</span>{% endif %}
+                                {% if d.is_not_approved %}<span class="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px]">Not Approved</span>{% endif %}
+                            </td>
+                            {% if can_edit %}
+                                <td class="px-4 py-2.5 text-right text-xs space-x-1.5">
+                                    {% if not d.on_peters_list %}
+                                        <a href="{% url 'insurance:watch_list_create' %}?hack={{ d.driver_hack|urlencode }}&name={{ d.driver_name|urlencode }}&baseline={{ d.total_accidents }}"
+                                           class="px-2 py-1 rounded bg-slate-900 text-white font-semibold hover:bg-slate-800">+ Watch List</a>
+                                    {% endif %}
+                                    {% if d.current_medallion %}
+                                        <button type="button"
+                                                hx-get="{% url 'insurance:surcharge_drawer' d.current_medallion %}"
+                                                hx-target="#surcharge-drawer-body"
+                                                hx-swap="innerHTML"
+                                                onclick="window.openSurchargeDrawer()"
+                                                class="px-2 py-1 rounded border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50">
+                                            + Surcharge
+                                        </button>
+                                    {% endif %}
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="7" class="px-5 py-10 text-center text-sm text-slate-500">No accident records available.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <!-- Filterable Paginated Accident Log -->
+        <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="px-5 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center gap-2 text-xs">
+            <input type="hidden" name="tab" value="accidents">
+            <input type="hidden" name="sub" value="log">
+            <input type="hidden" name="range" value="{{ range_preset }}">
+            <select name="status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+                <option value="">All Statuses</option>
+                {% for val, lbl in accident_status_choices %}
+                    <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+            </select>
+            <select name="lease_type" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+                <option value="">All Lease Types</option>
+                <option value="DOV" {% if lease_filter == 'DOV' %}selected{% endif %}>DOV</option>
+                <option value="WKLY" {% if lease_filter == 'WKLY' %}selected{% endif %}>WKLY</option>
+                <option value="MANAGER" {% if lease_filter == 'MANAGER' %}selected{% endif %}>MANAGER</option>
+                <option value="MOD" {% if lease_filter == 'MOD' %}selected{% endif %}>MOD</option>
+            </select>
+            <select name="role" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+                <option value="">All Roles</option>
+                <option value="Primary" {% if role_filter == 'Primary' %}selected{% endif %}>Primary</option>
+                <option value="Secondary" {% if role_filter == 'Secondary' %}selected{% endif %}>Secondary</option>
+            </select>
+            <input type="search" name="q" value="{{ query }}" placeholder="Search med, hack, driver, note..."
+                   class="w-48 rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">Filter</button>
+        </form>
+
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5">Date / Time (ET)</th>
+                        <th class="px-4 py-2.5">Medallion</th>
+                        <th class="px-4 py-2.5">Driver / Hack</th>
+                        <th class="px-4 py-2.5">Status</th>
+                        <th class="px-4 py-2.5">Incident Type &amp; Secondary Note</th>
+                        <th class="px-4 py-2.5">Lease / Role</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for rec in accidents.page_obj %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ rec.accident_datetime|date:"M j, Y g:i A T" }}</td>
+                            <td class="px-4 py-2.5 font-mono font-bold text-slate-900">{{ rec.medallion_no|default:"—" }}</td>
+                            <td class="px-4 py-2.5">
+                                <div class="font-semibold text-slate-900">{{ rec.driver_name|default:"—" }}</div>
+                                {% if rec.driver_hack %}<div class="font-mono text-slate-500">{{ rec.driver_hack }}</div>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5">
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {% if rec.accident_status == 'CLAIM' %}bg-red-100 text-red-800{% elif rec.accident_status == 'SETTLED' %}bg-amber-100 text-amber-900{% elif rec.accident_status == 'NO_CLAIM' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                    {{ rec.get_accident_status_display }}
+                                </span>
+                            </td>
+                            <td class="px-4 py-2.5">
+                                <div class="font-medium text-slate-800">{{ rec.incident_type|default:"—" }}</div>
+                                {% if rec.secondary_note %}<div class="text-slate-500">{{ rec.secondary_note }}</div>{% endif %}
+                            </td>
+                            <td class="px-4 py-2.5 text-slate-600">
+                                {{ rec.lease_type|default:"—" }} {% if rec.driver_role %}&middot; {{ rec.driver_role }}{% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No accident records found.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if accidents.page_obj.paginator.num_pages > 1 %}
+            <div class="px-5 py-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                <span>Page {{ accidents.page_obj.number }} of {{ accidents.page_obj.paginator.num_pages }}</span>
+                <div class="flex gap-2">
+                    {% if accidents.page_obj.has_previous %}
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.previous_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Previous</a>
+                    {% endif %}
+                    {% if accidents.page_obj.has_next %}
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.next_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Next</a>
+                    {% endif %}
+                </div>
+            </div>
+        {% endif %}
+    {% endif %}
+</section>
+{% endwith %}

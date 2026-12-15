@@ -43,6 +43,19 @@ from apps.check_ins.services import (
 )
 from apps.core.models import AuditLog, User
 from apps.core.permissions import admin_required, require_module_access
+from apps.insurance.services import (
+    get_not_approved_alerts_map,
+    get_not_approved_driver_alert,
+)
+
+
+def _attach_not_approved_alerts(records) -> None:
+    """Bulk-attach `not_approved_alert` dict to CheckInRecord instances (zero N+1)."""
+    hacks = [(getattr(r, "hack_license", "") or "").strip().upper() for r in records]
+    alerts_map = get_not_approved_alerts_map(hacks)
+    for rec in records:
+        hk = (getattr(rec, "hack_license", "") or "").strip().upper()
+        rec.not_approved_alert = alerts_map.get(hk) if hk else None
 
 
 def _get_grouped_active_assignees() -> tuple[list[CheckInAssignee], list[CheckInAssignee]]:
@@ -154,11 +167,13 @@ def check_ins_dashboard(request):
         form = CheckInCreateForm(initial={"relationship": initial_rel})
         context.update(_new_form_context(form))
     elif tab == "live":
-        context["live_records"] = list(
+        live_records = list(
             CheckInRecord.objects.filter(serviced=False)
             .select_related("assigned_to", "checked_in_by")
             .order_by("checked_in_at", "id")
         )
+        _attach_not_approved_alerts(live_records)
+        context["live_records"] = live_records
     elif tab == "history":
         base_qs = (
             CheckInRecord.objects.filter(serviced=True)
@@ -168,6 +183,7 @@ def check_ins_dashboard(request):
         filtered_qs, filters = _filter_history_queryset(request, base_qs)
         paginator = Paginator(filtered_qs, 50)
         page_obj = paginator.get_page(request.GET.get("page"))
+        _attach_not_approved_alerts(page_obj.object_list)
 
         serviced_staff = list(
             User.objects.filter(user_type=User.UserType.STAFF)
@@ -275,6 +291,7 @@ def lookup_hack(request):
     """Live HTMX / JSON driver lookup by Hack License against pos_mirror.pos_drivers."""
     hack = (request.GET.get("hack") or request.GET.get("hack_license") or "").strip()
     result = lookup_driver_by_hack(hack)
+    not_approved_alert = get_not_approved_driver_alert(hack)
 
     wants_json = (
         request.GET.get("format") == "json"
@@ -282,8 +299,16 @@ def lookup_hack(request):
     )
     if wants_json:
         if result is None:
-            return JsonResponse({"found": False, "hack_license": hack})
-        return JsonResponse(result)
+            return JsonResponse(
+                {
+                    "found": False,
+                    "hack_license": hack,
+                    "not_approved_alert": not_approved_alert,
+                }
+            )
+        payload = dict(result)
+        payload["not_approved_alert"] = not_approved_alert
+        return JsonResponse(payload)
 
     return render(
         request,
@@ -291,6 +316,7 @@ def lookup_hack(request):
         {
             "query": hack,
             "result": result,
+            "not_approved_alert": not_approved_alert,
         },
     )
 
@@ -305,6 +331,7 @@ def live_table_partial(request):
         .select_related("assigned_to", "checked_in_by")
         .order_by("checked_in_at", "id")
     )
+    _attach_not_approved_alerts(live_records)
     return render(
         request,
         "check_ins/_live_queue_panel.html",

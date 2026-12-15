@@ -28,6 +28,8 @@ class Command(BaseCommand):
         self.stdout.write(
             f"{tag} Insurance workbook: policies={c['liability_policies']}, "
             f"links={c['medallion_links']}, wc_due={c['wc_due_items']}, "
-            f"surcharges={c['surcharges']}, total_annual=${p['total_annual_premium']}, "
+            f"surcharges={c['surcharges']}, ddc={c['ddc_items']}, "
+            f"not_approved={c['not_approved_drivers']}, accidents={c['accidents']}, "
+            f"peters_list={c['peters_watch_list']}, total_annual=${p['total_annual_premium']}, "
             f"net_per_car_mo=${p['monthly_net_per_car']}"
         )

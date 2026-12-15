@@ -1,11 +1,17 @@
+from datetime import datetime, time as dt_time, timezone as dt_timezone
 from decimal import Decimal
 
 from django import forms
 
+from apps.core.time_utils import EASTERN_TZ
 from apps.insurance.models import (
+    AccidentRecord,
+    DdcComplianceItem,
+    DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionSurcharge,
+    NotApprovedDriver,
     WorkersCompPolicy,
 )
 
@@ -136,3 +142,103 @@ class MedallionSurchargeForm(_StyledModelForm):
         if val < Decimal("0.00"):
             raise forms.ValidationError("Weekly surcharge amount cannot be negative.")
         return val
+
+
+class DdcComplianceItemForm(_StyledModelForm):
+    class Meta:
+        model = DdcComplianceItem
+        fields = [
+            "driver_name",
+            "driver_hack",
+            "medallion_no",
+            "status",
+            "first_requested_date",
+            "last_contacted_date",
+            "contact_history",
+            "notes",
+        ]
+        widgets = {
+            "first_requested_date": forms.DateInput(attrs={"type": "date"}),
+            "last_contacted_date": forms.DateInput(attrs={"type": "date"}),
+            "contact_history": forms.Textarea(attrs={"rows": 2}),
+            "notes": forms.Textarea(attrs={"rows": 2}),
+        }
+
+
+class NotApprovedDriverForm(_StyledModelForm):
+    class Meta:
+        model = NotApprovedDriver
+        fields = [
+            "driver_hack",
+            "driver_name",
+            "medallion_no",
+            "declined_date",
+            "reason",
+            "disposition",
+            "notes",
+        ]
+        widgets = {
+            "declined_date": forms.DateInput(attrs={"type": "date"}),
+            "notes": forms.Textarea(attrs={"rows": 2}),
+        }
+
+
+class AccidentRecordForm(_StyledModelForm):
+    accident_date_input = forms.DateField(
+        label="Accident Date (ET)",
+        widget=forms.DateInput(attrs={"type": "date"}),
+    )
+    accident_time_input = forms.TimeField(
+        label="Accident Time (ET)",
+        required=False,
+        widget=forms.TimeInput(attrs={"type": "time"}),
+    )
+
+    class Meta:
+        model = AccidentRecord
+        fields = [
+            "medallion_no",
+            "driver_hack",
+            "driver_name",
+            "accident_status",
+            "incident_type",
+            "secondary_note",
+            "lease_type",
+            "driver_role",
+        ]
+
+    def clean(self):
+        cleaned = super().clean()
+        d = cleaned.get("accident_date_input")
+        t = cleaned.get("accident_time_input") or dt_time(12, 0)
+        if d:
+            local_dt = datetime.combine(d, t, tzinfo=EASTERN_TZ)
+            cleaned["resolved_accident_datetime"] = local_dt.astimezone(dt_timezone.utc)
+            cleaned["resolved_accident_date"] = d
+        return cleaned
+
+
+class DriverWatchListEntryForm(_StyledModelForm):
+    ROLE_CHOICES = [
+        ("", "— Unknown —"),
+        ("PRIMARY", "Primary"),
+        ("SECONDARY", "Secondary"),
+    ]
+    driver_role = forms.ChoiceField(choices=ROLE_CHOICES, required=False)
+
+    class Meta:
+        model = DriverWatchListEntry
+        fields = [
+            "driver_hack",
+            "driver_name",
+            "driver_role",
+            "baseline_accidents",
+            "baseline_date",
+            "status",
+            "note_1",
+            "note_2",
+            "note_3",
+        ]
+        widgets = {
+            "baseline_date": forms.DateInput(attrs={"type": "date"}),
+        }

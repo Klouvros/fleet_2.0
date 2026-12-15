@@ -1,4 +1,5 @@
 import csv
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 import uuid
@@ -14,23 +15,32 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.models import CsuiteSettings
 from apps.insurance.forms import (
+    AccidentRecordForm,
+    DdcComplianceItemForm,
+    DriverWatchListEntryForm,
     InsuranceSettingsForm,
     LiabilityPolicyForm,
     MedallionSurchargeForm,
+    NotApprovedDriverForm,
     WorkersCompPolicyForm,
 )
 from apps.insurance.importers import (
+    import_accidents_file,
     import_hereford_statement,
     preload_insurance_workbook,
     preload_wc_workbook,
 )
 from apps.insurance.models import (
+    AccidentRecord,
+    DdcComplianceItem,
+    DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionSurcharge,
+    NotApprovedDriver,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
@@ -45,6 +55,10 @@ from apps.insurance.permissions import (
 )
 from apps.insurance.services import (
     _load_bekmans_insurance_maps,
+    build_accidents_analytics,
+    build_ddc_board,
+    build_not_approved_board,
+    build_peters_watch_list,
     build_surcharge_medallion_board,
     compute_liability_summary,
     compute_wc_summary,
@@ -53,8 +67,19 @@ from apps.insurance.services import (
 
 FINANCE_TABS = ("summary", "liability", "wc", "settings")
 WC_SUBS = ("policies", "allocation", "due")
-OPS_TABS = ("surcharges", "ddc", "not_approved", "accidents")
+OPS_TABS = ("surcharges", "ddc", "not_approved", "accidents", "peters_list")
+ACCIDENT_SUBS = ("summary", "worst_drivers", "log")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
 
 
 def _sanitize_csv(value) -> str:
@@ -181,7 +206,9 @@ def upload_statements_view(request):
                             request,
                             f"Preloaded Insurance.xlsx: {c['liability_policies']} Liability Policies, "
                             f"{c['medallion_links']} Medallion Links, {c['wc_due_items']} WC Due items, "
-                            f"{c['surcharges']} Surcharges.",
+                            f"{c['surcharges']} Surcharges, {c['ddc_items']} DDC items, "
+                            f"{c['not_approved_drivers']} Not Approved, {c['accidents']} Accidents, "
+                            f"{c['peters_watch_list']} Watch List entries.",
                         )
                     else:
                         res = preload_wc_workbook(staged_path, dry_run=False, actor=request.user)
@@ -597,29 +624,87 @@ def export_wc_csv(request):
 #    NEVER exposes broker commission %, fleet liability cost, or WC spend.
 # ============================================================================
 
+def _resolve_accident_date_range(request) -> tuple[str, date | None, date | None]:
+    preset = (request.GET.get("range") or "all").strip().lower()
+    today = eastern_today()
+    date_from = _parse_iso_date(request.GET.get("date_from"))
+    date_to = _parse_iso_date(request.GET.get("date_to"))
+    if date_from or date_to:
+        return "custom", date_from, date_to
+    if preset == "90d":
+        return "90d", today - timedelta(days=90), today
+    if preset == "12m":
+        return "12m", today - timedelta(days=365), today
+    if preset == "ytd":
+        return "ytd", date(today.year, 1, 1), today
+    return "all", None, None
+
+
 @insurance_ops_access
 @require_GET
 def ops_dashboard(request):
-    """Medallion-First Surcharges workspace (with Phase 2 scaffolding tabs)."""
+    """Unified 5-tab Insurance & Surcharges Operations console (Zero Finance secrets)."""
     tab = (request.GET.get("tab") or "surcharges").strip().lower()
     if tab not in OPS_TABS:
         tab = "surcharges"
 
-    filter_mode = (request.GET.get("filter") or "all").strip().lower()
     query = (request.GET.get("q") or "").strip()
-    board = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+    can_edit = user_can_edit_insurance_ops(request.user)
+    context: dict = {
+        "active_tab": tab,
+        "query": query,
+        "can_edit": can_edit,
+        "reason_choices": MedallionSurcharge.REASON_CHOICES,
+    }
 
-    return render(
-        request,
-        "insurance/ops_dashboard.html",
-        {
-            "active_tab": tab,
-            "board": board,
-            "query": query,
-            "can_edit": user_can_edit_insurance_ops(request.user),
-            "reason_choices": MedallionSurcharge.REASON_CHOICES,
-        },
-    )
+    if tab == "surcharges":
+        filter_mode = (request.GET.get("filter") or "all").strip().lower()
+        context["board"] = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+    elif tab == "ddc":
+        filter_mode = (request.GET.get("filter") or "open").strip().lower()
+        context["ddc"] = build_ddc_board(filter_mode=filter_mode, q=query)
+    elif tab == "not_approved":
+        filter_mode = (request.GET.get("filter") or "all").strip().lower()
+        context["not_approved"] = build_not_approved_board(filter_mode=filter_mode, q=query)
+    elif tab == "accidents":
+        acc_sub = (request.GET.get("sub") or "summary").strip().lower()
+        if acc_sub not in ACCIDENT_SUBS:
+            acc_sub = "summary"
+        range_preset, date_from, date_to = _resolve_accident_date_range(request)
+        status_f = (request.GET.get("status") or "").strip().upper()
+        lease_f = (request.GET.get("lease_type") or "").strip()
+        role_f = (request.GET.get("role") or "").strip()
+        cause_f = (request.GET.get("cause") or "").strip()
+        raw_page = (request.GET.get("page") or "1").strip()
+        page_num = int(raw_page) if raw_page.isdigit() else 1
+        context.update(
+            {
+                "acc_sub": acc_sub,
+                "range_preset": range_preset,
+                "date_from_str": date_from.isoformat() if date_from else "",
+                "date_to_str": date_to.isoformat() if date_to else "",
+                "status_filter": status_f,
+                "lease_filter": lease_f,
+                "role_filter": role_f,
+                "cause_filter": cause_f,
+                "accident_status_choices": AccidentRecord.AccidentStatus.choices,
+                "accidents": build_accidents_analytics(
+                    date_from=date_from,
+                    date_to=date_to,
+                    status_filter=status_f,
+                    lease_filter=lease_f,
+                    role_filter=role_f,
+                    cause_filter=cause_f,
+                    q=query,
+                    page_number=page_num,
+                ),
+            }
+        )
+    elif tab == "peters_list":
+        filter_mode = (request.GET.get("filter") or "all").strip().lower()
+        context["peters"] = build_peters_watch_list(filter_mode=filter_mode, q=query)
+
+    return render(request, "insurance/ops_dashboard.html", context)
 
 
 @insurance_ops_access
@@ -791,6 +876,568 @@ def export_surcharges_csv(request):
                 _sanitize_csv(", ".join(r["reason_labels"])),
                 r["earliest_expiration"].isoformat() if r["earliest_expiration"] else "",
                 _sanitize_csv("; ".join(flags)),
+            ]
+        )
+    return response
+
+
+# ============================================================================
+# 3. Phase 2 Ops CRUD, Actions, Accidents CSV Uploader & CSV Exports
+# ============================================================================
+
+def _ops_crud_form(request, *, form_class, instance=None, initial=None, title, back_url, audit_action, label_fn):
+    if request.method == "POST":
+        form = form_class(request.POST, instance=instance)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                if instance is None and hasattr(obj, "created_by"):
+                    obj.created_by = request.user
+                if hasattr(obj, "updated_by"):
+                    obj.updated_by = request.user
+                if isinstance(obj, AccidentRecord):
+                    obj.accident_datetime = form.cleaned_data["resolved_accident_datetime"]
+                    obj.accident_date = form.cleaned_data["resolved_accident_date"]
+                    obj.source = AccidentRecord.Source.MANUAL
+                obj.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="insurance_ops",
+                    record_id=str(obj.pk),
+                    action=audit_action,
+                    diff_json={"label": label_fn(obj)},
+                )
+            messages.success(request, f"Saved {label_fn(obj)}.")
+            return redirect(back_url)
+    else:
+        form = form_class(instance=instance, initial=initial or {})
+
+    return render(
+        request,
+        "insurance/ops_record_form.html",
+        {
+            "form": form,
+            "form_title": title,
+            "back_url": back_url,
+            "is_edit": instance is not None,
+        },
+    )
+
+
+# --- DDC List CRUD & Actions ---
+
+@insurance_ops_edit_required
+def ddc_create(request):
+    initial = {
+        "medallion_no": (request.GET.get("medallion") or "").strip().upper(),
+        "driver_hack": (request.GET.get("hack") or "").strip().upper(),
+        "driver_name": (request.GET.get("name") or "").strip(),
+        "first_requested_date": eastern_today(),
+    }
+    return _ops_crud_form(
+        request,
+        form_class=DdcComplianceItemForm,
+        initial=initial,
+        title="Add DDC Follow-Up",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=ddc",
+        audit_action="INSURANCE_DDC_CREATED",
+        label_fn=lambda o: f"DDC item for {o.driver_name}",
+    )
+
+
+@insurance_ops_edit_required
+def ddc_edit(request, pk: int):
+    obj = get_object_or_404(DdcComplianceItem, pk=pk)
+    return _ops_crud_form(
+        request,
+        form_class=DdcComplianceItemForm,
+        instance=obj,
+        title=f"Edit DDC Follow-Up: {obj.driver_name}",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=ddc",
+        audit_action="INSURANCE_DDC_UPDATED",
+        label_fn=lambda o: f"DDC item for {o.driver_name}",
+    )
+
+
+@insurance_ops_edit_required
+@require_POST
+def ddc_log_outreach(request, pk: int):
+    obj = get_object_or_404(DdcComplianceItem, pk=pk)
+    today = eastern_today()
+    new_status = (request.POST.get("status") or DdcComplianceItem.Status.MESSAGE_SENT).strip().upper()
+    if new_status not in (
+        DdcComplianceItem.Status.MESSAGE_SENT,
+        DdcComplianceItem.Status.NO_ANSWER,
+        DdcComplianceItem.Status.RECEIPT_ONLY,
+    ):
+        new_status = DdcComplianceItem.Status.MESSAGE_SENT
+    date_lbl = today.strftime("%m/%d/%y")
+    trail = (obj.contact_history or "").strip()
+    new_trail = f"{trail}, {date_lbl}" if trail else date_lbl
+    with transaction.atomic():
+        obj.status = new_status
+        obj.last_contacted_date = today
+        if not obj.first_requested_date:
+            obj.first_requested_date = today
+        obj.contact_history = new_trail
+        obj.updated_by = request.user
+        obj.save(
+            update_fields=[
+                "status",
+                "last_contacted_date",
+                "first_requested_date",
+                "contact_history",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=str(obj.pk),
+            action="INSURANCE_DDC_OUTREACH_LOGGED",
+            diff_json={"driver_name": obj.driver_name, "status": new_status, "date": date_lbl},
+        )
+    messages.success(request, f"Logged DDC outreach for {obj.driver_name} ({date_lbl}).")
+    return redirect(reverse("insurance:ops_dashboard") + "?tab=ddc")
+
+
+@insurance_ops_edit_required
+@require_POST
+def ddc_mark_received(request, pk: int):
+    obj = get_object_or_404(DdcComplianceItem, pk=pk)
+    with transaction.atomic():
+        obj.status = DdcComplianceItem.Status.COMPLETED
+        obj.completed_at = timezone.now()
+        obj.completed_by = request.user
+        obj.updated_by = request.user
+        obj.save(
+            update_fields=["status", "completed_at", "completed_by", "updated_by", "updated_at"]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=str(obj.pk),
+            action="INSURANCE_DDC_COMPLETED",
+            diff_json={"driver_name": obj.driver_name, "driver_hack": obj.driver_hack},
+        )
+    messages.success(request, f"Marked DDC received for {obj.driver_name}.")
+    return redirect(reverse("insurance:ops_dashboard") + "?tab=ddc")
+
+
+@insurance_ops_access
+@require_GET
+def export_ddc_csv(request):
+    ddc = build_ddc_board(
+        filter_mode=(request.GET.get("filter") or "open").strip().lower(),
+        q=(request.GET.get("q") or "").strip(),
+    )
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="insurance_ddc_list_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Driver Name",
+            "Hack",
+            "Medallion",
+            "Phone",
+            "Active in Bekman's",
+            "Status",
+            "First Requested",
+            "Last Contacted",
+            "Contact History",
+            "No DDC Surcharge",
+            "Notes",
+        ]
+    )
+    for r in ddc["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv(r["driver_name"]),
+                _sanitize_csv(r["driver_hack"]),
+                _sanitize_csv(r["live_medallion"]),
+                _sanitize_csv(r["phone"]),
+                "Yes" if r["is_active_driver"] else "No",
+                _sanitize_csv(r["status_label"]),
+                r["first_requested_date"].isoformat() if r["first_requested_date"] else "",
+                r["last_contacted_date"].isoformat() if r["last_contacted_date"] else "",
+                _sanitize_csv(r["contact_history"]),
+                "Yes" if r["has_no_ddc_surcharge"] else "No",
+                _sanitize_csv(r["notes"]),
+            ]
+        )
+    return response
+
+
+# --- Not Approved Drivers CRUD & Actions ---
+
+@insurance_ops_edit_required
+def not_approved_create(request):
+    initial = {
+        "driver_hack": (request.GET.get("hack") or "").strip().upper(),
+        "driver_name": (request.GET.get("name") or "").strip(),
+        "medallion_no": (request.GET.get("medallion") or "").strip().upper(),
+        "declined_date": eastern_today(),
+    }
+    return _ops_crud_form(
+        request,
+        form_class=NotApprovedDriverForm,
+        initial=initial,
+        title="Add Carrier-Declined (Not Approved) Driver",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=not_approved",
+        audit_action="INSURANCE_NOT_APPROVED_CREATED",
+        label_fn=lambda o: f"Not Approved Driver {o.driver_name} ({o.driver_hack})",
+    )
+
+
+@insurance_ops_edit_required
+def not_approved_edit(request, pk: int):
+    obj = get_object_or_404(NotApprovedDriver, pk=pk)
+    return _ops_crud_form(
+        request,
+        form_class=NotApprovedDriverForm,
+        instance=obj,
+        title=f"Edit Not Approved Driver: {obj.driver_name}",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=not_approved",
+        audit_action="INSURANCE_NOT_APPROVED_UPDATED",
+        label_fn=lambda o: f"Not Approved Driver {o.driver_name} ({o.driver_hack})",
+    )
+
+
+@insurance_ops_edit_required
+@require_POST
+def not_approved_set_disposition(request, pk: int):
+    obj = get_object_or_404(NotApprovedDriver, pk=pk)
+    disp = (request.POST.get("disposition") or "").strip().upper()
+    valid = {c[0] for c in NotApprovedDriver.Disposition.choices}
+    if disp not in valid:
+        messages.error(request, "Invalid disposition.")
+        return redirect(reverse("insurance:ops_dashboard") + "?tab=not_approved")
+    old_disp = obj.disposition
+    with transaction.atomic():
+        obj.disposition = disp
+        obj.updated_by = request.user
+        obj.save(update_fields=["disposition", "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=str(obj.pk),
+            action="INSURANCE_NOT_APPROVED_DISPOSITION_CHANGED",
+            diff_json={
+                "driver_hack": obj.driver_hack,
+                "disposition": {"old": old_disp, "new": disp},
+            },
+        )
+    messages.success(request, f"Updated {obj.driver_name} to {obj.get_disposition_display()}.")
+    return redirect(reverse("insurance:ops_dashboard") + "?tab=not_approved")
+
+
+@insurance_ops_access
+@require_GET
+def export_not_approved_csv(request):
+    na = build_not_approved_board(
+        filter_mode=(request.GET.get("filter") or "all").strip().lower(),
+        q=(request.GET.get("q") or "").strip(),
+    )
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="insurance_not_approved_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Driver Name",
+            "Hack",
+            "Medallion at Decline",
+            "Still Active in Fleet",
+            "Live Medallion",
+            "Declined Date",
+            "Reason",
+            "Disposition",
+            "Notes",
+        ]
+    )
+    for r in na["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv(r["driver_name"]),
+                _sanitize_csv(r["driver_hack"]),
+                _sanitize_csv(r["medallion_no"]),
+                "YES - ALERT" if r["is_still_active_in_fleet"] else "No",
+                _sanitize_csv(r["live_medallion"]),
+                r["declined_date"].isoformat() if r["declined_date"] else "",
+                _sanitize_csv(r["reason"]),
+                _sanitize_csv(r["disposition_label"]),
+                _sanitize_csv(r["notes"]),
+            ]
+        )
+    return response
+
+
+# --- Accidents CRUD, CSV Uploader & Export ---
+
+@insurance_ops_edit_required
+def accident_create(request):
+    initial = {
+        "accident_date_input": eastern_today(),
+        "medallion_no": (request.GET.get("medallion") or "").strip().upper(),
+        "driver_hack": (request.GET.get("hack") or "").strip().upper(),
+        "driver_name": (request.GET.get("name") or "").strip(),
+    }
+    return _ops_crud_form(
+        request,
+        form_class=AccidentRecordForm,
+        initial=initial,
+        title="Log Accident Record",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=accidents&sub=log",
+        audit_action="INSURANCE_ACCIDENT_LOGGED",
+        label_fn=lambda o: f"Accident {o.accident_date} ({o.medallion_no or o.driver_hack})",
+    )
+
+
+@insurance_ops_edit_required
+def accidents_upload_view(request):
+    """Dry-Run Preview -> Commit uploader for Bekman's Accidents CSV/XLSX exports (Ops EDIT)."""
+    preview_data = None
+    staged_token = ""
+    staged_filename = ""
+    staged_ext = ".csv"
+
+    if request.method == "POST":
+        step = (request.POST.get("step") or "preview").strip().lower()
+        if step == "commit":
+            token = (request.POST.get("staged_token") or "").strip()
+            ext = (request.POST.get("staged_ext") or ".csv").strip().lower()
+            if ext not in (".csv", ".xlsx"):
+                ext = ".csv"
+            if not token or token != request.session.get("ins_acc_staged_token", ""):
+                messages.error(request, "Upload preview expired. Please upload again.")
+                return redirect("insurance:accidents_upload")
+            staged_path = _staged_upload_dir() / f"{token}{ext}"
+            if not staged_path.is_file():
+                messages.error(request, "Staged file not found. Please upload again.")
+                return redirect("insurance:accidents_upload")
+            orig_name = request.session.get("ins_acc_staged_name", f"accidents{ext}")
+            try:
+                res = import_accidents_file(staged_path, orig_name, dry_run=False, actor=request.user)
+                messages.success(
+                    request,
+                    f"Imported Accidents: {res['new_count']} new records added "
+                    f"({res['duplicate_count']} existing duplicates skipped).",
+                )
+            except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+                messages.error(request, f"Accidents import failed: {exc}")
+                return redirect("insurance:accidents_upload")
+            finally:
+                staged_path.unlink(missing_ok=True)
+                request.session.pop("ins_acc_staged_token", None)
+                request.session.pop("ins_acc_staged_name", None)
+            return redirect(reverse("insurance:ops_dashboard") + "?tab=accidents")
+
+        uploaded = request.FILES.get("accidents_file")
+        if not uploaded:
+            messages.error(request, "Select a .csv or .xlsx Accidents export file.")
+            return redirect("insurance:accidents_upload")
+        low_name = uploaded.name.lower()
+        if not (low_name.endswith(".csv") or low_name.endswith(".xlsx")):
+            messages.error(request, "Only .csv and .xlsx files are supported.")
+            return redirect("insurance:accidents_upload")
+        ext = ".xlsx" if low_name.endswith(".xlsx") else ".csv"
+        token = uuid.uuid4().hex
+        staged_path = _staged_upload_dir() / f"{token}{ext}"
+        with staged_path.open("wb") as out:
+            for chunk in uploaded.chunks():
+                out.write(chunk)
+        try:
+            preview_data = import_accidents_file(staged_path, uploaded.name, dry_run=True, actor=request.user)
+            request.session["ins_acc_staged_token"] = token
+            request.session["ins_acc_staged_name"] = uploaded.name
+            staged_token = token
+            staged_filename = uploaded.name
+            staged_ext = ext
+        except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+            staged_path.unlink(missing_ok=True)
+            messages.error(request, f"Could not parse Accidents file: {exc}")
+            return redirect("insurance:accidents_upload")
+
+    return render(
+        request,
+        "insurance/accidents_upload.html",
+        {
+            "preview_data": preview_data,
+            "staged_token": staged_token,
+            "staged_filename": staged_filename,
+            "staged_ext": staged_ext,
+        },
+    )
+
+
+@insurance_ops_access
+@require_GET
+def export_accidents_csv(request):
+    _preset, date_from, date_to = _resolve_accident_date_range(request)
+    qs = AccidentRecord.objects.all().order_by("-accident_datetime", "-id")
+    if date_from:
+        qs = qs.filter(accident_date__gte=date_from)
+    if date_to:
+        qs = qs.filter(accident_date__lte=date_to)
+    status_f = (request.GET.get("status") or "").strip().upper()
+    if status_f:
+        qs = qs.filter(accident_status=status_f)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="insurance_accidents_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Accident Date/Time (ET)",
+            "Medallion",
+            "Driver Hack",
+            "Driver Name",
+            "Status",
+            "Incident Type",
+            "Secondary Note",
+            "Lease Type",
+            "Driver Role",
+            "Source",
+        ]
+    )
+    for rec in qs:
+        writer.writerow(
+            [
+                format_est_datetime(rec.accident_datetime),
+                _sanitize_csv(rec.medallion_no),
+                _sanitize_csv(rec.driver_hack),
+                _sanitize_csv(rec.driver_name),
+                _sanitize_csv(rec.get_accident_status_display()),
+                _sanitize_csv(rec.incident_type),
+                _sanitize_csv(rec.secondary_note),
+                _sanitize_csv(rec.lease_type),
+                _sanitize_csv(rec.driver_role),
+                _sanitize_csv(rec.get_source_display()),
+            ]
+        )
+    return response
+
+
+# --- Peter's Watch List CRUD, Reset Baseline & Export ---
+
+@insurance_ops_edit_required
+def watch_list_create(request):
+    raw_hack = (request.GET.get("hack") or "").strip().upper()
+    raw_base = (request.GET.get("baseline") or "").strip()
+    if raw_base.isdigit():
+        baseline_val = int(raw_base)
+    elif raw_hack:
+        baseline_val = AccidentRecord.objects.filter(driver_hack=raw_hack).count()
+    else:
+        baseline_val = 0
+    initial = {
+        "driver_hack": raw_hack,
+        "driver_name": (request.GET.get("name") or "").strip(),
+        "baseline_accidents": baseline_val,
+        "baseline_date": eastern_today(),
+    }
+    return _ops_crud_form(
+        request,
+        form_class=DriverWatchListEntryForm,
+        initial=initial,
+        title="Add Driver to Peter's Watch List",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=peters_list",
+        audit_action="INSURANCE_WATCH_LIST_CREATED",
+        label_fn=lambda o: f"Watch List entry for {o.driver_name} ({o.driver_hack})",
+    )
+
+
+@insurance_ops_edit_required
+def watch_list_edit(request, pk: int):
+    obj = get_object_or_404(DriverWatchListEntry, pk=pk)
+    return _ops_crud_form(
+        request,
+        form_class=DriverWatchListEntryForm,
+        instance=obj,
+        title=f"Edit Watch List: {obj.driver_name}",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=peters_list",
+        audit_action="INSURANCE_WATCH_LIST_UPDATED",
+        label_fn=lambda o: f"Watch List entry for {o.driver_name} ({o.driver_hack})",
+    )
+
+
+@insurance_ops_edit_required
+@require_POST
+def watch_list_reset_baseline(request, pk: int):
+    obj = get_object_or_404(DriverWatchListEntry, pk=pk)
+    current_total = AccidentRecord.objects.filter(driver_hack=obj.driver_hack).count()
+    old_base = obj.baseline_accidents
+    today = eastern_today()
+    with transaction.atomic():
+        obj.baseline_accidents = current_total
+        obj.baseline_date = today
+        obj.updated_by = request.user
+        obj.save(update_fields=["baseline_accidents", "baseline_date", "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=str(obj.pk),
+            action="INSURANCE_WATCH_LIST_BASELINE_RESET",
+            diff_json={
+                "driver_hack": obj.driver_hack,
+                "baseline_accidents": {"old": old_base, "new": current_total},
+            },
+        )
+    messages.success(
+        request,
+        f"Reset baseline for {obj.driver_name} from {old_base} to {current_total} accidents.",
+    )
+    return redirect(reverse("insurance:ops_dashboard") + "?tab=peters_list")
+
+
+@insurance_ops_access
+@require_GET
+def export_watch_list_csv(request):
+    wl = build_peters_watch_list(
+        filter_mode=(request.GET.get("filter") or "all").strip().lower(),
+        q=(request.GET.get("q") or "").strip(),
+    )
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="insurance_peters_watch_list_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Driver Name",
+            "Hack",
+            "Role",
+            "Current Medallion",
+            "Active in Fleet",
+            "Baseline Accidents",
+            "Total Accidents",
+            "New Accidents",
+            "Claims",
+            "Last Accident",
+            "Status",
+            "Note 1",
+            "Note 2",
+            "Note 3",
+        ]
+    )
+    for r in wl["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv(r["driver_name"]),
+                _sanitize_csv(r["driver_hack"]),
+                _sanitize_csv(r["driver_role"]),
+                _sanitize_csv(r["current_medallion"]),
+                "Yes" if r["is_active_in_fleet"] else "No",
+                r["baseline_accidents"],
+                r["total_accidents"],
+                r["new_accidents"],
+                r["total_claims"],
+                r["last_accident_date"].isoformat() if r["last_accident_date"] else "",
+                _sanitize_csv(r["status_label"]),
+                _sanitize_csv(r["note_1"]),
+                _sanitize_csv(r["note_2"]),
+                _sanitize_csv(r["note_3"]),
             ]
         )
     return response

@@ -63,6 +63,11 @@
                                 New Profile
                             </span>
                         {% endif %}
+                        {% if item.not_approved_alert %}
+                            <div class="w-full mt-0.5 rounded border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-800" data-not-approved-warning="true">
+                                CARRIER NOT APPROVED: {{ item.not_approved_alert.driver_name }} ({{ item.not_approved_alert.driver_hack }}) &mdash; {{ item.not_approved_alert.reason }}
+                            </div>
+                        {% endif %}
                     {% else %}
                         <span class="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[11px] bg-red-100 text-red-900 border border-red-200">
                             - REM {{ item.hack_license }}{% if item.driver_name_snapshot %} ({{ item.driver_name_snapshot }}){% endif %}

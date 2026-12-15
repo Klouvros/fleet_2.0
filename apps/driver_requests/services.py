@@ -619,6 +619,16 @@ def enrich_requests_with_live_bekmans(
     except DatabaseError:
         exact_hacks_by_med, base_hacks_by_med = {}, {}
 
+    from apps.insurance.services import get_not_approved_alerts_map
+
+    all_hacks = [
+        (item.hack_license or "").strip().upper()
+        for req in requests_list
+        for item in req.items.all()
+        if (item.hack_license or "").strip()
+    ]
+    not_approved_map = get_not_approved_alerts_map(all_hacks)
+
     for req in requests_list:
         med_key = (req.medallion_no or "").strip().upper()
         exact_hacks = exact_hacks_by_med.get(med_key, set())
@@ -628,6 +638,11 @@ def enrich_requests_with_live_bekmans(
         pending_descriptions: list[str] = []
         for item in items:
             item_hack = (item.hack_license or "").strip().upper()
+            item.not_approved_alert = (
+                not_approved_map.get(item_hack)
+                if item.action == DriverChangeItem.Action.ADD and item_hack
+                else None
+            )
             present = _hack_matches_rate_card(item_hack, exact_hacks, base_hacks)
             if item.action == DriverChangeItem.Action.ADD:
                 item.live_bekmans_synced = bool(item_hack and present)

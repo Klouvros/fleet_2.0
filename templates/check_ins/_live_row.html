@@ -49,6 +49,13 @@
                     {{ record.driver_role_snapshot }}
                 </span>
             {% endif %}
+            {% if record.not_approved_alert %}
+                <span title="{{ record.not_approved_alert.reason }}"
+                      data-not-approved-badge="true"
+                      class="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold bg-red-600 text-white">
+                    Insurance: Not Approved
+                </span>
+            {% endif %}
         </div>
         {% if record.phone %}
             <div class="mt-0.5 text-xs text-slate-500">{{ record.phone }}</div>

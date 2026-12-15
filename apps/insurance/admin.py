@@ -1,10 +1,14 @@
 from django.contrib import admin
 
 from apps.insurance.models import (
+    AccidentRecord,
+    DdcComplianceItem,
+    DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
     MedallionSurcharge,
+    NotApprovedDriver,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
@@ -88,3 +92,31 @@ class MedallionSurchargeAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "is_new_quote_pending")
     search_fields = ("medallion_no", "driver_name", "driver_hack", "reason_detail")
+
+
+@admin.register(DdcComplianceItem)
+class DdcComplianceItemAdmin(admin.ModelAdmin):
+    list_display = ("driver_name", "driver_hack", "medallion_no", "status", "last_contacted_date")
+    list_filter = ("status",)
+    search_fields = ("driver_name", "driver_hack", "medallion_no")
+
+
+@admin.register(NotApprovedDriver)
+class NotApprovedDriverAdmin(admin.ModelAdmin):
+    list_display = ("driver_name", "driver_hack", "medallion_no", "disposition", "declined_date")
+    list_filter = ("disposition",)
+    search_fields = ("driver_name", "driver_hack", "medallion_no", "reason")
+
+
+@admin.register(AccidentRecord)
+class AccidentRecordAdmin(admin.ModelAdmin):
+    list_display = ("accident_date", "medallion_no", "driver_name", "driver_hack", "accident_status", "incident_type")
+    list_filter = ("accident_status", "lease_type", "driver_role", "source")
+    search_fields = ("medallion_no", "driver_name", "driver_hack", "incident_type", "secondary_note")
+
+
+@admin.register(DriverWatchListEntry)
+class DriverWatchListEntryAdmin(admin.ModelAdmin):
+    list_display = ("driver_name", "driver_hack", "driver_role", "baseline_accidents", "status")
+    list_filter = ("status", "driver_role")
+    search_fields = ("driver_name", "driver_hack", "note_1", "note_2", "note_3")

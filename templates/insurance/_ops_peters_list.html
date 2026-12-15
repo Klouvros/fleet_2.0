@@ -1,0 +1,150 @@
+{% with k=peters.kpis %}
+<div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Watch List Total</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.total_count }}</div>
+    </div>
+    <div class="rounded-xl border p-3.5 shadow-sm {% if k.new_accidents_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-800">Has New Accidents</div>
+        <div class="mt-1 text-2xl font-bold text-amber-900">{{ k.new_accidents_count }}</div>
+    </div>
+    <div class="rounded-xl border p-3.5 shadow-sm {% if k.high_alert_count > 0 %}bg-red-50 border-red-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-red-800">High Alert (&ge;3 New)</div>
+        <div class="mt-1 text-2xl font-bold text-red-900">{{ k.high_alert_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active in Fleet</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.active_in_fleet_count }}</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Removed / Cleared</div>
+        <div class="mt-1 text-2xl font-bold text-slate-600">{{ k.removed_cleared_count }}</div>
+    </div>
+</div>
+
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if peters.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ k.total_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if peters.filter_mode == 'new_accidents' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+                New Accidents &gt; 0 ({{ k.new_accidents_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=high_alert{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if peters.filter_mode == 'high_alert' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+                High Alert &ge; 3 ({{ k.high_alert_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=active_in_fleet{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if peters.filter_mode == 'active_in_fleet' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Active in Fleet ({{ k.active_in_fleet_count }})
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=removed_cleared{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if peters.filter_mode == 'removed_cleared' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Removed / Cleared ({{ k.removed_cleared_count }})
+            </a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="peters_list">
+                <input type="hidden" name="filter" value="{{ peters.filter_mode }}">
+                <input type="search" name="q" value="{{ query }}" placeholder="Search driver, hack, notes..."
+                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs">
+                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700">Search</button>
+            </form>
+            {% if can_edit %}
+                <a href="{% url 'insurance:watch_list_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add to Watch List</a>
+            {% endif %}
+            <a href="{% url 'insurance:export_watch_list' %}?filter={{ peters.filter_mode }}&q={{ query|urlencode }}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-4 py-2.5">Driver / Hack</th>
+                    <th class="px-4 py-2.5">Medallion &amp; Role</th>
+                    <th class="px-4 py-2.5 text-right">Baseline &rarr; Total</th>
+                    <th class="px-4 py-2.5 text-right">New Accidents</th>
+                    <th class="px-4 py-2.5">Status &amp; Notes</th>
+                    {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in peters.rows %}
+                    <tr class="hover:bg-slate-50 {% if row.new_accidents >= 3 %}bg-red-50/50{% elif row.new_accidents > 0 %}bg-amber-50/40{% endif %}">
+                        <td class="px-4 py-2.5 align-top">
+                            <div class="font-semibold text-slate-900">{{ row.driver_name }}</div>
+                            <div class="text-xs font-mono text-slate-500">{{ row.driver_hack }}</div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            <div class="font-mono font-semibold text-slate-800">{{ row.current_medallion|default:"—" }}</div>
+                            <div class="text-[11px] text-slate-500">
+                                {% if row.is_active_in_fleet %}<span class="text-emerald-700 font-semibold">Active</span>{% else %}Inactive{% endif %}
+                                {% if row.driver_role %}&middot; {{ row.driver_role }}{% endif %}
+                            </div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono text-xs">
+                            <div class="text-slate-800 font-semibold">{{ row.baseline_accidents }} &rarr; {{ row.total_accidents }}</div>
+                            <div class="text-[11px] text-slate-400">{{ row.total_claims }} claims</div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono">
+                            {% if row.new_accidents >= 3 %}
+                                <span class="px-2 py-0.5 rounded bg-red-600 text-white text-xs font-bold">+{{ row.new_accidents }}</span>
+                            {% elif row.new_accidents > 0 %}
+                                <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-xs font-bold">+{{ row.new_accidents }}</span>
+                            {% else %}
+                                <span class="text-xs text-slate-400">0</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs space-y-1">
+                            <div class="flex flex-wrap gap-1">
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700">{{ row.status_label }}</span>
+                                {% if row.has_active_surcharge %}<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 text-[10px] font-semibold">Surcharged</span>{% endif %}
+                                {% if row.not_approved %}<span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">Not Approved</span>{% endif %}
+                            </div>
+                            {% if row.note_1 %}<div class="text-slate-700">{{ row.note_1 }}</div>{% endif %}
+                            {% if row.note_2 %}<div class="text-slate-500">{{ row.note_2 }}</div>{% endif %}
+                            {% if row.note_3 %}<div class="text-slate-500">{{ row.note_3 }}</div>{% endif %}
+                        </td>
+                        {% if can_edit %}
+                            <td class="px-4 py-2.5 align-top text-right text-xs">
+                                <div class="flex flex-wrap justify-end gap-1.5">
+                                    {% if row.new_accidents > 0 %}
+                                        <form method="post" action="{% url 'insurance:watch_list_reset_baseline' row.id %}">
+                                            {% csrf_token %}
+                                            <button type="submit" class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold">Reset Baseline</button>
+                                        </form>
+                                    {% endif %}
+                                    {% if row.current_medallion %}
+                                        <button type="button"
+                                                hx-get="{% url 'insurance:surcharge_drawer' row.current_medallion %}"
+                                                hx-target="#surcharge-drawer-body"
+                                                hx-swap="innerHTML"
+                                                onclick="window.openSurchargeDrawer()"
+                                                class="px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold">+ Surcharge</button>
+                                    {% endif %}
+                                    {% if not row.not_approved %}
+                                        <a href="{% url 'insurance:not_approved_create' %}?hack={{ row.driver_hack|urlencode }}&name={{ row.driver_name|urlencode }}&medallion={{ row.current_medallion|urlencode }}"
+                                           class="px-2 py-1 rounded bg-red-50 border border-red-200 text-red-700 font-semibold hover:bg-red-100">Move to Not Approved</a>
+                                    {% endif %}
+                                    <a href="{% url 'insurance:watch_list_edit' row.id %}" class="px-2 py-1 rounded border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50">Edit</a>
+                                </div>
+                            </td>
+                        {% endif %}
+                    </tr>
+                {% empty %}
+                    <tr><td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No drivers on Peter's Watch List match this filter.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endwith %}
