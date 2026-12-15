@@ -7,7 +7,7 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib import messages
 from django.db import transaction
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -38,7 +38,14 @@ from apps.csuite.models import (
     VehicleLoan,
 )
 from apps.csuite.permissions import csuite_edit_required, user_can_edit_csuite
-from apps.csuite.services import compute_csuite_snapshot
+from apps.csuite.services import (
+    build_medallion_reconciliation_matrix,
+    compute_csuite_snapshot,
+    compute_loan_preview,
+    lookup_bekmans_asset,
+    safe_sync_csuite_medallions_from_bekmans,
+    sync_csuite_medallions_from_bekmans,
+)
 from apps.csuite.weekly_services import (
     build_driver_health_context,
     build_weekly_report_context,
@@ -46,6 +53,7 @@ from apps.csuite.weekly_services import (
     compute_per_medallion_weekly_pnl,
     get_curb_settlements_and_chargebacks,
 )
+from apps.tif.services import sync_tif_enrollments_from_bekmans
 
 VALID_TABS = (
     "summary",
@@ -56,6 +64,7 @@ VALID_TABS = (
     "budget",
     "loans",
     "ownership",
+    "medallions",
     "growth",
 )
 VALID_WEEKLY_PNL_SUBS = ("ledger", "settlements", "chargebacks")
@@ -90,11 +99,12 @@ def _staged_workbook_dir() -> Path:
 @require_module_access("csuite")
 @require_GET
 def dashboard(request):
-    """Unified 9-tab C-Suite Financials console (Phase 1 + Phase 2 live weekly analytics)."""
+    """Unified 10-tab C-Suite Financials console (Phase 1 + Phase 2 + Fleet Medallions Tie-In)."""
     tab = (request.GET.get("tab") or "summary").strip().lower()
     if tab not in VALID_TABS:
         tab = "summary"
 
+    safe_sync_csuite_medallions_from_bekmans()
     snapshot = compute_csuite_snapshot()
     can_edit = user_can_edit_csuite(request.user)
     is_superuser = bool(request.user.is_superuser)
@@ -278,6 +288,14 @@ def dashboard(request):
             }
         )
 
+    elif tab == "medallions":
+        filter_mode = (request.GET.get("filter") or "all").strip().lower()
+        context["medallions_matrix"] = build_medallion_reconciliation_matrix(
+            filter_mode=filter_mode,
+            query=query,
+            snapshot=snapshot,
+        )
+
     elif tab == "growth":
         context["settings_form"] = CsuiteSettingsForm(instance=snapshot["settings"])
 
@@ -434,6 +452,7 @@ def _crud_form_view(
     *,
     form_class,
     instance=None,
+    initial: dict | None = None,
     title: str,
     back_url: str,
     audit_action: str,
@@ -458,7 +477,7 @@ def _crud_form_view(
             messages.success(request, f"Saved {record_label_fn(obj)}.")
             return redirect(back_url)
     else:
-        form = form_class(instance=instance)
+        form = form_class(instance=instance, initial=initial or {})
 
     return render(
         request,
@@ -469,6 +488,94 @@ def _crud_form_view(
             "back_url": back_url,
             "delete_url": delete_url,
             "is_edit": instance is not None,
+        },
+    )
+
+
+def _extract_loan_preview_params(form, loan_type: str) -> dict:
+    """Build initial preview parameter dict from bound POST or unbound initial/instance."""
+    params: dict = {}
+    for name in form.fields:
+        if form.is_bound:
+            params[name] = form.data.get(name, "")
+        else:
+            val = form.initial.get(name)
+            if val is None and getattr(form.instance, "pk", None):
+                val = getattr(form.instance, name, "")
+            if hasattr(val, "isoformat"):
+                val = val.isoformat()
+            params[name] = "" if val is None else str(val)
+    return params
+
+
+def _loan_form_view(
+    request,
+    *,
+    loan_type: str,
+    form_class,
+    instance=None,
+    initial: dict | None = None,
+    title: str,
+    back_url: str,
+    audit_action: str,
+    record_label_fn,
+    delete_url: str = "",
+):
+    if request.method == "POST":
+        form = form_class(request.POST, instance=instance)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                if hasattr(obj, "updated_by"):
+                    obj.updated_by = request.user
+                obj.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="csuite",
+                    record_id=str(obj.pk),
+                    action=audit_action,
+                    diff_json={"label": record_label_fn(obj)},
+                )
+            messages.success(request, f"Saved {record_label_fn(obj)}.")
+            return redirect(back_url)
+    else:
+        form = form_class(instance=instance, initial=initial or {})
+
+    primary_names = getattr(form_class, "PRIMARY_FIELDS", tuple(form.fields.keys()))
+    advanced_names = getattr(form_class, "ADVANCED_FIELDS", ())
+    primary_fields = [form[n] for n in primary_names if n in form.fields]
+    advanced_fields = [form[n] for n in advanced_names if n in form.fields]
+
+    has_advanced_errors = any(form[n].errors for n in advanced_names if n in form.fields)
+    has_advanced_values = False
+    if instance is not None and instance.pk:
+        for n in advanced_names:
+            if n == "custom_loan_amount" and form.initial.get("custom_loan_amount"):
+                has_advanced_values = True
+            elif hasattr(instance, n):
+                v = getattr(instance, n, None)
+                if v is not None and str(v) not in ("", "0", "0.00", "0.00000", "False"):
+                    if n not in ("loan_amount", "down_payment"):
+                        has_advanced_values = True
+
+    initial_preview = compute_loan_preview(loan_type, _extract_loan_preview_params(form, loan_type))
+
+    return render(
+        request,
+        "csuite/loan_form.html",
+        {
+            "form": form,
+            "loan_type": loan_type,
+            "primary_fields": primary_fields,
+            "advanced_fields": advanced_fields,
+            "has_advanced_errors": has_advanced_errors,
+            "has_advanced_values": has_advanced_values,
+            "initial_preview": initial_preview,
+            "form_title": title,
+            "back_url": back_url,
+            "delete_url": delete_url,
+            "is_edit": instance is not None,
+            "cfg": CsuiteSettings.get_solo(),
         },
     )
 
@@ -536,9 +643,18 @@ def budget_delete(request, pk: int):
 
 @csuite_edit_required
 def medallion_loan_create(request):
-    return _crud_form_view(
+    initial: dict = {}
+    med = (request.GET.get("medallion") or "").strip().upper()
+    if med:
+        initial["medallion_no"] = med
+        asset = lookup_bekmans_asset(medallion=med)
+        if asset.get("found") and asset.get("company"):
+            initial["company"] = asset["company"]
+    return _loan_form_view(
         request,
+        loan_type="medallion",
         form_class=MedallionLoanForm,
+        initial=initial,
         title="Add Medallion Loan",
         back_url=reverse("csuite:dashboard") + "?tab=loans&sub=medallion",
         audit_action="CSUITE_MEDALLION_LOAN_CREATED",
@@ -549,8 +665,9 @@ def medallion_loan_create(request):
 @csuite_edit_required
 def medallion_loan_edit(request, pk: int):
     obj = get_object_or_404(MedallionLoan, pk=pk)
-    return _crud_form_view(
+    return _loan_form_view(
         request,
+        loan_type="medallion",
         form_class=MedallionLoanForm,
         instance=obj,
         title=f"Edit Medallion Loan: {obj.medallion_no}",
@@ -578,9 +695,29 @@ def medallion_loan_delete(request, pk: int):
 
 @csuite_edit_required
 def vehicle_loan_create(request):
-    return _crud_form_view(
+    initial: dict = {}
+    vin = (request.GET.get("vin") or "").strip().upper()
+    med = (request.GET.get("medallion") or "").strip().upper()
+    if vin:
+        initial["vin"] = vin
+        asset = lookup_bekmans_asset(vin=vin)
+    elif med:
+        asset = lookup_bekmans_asset(medallion=med)
+        if asset.get("found") and asset.get("vin"):
+            initial["vin"] = asset["vin"]
+    else:
+        asset = {}
+    if asset.get("found"):
+        for k in ("vehicle_year", "make", "model", "is_wav"):
+            if asset.get(k) not in (None, ""):
+                initial[k] = asset[k]
+        if asset.get("company"):
+            initial["holding_corp"] = asset["company"]
+    return _loan_form_view(
         request,
+        loan_type="vehicle",
         form_class=VehicleLoanForm,
+        initial=initial,
         title="Add Vehicle Loan",
         back_url=reverse("csuite:dashboard") + "?tab=loans&sub=vehicle",
         audit_action="CSUITE_VEHICLE_LOAN_CREATED",
@@ -591,8 +728,9 @@ def vehicle_loan_create(request):
 @csuite_edit_required
 def vehicle_loan_edit(request, pk: int):
     obj = get_object_or_404(VehicleLoan, pk=pk)
-    return _crud_form_view(
+    return _loan_form_view(
         request,
+        loan_type="vehicle",
         form_class=VehicleLoanForm,
         instance=obj,
         title=f"Edit Vehicle Loan: {obj.vin}",
@@ -620,8 +758,9 @@ def vehicle_loan_delete(request, pk: int):
 
 @csuite_edit_required
 def sba_loan_create(request):
-    return _crud_form_view(
+    return _loan_form_view(
         request,
+        loan_type="sba",
         form_class=SbaLoanForm,
         title="Add SBA Loan",
         back_url=reverse("csuite:dashboard") + "?tab=loans&sub=sba",
@@ -633,8 +772,9 @@ def sba_loan_create(request):
 @csuite_edit_required
 def sba_loan_edit(request, pk: int):
     obj = get_object_or_404(SbaLoan, pk=pk)
-    return _crud_form_view(
+    return _loan_form_view(
         request,
+        loan_type="sba",
         form_class=SbaLoanForm,
         instance=obj,
         title=f"Edit SBA Loan: {obj.loan_number}",
@@ -662,9 +802,17 @@ def sba_loan_delete(request, pk: int):
 
 @csuite_edit_required
 def distribution_create(request):
+    initial: dict = {}
+    med = (request.GET.get("medallion") or "").strip().upper()
+    if med:
+        initial["medallion_no"] = med
+        asset = lookup_bekmans_asset(medallion=med)
+        if asset.get("found") and asset.get("company"):
+            initial["corporation"] = asset["company"]
     return _crud_form_view(
         request,
         form_class=MedallionDistributionForm,
+        initial=initial,
         title="Add Medallion Distribution",
         back_url=reverse("csuite:dashboard") + "?tab=ownership&sub=distributions",
         audit_action="CSUITE_DISTRIBUTION_CREATED",
@@ -675,12 +823,18 @@ def distribution_create(request):
 @csuite_edit_required
 def distribution_edit(request, pk: int):
     obj = get_object_or_404(MedallionDistribution, pk=pk)
+    next_tab = (request.GET.get("next") or "").strip().lower()
+    back_url = (
+        reverse("csuite:dashboard") + "?tab=medallions"
+        if next_tab == "medallions"
+        else reverse("csuite:dashboard") + "?tab=ownership&sub=distributions"
+    )
     return _crud_form_view(
         request,
         form_class=MedallionDistributionForm,
         instance=obj,
         title=f"Edit Distribution: {obj.medallion_no}",
-        back_url=reverse("csuite:dashboard") + "?tab=ownership&sub=distributions",
+        back_url=back_url,
         audit_action="CSUITE_DISTRIBUTION_UPDATED",
         record_label_fn=lambda o: f"Distribution {o.medallion_no}",
         delete_url=reverse("csuite:distribution_delete", args=[obj.pk]),
@@ -702,11 +856,25 @@ def distribution_delete(request, pk: int):
 
 @csuite_edit_required
 def ownership_create(request):
+    initial: dict = {}
+    med = (request.GET.get("medallion") or "").strip().upper()
+    if med:
+        initial["medallion_no"] = med
+        asset = lookup_bekmans_asset(medallion=med)
+        if asset.get("found") and asset.get("company"):
+            initial["corporation"] = asset["company"]
+    next_tab = (request.GET.get("next") or "").strip().lower()
+    back_url = (
+        reverse("csuite:dashboard") + "?tab=medallions"
+        if next_tab == "medallions"
+        else reverse("csuite:dashboard") + "?tab=ownership&sub=splits"
+    )
     return _crud_form_view(
         request,
         form_class=MedallionOwnershipForm,
+        initial=initial,
         title="Add Ownership Split",
-        back_url=reverse("csuite:dashboard") + "?tab=ownership&sub=splits",
+        back_url=back_url,
         audit_action="CSUITE_OWNERSHIP_CREATED",
         record_label_fn=lambda o: f"Ownership {o.medallion_no} ({o.owner})",
     )
@@ -1169,6 +1337,132 @@ def export_medallion_pnl_csv(request):
                 f"{r['car_payment']:.2f}",
                 f"{r['medallion_lease']:.2f}",
                 f"{r['grand_total']:.2f}",
+            ]
+        )
+    return response
+
+
+# ============================================================================
+# Part 2 & 3: Loan Autofill APIs, Fleet Medallion Sync & Matrix CSV Export
+# ============================================================================
+
+@require_module_access("csuite")
+@require_GET
+def lookup_asset_api(request):
+    """Live Bekman's PosMedallion + Distribution lookup for loan form autofill."""
+    vin = (request.GET.get("vin") or "").strip()
+    medallion = (request.GET.get("medallion") or "").strip()
+    data = lookup_bekmans_asset(vin=vin, medallion=medallion)
+    return JsonResponse(data)
+
+
+@require_module_access("csuite")
+@require_GET
+def loan_preview_api(request):
+    """Live server-side Excel-identical loan formula preview endpoint."""
+    loan_type = (request.GET.get("loan_type") or "medallion").strip().lower()
+    as_of = _parse_iso_date(request.GET.get("as_of"))
+    data = compute_loan_preview(loan_type, request.GET, as_of=as_of)
+    return JsonResponse(data)
+
+
+@csuite_edit_required
+@require_POST
+def sync_medallions_view(request):
+    """Synchronize C-Suite MedallionDistribution and TIF WAV Enrollments from Bekman's."""
+    csuite_res = sync_csuite_medallions_from_bekmans(actor=request.user)
+    tif_res = sync_tif_enrollments_from_bekmans(send_emails=True, actor=request.user)
+
+    if csuite_res.get("skipped"):
+        messages.warning(
+            request,
+            f"Fleet medallion sync skipped: {csuite_res.get('reason', 'Bekman mirror unavailable')}",
+        )
+    else:
+        tif_note = (
+            "TIF sync skipped"
+            if tif_res.get("skipped")
+            else (
+                f"TIF WAVs: +{tif_res.get('created_count', 0)} added, "
+                f"{tif_res.get('rehack_count', 0)} re-hacks, "
+                f"{tif_res.get('removed_count', 0)} removed"
+            )
+        )
+        messages.success(
+            request,
+            f"Synced {csuite_res['active_count']} active Bekman's medallions: "
+            f"+{csuite_res['created_count']} added, {csuite_res['reactivated_count']} reactivated, "
+            f"{csuite_res['deactivated_count']} deactivated. ({tif_note}).",
+        )
+
+    next_tab = (request.POST.get("next_tab") or "medallions").strip().lower()
+    if next_tab not in VALID_TABS:
+        next_tab = "medallions"
+    return redirect(reverse("csuite:dashboard") + f"?tab={next_tab}")
+
+
+@require_module_access("csuite")
+@require_GET
+def export_medallions_csv(request):
+    """CSV export of Fleet Medallions cross-module reconciliation matrix."""
+    filter_mode = (request.GET.get("filter") or "all").strip().lower()
+    query = (request.GET.get("q") or "").strip()
+    matrix = build_medallion_reconciliation_matrix(filter_mode=filter_mode, query=query)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="csuite_fleet_medallions_{today_str}.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Medallion",
+            "Bekman's Status",
+            "VIN",
+            "Plate",
+            "Vehicle",
+            "WAV",
+            "Owner (Bekman's)",
+            "Distribution / Mo",
+            "Dist Needs Setup",
+            "Ownership Splits",
+            "Total Shares %",
+            "TIF Status",
+            "TLC Hack-Up Date",
+            "Medallion Loans",
+            "Vehicle Loans",
+            "Contract Status",
+            "Gaps",
+        ]
+    )
+    for r in matrix["rows"]:
+        dist = r["distribution"]
+        tif_enr = r["tif_enrollment"]
+        contract = r["contract"]
+        if contract is not None:
+            contract_label = contract.get_status_display()
+        elif r["is_contract_exempt"]:
+            contract_label = "Exempt"
+        else:
+            contract_label = "Missing"
+        own_str = "; ".join(f"{o.owner} ({o.shares * 100:.1f}%)" for o in r["ownerships"])
+        writer.writerow(
+            [
+                _sanitize_csv(r["medallion_no"]),
+                _sanitize_csv(r["pos_status"]),
+                _sanitize_csv(r["vin"]),
+                _sanitize_csv(r["plate"]),
+                _sanitize_csv(r["vehicle_label"]),
+                "Yes" if r["is_wav"] else "No",
+                _sanitize_csv(r["owner_name"]),
+                f"{dist.monthly_distribution:.2f}" if dist else "",
+                "Yes" if r["dist_needs_setup"] else "No",
+                _sanitize_csv(own_str),
+                f"{r['total_shares_pct']:.2f}%",
+                _sanitize_csv(tif_enr.get_status_display()) if tif_enr else ("Missing WAV" if r["is_wav"] else "N/A"),
+                tif_enr.initial_hack_up_date.isoformat() if (tif_enr and tif_enr.initial_hack_up_date) else "",
+                len(r["medallion_loans"]),
+                len(r["vehicle_loans"]),
+                _sanitize_csv(contract_label),
+                _sanitize_csv("; ".join(r["gap_labels"])),
             ]
         )
     return response

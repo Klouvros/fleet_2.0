@@ -73,6 +73,10 @@
                class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ownership' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Distributions &amp; Ownership
             </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'medallions' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Fleet Medallions
+            </a>
             <a href="{% url 'csuite:dashboard' %}?tab=growth"
                class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'growth' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Growth Model
@@ -96,6 +100,8 @@
         {% include "csuite/_tab_loans.html" %}
     {% elif active_tab == 'ownership' %}
         {% include "csuite/_tab_ownership.html" %}
+    {% elif active_tab == 'medallions' %}
+        {% include "csuite/_tab_medallions.html" %}
     {% elif active_tab == 'growth' %}
         {% include "csuite/_tab_growth.html" %}
     {% endif %}

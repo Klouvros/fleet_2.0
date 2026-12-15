@@ -17,6 +17,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
+from apps.core.modules import has_module_access
 from apps.core.permissions import (
     require_module_access,
     require_tif_settings_access,
@@ -422,6 +423,7 @@ def dashboard(request):
         )
         context["forecast"] = forecast
         context["scope_choices"] = TifSettings.ForecastScope.choices
+        context["can_access_csuite"] = has_module_access(request.user, "csuite")
 
     return render(request, "tif/dashboard.html", context)
 
@@ -1106,32 +1108,22 @@ def payment_delete(request, pk: int):
 @tif_write_required
 @require_POST
 def forecast_save_defaults(request):
-    """Save forecast assumption defaults into TifSettings."""
+    """Save TIF-specific forecast defaults (miss rate & fleet scope); growth/retirement live in C-Suite."""
     cfg = TifSettings.get_solo()
     miss = _parse_decimal_param(request.POST.get("miss_rate_pct"))
-    growth = _parse_decimal_param(request.POST.get("growth_rate_pct"))
-    ret_yrs = _parse_decimal_param(request.POST.get("retirement_years"))
     scope = (request.POST.get("fleet_scope") or "").strip().upper()
     year = _parse_int_param(request.POST.get("year"), eastern_today().year)
 
     if miss is None or not (Decimal("0") <= miss <= Decimal("100")):
         messages.error(request, "Operational miss rate must be between 0% and 100%.")
         return redirect(f"{reverse('tif:dashboard')}?tab=forecast&year={year}")
-    if growth is None or not (Decimal("0") <= growth <= Decimal("200")):
-        messages.error(request, "Estimated growth rate must be between 0% and 200%.")
-        return redirect(f"{reverse('tif:dashboard')}?tab=forecast&year={year}")
-    if ret_yrs is None or not (Decimal("1") <= ret_yrs <= Decimal("30")):
-        messages.error(request, "Retirement years must be between 1 and 30.")
-        return redirect(f"{reverse('tif:dashboard')}?tab=forecast&year={year}")
     if scope not in (TifSettings.ForecastScope.ALL_ACTIVE, TifSettings.ForecastScope.WAV_ONLY):
         scope = TifSettings.ForecastScope.ALL_ACTIVE
 
     cfg.operational_miss_rate_pct = miss
-    cfg.estimated_growth_rate_pct = growth
-    cfg.retirement_years = ret_yrs
     cfg.forecast_fleet_scope = scope
     cfg.updated_by = request.user
-    cfg.save()
+    cfg.save(update_fields=["operational_miss_rate_pct", "forecast_fleet_scope", "updated_by", "updated_at"])
 
     AuditLog.objects.create(
         actor=request.user,
@@ -1140,12 +1132,14 @@ def forecast_save_defaults(request):
         action="TIF_FORECAST_DEFAULTS_UPDATED",
         diff_json={
             "operational_miss_rate_pct": str(miss),
-            "estimated_growth_rate_pct": str(growth),
-            "retirement_years": str(ret_yrs),
             "forecast_fleet_scope": scope,
         },
     )
-    messages.success(request, "Saved TIF forecast defaults.")
+    messages.success(
+        request,
+        "Saved TIF forecast defaults (Operational Miss Rate & Fleet Scope). "
+        "Growth Rate & Retirement Years are managed in C-Suite Growth Model.",
+    )
     return redirect(f"{reverse('tif:dashboard')}?tab=forecast&year={year}")
 
 
@@ -1304,11 +1298,17 @@ def tif_settings_view(request):
     else:
         form = TifSettingsForm(instance=cfg)
 
+    from apps.tif.services import _load_csuite_growth_and_retirement
+
+    csuite_growth_pct, csuite_ret_years, _ = _load_csuite_growth_and_retirement(cfg)
     return render(
         request,
         "tif/tif_settings.html",
         {
             "config": cfg,
             "form": form,
+            "csuite_growth_rate_pct": csuite_growth_pct,
+            "csuite_retirement_years": csuite_ret_years,
+            "can_access_csuite": has_module_access(request.user, "csuite"),
         },
     )

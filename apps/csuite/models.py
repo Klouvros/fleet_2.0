@@ -276,6 +276,7 @@ class MedallionDistribution(models.Model):
     )
     lender_override = models.CharField(max_length=80, blank=True, default="")
     is_active = models.BooleanField(default=True, db_index=True)
+    needs_setup = models.BooleanField(default=False, db_index=True)
     notes = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(

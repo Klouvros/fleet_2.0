@@ -1,0 +1,326 @@
+{% with m=medallions_matrix c=medallions_matrix.counts %}
+<!-- Top KPI Strip -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Bekman's Fleet</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.active_bekmans }}</div>
+        <div class="mt-0.5 text-xs text-slate-500">Anchored to live POS mirror</div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Distributions Synced</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.distributions_synced }} <span class="text-sm font-normal text-slate-400">/ {{ c.active_bekmans }}</span></div>
+        <div class="mt-0.5 text-xs {% if c.dist_needs_setup > 0 %}text-amber-700 font-medium{% else %}text-emerald-700{% endif %}">
+            {% if c.dist_needs_setup > 0 %}{{ c.dist_needs_setup }} need distribution setup{% else %}All distributions configured{% endif %}
+        </div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Ownership Complete</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.ownership_complete }} <span class="text-sm font-normal text-slate-400">/ {{ c.active_bekmans }}</span></div>
+        <div class="mt-0.5 text-xs {% if c.ownership_gaps > 0 %}text-red-700 font-medium{% else %}text-emerald-700{% endif %}">
+            {% if c.ownership_gaps > 0 %}{{ c.missing_ownership }} missing &middot; {{ c.bad_ownership_shares }} share mismatch{% else %}100% shares verified{% endif %}
+        </div>
+    </div>
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">WAVs Tracked in TIF</div>
+        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.wavs_tracked_in_tif }} <span class="text-sm font-normal text-slate-400">/ {{ c.wavs_active }}</span></div>
+        <div class="mt-0.5 text-xs {% if c.tif_gaps > 0 %}text-amber-700 font-medium{% else %}text-emerald-700{% endif %}">
+            {% if c.tif_gaps > 0 %}{{ c.tif_missing_wav }} missing &middot; {{ c.tif_needs_hack_up_date }} need TLC date{% else %}All active WAVs enrolled{% endif %}
+        </div>
+    </div>
+    <div class="rounded-xl border p-4 shadow-sm {% if c.total_gaps > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-emerald-50/70 border-emerald-200{% endif %}">
+        <div class="text-xs font-semibold uppercase tracking-wider {% if c.total_gaps > 0 %}text-amber-800{% else %}text-emerald-800{% endif %}">Action Needed (Gaps)</div>
+        <div class="mt-1 text-2xl font-bold {% if c.total_gaps > 0 %}text-amber-900{% else %}text-emerald-900{% endif %}">{{ c.total_gaps }}</div>
+        <div class="mt-0.5 text-xs {% if c.departed_open_records > 0 %}text-red-700 font-medium{% else %}text-slate-600{% endif %}">
+            {% if c.departed_open_records > 0 %}{{ c.departed_open_records }} departed w/ open records{% elif c.total_gaps == 0 %}Fleet fully tied out{% else %}Across {{ c.rows_with_gaps }} medallion{{ c.rows_with_gaps|pluralize }}{% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- Filter Bar & Actions -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All Active ({{ c.active_bekmans }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=gaps{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'gaps' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+                Action Needed ({{ c.rows_with_gaps }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=dist_setup{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'dist_setup' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Dist Setup ({{ c.dist_needs_setup }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=ownership{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'ownership' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Ownership ({{ c.ownership_gaps }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=tif{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'tif' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                WAV / TIF ({{ c.tif_gaps }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=departed{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'departed' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+                Departed Open ({{ c.departed_open_records }})
+            </a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get" action="{% url 'csuite:dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="medallions">
+                <input type="hidden" name="filter" value="{{ m.filter_mode }}">
+                <input type="search" name="q" value="{{ query }}" placeholder="Search medallion, VIN, owner..."
+                       class="w-48 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Search
+                </button>
+            </form>
+
+            {% if can_edit %}
+                <form method="post" action="{% url 'csuite:sync_medallions' %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="next_tab" value="medallions">
+                    <button type="submit"
+                            class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        Sync Fleet Medallions
+                    </button>
+                </form>
+            {% endif %}
+
+            <a href="{% url 'csuite:export_medallions' %}?filter={{ m.filter_mode }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Download CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-4 py-2.5">Medallion &amp; Vehicle</th>
+                    <th class="px-4 py-2.5">Bekman's Owner</th>
+                    <th class="px-4 py-2.5">Distribution</th>
+                    <th class="px-4 py-2.5">Ownership</th>
+                    <th class="px-4 py-2.5">TIF (WAV)</th>
+                    <th class="px-4 py-2.5">Loans</th>
+                    <th class="px-4 py-2.5">Contract</th>
+                    <th class="px-4 py-2.5 text-right">Status &amp; Quick Fix</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in m.rows %}
+                    <tr class="hover:bg-slate-50 {% if row.departed_open_records %}bg-red-50/40{% elif row.has_any_gap %}bg-amber-50/30{% endif %}">
+                        <td class="px-4 py-2.5 align-top">
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-mono font-bold text-slate-900">{{ row.medallion_no }}</span>
+                                {% if row.is_wav %}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-100 text-sky-800">WAV</span>
+                                {% endif %}
+                                {% if not row.is_active_pos %}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-100 text-red-800">DEPARTED</span>
+                                {% endif %}
+                            </div>
+                            <div class="text-xs text-slate-600 mt-0.5">{{ row.vehicle_label|default:"—" }}</div>
+                            {% if row.vin %}
+                                <div class="text-[11px] font-mono text-slate-400">{{ row.vin }}{% if row.plate %} &middot; {{ row.plate }}{% endif %}</div>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs text-slate-700">
+                            {{ row.owner_name|default:"—" }}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.distribution %}
+                                <div class="font-mono font-semibold text-slate-900">${{ row.distribution.monthly_distribution|floatformat:"2g" }}/mo</div>
+                                {% if row.dist_needs_setup %}
+                                    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Needs Setup</span>
+                                {% elif not row.distribution.is_active %}
+                                    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">Inactive</span>
+                                {% else %}
+                                    <span class="text-[11px] text-emerald-700">Synced</span>
+                                {% endif %}
+                            {% else %}
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Missing</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.ownerships %}
+                                <div class="space-y-0.5">
+                                    {% for o in row.ownerships %}
+                                        <div class="text-slate-700">
+                                            <span class="font-medium">{{ o.owner }}</span>
+                                            <span class="font-mono text-slate-500">({{ o.shares|floatformat:2 }})</span>
+                                        </div>
+                                    {% endfor %}
+                                </div>
+                                {% if row.bad_ownership_shares %}
+                                    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-100 text-red-800">Total {{ row.total_shares_pct }}%</span>
+                                {% endif %}
+                            {% else %}
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-100 text-red-800">Missing</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.tif_enrollment %}
+                                <div class="font-medium text-slate-800">{{ row.tif_enrollment.get_status_display }}</div>
+                                {% if row.tif_enrollment.initial_hack_up_date %}
+                                    <div class="text-[11px] font-mono text-slate-500">{{ row.tif_enrollment.initial_hack_up_date|date:"M j, Y" }}</div>
+                                {% elif row.tif_needs_hack_up_date %}
+                                    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Needs TLC Date</span>
+                                {% endif %}
+                            {% elif row.is_wav %}
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">WAV Missing TIF</span>
+                            {% else %}
+                                <span class="text-slate-400">N/A</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.medallion_loans or row.vehicle_loans %}
+                                {% for ml in row.medallion_loans %}
+                                    <div class="text-slate-800">
+                                        <span class="font-semibold">Med:</span> {{ ml.lender }}
+                                        <span class="font-mono text-slate-500">(${{ ml.current_balance|floatformat:"0g" }})</span>
+                                    </div>
+                                {% endfor %}
+                                {% for vl in row.vehicle_loans %}
+                                    <div class="text-slate-700">
+                                        <span class="font-semibold">Veh:</span> {{ vl.lender }}
+                                        <span class="font-mono text-slate-500">(${{ vl.current_balance|floatformat:"0g" }})</span>
+                                    </div>
+                                {% endfor %}
+                            {% else %}
+                                <span class="text-slate-400">None</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.contract %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.contract.status == 'EXECUTED' %}bg-emerald-50 text-emerald-700{% else %}bg-amber-50 text-amber-800{% endif %}">
+                                    {{ row.contract.get_status_display }}
+                                </span>
+                            {% elif row.is_contract_exempt %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">Exempt</span>
+                            {% else %}
+                                <span class="text-slate-400">—</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-right text-xs">
+                            {% if not row.has_any_gap %}
+                                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Synced
+                                </span>
+                            {% else %}
+                                <div class="flex flex-wrap justify-end gap-1.5">
+                                    {% if can_edit %}
+                                        {% if row.dist_needs_setup %}
+                                            {% if row.distribution %}
+                                                <a href="{% url 'csuite:distribution_edit' row.distribution.pk %}?next=medallions"
+                                                   class="px-2 py-1 rounded bg-amber-100 text-amber-900 font-semibold hover:bg-amber-200">
+                                                    Set Distribution
+                                                </a>
+                                            {% else %}
+                                                <a href="{% url 'csuite:distribution_create' %}?medallion={{ row.medallion_no|urlencode }}"
+                                                   class="px-2 py-1 rounded bg-amber-100 text-amber-900 font-semibold hover:bg-amber-200">
+                                                    Add Distribution
+                                                </a>
+                                            {% endif %}
+                                        {% endif %}
+                                        {% if row.missing_ownership or row.bad_ownership_shares %}
+                                            <a href="{% url 'csuite:ownership_create' %}?medallion={{ row.medallion_no|urlencode }}&next=medallions"
+                                               class="px-2 py-1 rounded bg-red-100 text-red-800 font-semibold hover:bg-red-200">
+                                                {% if row.missing_ownership %}Add Ownership{% else %}Fix Shares{% endif %}
+                                            </a>
+                                        {% endif %}
+                                        {% if row.departed_open_records %}
+                                            {% for ml in row.medallion_loans %}
+                                                <a href="{% url 'csuite:medallion_loan_edit' ml.id %}"
+                                                   class="px-2 py-1 rounded bg-red-100 text-red-800 font-semibold hover:bg-red-200">
+                                                    Close Med Loan
+                                                </a>
+                                            {% endfor %}
+                                            {% for vl in row.vehicle_loans %}
+                                                <a href="{% url 'csuite:vehicle_loan_edit' vl.id %}"
+                                                   class="px-2 py-1 rounded bg-red-100 text-red-800 font-semibold hover:bg-red-200">
+                                                    Close Veh Loan
+                                                </a>
+                                            {% endfor %}
+                                        {% endif %}
+                                    {% endif %}
+                                    {% if row.tif_missing_wav or row.tif_needs_hack_up_date %}
+                                        <a href="{% url 'tif:dashboard' %}?tab=tracker&q={{ row.medallion_no|urlencode }}"
+                                           class="px-2 py-1 rounded bg-sky-100 text-sky-900 font-semibold hover:bg-sky-200">
+                                            Review TIF
+                                        </a>
+                                    {% endif %}
+                                    {% if not can_edit %}
+                                        {% for lbl in row.gap_labels %}
+                                            <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-medium">{{ lbl }}</span>
+                                        {% endfor %}
+                                    {% endif %}
+                                </div>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="px-5 py-10 text-center text-sm text-slate-500">
+                            No medallions match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+{% if m.unassigned_vehicle_loans %}
+    <details class="bg-white rounded-xl border border-amber-200 shadow-sm overflow-hidden">
+        <summary class="px-5 py-3.5 cursor-pointer select-none flex items-center justify-between bg-amber-50/70">
+            <div>
+                <span class="text-sm font-semibold text-amber-900">Unassigned Vehicle Loans ({{ m.unassigned_vehicle_loans|length }})</span>
+                <span class="ml-2 text-xs text-amber-800">Active Vehicle Loans whose VIN is not currently on an active Bekman's medallion.</span>
+            </div>
+            <span class="text-xs font-semibold text-amber-800">Toggle</span>
+        </summary>
+        <div class="overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2">VIN</th>
+                        <th class="px-4 py-2">Vehicle</th>
+                        <th class="px-4 py-2">Medallion Override</th>
+                        <th class="px-4 py-2">Lender</th>
+                        <th class="px-4 py-2 text-right">Current Balance</th>
+                        <th class="px-4 py-2 text-right">Monthly Payment</th>
+                        {% if can_edit %}<th class="px-4 py-2 text-right">Action</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for vl in m.unassigned_vehicle_loans %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-4 py-2 font-mono font-semibold text-slate-900">{{ vl.vin }}</td>
+                            <td class="px-4 py-2 text-slate-700">{{ vl.vehicle_year|default:"" }} {{ vl.make }} {{ vl.model }}</td>
+                            <td class="px-4 py-2 font-mono text-slate-600">{{ vl.medallion_no|default:"UNASSIGNED" }}</td>
+                            <td class="px-4 py-2 text-slate-700">{{ vl.lender }}</td>
+                            <td class="px-4 py-2 text-right font-mono font-semibold text-slate-900">${{ vl.current_balance|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2 text-right font-mono text-red-700">${{ vl.monthly_payment|floatformat:"2g" }}</td>
+                            {% if can_edit %}
+                                <td class="px-4 py-2 text-right">
+                                    <a href="{% url 'csuite:vehicle_loan_edit' vl.id %}" class="font-semibold text-slate-700 hover:text-slate-900 underline">Edit</a>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </details>
+{% endif %}
+{% endwith %}

@@ -1146,3 +1146,93 @@ def test_tif_workbook_importer_classification_merge_idempotency_and_rbac(client,
     assert "[DRY-RUN] TIF workbook: total=5" in out.getvalue()
 
 
+@pytest.mark.django_db
+def test_csuite_growth_and_retirement_override_in_tif_forecast_and_zero_recursion(
+    client, seeded_pos_mirror
+):
+    from apps.csuite.models import CsuiteSettings, RecurringLineItem
+    from apps.csuite.services import compute_csuite_snapshot
+
+    tif_cfg = TifSettings.get_solo()
+    tif_cfg.estimated_growth_rate_pct = Decimal("5.00")
+    tif_cfg.retirement_years = Decimal("6.00")
+    tif_cfg.operational_miss_rate_pct = Decimal("25.00")
+    tif_cfg.forecast_fleet_scope = "ALL_ACTIVE"
+    tif_cfg.save()
+
+    cs_cfg = CsuiteSettings.get_solo()
+    cs_cfg.target_growth_rate_pct = Decimal("12.000")
+    cs_cfg.retirement_years = Decimal("8.00")
+    cs_cfg.link_live_tif_forecast = True
+    cs_cfg.save()
+
+    # 1. Default compute_tif_forecast() uses CsuiteSettings (12% / 8 yrs), overriding TifSettings (5% / 6 yrs)
+    fc = compute_tif_forecast(year=2026)
+    assert fc["assumptions_source"] == "C-Suite Growth Model"
+    assert fc["growth_rate_pct"] == Decimal("12.000")
+    assert fc["retirement_years"] == Decimal("8.00")
+    assert fc["csuite_growth_rate_pct"] == Decimal("12.000")
+    assert fc["csuite_retirement_years"] == Decimal("8.00")
+
+    # 2. Explicit what-if params override cleanly
+    fc_whatif = compute_tif_forecast(
+        year=2026,
+        growth_rate_pct=Decimal("15.00"),
+        retirement_years=Decimal("7.00"),
+    )
+    assert fc_whatif["assumptions_source"] == "What-If Override"
+    assert fc_whatif["growth_rate_pct"] == Decimal("15.00")
+    assert fc_whatif["retirement_years"] == Decimal("7.00")
+
+    # 3. Zero circular recursion when CsuiteSettings.link_live_tif_forecast=True calls compute_tif_forecast()
+    RecurringLineItem.objects.create(
+        sort_order=10,
+        account="TIF & Hack Ups",
+        category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_TIF,
+        annual_amount=Decimal("2862625.00"),
+    )
+    snap = compute_csuite_snapshot()
+    live_tif_expected = compute_tif_forecast()["total_tif_income_estimate"]
+    tif_line = next(r for r in snap["budget"]["rows"] if r["account"] == "TIF & Hack Ups")
+    assert tif_line["annual"] == live_tif_expected
+
+    # 4. UI verification: synced badge on /ops/tif/?tab=forecast & read-only display on /ops/settings/tif/
+    superuser = _make_user("tif_cs_super", "Admin", modules=["tif", "csuite"])
+    superuser.is_superuser = True
+    superuser.save(update_fields=["is_superuser"])
+    client.force_login(superuser)
+
+    resp_fc = client.get(reverse("tif:dashboard"), {"tab": "forecast"})
+    assert resp_fc.status_code == 200
+    fc_html = resp_fc.content.decode("utf-8")
+    assert "Growth &amp; Retirement synced from C-Suite Growth Model" in fc_html
+    assert "12.0%" in fc_html
+
+    resp_set = client.get(reverse("tif_settings:tif_settings"))
+    assert resp_set.status_code == 200
+    set_html = resp_set.content.decode("utf-8")
+    assert "Manage in C-Suite Growth Model" in set_html
+    assert 'name="estimated_growth_rate_pct"' not in set_html
+    assert 'name="retirement_years"' not in set_html
+
+    # Saving TIF forecast defaults saves only miss_rate_pct & fleet_scope without mutating C-Suite
+    resp_save = client.post(
+        reverse("tif:forecast_save_defaults"),
+        {
+            "miss_rate_pct": "20.00",
+            "fleet_scope": "WAV_ONLY",
+            "growth_rate_pct": "99.00",
+            "retirement_years": "2.00",
+        },
+    )
+    assert resp_save.status_code == 302
+    tif_cfg.refresh_from_db()
+    cs_cfg.refresh_from_db()
+    assert tif_cfg.operational_miss_rate_pct == Decimal("20.00")
+    assert tif_cfg.forecast_fleet_scope == "WAV_ONLY"
+    assert cs_cfg.target_growth_rate_pct == Decimal("12.000")
+    assert cs_cfg.retirement_years == Decimal("8.00")
+
+
+

@@ -18,8 +18,6 @@ class TifSettingsForm(forms.ModelForm):
             "trip_threshold",
             "missing_payment_grace_days",
             "operational_miss_rate_pct",
-            "estimated_growth_rate_pct",
-            "retirement_years",
             "forecast_fleet_scope",
         ]
 

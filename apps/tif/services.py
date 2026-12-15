@@ -1405,6 +1405,30 @@ def commit_ach_payments(
 # Yearly TIF Income Forecast Engine
 # ============================================================================
 
+def _load_csuite_growth_and_retirement(tif_cfg: TifSettings) -> tuple[Decimal, Decimal, bool]:
+    """
+    Read target_growth_rate_pct and retirement_years directly from CsuiteSettings (pk=1)
+    without calling compute_csuite_snapshot() (zero circular recursion when link_live_tif_forecast=True).
+    Returns (growth_rate_pct, retirement_years, from_csuite_bool).
+    """
+    try:
+        from apps.csuite.models import CsuiteSettings
+
+        with transaction.atomic():
+            cs = CsuiteSettings.get_solo()
+        cs_growth = Decimal(cs.target_growth_rate_pct)
+        cs_ret = Decimal(cs.retirement_years)
+        if cs_ret <= Decimal("0"):
+            cs_ret = Decimal(tif_cfg.retirement_years)
+        return cs_growth, cs_ret, True
+    except (ImportError, DatabaseError):
+        return (
+            Decimal(tif_cfg.estimated_growth_rate_pct),
+            Decimal(tif_cfg.retirement_years),
+            False,
+        )
+
+
 def compute_tif_forecast(
     *,
     year: int | None = None,
@@ -1416,9 +1440,11 @@ def compute_tif_forecast(
     """
     Compute annual TIF income forecast (Hack-Up Grants + Quarterly Operational) with
     optional non-destructive what-if parameter overrides.
+    Growth rate & retirement years default to CsuiteSettings (single source of truth).
     """
     cfg = TifSettings.get_solo()
     target_year = int(year or eastern_today().year)
+    csuite_growth_pct, csuite_ret_years, has_csuite = _load_csuite_growth_and_retirement(cfg)
 
     miss_pct = (
         Decimal(str(miss_rate_pct))
@@ -1428,15 +1454,22 @@ def compute_tif_forecast(
     growth_pct = (
         Decimal(str(growth_rate_pct))
         if growth_rate_pct is not None
-        else Decimal(cfg.estimated_growth_rate_pct)
+        else csuite_growth_pct
     )
     ret_years = (
         Decimal(str(retirement_years))
         if retirement_years is not None
-        else Decimal(cfg.retirement_years)
+        else csuite_ret_years
     )
     if ret_years <= Decimal("0"):
-        ret_years = Decimal("7.00")
+        ret_years = Decimal("8.00")
+
+    is_what_if = growth_rate_pct is not None or retirement_years is not None
+    assumptions_source = (
+        "What-If Override"
+        if is_what_if
+        else ("C-Suite Growth Model" if has_csuite else "TIF Settings")
+    )
 
     scope = (fleet_scope or cfg.forecast_fleet_scope or TifSettings.ForecastScope.ALL_ACTIVE).strip().upper()
     if scope not in (TifSettings.ForecastScope.ALL_ACTIVE, TifSettings.ForecastScope.WAV_ONLY):
@@ -1575,6 +1608,9 @@ def compute_tif_forecast(
         "realization_pct": (Decimal("100.00") - miss_pct).quantize(TWO_PLACES, rounding=ROUND_HALF_UP),
         "growth_rate_pct": growth_pct,
         "retirement_years": ret_years,
+        "assumptions_source": assumptions_source,
+        "csuite_growth_rate_pct": csuite_growth_pct,
+        "csuite_retirement_years": csuite_ret_years,
         "default_hack_up_amount": default_hack_up_amt,
         "current_cars": current_cars,
         "growth_cars": growth_cars,

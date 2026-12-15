@@ -671,7 +671,24 @@
 
         <!-- Interactive What-If & Save Defaults Bar -->
         <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
-            <h2 class="text-base font-semibold text-slate-900">Forecast Assumptions &amp; What-If</h2>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-base font-semibold text-slate-900">Forecast Assumptions &amp; What-If</h2>
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold {% if forecast.assumptions_source == 'What-If Override' %}bg-amber-50 text-amber-800 border border-amber-200{% else %}bg-indigo-50 text-indigo-800 border border-indigo-200{% endif %}">
+                        {% if forecast.assumptions_source == "What-If Override" %}
+                            What-If Simulation Active (C-Suite baseline: {{ forecast.csuite_growth_rate_pct|floatformat:1 }}% / {{ forecast.csuite_retirement_years|floatformat:1 }} yrs)
+                        {% else %}
+                            Growth &amp; Retirement synced from C-Suite Growth Model ({{ forecast.csuite_growth_rate_pct|floatformat:1 }}% / {{ forecast.csuite_retirement_years|floatformat:1 }} yrs)
+                        {% endif %}
+                    </span>
+                    {% if can_access_csuite %}
+                        <a href="{% url 'csuite:dashboard' %}?tab=growth"
+                           class="text-xs font-semibold text-indigo-700 hover:text-indigo-900 hover:underline">
+                            Manage in C-Suite Growth Model &rarr;
+                        </a>
+                    {% endif %}
+                </div>
+            </div>
             <form method="get" action="{% url 'tif:dashboard' %}" id="tif-forecast-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
                 <input type="hidden" name="tab" value="forecast">
                 <div>
