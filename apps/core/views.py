@@ -544,7 +544,7 @@ def ops_dashboard(request):
         CACHE_NS_OPS_DASHBOARD,
         f"cards:{perm_sig}",
         _build_attention_cards,
-        timeout=60,
+        timeout=600,
     )
 
     context = {

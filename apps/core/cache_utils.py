@@ -21,6 +21,7 @@ CACHE_NS_INSURANCE = "insurance"
 CACHE_NS_TIF = "tif"
 CACHE_NS_OPS_DASHBOARD = "ops_dashboard"
 
+DEFAULT_CACHE_TTL = 600
 VERSION_KEY_PREFIX = "fleet2:ver:"
 
 
@@ -69,7 +70,7 @@ def cached_call(
     key: str,
     builder: Callable[[], T],
     *,
-    timeout: int = 180,
+    timeout: int = DEFAULT_CACHE_TTL,
 ) -> T:
     """Read-through versioned cache helper."""
     ckey = get_versioned_cache_key(namespace, key)

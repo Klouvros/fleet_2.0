@@ -1463,7 +1463,7 @@ def compute_tif_forecast(
             CACHE_NS_TIF,
             f"forecast:{target_year}",
             lambda: _compute_tif_forecast_uncached(year=target_year),
-            timeout=180,
+            timeout=600,
         )
     return _compute_tif_forecast_uncached(
         year=target_year,

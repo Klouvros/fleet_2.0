@@ -1,20 +1,29 @@
 """
-Unified downstream mirror synchronization command.
+Unified downstream mirror synchronization & cache pre-warming command.
 
 Runs Bekman's `pos_mirror` -> `ops` downstream syncs off the HTTP GET critical path:
   1. C-Suite Medallion distributions (`sync_csuite_medallions_from_bekmans`)
   2. TIF WAV enrollments (`sync_tif_enrollments_from_bekmans`)
   3. Insurance Accidents (`sync_accidents_from_bekmans`)
 
-Each step executes inside an independent try/except block so one failure never blocks
-the others, and bumps the relevant shared cache namespaces whenever records change.
+Smart cache invalidation:
+  - Only bumps affected cache namespaces when a downstream sync actually changed rows
+    OR when `PosSyncHeartbeat.get_primary().last_success_at` advanced since the previous run
+    (so live mirror updates to `pos_receipt_summaries`, `pos_medallions`, `pos_drivers`, etc.
+    refresh derived caches cleanly without wiping caches on idle no-op runs).
+
+Pre-warming (enabled by default; disable with `--no-warm`):
+  - Warms hot C-Suite, Insurance, and TIF snapshots in the shared cross-worker cache so
+    staff page clicks stay warm (<80 ms) instead of hitting cold 1.6s–1.9s recomputes.
 """
 
 from __future__ import annotations
 
 import time
 
+from django.core.cache import cache
 from django.core.management.base import BaseCommand
+from django.db import DatabaseError
 
 from apps.core.cache_utils import (
     invalidate_csuite_cache,
@@ -23,11 +32,29 @@ from apps.core.cache_utils import (
     invalidate_tif_cache,
 )
 
+LAST_HEARTBEAT_CACHE_KEY = "fleet2:downstream:last_heartbeat_at"
+
+
+def _read_current_heartbeat_iso() -> str:
+    """Return ISO string of PosSyncHeartbeat.get_primary().last_success_at, or '' if unavailable."""
+    try:
+        from apps.pos_mirror.models import PosSyncHeartbeat
+
+        hb = PosSyncHeartbeat.get_primary()
+        if hb and hb.last_success_at:
+            return hb.last_success_at.isoformat()
+    except DatabaseError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
 
 class Command(BaseCommand):
     help = (
         "Run downstream Bekman's mirror syncs (C-Suite medallions, TIF WAVs, "
-        "Insurance accidents) and bump shared caches on change."
+        "Insurance accidents), bump shared caches on change or heartbeat advance, "
+        "and pre-warm hot snapshots."
     )
 
     def add_arguments(self, parser):
@@ -36,10 +63,104 @@ class Command(BaseCommand):
             action="store_true",
             help="Suppress TIF application alert emails during WAV sync.",
         )
+        parser.add_argument(
+            "--warm",
+            dest="warm",
+            action="store_true",
+            default=True,
+            help="Pre-warm hot C-Suite, Insurance, and TIF caches after sync (default: enabled).",
+        )
+        parser.add_argument(
+            "--no-warm",
+            dest="warm",
+            action="store_false",
+            help="Skip cache pre-warming step.",
+        )
+
+    def _warm_hot_caches(self) -> tuple[int, int, list[str]]:
+        """Pre-warm all hot shared caches in independent try/except blocks."""
+        warmed = 0
+        total = 0
+        warm_errors: list[str] = []
+        snap = None
+
+        # 1. C-Suite master snapshot
+        total += 1
+        try:
+            from apps.csuite.services import compute_csuite_snapshot
+
+            snap = compute_csuite_snapshot()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_csuite_snapshot: {exc}")
+
+        # 2. C-Suite weekly P&L series
+        total += 1
+        try:
+            from apps.csuite.weekly_services import build_weekly_series
+
+            build_weekly_series(snapshot=snap)
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_weekly_series: {exc}")
+
+        # 3. C-Suite Fleet Medallions reconciliation matrix
+        total += 1
+        try:
+            from apps.csuite.services import build_medallion_reconciliation_matrix
+
+            build_medallion_reconciliation_matrix(snapshot=snap)
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_medallion_matrix: {exc}")
+
+        # 4. Insurance Surcharges medallion board
+        total += 1
+        try:
+            from apps.insurance.services import build_surcharge_medallion_board
+
+            build_surcharge_medallion_board()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_surcharge_board: {exc}")
+
+        # 5. Insurance Peter's Watch List
+        total += 1
+        try:
+            from apps.insurance.services import build_peters_watch_list
+
+            build_peters_watch_list()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_peters_list: {exc}")
+
+        # 6. Insurance Financials summaries (Liability + WC)
+        total += 1
+        try:
+            from apps.insurance.services import compute_liability_summary, compute_wc_summary
+
+            compute_liability_summary()
+            compute_wc_summary()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_insurance_finance: {exc}")
+
+        # 7. TIF annual forecast
+        total += 1
+        try:
+            from apps.tif.services import compute_tif_forecast
+
+            compute_tif_forecast()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_tif_forecast: {exc}")
+
+        return warmed, total, warm_errors
 
     def handle(self, *args, **options):
         started = time.monotonic()
         send_emails = not bool(options.get("no_emails"))
+        should_warm = bool(options.get("warm", True))
         any_changed = False
         parts: list[str] = []
         errors: list[str] = []
@@ -118,12 +239,42 @@ class Command(BaseCommand):
             errors.append(f"accidents: {exc}")
             parts.append("accidents=ERROR")
 
-        if any_changed:
+        # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
+        current_hb_iso = _read_current_heartbeat_iso()
+        prev_hb_iso = cache.get(LAST_HEARTBEAT_CACHE_KEY) or ""
+        heartbeat_advanced = bool(current_hb_iso and prev_hb_iso and current_hb_iso != prev_hb_iso)
+        if current_hb_iso and current_hb_iso != prev_hb_iso:
+            try:
+                cache.set(LAST_HEARTBEAT_CACHE_KEY, current_hb_iso, timeout=None)
+            except Exception:  # noqa: BLE001
+                pass
+
+        if heartbeat_advanced:
+            invalidate_csuite_cache()
+            invalidate_insurance_cache()
+            invalidate_tif_cache()
             invalidate_ops_dashboard_cache()
+            parts.append("heartbeat=advanced(caches_bumped)")
+        elif any_changed:
+            invalidate_ops_dashboard_cache()
+            parts.append("caches=bumped")
+        else:
+            parts.append("caches=kept")
+
+        # 5. Pre-warm hot snapshots so staff clicks stay fast
+        if should_warm:
+            warmed, total, warm_errors = self._warm_hot_caches()
+            errors.extend(warm_errors)
+            parts.append(f"warmed={warmed}/{total}")
+        else:
+            parts.append("warmed=skipped")
 
         elapsed = time.monotonic() - started
-        summary = f"[OK] sync_mirror_downstream completed in {elapsed:.2f}s: " + ", ".join(parts)
+        status_tag = "[WARN]" if errors else "[OK]"
+        summary = f"{status_tag} sync_mirror_downstream ({elapsed:.2f}s): " + " | ".join(parts)
         if errors:
-            self.stderr.write(self.style.ERROR(f"{summary} | errors={'; '.join(errors)}"))
+            self.stderr.write(summary)
+            for err in errors:
+                self.stderr.write(f"  - {err}")
         else:
-            self.stdout.write(self.style.SUCCESS(summary))
+            self.stdout.write(summary)

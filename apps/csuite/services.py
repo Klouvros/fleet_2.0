@@ -361,7 +361,7 @@ def compute_csuite_snapshot(
     4. Recurring Run-Rate P&L (2-pass for PCT_OF_ACCOUNT)
     5. Executive Summary, Net Profit Margin vs Goal Band & Per-Medallion Health
 
-    Version-cached for 180s in namespace `csuite`.
+    Version-cached for 600s in namespace `csuite`.
     """
     today = as_of or eastern_today()
     mode_key = "auto" if use_live_baselines is None else ("live" if use_live_baselines else "manual")
@@ -369,7 +369,7 @@ def compute_csuite_snapshot(
         CACHE_NS_CSUITE,
         f"snapshot:{today.isoformat()}:{mode_key}",
         lambda: _compute_csuite_snapshot_uncached(as_of=today, use_live_baselines=use_live_baselines),
-        timeout=180,
+        timeout=600,
     )
 
 
@@ -1593,19 +1593,11 @@ def safe_sync_csuite_medallions_from_bekmans(*, actor=None) -> dict:
         }
 
 
-def build_medallion_reconciliation_matrix(
-    *,
-    filter_mode: str = "all",
-    query: str = "",
-    as_of: date | None = None,
+def _build_medallion_reconciliation_matrix_base(
+    today: date,
     snapshot: dict | None = None,
 ) -> dict:
-    """
-    Fleet-wide Medallion Tie-In & Reconciliation matrix joining Bekman's PosMedallion
-    against Distributions, Ownership, TIF Enrollments, Medallion/Vehicle Loans, and Owner Contracts
-    in bulk (zero N+1 queries).
-    """
-    today = as_of or eastern_today()
+    """Uncached builder for the full Fleet Medallions reconciliation dataset."""
     snap = snapshot or compute_csuite_snapshot(as_of=today)
     tif_cfg = TifSettings.get_solo()
 
@@ -1915,6 +1907,37 @@ def build_medallion_reconciliation_matrix(
     )
     counts["ownership_gaps"] = counts["missing_ownership"] + counts["bad_ownership_shares"]
     counts["tif_gaps"] = counts["tif_missing_wav"] + counts["tif_needs_hack_up_date"]
+
+    return {
+        "all_rows": all_rows,
+        "counts": counts,
+        "unassigned_vehicle_loans": unassigned_vehicle_loans,
+    }
+
+
+def build_medallion_reconciliation_matrix(
+    *,
+    filter_mode: str = "all",
+    query: str = "",
+    as_of: date | None = None,
+    snapshot: dict | None = None,
+) -> dict:
+    """
+    Fleet-wide Medallion Tie-In & Reconciliation matrix joining Bekman's PosMedallion
+    against Distributions, Ownership, TIF Enrollments, Medallion/Vehicle Loans, and Owner Contracts
+    in bulk (zero N+1 queries). Unfiltered base dataset is version-cached for 600s under `csuite`;
+    `filter_mode` and `query` slice cleanly in memory.
+    """
+    today = as_of or eastern_today()
+    base = cached_call(
+        CACHE_NS_CSUITE,
+        f"medallion_matrix:{today.isoformat()}",
+        lambda: _build_medallion_reconciliation_matrix_base(today, snapshot=snapshot),
+        timeout=600,
+    )
+    all_rows = base["all_rows"]
+    counts = base["counts"]
+    unassigned_vehicle_loans = base["unassigned_vehicle_loans"]
 
     mode = (filter_mode or "all").strip().lower()
     if mode == "gaps":

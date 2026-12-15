@@ -145,7 +145,7 @@ if IS_TESTING:
         "default": {
             "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
             "LOCATION": "fleet2-pytest-cache",
-            "TIMEOUT": 300,
+            "TIMEOUT": 600,
             "OPTIONS": {
                 "MAX_ENTRIES": 1000,
             },
@@ -158,7 +158,7 @@ else:
             "LOCATION": str(
                 Path(os.getenv("DJANGO_CACHE_DIR", "/tmp/fleet2_django_cache")).resolve()
             ),
-            "TIMEOUT": 300,
+            "TIMEOUT": 600,
             "OPTIONS": {
                 "MAX_ENTRIES": 1000,
             },
@@ -178,6 +178,7 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "static/"
+STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
 MEDIA_URL = "media/"
