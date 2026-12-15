@@ -9,9 +9,11 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db import DatabaseError, transaction
-from django.db.models import Count, Sum
+from django.db import DatabaseError, connection, transaction
+from django.db.models import Count, Min, Q, Sum
+from django.db.models.functions import Trim, TruncWeek, Upper
 
+from apps.core.cache_utils import CACHE_NS_CSUITE, cached_call
 from apps.core.time_utils import eastern_today
 from apps.csuite.finance_math import TWO_PLACES
 from apps.csuite.models import (
@@ -58,80 +60,78 @@ def week_bounds_for_date(d: date) -> tuple[date, date]:
     return monday, monday + timedelta(days=6)
 
 
-def _safe_load_receipts_by_week() -> tuple[dict[date, dict], date | None]:
-    """
-    Aggregate PosReceiptSummary rows into Monday..Sunday weekly buckets keyed by `week_end`,
-    plus `min_receipt_date` so partial mid-week cutoff edges never overwrite archived weeks.
-    Defensively returns `({}, None)` if pos_mirror.pos_receipt_summaries does not exist yet.
-    """
+def _query_receipts_by_week_raw() -> tuple[dict[date, dict], date | None]:
+    """Execute the single PostgreSQL GROUP BY TruncWeek query on PosReceiptSummary."""
     buckets: dict[date, dict] = {}
     min_receipt_date: date | None = None
-    try:
-        with transaction.atomic():
-            rows = list(
-                PosReceiptSummary.objects.values_list(
-                    "receipt_date",
-                    "medallion_no",
-                    "payment_amount",
-                    "cc_card_amount",
-                    "medallion_lease_amount",
-                    "ez_pass_amount",
-                    "ticket_amount",
-                    "savings_amount",
-                )
-            )
-    except DatabaseError:
-        return {}, None
-
-    for rec_date, med, pmt, cc_amt, lease_amt, ez_amt, tix_amt, sav_amt in rows:
-        if rec_date is None:
+    rows = list(
+        PosReceiptSummary.objects.filter(receipt_date__isnull=False)
+        .annotate(week_start=TruncWeek("receipt_date"))
+        .values("week_start")
+        .annotate(
+            payment_sum=Sum("payment_amount"),
+            cc_card_sum=Sum("cc_card_amount"),
+            lease_sum=Sum("medallion_lease_amount"),
+            ez_pass_sum=Sum("ez_pass_amount"),
+            ticket_sum=Sum("ticket_amount"),
+            savings_sum=Sum("savings_amount"),
+            meds_paid_out=Count(
+                Upper(Trim("medallion_no")),
+                distinct=True,
+                filter=~Q(medallion_no=""),
+            ),
+            receipt_count=Count("receipt_id"),
+            min_date=Min("receipt_date"),
+        )
+    )
+    for item in rows:
+        raw_ws = item["week_start"]
+        if raw_ws is None:
             continue
-        if min_receipt_date is None or rec_date < min_receipt_date:
-            min_receipt_date = rec_date
-        w_start, w_end = week_bounds_for_date(rec_date)
-        b = buckets.get(w_end)
-        if b is None:
-            b = {
-                "week_start": w_start,
-                "week_end": w_end,
-                "payment_sum": ZERO,
-                "cc_card_sum": ZERO,
-                "lease_sum": ZERO,
-                "ez_pass_sum": ZERO,
-                "ticket_sum": ZERO,
-                "savings_sum": ZERO,
-                "medallions": set(),
-                "receipt_count": 0,
-            }
-            buckets[w_end] = b
-        b["payment_sum"] += Decimal(pmt or ZERO)
-        b["cc_card_sum"] += Decimal(cc_amt or ZERO)
-        b["lease_sum"] += Decimal(lease_amt or ZERO)
-        b["ez_pass_sum"] += Decimal(ez_amt or ZERO)
-        b["ticket_sum"] += Decimal(tix_amt or ZERO)
-        b["savings_sum"] += Decimal(sav_amt or ZERO)
-        norm_med = (med or "").strip().upper()
-        if norm_med:
-            b["medallions"].add(norm_med)
-        b["receipt_count"] += 1
-
-    for b in buckets.values():
-        b["meds_paid_out"] = len(b["medallions"])
+        w_start = raw_ws.date() if hasattr(raw_ws, "date") else raw_ws
+        w_end = w_start + timedelta(days=6)
+        m_dt = item["min_date"]
+        if m_dt is not None and (min_receipt_date is None or m_dt < min_receipt_date):
+            min_receipt_date = m_dt
+        buckets[w_end] = {
+            "week_start": w_start,
+            "week_end": w_end,
+            "payment_sum": Decimal(item["payment_sum"] or ZERO),
+            "cc_card_sum": Decimal(item["cc_card_sum"] or ZERO),
+            "lease_sum": Decimal(item["lease_sum"] or ZERO),
+            "ez_pass_sum": Decimal(item["ez_pass_sum"] or ZERO),
+            "ticket_sum": Decimal(item["ticket_sum"] or ZERO),
+            "savings_sum": Decimal(item["savings_sum"] or ZERO),
+            "meds_paid_out": int(item["meds_paid_out"] or 0),
+            "receipt_count": int(item["receipt_count"] or 0),
+        }
     return buckets, min_receipt_date
 
 
-def _safe_load_weekly_fares() -> dict[date, Decimal]:
-    """Load `PosWeeklyFare` keyed by `week_end` -> `avg_total_fares`."""
-    mapping: dict[date, Decimal] = {}
+def _safe_load_receipts_by_week() -> tuple[dict[date, dict], date | None]:
+    """
+    Aggregate PosReceiptSummary rows into Monday..Sunday weekly buckets keyed by `week_end`
+    in 1 single PostgreSQL GROUP BY query (instead of streaming all raw receipt rows into Python),
+    plus `min_receipt_date` so partial mid-week cutoff edges never overwrite archived weeks.
+    Defensively returns `({}, None)` if pos_mirror.pos_receipt_summaries does not exist yet.
+    """
     try:
-        with transaction.atomic():
-            fare_rows = list(
-                PosWeeklyFare.objects.all().values_list(
-                    "week_end", "avg_total_fares", "total_amount", "medallions_running"
-                )
-            )
+        if connection.in_atomic_block:
+            with transaction.atomic():
+                return _query_receipts_by_week_raw()
+        return _query_receipts_by_week_raw()
     except DatabaseError:
-        return {}
+        return {}, None
+
+
+def _query_weekly_fares_raw() -> dict[date, Decimal]:
+    """Execute the single query loading PosWeeklyFare keyed by `week_end` -> `avg_total_fares`."""
+    mapping: dict[date, Decimal] = {}
+    fare_rows = list(
+        PosWeeklyFare.objects.all().values_list(
+            "week_end", "avg_total_fares", "total_amount", "medallions_running"
+        )
+    )
     for row in fare_rows:
         w_end, avg_f, tot_amt, meds = row
         if w_end is None:
@@ -143,10 +143,54 @@ def _safe_load_weekly_fares() -> dict[date, Decimal]:
     return mapping
 
 
-def _load_curb_by_date() -> dict[date, dict]:
-    """Aggregate CurbSettlementDay rows by `receipt_date`, tracking daily processing rates."""
+def _safe_load_weekly_fares() -> dict[date, Decimal]:
+    """Load `PosWeeklyFare` keyed by `week_end` -> `avg_total_fares`."""
+    try:
+        if connection.in_atomic_block:
+            with transaction.atomic():
+                return _query_weekly_fares_raw()
+        return _query_weekly_fares_raw()
+    except DatabaseError:
+        return {}
+
+
+def _load_mirror_weekly_data(
+    include_receipts: bool,
+) -> tuple[dict[date, dict], date | None, dict[date, Decimal]]:
+    """
+    Load PosReceiptSummary weekly buckets and PosWeeklyFare map using at most 1 savepoint
+    when inside a transaction block (0 savepoints in production autocommit), while still
+    falling back gracefully if either mirror table does not exist yet.
+    """
+    if not connection.in_atomic_block:
+        receipts, min_dt = _safe_load_receipts_by_week() if include_receipts else ({}, None)
+        fares = _safe_load_weekly_fares()
+        return receipts, min_dt, fares
+
+    try:
+        with transaction.atomic():
+            receipts, min_dt = _query_receipts_by_week_raw() if include_receipts else ({}, None)
+            fares = _query_weekly_fares_raw()
+            return receipts, min_dt, fares
+    except DatabaseError:
+        receipts, min_dt = _safe_load_receipts_by_week() if include_receipts else ({}, None)
+        fares = _safe_load_weekly_fares()
+        return receipts, min_dt, fares
+
+
+def _load_curb_by_date(
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> dict[date, dict]:
+    """Aggregate CurbSettlementDay rows by `receipt_date` in 1 query, tracking daily processing rates."""
+    qs = CurbSettlementDay.objects.all()
+    if start_date is not None:
+        qs = qs.filter(receipt_date__gte=start_date)
+    if end_date is not None:
+        qs = qs.filter(receipt_date__lte=end_date)
     by_date: dict[date, dict] = {}
-    for row in CurbSettlementDay.objects.all().values(
+    for row in qs.values(
         "receipt_date",
         "sub_total",
         "processing_fees",
@@ -292,12 +336,15 @@ def _compute_weekly_rows_core(
     history_by_end = {
         h.week_end: h for h in WeeklyFinancialHistory.objects.all().order_by("week_end")
     }
-    if include_live_only_fallback:
-        receipts_by_week, min_receipt_date = _safe_load_receipts_by_week()
+    receipts_by_week, min_receipt_date, fares_by_week = _load_mirror_weekly_data(
+        include_live_only_fallback
+    )
+    if receipts_by_week:
+        live_min_start = min(b["week_start"] for b in receipts_by_week.values()) - timedelta(days=7)
+        live_max_end = max(receipts_by_week.keys())
+        curb_by_date = _load_curb_by_date(start_date=live_min_start, end_date=live_max_end)
     else:
-        receipts_by_week, min_receipt_date = {}, None
-    fares_by_week = _safe_load_weekly_fares()
-    curb_by_date = _load_curb_by_date()
+        curb_by_date = {}
 
     all_week_ends = sorted(set(history_by_end.keys()) | set(receipts_by_week.keys()))
     if not all_week_ends:
@@ -567,9 +614,20 @@ def get_latest_live_weekly_baselines(as_of: date | None = None) -> dict | None:
     without circular recursion into `compute_csuite_snapshot()`.
     Returns `None` if neither WeeklyFinancialHistory nor PosReceiptSummary has completed data.
     """
+    today = as_of or eastern_today()
+    # Wrap result in a dict so None results are also cleanly cached without repeated DB queries
+    wrapped = cached_call(
+        CACHE_NS_CSUITE,
+        f"live_baselines:{today.isoformat()}",
+        lambda: {"value": _compute_latest_live_weekly_baselines_uncached(today)},
+        timeout=180,
+    )
+    return wrapped["value"]
+
+
+def _compute_latest_live_weekly_baselines_uncached(today: date) -> dict | None:
     from apps.csuite.services import compute_csuite_snapshot
 
-    today = as_of or eastern_today()
     has_history = WeeklyFinancialHistory.objects.exists()
     has_receipts = False
     try:
@@ -612,14 +670,24 @@ def build_weekly_series(
 ) -> dict:
     """
     Build the complete weekly P&L series (ARCHIVE + LIVE) plus year selector metadata.
+    Version-cached for 180s in namespace `csuite`.
     """
     from apps.csuite.services import compute_csuite_snapshot
 
     today = as_of or eastern_today()
-    snap = snapshot or compute_csuite_snapshot(as_of=today)
-    cfg = snap["settings"]
-    run_rate_wk = _extract_run_rate_weekly_lines(snap)
-    all_rows = _compute_weekly_rows_core(as_of=today, cfg=cfg, run_rate_weekly=run_rate_wk)
+
+    def _compute_all_rows() -> list[dict]:
+        snap = snapshot or compute_csuite_snapshot(as_of=today)
+        cfg = snap["settings"]
+        run_rate_wk = _extract_run_rate_weekly_lines(snap)
+        return _compute_weekly_rows_core(as_of=today, cfg=cfg, run_rate_weekly=run_rate_wk)
+
+    all_rows = cached_call(
+        CACHE_NS_CSUITE,
+        f"weekly_rows:{today.isoformat()}",
+        _compute_all_rows,
+        timeout=180,
+    )
 
     available_years = sorted({r["year"] for r in all_rows}, reverse=True)
     selected_year = year if (year in available_years) else (available_years[0] if available_years else today.year)
@@ -958,9 +1026,12 @@ def compute_per_medallion_weekly_pnl(
     week_start = week_end - timedelta(days=6)
 
     # Resolve CC rate for that week anchored to prior week [week_start - 7d .. week_end - 7d]
-    curb_by_date = _load_curb_by_date()
     prev_start = week_start - timedelta(days=7)
     prev_end = week_end - timedelta(days=7)
+    curb_by_date = _load_curb_by_date(
+        start_date=prev_start,
+        end_date=prev_end + timedelta(days=2),
+    )
     win_0d = _sum_curb_window(curb_by_date, prev_start, prev_end)
     win_2d = _sum_curb_window(curb_by_date, prev_start + timedelta(days=2), prev_end + timedelta(days=2))
     avg_rate_0d = _avg_window_rate(win_0d)

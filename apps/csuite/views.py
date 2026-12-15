@@ -13,7 +13,9 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.core.cache_utils import invalidate_csuite_cache, invalidate_tif_cache
 from apps.core.models import AuditLog
+from apps.core.pagination import paginate_items
 from apps.core.permissions import require_module_access, require_superuser
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.curb_payments import sync_csuite_curb_payments
@@ -104,7 +106,6 @@ def dashboard(request):
     if tab not in VALID_TABS:
         tab = "summary"
 
-    safe_sync_csuite_medallions_from_bekmans()
     snapshot = compute_csuite_snapshot()
     can_edit = user_can_edit_csuite(request.user)
     is_superuser = bool(request.user.is_superuser)
@@ -135,10 +136,12 @@ def dashboard(request):
         req_year = int(raw_year) if raw_year.isdigit() else None
         series = build_weekly_series(year=req_year, snapshot=snapshot)
         curb_data = get_curb_settlements_and_chargebacks()
+        weekly_pnl_pg = paginate_items(series["rows_desc"], request, per_page=52)
         context.update(
             {
                 "weekly_pnl_sub": sub,
                 "weekly_series": series,
+                "weekly_pnl_pg": weekly_pnl_pg,
                 "curb_data": curb_data,
             }
         )
@@ -152,13 +155,16 @@ def dashboard(request):
     elif tab == "medallion_pnl":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         lender_filter = (request.GET.get("lender") or "").strip()
-        context["medallion_pnl"] = compute_per_medallion_weekly_pnl(
+        mp = compute_per_medallion_weekly_pnl(
             week_end=req_week_end,
             filter_mode=filter_mode,
             lender=lender_filter,
             query=query,
             snapshot=snapshot,
         )
+        medallion_pnl_pg = paginate_items(mp["rows"], request, per_page=50)
+        context["medallion_pnl"] = mp
+        context["medallion_pnl_pg"] = medallion_pnl_pg
 
     elif tab == "budget":
         cat_filter = (request.GET.get("category") or "").strip()
@@ -290,11 +296,13 @@ def dashboard(request):
 
     elif tab == "medallions":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
-        context["medallions_matrix"] = build_medallion_reconciliation_matrix(
+        matrix = build_medallion_reconciliation_matrix(
             filter_mode=filter_mode,
             query=query,
             snapshot=snapshot,
         )
+        context["medallions_matrix"] = matrix
+        context["medallions_pg"] = paginate_items(matrix["rows"], request, per_page=50)
 
     elif tab == "growth":
         context["settings_form"] = CsuiteSettingsForm(instance=snapshot["settings"])
@@ -1406,6 +1414,8 @@ def sync_medallions_view(request):
     """Synchronize C-Suite MedallionDistribution and TIF WAV Enrollments from Bekman's."""
     csuite_res = sync_csuite_medallions_from_bekmans(actor=request.user)
     tif_res = sync_tif_enrollments_from_bekmans(send_emails=True, actor=request.user)
+    invalidate_csuite_cache()
+    invalidate_tif_cache()
 
     if csuite_res.get("skipped"):
         messages.warning(

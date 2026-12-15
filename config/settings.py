@@ -128,6 +128,8 @@ DATABASES = {
         "PASSWORD": os.getenv("DB_WEB_APP_PASSWORD", "fleet_local_webapp_pass"),
         "HOST": os.getenv("POSTGRES_HOST", "localhost"),
         "PORT": os.getenv("POSTGRES_PORT", "5433"),
+        "CONN_MAX_AGE": 0 if IS_TESTING else int(os.getenv("DJANGO_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": True,
         "OPTIONS": {
             "sslmode": os.getenv("POSTGRES_SSLMODE", "prefer"),
         },
@@ -136,6 +138,32 @@ DATABASES = {
         },
     }
 }
+
+# Shared cross-worker SSD FileBasedCache in production; isolated LocMemCache in pytest
+if IS_TESTING:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "fleet2-pytest-cache",
+            "TIMEOUT": 300,
+            "OPTIONS": {
+                "MAX_ENTRIES": 1000,
+            },
+        }
+    }
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+            "LOCATION": str(
+                Path(os.getenv("DJANGO_CACHE_DIR", "/tmp/fleet2_django_cache")).resolve()
+            ),
+            "TIMEOUT": 300,
+            "OPTIONS": {
+                "MAX_ENTRIES": 1000,
+            },
+        }
+    }
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

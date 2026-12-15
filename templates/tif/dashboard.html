@@ -252,6 +252,7 @@
                         </tbody>
                     </table>
                 </div>
+                {% include "includes/_pagination_bar.html" with pg=tracker_pg label="enrollments" %}
             {% else %}
                 <div class="px-5 py-10 text-center text-sm text-slate-500">
                     No TIF enrollments match these filters. WAV vehicles completing Hack-Up appear here automatically, or click <strong>+ Add WAV Enrollment</strong>.

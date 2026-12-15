@@ -1,0 +1,42 @@
+{% if pg and pg.total_count > 0 %}
+<div class="px-5 py-3 border-t border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+    <div class="flex flex-wrap items-center gap-3">
+        <span>
+            Showing <strong>{{ pg.start_index }}&ndash;{{ pg.end_index }}</strong> of <strong>{{ pg.total_count }}</strong> {{ label|default:"rows" }}
+        </span>
+        {% if pg.allow_show_all and pg.total_count > pg.per_page %}
+            {% if pg.show_all %}
+                <a href="{{ pg.page_prefix }}page=1"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">
+                    Paginate ({{ pg.per_page }}/page)
+                </a>
+            {% else %}
+                <a href="{{ pg.page_prefix }}show_all=1"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">
+                    Show All ({{ pg.total_count }})
+                </a>
+            {% endif %}
+        {% endif %}
+    </div>
+
+    {% if pg.has_other_pages %}
+        <div class="flex items-center gap-1.5">
+            {% if pg.page_obj.has_previous %}
+                <a href="{{ pg.page_prefix }}page=1"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">&laquo; First</a>
+                <a href="{{ pg.page_prefix }}page={{ pg.page_obj.previous_page_number }}"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Previous</a>
+            {% endif %}
+            <span class="px-2.5 py-1 font-semibold text-slate-800">
+                Page {{ pg.page_obj.number }} of {{ pg.page_obj.paginator.num_pages }}
+            </span>
+            {% if pg.page_obj.has_next %}
+                <a href="{{ pg.page_prefix }}page={{ pg.page_obj.next_page_number }}"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Next</a>
+                <a href="{{ pg.page_prefix }}page={{ pg.page_obj.paginator.num_pages }}"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Last &raquo;</a>
+            {% endif %}
+        </div>
+    {% endif %}
+</div>
+{% endif %}

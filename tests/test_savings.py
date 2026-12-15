@@ -271,11 +271,14 @@ def test_ops_dashboard_negative_savings_card_visibility(client, seeded_pos_mirro
         assert "-$450.00" in " ".join(card["details"])
 
         # 2. Clear negative balances -> /ops/ hides Negative Driver Savings card (All Clear)
+        from apps.core.cache_utils import invalidate_ops_dashboard_cache
+
         with seeded_pos_mirror.cursor() as cur:
             cur.execute(
                 "DELETE FROM pos_mirror.pos_savings_transactions WHERE hack_license IN ('HACK8802', 'HACK8803');"
             )
         seeded_pos_mirror.commit()
+        invalidate_ops_dashboard_cache()
 
         resp_clean = client.get("/ops/")
         assert resp_clean.status_code == 200

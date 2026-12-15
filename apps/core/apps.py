@@ -6,3 +6,8 @@ class CoreConfig(AppConfig):
     name = "apps.core"
     label = "core"
     verbose_name = "Core Operations"
+
+    def ready(self) -> None:
+        from apps.core.cache_signals import register_cache_invalidation_signals
+
+        register_cache_invalidation_signals()

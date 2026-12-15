@@ -111,7 +111,7 @@
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-                {% for row in m.rows %}
+                {% for row in medallions_pg.items %}
                     <tr class="hover:bg-slate-50 {% if row.departed_open_records %}bg-red-50/40{% elif row.has_any_gap %}bg-amber-50/30{% endif %}">
                         <td class="px-4 py-2.5 align-top">
                             <div class="flex items-center gap-1.5">
@@ -296,6 +296,7 @@
             </tbody>
         </table>
     </div>
+    {% include "includes/_pagination_bar.html" with pg=medallions_pg label="medallions" %}
 </section>
 
 {% if m.unassigned_vehicle_loans %}

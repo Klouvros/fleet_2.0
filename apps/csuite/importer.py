@@ -18,6 +18,7 @@ from typing import IO, Iterator
 from django.db import transaction
 from django.utils import timezone
 
+from apps.core.cache_utils import invalidate_csuite_cache
 from apps.core.models import AuditLog
 from apps.csuite.finance_math import TWO_PLACES, edate
 from apps.csuite.models import (
@@ -32,7 +33,7 @@ from apps.csuite.models import (
     WeeklyFinancialHistory,
     detect_wav_vehicle,
 )
-from apps.csuite.services import compute_csuite_snapshot
+from apps.csuite.services import _compute_csuite_snapshot_uncached, compute_csuite_snapshot
 
 EXCEL_EPOCH = date(1899, 12, 30)
 
@@ -1406,7 +1407,7 @@ def import_csuite_workbook(
             weekly_history=weekly_history,
             actor=actor,
         )
-        projected = compute_csuite_snapshot(use_live_baselines=False)
+        projected = _compute_csuite_snapshot_uncached(use_live_baselines=False)
         projected_summary = {
             "gross_income_yearly": projected["summary"]["gross_income_yearly"],
             "total_expenses_yearly": projected["summary"]["total_expenses_yearly"],
@@ -1478,6 +1479,8 @@ def import_csuite_workbook(
                     "line_variance_count": len(line_variances),
                 },
             )
+
+    invalidate_csuite_cache()
 
     return {
         "dry_run": dry_run,

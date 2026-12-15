@@ -149,7 +149,7 @@
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">
-                        {% for row in board.rows %}
+                        {% for row in surcharges_pg.items %}
                             <tr class="hover:bg-slate-50 {% if row.driver_switched_or_left or row.bekmans_mismatch %}bg-red-50/25{% elif row.under_charged %}bg-amber-50/30{% endif %}">
                                 <td class="px-4 py-2.5 align-top">
                                     <div class="font-mono font-bold text-slate-900">{{ row.medallion_no }}</div>
@@ -269,6 +269,7 @@
                     </tbody>
                 </table>
             </div>
+            {% include "includes/_pagination_bar.html" with pg=surcharges_pg label="medallions" %}
         </section>
         {% endwith %}
     {% endif %}

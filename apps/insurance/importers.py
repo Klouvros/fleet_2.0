@@ -10,6 +10,7 @@ import zipfile
 from django.db import transaction
 from django.utils import timezone
 
+from apps.core.cache_utils import invalidate_insurance_cache
 from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
@@ -495,6 +496,7 @@ def import_accidents_file(
                     "duplicates_skipped": len(parsed) - len(new_rows),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "dry_run": dry_run,
@@ -1643,6 +1645,7 @@ def preload_insurance_workbook(
                     "total_annual_premium": str(proj_total),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "workbook_type": "insurance_xlsx",
@@ -1795,6 +1798,7 @@ def preload_wc_workbook(
                     "total_wc_annual": str(proj_total),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "workbook_type": "wc_xlsx",

@@ -402,9 +402,12 @@ def test_ops_scorecard_driver_balances_card_visibility_and_severity(client, seed
         assert "2 not covered by Open CC" in cards_red["driver_balances"]["details"]
 
         # 3. Mark the 2 non-covered drivers PAID_FULL, leaving only HACK9001 (covered by CC) -> AMBER card
+        from apps.core.cache_utils import invalidate_ops_dashboard_cache
+
         sheet.entries.filter(hack_license__in=["HACK9002", "HACK9003"]).update(
             payment_status=WeeklyBalanceEntry.PaymentStatus.PAID_FULL
         )
+        invalidate_ops_dashboard_cache()
         resp_amber = client.get("/ops/")
         cards_amber = {c["key"]: c for c in resp_amber.context["attention_cards"]}
         assert cards_amber["driver_balances"]["severity"] == "amber"
@@ -413,6 +416,7 @@ def test_ops_scorecard_driver_balances_card_visibility_and_severity(client, seed
 
         # 4. Mark all entries PAID_FULL -> card disappears completely (All Clear)
         sheet.entries.update(payment_status=WeeklyBalanceEntry.PaymentStatus.PAID_FULL)
+        invalidate_ops_dashboard_cache()
         resp_clear = client.get("/ops/")
         assert "driver_balances" not in {
             c["key"] for c in resp_clear.context["attention_cards"]

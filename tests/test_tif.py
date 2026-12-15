@@ -662,7 +662,8 @@ def test_ops_dashboard_tif_card_visibility_and_severity(client, seeded_pos_mirro
     client.force_login(ops)
     today_ny = eastern_today()
 
-    # 1. Clean state -> baseline sync imports seeded active WAVs as ACTIVE; TIF Payments card stays hidden!
+    # 1. Baseline sync via downstream job imports seeded active WAVs as ACTIVE; TIF Payments card stays hidden!
+    sync_tif_enrollments_from_bekmans(send_emails=False)
     resp_clean = client.get(reverse("ops_dashboard"))
     assert resp_clean.status_code == 200
     assert "pending TIF application" not in resp_clean.content.decode("utf-8")

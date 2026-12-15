@@ -4,9 +4,14 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connection, transaction
 
 from apps.contracts.models import OwnerContract, OwnerContractExemption
+from apps.core.cache_utils import (
+    CACHE_NS_CSUITE,
+    cached_call,
+    invalidate_csuite_cache,
+)
 from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today
 from apps.csuite.finance_math import (
@@ -355,7 +360,24 @@ def compute_csuite_snapshot(
     3. Growth Financials & 3-Year Car Loan Sizing
     4. Recurring Run-Rate P&L (2-pass for PCT_OF_ACCOUNT)
     5. Executive Summary, Net Profit Margin vs Goal Band & Per-Medallion Health
+
+    Version-cached for 180s in namespace `csuite`.
     """
+    today = as_of or eastern_today()
+    mode_key = "auto" if use_live_baselines is None else ("live" if use_live_baselines else "manual")
+    return cached_call(
+        CACHE_NS_CSUITE,
+        f"snapshot:{today.isoformat()}:{mode_key}",
+        lambda: _compute_csuite_snapshot_uncached(as_of=today, use_live_baselines=use_live_baselines),
+        timeout=180,
+    )
+
+
+def _compute_csuite_snapshot_uncached(
+    as_of: date | None = None,
+    *,
+    use_live_baselines: bool | None = None,
+) -> dict:
     today = as_of or eastern_today()
     cfg = CsuiteSettings.get_solo()
 
@@ -1541,6 +1563,9 @@ def sync_csuite_medallions_from_bekmans(*, actor=None) -> dict:
                 )
                 deactivated_count += 1
 
+    if created_count + reactivated_count + deactivated_count + updated_count > 0:
+        invalidate_csuite_cache()
+
     return {
         "skipped": False,
         "reason": "",
@@ -1926,19 +1951,201 @@ def build_medallion_reconciliation_matrix(
 
 
 def get_csuite_medallion_ops_scorecard_summary() -> dict:
-    """Defensively compute Finance-gated /ops/ scorecard summary for C-Suite Medallion Sync."""
+    """
+    Lightweight Finance-gated /ops/ scorecard summary for C-Suite Medallion Sync.
+    Read-only (no write-side sync on GET) and avoids running full loan amortization
+    or compute_csuite_snapshot().
+    """
     try:
-        safe_sync_csuite_medallions_from_bekmans()
-        matrix = build_medallion_reconciliation_matrix(filter_mode="gaps")
-        c = matrix["counts"]
+        tif_cfg = TifSettings.get_solo()
+        active_pos_by_med: dict[str, tuple[str, str, str, str]] = {}
+        vin_to_med: dict[str, str] = {}
+        vin_is_active: dict[str, bool] = {}
+
+        def _fetch_pos_meds():
+            return list(
+                PosMedallion.objects.all()
+                .order_by("medallion_no", "-taxi_id")
+                .values_list(
+                    "medallion_no",
+                    "vin",
+                    "status_id",
+                    "status",
+                    "maker",
+                    "model",
+                    "ins_policy",
+                    "wcomp_policy",
+                )
+            )
+
+        try:
+            if connection.in_atomic_block:
+                with transaction.atomic():
+                    pos_rows = _fetch_pos_meds()
+            else:
+                pos_rows = _fetch_pos_meds()
+        except DatabaseError:
+            pos_rows = []
+
+        for med_no, vin, status_id, status_txt, maker, model, ins_pol, wc_pol in pos_rows:
+            m_key = (med_no or "").strip().upper()
+            st_upper = (status_txt or "").strip().upper()
+            is_act_row = st_upper == "ACTIVE"
+            if is_act_row and m_key and m_key not in active_pos_by_med:
+                active_pos_by_med[m_key] = (
+                    (maker or "").strip(),
+                    (model or "").strip(),
+                    (ins_pol or "").strip(),
+                    (wc_pol or "").strip().upper(),
+                )
+            v_key = (vin or "").strip().upper()
+            if v_key and m_key:
+                row_active = bool(status_id == 0 or is_act_row)
+                if v_key not in vin_to_med or (row_active and not vin_is_active.get(v_key, False)):
+                    vin_to_med[v_key] = m_key
+                    vin_is_active[v_key] = row_active
+
+        dist_map = {
+            (m or "").upper(): (is_act, needs_set)
+            for m, is_act, needs_set in MedallionDistribution.objects.values_list(
+                "medallion_no", "is_active", "needs_setup"
+            )
+        }
+
+        own_shares: dict[str, Decimal] = defaultdict(lambda: Decimal("0.0000"))
+        own_counts: dict[str, int] = defaultdict(int)
+        for m, sh in MedallionOwnership.objects.values_list("medallion_no", "shares"):
+            mk = (m or "").upper()
+            own_shares[mk] += Decimal(sh or 0)
+            own_counts[mk] += 1
+
+        tif_non_removed: dict[str, tuple[str, bool]] = {}
+        for m, st, od in (
+            TifEnrollment.objects.exclude(status=TifEnrollment.Status.REMOVED)
+            .order_by("-initial_hack_up_date", "-id")
+            .values_list("medallion_no", "status", "is_owner_direct_override")
+        ):
+            mk = (m or "").upper()
+            if mk not in tif_non_removed:
+                tif_non_removed[mk] = (st, bool(od))
+
+        active_med_loan_meds = {
+            (m or "").strip().upper()
+            for m in MedallionLoan.objects.filter(is_active=True).values_list("medallion_no", flat=True)
+            if m
+        }
+        active_veh_loan_meds: set[str] = set()
+        for vin, med_ov in VehicleLoan.objects.filter(is_active=True).values_list(
+            "vin", "medallion_override"
+        ):
+            m_clean = (med_ov or "").strip().upper() or vin_to_med.get((vin or "").strip().upper(), "")
+            if m_clean and m_clean != "UNASSIGNED":
+                active_veh_loan_meds.add(m_clean)
+
+        # Insurance policy coverage counts (when loaded)
+        liab_meds: set[str] = set()
+        liab_derived: set[str] = set()
+        wc_policies: set[str] = set()
+        ins_links: dict[str, tuple[str, str]] = {}
+        has_loaded_liab = False
+        has_loaded_wc = False
+        try:
+            from apps.insurance.models import (
+                LiabilityPolicy,
+                MedallionInsuranceLink,
+                WorkersCompPolicy,
+                normalize_derived_policy,
+            )
+
+            for dp, lm in LiabilityPolicy.objects.filter(is_active=True).values_list(
+                "derived_policy", "medallion_no"
+            ):
+                has_loaded_liab = True
+                if dp:
+                    liab_derived.add(dp.upper())
+                if lm:
+                    liab_meds.add(lm.upper())
+            for wp in WorkersCompPolicy.objects.filter(is_active=True).values_list(
+                "policy_number", flat=True
+            ):
+                has_loaded_wc = True
+                if wp:
+                    wc_policies.add(wp.upper())
+            for lm, lp_no, wp_no in MedallionInsuranceLink.objects.values_list(
+                "medallion_no", "liability_policy_no", "wc_policy_no"
+            ):
+                if lm:
+                    ins_links[lm.upper()] = (
+                        (lp_no or "").strip().upper(),
+                        (wp_no or "").strip().upper(),
+                    )
+        except Exception:  # noqa: BLE001
+            normalize_derived_policy = lambda s: (s or "").strip().upper()[:10]  # noqa: E731
+
+        dist_needs_setup = 0
+        missing_ownership = 0
+        bad_ownership_shares = 0
+        tif_missing_wav = 0
+        missing_liability_policy = 0
+        missing_wc_policy = 0
+
+        for med, (maker, model, ins_pol, wc_pol) in active_pos_by_med.items():
+            d_info = dist_map.get(med)
+            if d_info is None or not d_info[0] or d_info[1]:
+                dist_needs_setup += 1
+            ocnt = own_counts.get(med, 0)
+            if ocnt == 0:
+                missing_ownership += 1
+            elif abs(own_shares[med] - Decimal("1.0000")) > Decimal("0.005"):
+                bad_ownership_shares += 1
+            if is_wav_model(f"{maker} {model}", settings_obj=tif_cfg) or detect_wav_vehicle(maker, model):
+                if med not in tif_non_removed:
+                    tif_missing_wav += 1
+            if has_loaded_liab:
+                pm_liab = normalize_derived_policy(ins_pol) if ins_pol else ""
+                lnk_liab = ins_links.get(med, ("", ""))[0]
+                if not (
+                    (pm_liab and pm_liab in liab_derived)
+                    or (lnk_liab and lnk_liab in liab_derived)
+                    or med in liab_meds
+                ):
+                    missing_liability_policy += 1
+            if has_loaded_wc:
+                lnk_wc = ins_links.get(med, ("", ""))[1]
+                if not ((wc_pol and wc_pol in wc_policies) or (lnk_wc and lnk_wc in wc_policies)):
+                    missing_wc_policy += 1
+
+        open_tif_statuses = {
+            TifEnrollment.Status.PENDING_APP,
+            TifEnrollment.Status.APP_SENT,
+            TifEnrollment.Status.ACTIVE,
+        }
+        departed_open_records = 0
+        for mk in active_med_loan_meds | active_veh_loan_meds | set(tif_non_removed.keys()):
+            if mk in active_pos_by_med:
+                continue
+            tif_info = tif_non_removed.get(mk)
+            has_open_tif = bool(tif_info and not tif_info[1] and tif_info[0] in open_tif_statuses)
+            if mk in active_med_loan_meds or mk in active_veh_loan_meds or has_open_tif:
+                departed_open_records += 1
+
+        total_gaps = (
+            dist_needs_setup
+            + missing_ownership
+            + bad_ownership_shares
+            + tif_missing_wav
+            + departed_open_records
+            + missing_liability_policy
+            + missing_wc_policy
+        )
         return {
-            "total_gaps": c["total_gaps"],
-            "dist_needs_setup": c["dist_needs_setup"],
-            "missing_ownership": c["missing_ownership"],
-            "bad_ownership_shares": c["bad_ownership_shares"],
-            "tif_missing_wav": c["tif_missing_wav"],
-            "departed_open_records": c["departed_open_records"],
-            "is_critical": bool(c["missing_ownership"] > 0 or c["departed_open_records"] > 0),
+            "total_gaps": total_gaps,
+            "dist_needs_setup": dist_needs_setup,
+            "missing_ownership": missing_ownership,
+            "bad_ownership_shares": bad_ownership_shares,
+            "tif_missing_wav": tif_missing_wav,
+            "departed_open_records": departed_open_records,
+            "is_critical": bool(missing_ownership > 0 or departed_open_records > 0),
         }
     except Exception:  # noqa: BLE001
         return {

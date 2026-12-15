@@ -4,9 +4,15 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 
 from django.core.paginator import Paginator
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Max, Q
+from django.utils import timezone
 
+from apps.core.cache_utils import (
+    CACHE_NS_INSURANCE,
+    cached_call,
+    invalidate_insurance_cache,
+)
 from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
@@ -347,6 +353,37 @@ def compute_liability_summary(
     (for C-Suite Run-Rate P&L), per-policy carrier surcharge vs. billed QML surcharges,
     and active fleet coverage gaps.
     """
+    is_default = (
+        cfg is None
+        and not lease_type_filter
+        and not flag_filter
+        and not query
+        and bekmans_maps is None
+    )
+    if is_default:
+        return cached_call(
+            CACHE_NS_INSURANCE,
+            "liability_summary_default",
+            lambda: _compute_liability_summary_uncached(),
+            timeout=180,
+        )
+    return _compute_liability_summary_uncached(
+        cfg=cfg,
+        lease_type_filter=lease_type_filter,
+        flag_filter=flag_filter,
+        query=query,
+        bekmans_maps=bekmans_maps,
+    )
+
+
+def _compute_liability_summary_uncached(
+    cfg: InsuranceSettings | None = None,
+    *,
+    lease_type_filter: str = "",
+    flag_filter: str = "",
+    query: str = "",
+    bekmans_maps: dict | None = None,
+) -> dict:
     settings_obj = cfg or InsuranceSettings.get_solo()
     maps = bekmans_maps or _load_bekmans_insurance_maps()
 
@@ -502,6 +539,31 @@ def compute_wc_summary(
     Compute active Workers' Comp policies, per-medallion cost allocation, active fleet
     medallions missing a WC policy, and open WC Due / Pending Cancellations.
     """
+    is_default = (
+        (filter_mode or "all").strip().lower() == "all"
+        and not query
+        and bekmans_maps is None
+    )
+    if is_default:
+        return cached_call(
+            CACHE_NS_INSURANCE,
+            "wc_summary_default",
+            lambda: _compute_wc_summary_uncached(),
+            timeout=180,
+        )
+    return _compute_wc_summary_uncached(
+        filter_mode=filter_mode,
+        query=query,
+        bekmans_maps=bekmans_maps,
+    )
+
+
+def _compute_wc_summary_uncached(
+    *,
+    filter_mode: str = "all",
+    query: str = "",
+    bekmans_maps: dict | None = None,
+) -> dict:
     maps = bekmans_maps or _load_bekmans_insurance_maps()
     active_policies = list(WorkersCompPolicy.objects.filter(is_active=True))
     wc_policy_by_num = {p.policy_number.upper(): p for p in active_policies}
@@ -1069,73 +1131,159 @@ def get_medallion_drawer_context(medallion_no: str) -> dict:
 
 def _load_active_driver_lookup_by_hack() -> dict[str, dict]:
     """
-    Bulk-load live Bekman's driver metadata keyed by normalized hack_license.
+    Bulk-load live Bekman's driver metadata keyed by normalized hack_license using lightweight
+    values_list() queries (no full model instantiation, 0 savepoints in production autocommit).
     `is_active_in_fleet` is True when the driver appears on an active PosDriverLeaseCard
     OR as an active PosDriver (status_id IN (0, 1)) attached to an active PosMedallion.
     """
     active_med_set: set[str] = set()
-    try:
-        with transaction.atomic():
-            for pm in PosMedallion.objects.active().only("medallion_no"):
-                if pm.medallion_no:
-                    active_med_set.add(pm.medallion_no.strip().upper())
-    except DatabaseError:
-        pass
+    driver_rows: list[tuple] = []
+    lc_rows: list[tuple] = []
+
+    def _fetch_all():
+        meds = list(PosMedallion.objects.active().values_list("medallion_no", flat=True))
+        drvs = list(
+            PosDriver.objects.all()
+            .order_by("status_id", "-driver_id")
+            .values_list(
+                "hack_license",
+                "first_name",
+                "last_name",
+                "nickname",
+                "cell_phone",
+                "home_phone",
+                "medallion_no",
+                "status_id",
+            )
+        )
+        lcs = list(
+            PosDriverLeaseCard.objects.all()
+            .order_by("status_id", "medallion_no")
+            .values_list("hack_license", "medallion_no", "driver_name", "status_id")
+        )
+        return meds, drvs, lcs
+
+    if connection.in_atomic_block:
+        try:
+            with transaction.atomic():
+                meds_raw, driver_rows, lc_rows = _fetch_all()
+                active_med_set = {m.strip().upper() for m in meds_raw if m}
+        except DatabaseError:
+            for fn_name in ("meds", "drvs", "lcs"):
+                try:
+                    with transaction.atomic():
+                        if fn_name == "meds":
+                            active_med_set = {
+                                m.strip().upper()
+                                for m in PosMedallion.objects.active().values_list("medallion_no", flat=True)
+                                if m
+                            }
+                        elif fn_name == "drvs":
+                            driver_rows = list(
+                                PosDriver.objects.all()
+                                .order_by("status_id", "-driver_id")
+                                .values_list(
+                                    "hack_license",
+                                    "first_name",
+                                    "last_name",
+                                    "nickname",
+                                    "cell_phone",
+                                    "home_phone",
+                                    "medallion_no",
+                                    "status_id",
+                                )
+                            )
+                        else:
+                            lc_rows = list(
+                                PosDriverLeaseCard.objects.all()
+                                .order_by("status_id", "medallion_no")
+                                .values_list("hack_license", "medallion_no", "driver_name", "status_id")
+                            )
+                except DatabaseError:
+                    pass
+    else:
+        try:
+            active_med_set = {
+                m.strip().upper()
+                for m in PosMedallion.objects.active().values_list("medallion_no", flat=True)
+                if m
+            }
+        except DatabaseError:
+            pass
+        try:
+            driver_rows = list(
+                PosDriver.objects.all()
+                .order_by("status_id", "-driver_id")
+                .values_list(
+                    "hack_license",
+                    "first_name",
+                    "last_name",
+                    "nickname",
+                    "cell_phone",
+                    "home_phone",
+                    "medallion_no",
+                    "status_id",
+                )
+            )
+        except DatabaseError:
+            pass
+        try:
+            lc_rows = list(
+                PosDriverLeaseCard.objects.all()
+                .order_by("status_id", "medallion_no")
+                .values_list("hack_license", "medallion_no", "driver_name", "status_id")
+            )
+        except DatabaseError:
+            pass
 
     info: dict[str, dict] = {}
-    try:
-        with transaction.atomic():
-            for drv in PosDriver.objects.all().order_by("status_id", "-driver_id"):
-                hk = normalize_hack_license(drv.hack_license)
-                if not hk or hk in info:
-                    continue
-                med = (drv.medallion_no or "").strip().upper()
-                is_active = bool(drv.status_id in (0, 1) and med and (not active_med_set or med in active_med_set))
-                info[hk] = {
-                    "hack": hk,
-                    "name": drv.full_name or drv.nickname or "",
-                    "phone": (drv.cell_phone or drv.home_phone or "").strip(),
-                    "medallions": [med] if (is_active and med) else [],
-                    "primary_medallion": med if is_active else "",
-                    "last_medallion": med,
-                    "is_active_in_fleet": is_active,
-                    "role": "Primary" if drv.status_id == 0 else ("Secondary" if drv.status_id == 1 else "Inactive"),
-                }
-    except DatabaseError:
-        pass
+    for hack_lic, fn, ln, nick, cell, home, med_raw, status_id in driver_rows:
+        hk = normalize_hack_license(hack_lic)
+        if not hk or hk in info:
+            continue
+        med = (med_raw or "").strip().upper()
+        is_active = bool(status_id in (0, 1) and med and (not active_med_set or med in active_med_set))
+        full_name = " ".join(p for p in ((fn or "").strip(), (ln or "").strip()) if p)
+        info[hk] = {
+            "hack": hk,
+            "name": full_name or (nick or "").strip(),
+            "phone": (cell or home or "").strip(),
+            "medallions": [med] if (is_active and med) else [],
+            "primary_medallion": med if is_active else "",
+            "last_medallion": med,
+            "is_active_in_fleet": is_active,
+            "role": "Primary" if status_id == 0 else ("Secondary" if status_id == 1 else "Inactive"),
+        }
 
     # Overlay live PosDriverLeaseCard (authoritative source of truth for currently driving drivers)
-    try:
-        with transaction.atomic():
-            for lc in PosDriverLeaseCard.objects.all().order_by("status_id", "medallion_no"):
-                hk = normalize_hack_license(lc.hack_license)
-                med = (lc.medallion_no or "").strip().upper()
-                if not hk or not med:
-                    continue
-                if active_med_set and med not in active_med_set:
-                    continue
-                rec = info.setdefault(
-                    hk,
-                    {
-                        "hack": hk,
-                        "name": (lc.driver_name or "").strip(),
-                        "phone": "",
-                        "medallions": [],
-                        "primary_medallion": "",
-                        "last_medallion": med,
-                        "is_active_in_fleet": True,
-                        "role": lc.role_label,
-                    },
-                )
-                rec["is_active_in_fleet"] = True
-                if med not in rec["medallions"]:
-                    rec["medallions"].append(med)
-                if not rec["primary_medallion"]:
-                    rec["primary_medallion"] = med
-                if not rec["name"] and lc.driver_name:
-                    rec["name"] = lc.driver_name.strip()
-    except DatabaseError:
-        pass
+    for hack_lic, med_raw, drv_name, status_id in lc_rows:
+        hk = normalize_hack_license(hack_lic)
+        med = (med_raw or "").strip().upper()
+        if not hk or not med:
+            continue
+        if active_med_set and med not in active_med_set:
+            continue
+        role_label = "Primary" if status_id == 0 else ("Secondary" if status_id == 1 else "Driver")
+        rec = info.setdefault(
+            hk,
+            {
+                "hack": hk,
+                "name": (drv_name or "").strip(),
+                "phone": "",
+                "medallions": [],
+                "primary_medallion": "",
+                "last_medallion": med,
+                "is_active_in_fleet": True,
+                "role": role_label,
+            },
+        )
+        rec["is_active_in_fleet"] = True
+        if med not in rec["medallions"]:
+            rec["medallions"].append(med)
+        if not rec["primary_medallion"]:
+            rec["primary_medallion"] = med
+        if not rec["name"] and drv_name:
+            rec["name"] = drv_name.strip()
 
     return info
 
@@ -1432,247 +1580,262 @@ def build_accidents_analytics(
             | Q(secondary_note__icontains=q_s)
         )
 
-    # KPI totals via single aggregate query
-    status_counts = {
-        r["accident_status"]: int(r["cnt"])
-        for r in qs.values("accident_status").annotate(cnt=Count("id"))
-    }
-    total_accidents = sum(status_counts.values())
-    open_claims = status_counts.get(AccidentRecord.AccidentStatus.CLAIM, 0)
-    settled_count = status_counts.get(AccidentRecord.AccidentStatus.SETTLED, 0)
-    no_claim_count = status_counts.get(AccidentRecord.AccidentStatus.NO_CLAIM, 0)
-    claim_total = open_claims + settled_count
-    claim_rate_pct = (
-        _q2((Decimal(claim_total) / Decimal(total_accidents)) * HUNDRED)
-        if total_accidents > 0
-        else ZERO
-    )
-    unique_drivers = qs.exclude(driver_hack="").values("driver_hack").distinct().count()
-
-    # Watch-list drivers with new accidents (global all-time vs baseline)
-    all_acc_by_hack = {
-        normalize_hack_license(r["driver_hack"]): int(r["cnt"])
-        for r in AccidentRecord.objects.exclude(driver_hack="")
-        .values("driver_hack")
-        .annotate(cnt=Count("id"))
-    }
-    watch_entries = list(DriverWatchListEntry.objects.all())
-    watch_hack_set = {normalize_hack_license(w.driver_hack) for w in watch_entries}
-    watch_new_count = sum(
-        1
-        for w in watch_entries
-        if w.status not in (DriverWatchListEntry.Status.REMOVED, DriverWatchListEntry.Status.CLEARED)
-        and all_acc_by_hack.get(normalize_hack_license(w.driver_hack), 0) > int(w.baseline_accidents or 0)
-    )
-
-    # 1. Monthly trend table (YYYY-MM)
-    month_buckets: dict[str, dict] = {}
-    for acc_date, acc_status in qs.values_list("accident_date", "accident_status"):
-        if not acc_date:
-            continue
-        m_key = f"{acc_date.year:04d}-{acc_date.month:02d}"
-        b = month_buckets.setdefault(
-            m_key,
-            {
-                "month": m_key,
-                "total": 0,
-                "claim": 0,
-                "no_claim": 0,
-                "settled": 0,
-                "dead_draft": 0,
-            },
+    def _compute_analytics_summary() -> dict:
+        # KPI totals via single aggregate query
+        status_counts = {
+            r["accident_status"]: int(r["cnt"])
+            for r in qs.values("accident_status").annotate(cnt=Count("id"))
+        }
+        total_accidents = sum(status_counts.values())
+        open_claims = status_counts.get(AccidentRecord.AccidentStatus.CLAIM, 0)
+        settled_count = status_counts.get(AccidentRecord.AccidentStatus.SETTLED, 0)
+        no_claim_count = status_counts.get(AccidentRecord.AccidentStatus.NO_CLAIM, 0)
+        claim_total = open_claims + settled_count
+        claim_rate_pct = (
+            _q2((Decimal(claim_total) / Decimal(total_accidents)) * HUNDRED)
+            if total_accidents > 0
+            else ZERO
         )
-        b["total"] += 1
-        if acc_status == AccidentRecord.AccidentStatus.CLAIM:
-            b["claim"] += 1
-        elif acc_status == AccidentRecord.AccidentStatus.NO_CLAIM:
-            b["no_claim"] += 1
-        elif acc_status == AccidentRecord.AccidentStatus.SETTLED:
-            b["settled"] += 1
-        else:
-            b["dead_draft"] += 1
+        unique_drivers = qs.exclude(driver_hack="").values("driver_hack").distinct().count()
 
-    monthly_trend: list[dict] = []
-    for m_key in sorted(month_buckets.keys(), reverse=True):
-        b = month_buckets[m_key]
-        c_sum = b["claim"] + b["settled"]
-        b["claim_pct"] = _q2((Decimal(c_sum) / Decimal(b["total"])) * HUNDRED) if b["total"] else ZERO
-        monthly_trend.append(b)
+        # Watch-list drivers with new accidents (global all-time vs baseline)
+        all_acc_by_hack = {
+            normalize_hack_license(r["driver_hack"]): int(r["cnt"])
+            for r in AccidentRecord.objects.exclude(driver_hack="")
+            .values("driver_hack")
+            .annotate(cnt=Count("id"))
+        }
+        watch_entries = list(DriverWatchListEntry.objects.all())
+        watch_hack_set = {normalize_hack_license(w.driver_hack) for w in watch_entries}
+        watch_new_count = sum(
+            1
+            for w in watch_entries
+            if w.status not in (DriverWatchListEntry.Status.REMOVED, DriverWatchListEntry.Status.CLEARED)
+            and all_acc_by_hack.get(normalize_hack_license(w.driver_hack), 0) > int(w.baseline_accidents or 0)
+        )
 
-    # 2. By Lease Type vs. Active Fleet Lease Mix
-    fleet_lt_counts: dict[str, int] = defaultdict(int)
-    for lt in MedallionInsuranceLink.objects.values_list("lease_type", flat=True):
-        norm = normalize_lease_type(lt) or "Other"
-        fleet_lt_counts[norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"] += 1
-    if not fleet_lt_counts:
-        for lt in LiabilityPolicy.objects.filter(is_active=True).values_list("lease_type", flat=True):
+        # 1. Monthly trend table (YYYY-MM)
+        month_buckets: dict[str, dict] = {}
+        for acc_date, acc_status in qs.values_list("accident_date", "accident_status"):
+            if not acc_date:
+                continue
+            m_key = f"{acc_date.year:04d}-{acc_date.month:02d}"
+            b = month_buckets.setdefault(
+                m_key,
+                {
+                    "month": m_key,
+                    "total": 0,
+                    "claim": 0,
+                    "no_claim": 0,
+                    "settled": 0,
+                    "dead_draft": 0,
+                },
+            )
+            b["total"] += 1
+            if acc_status == AccidentRecord.AccidentStatus.CLAIM:
+                b["claim"] += 1
+            elif acc_status == AccidentRecord.AccidentStatus.NO_CLAIM:
+                b["no_claim"] += 1
+            elif acc_status == AccidentRecord.AccidentStatus.SETTLED:
+                b["settled"] += 1
+            else:
+                b["dead_draft"] += 1
+
+        monthly_trend: list[dict] = []
+        for m_key in sorted(month_buckets.keys(), reverse=True):
+            b = month_buckets[m_key]
+            c_sum = b["claim"] + b["settled"]
+            b["claim_pct"] = _q2((Decimal(c_sum) / Decimal(b["total"])) * HUNDRED) if b["total"] else ZERO
+            monthly_trend.append(b)
+
+        # 2. By Lease Type vs. Active Fleet Lease Mix
+        fleet_lt_counts: dict[str, int] = defaultdict(int)
+        for lt in MedallionInsuranceLink.objects.values_list("lease_type", flat=True):
             norm = normalize_lease_type(lt) or "Other"
             fleet_lt_counts[norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"] += 1
-    fleet_lt_total = sum(fleet_lt_counts.values())
+        if not fleet_lt_counts:
+            for lt in LiabilityPolicy.objects.filter(is_active=True).values_list("lease_type", flat=True):
+                norm = normalize_lease_type(lt) or "Other"
+                fleet_lt_counts[norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"] += 1
+        fleet_lt_total = sum(fleet_lt_counts.values())
 
-    acc_lt_counts: dict[str, int] = defaultdict(int)
-    for row in qs.values("lease_type").annotate(cnt=Count("id")):
-        norm = normalize_lease_type(row["lease_type"]) or "Other"
-        bucket = norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"
-        acc_lt_counts[bucket] += int(row["cnt"])
+        acc_lt_counts: dict[str, int] = defaultdict(int)
+        for row in qs.values("lease_type").annotate(cnt=Count("id")):
+            norm = normalize_lease_type(row["lease_type"]) or "Other"
+            bucket = norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"
+            acc_lt_counts[bucket] += int(row["cnt"])
 
-    by_lease_type: list[dict] = []
-    for bucket in ("DOV", "WKLY", "MANAGER", "MOD", "Other"):
-        cnt = acc_lt_counts.get(bucket, 0)
-        flt_cnt = fleet_lt_counts.get(bucket, 0)
-        if cnt == 0 and flt_cnt == 0:
-            continue
-        by_lease_type.append(
+        by_lease_type: list[dict] = []
+        for bucket in ("DOV", "WKLY", "MANAGER", "MOD", "Other"):
+            cnt = acc_lt_counts.get(bucket, 0)
+            flt_cnt = fleet_lt_counts.get(bucket, 0)
+            if cnt == 0 and flt_cnt == 0:
+                continue
+            by_lease_type.append(
+                {
+                    "lease_type": bucket,
+                    "count": cnt,
+                    "pct": _q2((Decimal(cnt) / Decimal(total_accidents)) * HUNDRED) if total_accidents else ZERO,
+                    "fleet_count": flt_cnt,
+                    "fleet_pct": _q2((Decimal(flt_cnt) / Decimal(fleet_lt_total)) * HUNDRED) if fleet_lt_total else ZERO,
+                }
+            )
+
+        # 3. By Driver Role
+        role_counts: dict[str, int] = defaultdict(int)
+        for row in qs.values("driver_role").annotate(cnt=Count("id")):
+            raw_r = (row["driver_role"] or "").strip().upper()
+            if raw_r == "PRIMARY":
+                role_lbl = "Primary"
+            elif raw_r == "SECONDARY":
+                role_lbl = "Secondary"
+            else:
+                role_lbl = "Unknown"
+            role_counts[role_lbl] += int(row["cnt"])
+        by_driver_role = [
             {
-                "lease_type": bucket,
-                "count": cnt,
-                "pct": _q2((Decimal(cnt) / Decimal(total_accidents)) * HUNDRED) if total_accidents else ZERO,
-                "fleet_count": flt_cnt,
-                "fleet_pct": _q2((Decimal(flt_cnt) / Decimal(fleet_lt_total)) * HUNDRED) if fleet_lt_total else ZERO,
+                "role": lbl,
+                "count": role_counts.get(lbl, 0),
+                "pct": _q2((Decimal(role_counts.get(lbl, 0)) / Decimal(total_accidents)) * HUNDRED)
+                if total_accidents
+                else ZERO,
             }
-        )
+            for lbl in ("Primary", "Secondary", "Unknown")
+            if role_counts.get(lbl, 0) > 0
+        ]
 
-    # 3. By Driver Role
-    role_counts: dict[str, int] = defaultdict(int)
-    for row in qs.values("driver_role").annotate(cnt=Count("id")):
-        raw_r = (row["driver_role"] or "").strip().upper()
-        if raw_r == "PRIMARY":
-            role_lbl = "Primary"
-        elif raw_r == "SECONDARY":
-            role_lbl = "Secondary"
-        else:
-            role_lbl = "Unknown"
-        role_counts[role_lbl] += int(row["cnt"])
-    by_driver_role = [
-        {
-            "role": lbl,
-            "count": role_counts.get(lbl, 0),
-            "pct": _q2((Decimal(role_counts.get(lbl, 0)) / Decimal(total_accidents)) * HUNDRED)
-            if total_accidents
-            else ZERO,
-        }
-        for lbl in ("Primary", "Secondary", "Unknown")
-        if role_counts.get(lbl, 0) > 0
-    ]
-
-    # 4. By Incident Type / Cause
-    cause_rows_raw = (
-        qs.values("incident_type")
-        .annotate(
-            total=Count("id"),
-            claims=Count(
-                "id",
-                filter=Q(
-                    accident_status__in=[
-                        AccidentRecord.AccidentStatus.CLAIM,
-                        AccidentRecord.AccidentStatus.SETTLED,
-                    ]
+        # 4. By Incident Type / Cause
+        cause_rows_raw = (
+            qs.values("incident_type")
+            .annotate(
+                total=Count("id"),
+                claims=Count(
+                    "id",
+                    filter=Q(
+                        accident_status__in=[
+                            AccidentRecord.AccidentStatus.CLAIM,
+                            AccidentRecord.AccidentStatus.SETTLED,
+                        ]
+                    ),
                 ),
-            ),
+            )
+            .order_by("-total", "incident_type")
         )
-        .order_by("-total", "incident_type")
-    )
-    by_incident_type = [
-        {
-            "incident_type": (r["incident_type"] or "Unspecified"),
-            "count": int(r["total"]),
-            "claims": int(r["claims"]),
-            "pct": _q2((Decimal(r["total"]) / Decimal(total_accidents)) * HUNDRED)
-            if total_accidents
-            else ZERO,
-        }
-        for r in cause_rows_raw
-    ]
-
-    # 5. Worst Drivers Leaderboard (top 50)
-    drv_lookup = _load_active_driver_lookup_by_hack()
-    active_surcharge_hacks = {
-        normalize_hack_license(h)
-        for h in MedallionSurcharge.objects.filter(status=MedallionSurcharge.Status.ACTIVE)
-        .exclude(driver_hack="")
-        .values_list("driver_hack", flat=True)
-    }
-    active_surcharge_meds = {
-        m.upper()
-        for m in MedallionSurcharge.objects.filter(status=MedallionSurcharge.Status.ACTIVE)
-        .values_list("medallion_no", flat=True)
-    }
-    not_approved_hacks = {
-        normalize_hack_license(h)
-        for h in NotApprovedDriver.objects.exclude(
-            disposition=NotApprovedDriver.Disposition.REINSTATED
-        ).values_list("driver_hack", flat=True)
-    }
-
-    driver_agg = list(
-        qs.exclude(driver_hack="")
-        .values("driver_hack")
-        .annotate(
-            total_accidents=Count("id"),
-            claims=Count(
-                "id",
-                filter=Q(
-                    accident_status__in=[
-                        AccidentRecord.AccidentStatus.CLAIM,
-                        AccidentRecord.AccidentStatus.SETTLED,
-                    ]
-                ),
-            ),
-            last_accident_date=Max("accident_date"),
-            driver_name=Max("driver_name"),
-            last_medallion=Max("medallion_no"),
-        )
-        .order_by("-total_accidents", "-claims", "driver_hack")[:50]
-    )
-
-    worst_drivers: list[dict] = []
-    for row in driver_agg:
-        hk = normalize_hack_license(row["driver_hack"])
-        drv = drv_lookup.get(hk)
-        cur_med = (drv["primary_medallion"] if drv else "") or (row["last_medallion"] or "")
-        worst_drivers.append(
+        by_incident_type = [
             {
-                "driver_hack": hk,
-                "driver_name": (drv["name"] if (drv and drv["name"]) else "") or (row["driver_name"] or hk),
-                "current_medallion": cur_med,
-                "is_active_in_fleet": bool(drv and drv["is_active_in_fleet"]),
-                "total_accidents": int(row["total_accidents"]),
-                "claims": int(row["claims"]),
-                "last_accident_date": row["last_accident_date"],
-                "on_peters_list": hk in watch_hack_set,
-                "has_active_surcharge": bool(hk in active_surcharge_hacks or (cur_med and cur_med in active_surcharge_meds)),
-                "is_not_approved": hk in not_approved_hacks,
+                "incident_type": (r["incident_type"] or "Unspecified"),
+                "count": int(r["total"]),
+                "claims": int(r["claims"]),
+                "pct": _q2((Decimal(r["total"]) / Decimal(total_accidents)) * HUNDRED)
+                if total_accidents
+                else ZERO,
             }
+            for r in cause_rows_raw
+        ]
+
+        # 5. Worst Drivers Leaderboard (top 50)
+        drv_lookup = _load_active_driver_lookup_by_hack()
+        active_surcharge_hacks: set[str] = set()
+        active_surcharge_meds: set[str] = set()
+        for sc_med, sc_hack in MedallionSurcharge.objects.filter(
+            status=MedallionSurcharge.Status.ACTIVE
+        ).values_list("medallion_no", "driver_hack"):
+            if sc_med:
+                active_surcharge_meds.add(sc_med.upper())
+            if sc_hack:
+                hk_norm = normalize_hack_license(sc_hack)
+                if hk_norm:
+                    active_surcharge_hacks.add(hk_norm)
+        not_approved_hacks = {
+            normalize_hack_license(h)
+            for h in NotApprovedDriver.objects.exclude(
+                disposition=NotApprovedDriver.Disposition.REINSTATED
+            ).values_list("driver_hack", flat=True)
+        }
+
+        driver_agg = list(
+            qs.exclude(driver_hack="")
+            .values("driver_hack")
+            .annotate(
+                total_accidents=Count("id"),
+                claims=Count(
+                    "id",
+                    filter=Q(
+                        accident_status__in=[
+                            AccidentRecord.AccidentStatus.CLAIM,
+                            AccidentRecord.AccidentStatus.SETTLED,
+                        ]
+                    ),
+                ),
+                last_accident_date=Max("accident_date"),
+                driver_name=Max("driver_name"),
+                last_medallion=Max("medallion_no"),
+            )
+            .order_by("-total_accidents", "-claims", "driver_hack")[:50]
         )
+
+        worst_drivers: list[dict] = []
+        for row in driver_agg:
+            hk = normalize_hack_license(row["driver_hack"])
+            drv = drv_lookup.get(hk)
+            cur_med = (drv["primary_medallion"] if drv else "") or (row["last_medallion"] or "")
+            worst_drivers.append(
+                {
+                    "driver_hack": hk,
+                    "driver_name": (drv["name"] if (drv and drv["name"]) else "") or (row["driver_name"] or hk),
+                    "current_medallion": cur_med,
+                    "is_active_in_fleet": bool(drv and drv["is_active_in_fleet"]),
+                    "total_accidents": int(row["total_accidents"]),
+                    "claims": int(row["claims"]),
+                    "last_accident_date": row["last_accident_date"],
+                    "on_peters_list": hk in watch_hack_set,
+                    "has_active_surcharge": bool(hk in active_surcharge_hacks or (cur_med and cur_med in active_surcharge_meds)),
+                    "is_not_approved": hk in not_approved_hacks,
+                }
+            )
+
+        distinct_causes = list(
+            AccidentRecord.objects.exclude(incident_type="")
+            .values_list("incident_type", flat=True)
+            .distinct()
+            .order_by("incident_type")
+        )
+
+        return {
+            "kpis": {
+                "total_accidents": total_accidents,
+                "open_claims": open_claims,
+                "settled_count": settled_count,
+                "no_claim_count": no_claim_count,
+                "claim_rate_pct": claim_rate_pct,
+                "unique_drivers": unique_drivers,
+                "watch_list_new_count": watch_new_count,
+            },
+            "monthly_trend": monthly_trend,
+            "by_lease_type": by_lease_type,
+            "by_driver_role": by_driver_role,
+            "by_incident_type": by_incident_type,
+            "worst_drivers": worst_drivers,
+            "distinct_causes": distinct_causes,
+        }
+
+    if not q:
+        cache_key = (
+            f"accidents_analytics:{date_from}:{date_to}:"
+            f"{status_filter.strip().upper()}:{lease_filter.strip().upper()}:"
+            f"{role_filter.strip().upper()}:{cause_filter.strip().upper()}"
+        )
+        summary = cached_call(CACHE_NS_INSURANCE, cache_key, _compute_analytics_summary, timeout=180)
+    else:
+        summary = _compute_analytics_summary()
 
     # 6. Paginated Accident Log (50/page)
     paginator = Paginator(qs.order_by("-accident_datetime", "-id"), 50)
     page_obj = paginator.get_page(page_number)
 
-    distinct_causes = list(
-        AccidentRecord.objects.exclude(incident_type="")
-        .values_list("incident_type", flat=True)
-        .distinct()
-        .order_by("incident_type")
-    )
-
     return {
-        "kpis": {
-            "total_accidents": total_accidents,
-            "open_claims": open_claims,
-            "settled_count": settled_count,
-            "no_claim_count": no_claim_count,
-            "claim_rate_pct": claim_rate_pct,
-            "unique_drivers": unique_drivers,
-            "watch_list_new_count": watch_new_count,
-        },
-        "monthly_trend": monthly_trend,
-        "by_lease_type": by_lease_type,
-        "by_driver_role": by_driver_role,
-        "by_incident_type": by_incident_type,
-        "worst_drivers": worst_drivers,
+        **summary,
         "page_obj": page_obj,
-        "distinct_causes": distinct_causes,
     }
 
 
@@ -1958,6 +2121,8 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
     unchanged_count = 0
     used_workbook_ids: set[int] = set()
     to_create: list[AccidentRecord] = []
+    to_update: list[AccidentRecord] = []
+    now_ts = timezone.now()
 
     def _pop_workbook_match(acc_date: date, med_k: str, hack_k: str) -> AccidentRecord | None:
         # 1. Exact (accident_date, medallion_no, driver_hack) match
@@ -2000,10 +2165,10 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
             inferred_lt = lease_type_by_med.get(med, "")
             inferred_role = role_by_med_hack.get((med, hack), "") or role_by_hack.get(hack, "")
 
-            # Case 1: BEK-<id> already exists
+            # Case 1: BEK-<id> already exists — skip unchanged in memory with zero DB writes
             existing = existing_by_key.get(bek_key)
             if existing is not None:
-                changed_fields: list[str] = []
+                dirty = False
                 updates = {
                     "accident_datetime": acc_dt,
                     "accident_date": acc_date,
@@ -2029,10 +2194,11 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                 for field_name, new_val in updates.items():
                     if getattr(existing, field_name) != new_val:
                         setattr(existing, field_name, new_val)
-                        changed_fields.append(field_name)
+                        dirty = True
 
-                if changed_fields:
-                    existing.save(update_fields=[*changed_fields, "updated_at"])
+                if dirty:
+                    existing.updated_at = now_ts
+                    to_update.append(existing)
                     updated_count += 1
                 else:
                     unchanged_count += 1
@@ -2064,7 +2230,8 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                     wb_match.lease_type = inferred_lt
                 if not wb_match.driver_role and inferred_role:
                     wb_match.driver_role = inferred_role
-                wb_match.save()
+                wb_match.updated_at = now_ts
+                to_update.append(wb_match)
                 existing_by_key[bek_key] = wb_match
                 upgraded_count += 1
                 continue
@@ -2092,8 +2259,33 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                 )
             )
 
+        if to_update:
+            AccidentRecord.objects.bulk_update(
+                to_update,
+                fields=[
+                    "external_key",
+                    "source",
+                    "accident_datetime",
+                    "accident_date",
+                    "medallion_no",
+                    "driver_hack",
+                    "driver_name",
+                    "accident_status",
+                    "incident_type",
+                    "secondary_note",
+                    "lease_type",
+                    "driver_role",
+                    "location",
+                    "narrative",
+                    "police_report",
+                    "injured_count",
+                    "updated_at",
+                ],
+                batch_size=500,
+            )
+
         if to_create:
-            AccidentRecord.objects.bulk_create(to_create, ignore_conflicts=True)
+            AccidentRecord.objects.bulk_create(to_create, ignore_conflicts=True, batch_size=500)
             created_count = len(to_create)
 
         if write_audit or (actor is not None and (created_count + upgraded_count + updated_count) > 0):
@@ -2111,6 +2303,9 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                 },
             )
 
+    if created_count + upgraded_count + updated_count > 0:
+        invalidate_insurance_cache()
+
     return {
         "skipped": False,
         "pos_total": len(pos_rows),
@@ -2123,13 +2318,42 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
 
 def get_insurance_ops_scorecard_summary() -> dict:
     """
-    Operations-safe summary for /ops/ scorecard (gated strictly behind `insurance_ops`).
-    NEVER computes or returns any Finance-only insurance figures.
+    Lightweight Operations-safe summary for /ops/ scorecard (gated strictly behind `insurance_ops`).
+    Read-only (no write-side sync on GET) and NEVER computes or returns Finance-only insurance figures.
     """
     try:
-        sync_accidents_from_bekmans()
-        not_app = build_not_approved_board(filter_mode="still_active")
-        declined_active = int(not_app["kpis"]["still_active_count"])
+        blocked_hacks = {
+            normalize_hack_license(h)
+            for h in NotApprovedDriver.objects.exclude(
+                disposition=NotApprovedDriver.Disposition.REINSTATED
+            ).values_list("driver_hack", flat=True)
+            if h
+        }
+        declined_active = 0
+        if blocked_hacks:
+            active_meds = {
+                (m or "").strip().upper()
+                for m in PosMedallion.objects.active().values_list("medallion_no", flat=True)
+                if m
+            }
+            active_hacks: set[str] = set()
+            try:
+                for med_no, hk in PosDriverLeaseCard.objects.values_list("medallion_no", "hack_license"):
+                    m_u = (med_no or "").strip().upper()
+                    h_u = normalize_hack_license(hk)
+                    if h_u and (not active_meds or m_u in active_meds):
+                        active_hacks.add(h_u)
+            except DatabaseError:
+                pass
+            if not active_hacks:
+                for med_no, hk in PosDriver.objects.filter(status_id__in=(0, 1)).values_list(
+                    "medallion_no", "hack_license"
+                ):
+                    m_u = (med_no or "").strip().upper()
+                    h_u = normalize_hack_license(hk)
+                    if h_u and m_u and (not active_meds or m_u in active_meds):
+                        active_hacks.add(h_u)
+            declined_active = len(blocked_hacks & active_hacks)
 
         open_ddc = DdcComplianceItem.objects.exclude(
             status__in=[
@@ -2138,22 +2362,28 @@ def get_insurance_ops_scorecard_summary() -> dict:
             ]
         ).count()
 
-        acc_counts = {
-            normalize_hack_license(r["driver_hack"]): int(r["cnt"])
-            for r in AccidentRecord.objects.exclude(driver_hack="")
-            .values("driver_hack")
-            .annotate(cnt=Count("id"))
-        }
-        watch_new = sum(
-            1
-            for w_hack, w_base in DriverWatchListEntry.objects.exclude(
+        watch_rows = list(
+            DriverWatchListEntry.objects.exclude(
                 status__in=[
                     DriverWatchListEntry.Status.REMOVED,
                     DriverWatchListEntry.Status.CLEARED,
                 ]
             ).values_list("driver_hack", "baseline_accidents")
-            if acc_counts.get(normalize_hack_license(w_hack), 0) > int(w_base or 0)
         )
+        watch_new = 0
+        if watch_rows:
+            watch_hacks = [normalize_hack_license(h) for h, _ in watch_rows if h]
+            acc_counts = {
+                normalize_hack_license(r["driver_hack"]): int(r["cnt"])
+                for r in AccidentRecord.objects.filter(driver_hack__in=watch_hacks)
+                .values("driver_hack")
+                .annotate(cnt=Count("id"))
+            }
+            watch_new = sum(
+                1
+                for w_hack, w_base in watch_rows
+                if acc_counts.get(normalize_hack_license(w_hack), 0) > int(w_base or 0)
+            )
         return {
             "declined_still_active_count": declined_active,
             "open_ddc_count": open_ddc,
