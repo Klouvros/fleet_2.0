@@ -620,7 +620,7 @@ def get_latest_live_weekly_baselines(as_of: date | None = None) -> dict | None:
         CACHE_NS_CSUITE,
         f"live_baselines:{today.isoformat()}",
         lambda: {"value": _compute_latest_live_weekly_baselines_uncached(today)},
-        timeout=180,
+        timeout=600,
     )
     return wrapped["value"]
 
@@ -670,7 +670,7 @@ def build_weekly_series(
 ) -> dict:
     """
     Build the complete weekly P&L series (ARCHIVE + LIVE) plus year selector metadata.
-    Version-cached for 180s in namespace `csuite`.
+    Version-cached for 600s in namespace `csuite`.
     """
     from apps.csuite.services import compute_csuite_snapshot
 
@@ -686,7 +686,7 @@ def build_weekly_series(
         CACHE_NS_CSUITE,
         f"weekly_rows:{today.isoformat()}",
         _compute_all_rows,
-        timeout=180,
+        timeout=600,
     )
 
     available_years = sorted({r["year"] for r in all_rows}, reverse=True)

@@ -77,8 +77,8 @@ def test_blank_medallion_allowed_active_duplicates_flagged_and_no_agent_or_reser
     assert "Unassigned" in body
     assert "Duplicate" in body
 
-    # Base page includes HTMX + CSRF wiring
-    assert "htmx.org" in body
+    # Base page includes self-hosted HTMX + CSRF wiring
+    assert "htmx.min.js" in body
     assert "htmx:configRequest" in body
     assert 'meta name="csrf-token"' in body
 

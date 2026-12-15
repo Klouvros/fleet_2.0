@@ -421,3 +421,177 @@ def test_pagination_50_per_page_preserves_filters_kpis_and_show_all(client, seed
     r_med_2 = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "filter": "departed", "page": "2"})
     assert len(r_med_2.context["medallions_pg"]["items"]) == 10
 
+
+# ============================================================================
+# 5. Pre-Compiled Static Tailwind CSS & Self-Hosted HTMX (Zero CDN Runtime JIT)
+# ============================================================================
+
+def test_static_tailwind_and_self_hosted_htmx_no_cdn_references():
+    from pathlib import Path
+    from django.conf import settings
+
+    base_dir = Path(settings.BASE_DIR)
+    tw_css = base_dir / "static" / "css" / "tailwind.min.css"
+    htmx_js = base_dir / "static" / "js" / "htmx.min.js"
+
+    assert tw_css.exists(), "Pre-compiled static/css/tailwind.min.css must exist"
+    assert tw_css.stat().st_size > 10_000, "tailwind.min.css should contain compiled styles"
+    assert htmx_js.exists(), "Self-hosted static/js/htmx.min.js must exist"
+    assert htmx_js.stat().st_size > 20_000, "htmx.min.js should contain HTMX 2.0.4"
+
+    for rel_path in (
+        "templates/base.html",
+        "templates/403.html",
+        "templates/registration/login.html",
+    ):
+        html = (base_dir / rel_path).read_text(encoding="utf-8")
+        assert "cdn.tailwindcss.com" not in html, f"{rel_path} must not load cdn.tailwindcss.com"
+        assert "unpkg.com" not in html, f"{rel_path} must not load unpkg.com"
+        assert "css/tailwind.min.css" in html, f"{rel_path} must load static css/tailwind.min.css"
+
+    base_html = (base_dir / "templates/base.html").read_text(encoding="utf-8")
+    assert "js/htmx.min.js" in base_html
+    assert "defer" in base_html
+    assert 'id="nav-progress-bar"' in base_html
+
+
+# ============================================================================
+# 6. Warm Board Query Ceilings (<= 8 Queries) & Immediate Write Invalidation
+# ============================================================================
+
+@pytest.mark.django_db
+def test_warm_board_query_ceilings_and_immediate_write_invalidation(
+    client, seeded_pos_mirror, django_assert_max_num_queries
+):
+    import pickle
+    from apps.csuite.services import build_medallion_reconciliation_matrix
+    from apps.insurance.models import DriverWatchListEntry
+    from apps.insurance.services import build_peters_watch_list, build_surcharge_medallion_board
+
+    superuser = _make_user("perf_boards_su", "Admin", is_superuser=True)
+    client.force_login(superuser)
+
+    MedallionDistribution.objects.create(
+        medallion_no="1A32",
+        corporation="Alpha Cab Corp",
+        monthly_distribution=Decimal("1100.00"),
+    )
+    sc = MedallionSurcharge.objects.create(
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        weekly_amount=Decimal("25.00"),
+        status=MedallionSurcharge.Status.ACTIVE,
+        reason_codes=["ACCIDENTS"],
+    )
+    wl = DriverWatchListEntry.objects.create(
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        baseline_accidents=1,
+        note_1="Initial review",
+    )
+
+    # Confirm all 3 cached boards are pickle-safe for FileBasedCache
+    assert len(pickle.dumps(build_surcharge_medallion_board())) > 0
+    assert len(pickle.dumps(build_peters_watch_list())) > 0
+    assert len(pickle.dumps(build_medallion_reconciliation_matrix())) > 0
+
+    # Prime + assert warm GET query ceilings <= 8 SQL queries on all 4 views
+    warm_routes = [
+        (reverse("insurance:ops_dashboard"), {"tab": "surcharges"}),
+        (reverse("insurance:finance_dashboard"), {"tab": "summary"}),
+        (reverse("insurance:ops_dashboard"), {"tab": "peters_list"}),
+        (reverse("csuite:dashboard"), {"tab": "medallions"}),
+    ]
+    for url, params in warm_routes:
+        r_cold = client.get(url, params)
+        assert r_cold.status_code == 200
+        with django_assert_max_num_queries(8):
+            r_warm = client.get(url, params)
+            assert r_warm.status_code == 200
+
+    # 1. Editing a surcharge invalidates cached surcharge board immediately
+    r_before = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "q": "1A32"})
+    assert "$25.00" in r_before.content.decode("utf-8")
+    sc.weekly_amount = Decimal("45.00")
+    sc.save()
+    r_after = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "q": "1A32"})
+    assert "$45.00" in r_after.content.decode("utf-8")
+
+    # 2. Editing a Peter's watch-list note invalidates cached watch-list board immediately
+    r_wl_before = client.get(reverse("insurance:ops_dashboard"), {"tab": "peters_list"})
+    assert "Initial review" in r_wl_before.content.decode("utf-8")
+    wl.note_1 = "Updated final warning"
+    wl.save()
+    r_wl_after = client.get(reverse("insurance:ops_dashboard"), {"tab": "peters_list"})
+    assert "Updated final warning" in r_wl_after.content.decode("utf-8")
+
+    # 3. Editing a MedallionDistribution invalidates cached Fleet Medallions matrix immediately
+    r_md_before = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "q": "1A32"})
+    assert "$1,100" in r_md_before.content.decode("utf-8")
+    dist = MedallionDistribution.objects.get(medallion_no="1A32")
+    dist.monthly_distribution = Decimal("1450.00")
+    dist.save()
+    r_md_after = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "q": "1A32"})
+    assert "$1,450" in r_md_after.content.decode("utf-8")
+
+
+# ============================================================================
+# 7. sync_mirror_downstream Smart Heartbeat Invalidation & Cache Pre-Warming
+# ============================================================================
+
+@pytest.mark.django_db
+def test_sync_mirror_downstream_heartbeat_tracking_and_cache_prewarm(
+    seeded_pos_mirror, django_assert_max_num_queries
+):
+    from io import StringIO
+    from apps.core.cache_utils import CACHE_NS_INSURANCE
+    from apps.csuite.services import build_medallion_reconciliation_matrix, compute_csuite_snapshot
+    from apps.insurance.services import build_peters_watch_list, build_surcharge_medallion_board
+    from apps.tif.services import compute_tif_forecast
+
+    # First run seeds downstream records + stores heartbeat + warms all hot caches
+    out1 = StringIO()
+    err1 = StringIO()
+    call_command("sync_mirror_downstream", "--no-emails", stdout=out1, stderr=err1)
+    assert err1.getvalue() == ""
+    assert "[OK] sync_mirror_downstream" in out1.getvalue()
+    assert "warmed=7/7" in out1.getvalue()
+
+    # Every warmed service now hits cache with 0 SQL queries
+    with django_assert_max_num_queries(0):
+        compute_csuite_snapshot()
+        build_weekly_series()
+        build_medallion_reconciliation_matrix()
+        build_surcharge_medallion_board()
+        build_peters_watch_list()
+        compute_tif_forecast()
+
+    # Second idle no-op run (no row changes, same heartbeat) keeps cache versions intact
+    v_csuite_before = get_cache_version(CACHE_NS_CSUITE)
+    v_ins_before = get_cache_version(CACHE_NS_INSURANCE)
+    out2 = StringIO()
+    call_command("sync_mirror_downstream", "--no-emails", stdout=out2)
+    assert "caches=kept" in out2.getvalue()
+    assert get_cache_version(CACHE_NS_CSUITE) == v_csuite_before
+    assert get_cache_version(CACHE_NS_INSURANCE) == v_ins_before
+
+    # Advance pos_sync_heartbeat -> downstream command detects mirror refresh and bumps caches!
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE pos_mirror.pos_sync_heartbeat
+            SET last_success_at = last_success_at + INTERVAL '5 minutes'
+            WHERE job_name = 'pos_full_sync';
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    out3 = StringIO()
+    call_command("sync_mirror_downstream", "--no-emails", stdout=out3)
+    assert "heartbeat=advanced(caches_bumped)" in out3.getvalue()
+    assert "warmed=7/7" in out3.getvalue()
+    assert get_cache_version(CACHE_NS_CSUITE) > v_csuite_before
+    assert get_cache_version(CACHE_NS_INSURANCE) > v_ins_before
+
+

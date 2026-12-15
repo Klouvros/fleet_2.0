@@ -365,7 +365,7 @@ def compute_liability_summary(
             CACHE_NS_INSURANCE,
             "liability_summary_default",
             lambda: _compute_liability_summary_uncached(),
-            timeout=180,
+            timeout=600,
         )
     return _compute_liability_summary_uncached(
         cfg=cfg,
@@ -549,7 +549,7 @@ def compute_wc_summary(
             CACHE_NS_INSURANCE,
             "wc_summary_default",
             lambda: _compute_wc_summary_uncached(),
-            timeout=180,
+            timeout=600,
         )
     return _compute_wc_summary_uncached(
         filter_mode=filter_mode,
@@ -756,18 +756,12 @@ def _compute_wc_summary_uncached(
 # 5. Medallion-First Surcharges Board (Operations-Safe — Zero Finance Secrets)
 # ============================================================================
 
-def build_surcharge_medallion_board(
+def _build_surcharge_medallion_board_base(
+    today: date,
     *,
-    filter_mode: str = "all",
-    query: str = "",
-    as_of: date | None = None,
     bekmans_maps: dict | None = None,
 ) -> dict:
-    """
-    Build the Medallion-First Surcharges board for /ops/insurance/.
-    NOTE: Strictly omits broker commission %, total fleet liability spend, and WC spend.
-    """
-    today = as_of or eastern_today()
+    """Uncached builder for the full Medallion-First Surcharges dataset."""
     exp_cutoff = today + timedelta(days=30)
     settings_obj = InsuranceSettings.get_solo()
     maps = bekmans_maps or _load_bekmans_insurance_maps()
@@ -1022,6 +1016,41 @@ def build_surcharge_medallion_board(
                 "has_watch_list_new_accidents": bool(current_hacks_on_med & watch_new_hacks),
             }
         )
+
+    return {
+        "all_rows": all_rows,
+        "kpis": kpis,
+        "today": today,
+    }
+
+
+def build_surcharge_medallion_board(
+    *,
+    filter_mode: str = "all",
+    query: str = "",
+    as_of: date | None = None,
+    bekmans_maps: dict | None = None,
+) -> dict:
+    """
+    Build the Medallion-First Surcharges board for /ops/insurance/.
+    Unfiltered base dataset is version-cached for 600s under `insurance`;
+    `filter_mode` and `query` slice cleanly in memory.
+    NOTE: Strictly omits broker commission %, total fleet liability spend, and WC spend.
+    """
+    today = as_of or eastern_today()
+    if bekmans_maps is None:
+        base = cached_call(
+            CACHE_NS_INSURANCE,
+            f"surcharge_board:{today.isoformat()}",
+            lambda: _build_surcharge_medallion_board_base(today),
+            timeout=600,
+        )
+    else:
+        base = _build_surcharge_medallion_board_base(today, bekmans_maps=bekmans_maps)
+
+    all_rows = base["all_rows"]
+    kpis = base["kpis"]
+    today = base["today"]
 
     mode = (filter_mode or "all").strip().lower()
     if mode == "active":
@@ -1825,7 +1854,7 @@ def build_accidents_analytics(
             f"{status_filter.strip().upper()}:{lease_filter.strip().upper()}:"
             f"{role_filter.strip().upper()}:{cause_filter.strip().upper()}"
         )
-        summary = cached_call(CACHE_NS_INSURANCE, cache_key, _compute_analytics_summary, timeout=180)
+        summary = cached_call(CACHE_NS_INSURANCE, cache_key, _compute_analytics_summary, timeout=600)
     else:
         summary = _compute_analytics_summary()
 
@@ -1839,11 +1868,8 @@ def build_accidents_analytics(
     }
 
 
-def build_peters_watch_list(*, filter_mode: str = "all", q: str = "") -> dict:
-    """
-    Build Peter's High-Risk Accident Watch List with dynamic:
-      new_accidents = max(0, total_accidents - entry.baseline_accidents)
-    """
+def _build_peters_watch_list_base() -> dict:
+    """Uncached builder for Peter's High-Risk Accident Watch List base dataset."""
     drv_lookup = _load_active_driver_lookup_by_hack()
 
     # Single aggregate query across AccidentRecord grouped by driver_hack
@@ -1943,6 +1969,27 @@ def build_peters_watch_list(*, filter_mode: str = "all", q: str = "") -> dict:
         )
 
     rows.sort(key=lambda r: (-r["new_accidents"], -r["total_accidents"], r["driver_name"].lower()))
+
+    return {
+        "rows": rows,
+        "kpis": kpis,
+    }
+
+
+def build_peters_watch_list(*, filter_mode: str = "all", q: str = "") -> dict:
+    """
+    Build Peter's High-Risk Accident Watch List with dynamic:
+      new_accidents = max(0, total_accidents - entry.baseline_accidents)
+    Base dataset is version-cached for 600s under `insurance`; `filter_mode` and `q` slice in memory.
+    """
+    base = cached_call(
+        CACHE_NS_INSURANCE,
+        "peters_watch_list_base",
+        _build_peters_watch_list_base,
+        timeout=600,
+    )
+    rows = base["rows"]
+    kpis = base["kpis"]
 
     mode = (filter_mode or "all").strip().lower()
     if mode == "new_accidents":

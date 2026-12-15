@@ -113,7 +113,6 @@ def finance_dashboard(request):
 
     cfg = InsuranceSettings.get_solo()
     csuite_cfg = CsuiteSettings.get_solo()
-    maps = _load_bekmans_insurance_maps()
     query = (request.GET.get("q") or "").strip()
 
     lease_type_filter = (request.GET.get("lease_type") or "").strip() if tab == "liability" else ""
@@ -124,16 +123,13 @@ def finance_dashboard(request):
     wc_filter = (request.GET.get("filter") or "all").strip().lower() if tab == "wc" else "all"
 
     liab_summary = compute_liability_summary(
-        cfg,
         lease_type_filter=lease_type_filter,
         flag_filter=flag_filter,
         query=query if tab == "liability" else "",
-        bekmans_maps=maps,
     )
     wc_summary = compute_wc_summary(
         filter_mode=wc_filter,
         query=query if tab == "wc" else "",
-        bekmans_maps=maps,
     )
 
     combined_annual = (

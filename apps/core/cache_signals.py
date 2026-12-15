@@ -42,6 +42,8 @@ def _invalidate_on_model_change(sender, **kwargs) -> None:
         invalidate_insurance_cache()
     elif app_label == "tif":
         invalidate_tif_cache()
+    elif app_label == "contracts":
+        invalidate_csuite_cache()
     elif app_label in _OPS_SCORECARD_APPS:
         invalidate_ops_dashboard_cache()
 

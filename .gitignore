@@ -19,6 +19,7 @@ staticfiles/
 *.log
 
 # Testing & tooling
+.tools/
 .pytest_cache/
 .coverage
 htmlcov/
