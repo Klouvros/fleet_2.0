@@ -14,6 +14,8 @@ from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import get_operations_module_keys
 from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
 from apps.csuite.curb_payments import (
+    fetch_curb_manual_payments,
+    fetch_curb_payments,
     parse_curb_manual_payments_xml,
     parse_curb_payments_xml,
     sync_csuite_curb_payments,
@@ -949,13 +951,31 @@ def test_sync_csuite_curb_payments_deduplicates_xlsx_row_and_syncs_chargebacks(m
         def raise_for_status(self):
             return None
 
+    captured_payloads: dict[str, str] = {}
+
     def _fake_post(url, data, headers, timeout):
         action = headers.get("SOAPAction", "")
+        body = data.decode("utf-8") if isinstance(data, bytes) else str(data)
         if "Get_Manual_Payments" in action:
+            captured_payloads["Get_Manual_Payments"] = body
             return _FakeResp(SAMPLE_GET_MANUAL_PAYMENTS_XML)
+        captured_payloads["Get_Payments"] = body
         return _FakeResp(SAMPLE_GET_PAYMENTS_XML)
 
     monkeypatch.setattr("apps.csuite.curb_payments.requests.post", _fake_post)
+
+    # Verify fetch_curb_payments & fetch_curb_manual_payments send <startDate>/<endDate> (not <FromDate>/<ToDate>)
+    p_res = fetch_curb_payments(date(2026, 12, 1), date(2026, 12, 7), settings_obj=curb_cfg)
+    assert p_res["ok"] is True
+    m_res = fetch_curb_manual_payments(date(2026, 12, 1), date(2026, 12, 7), settings_obj=curb_cfg)
+    assert m_res["ok"] is True
+    for method_name in ("Get_Payments", "Get_Manual_Payments"):
+        xml_body = captured_payloads[method_name]
+        assert f"<{method_name} " in xml_body
+        assert "<startDate>12/01/2026</startDate>" in xml_body
+        assert "<endDate>12/07/2026</endDate>" in xml_body
+        assert "<FromDate>" not in xml_body
+        assert "<ToDate>" not in xml_body
 
     res = sync_csuite_curb_payments(
         start_date=date(2026, 12, 7),
