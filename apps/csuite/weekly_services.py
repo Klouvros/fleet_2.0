@@ -144,7 +144,7 @@ def _safe_load_weekly_fares() -> dict[date, Decimal]:
 
 
 def _load_curb_by_date() -> dict[date, dict]:
-    """Aggregate CurbSettlementDay rows by `receipt_date`."""
+    """Aggregate CurbSettlementDay rows by `receipt_date`, tracking daily processing rates."""
     by_date: dict[date, dict] = {}
     for row in CurbSettlementDay.objects.all().values(
         "receipt_date",
@@ -155,6 +155,7 @@ def _load_curb_by_date() -> dict[date, dict]:
         "disbursement_fee",
         "chargebacks",
         "total",
+        "processing_rate",
     ):
         d = row["receipt_date"]
         if d is None:
@@ -169,16 +170,28 @@ def _load_curb_by_date() -> dict[date, dict]:
                 "disbursement_fee": ZERO,
                 "chargebacks": ZERO,
                 "total": ZERO,
+                "rates": [],
             }
             by_date[d] = b
-        for k in b:
+        for k in (
+            "sub_total",
+            "processing_fees",
+            "deductions",
+            "service_fee",
+            "disbursement_fee",
+            "chargebacks",
+            "total",
+        ):
             b[k] += Decimal(row[k] or ZERO)
+        raw_rate = Decimal(row["processing_rate"] or ZERO)
+        if raw_rate != ZERO:
+            b["rates"].append(raw_rate)
     return by_date
 
 
 def _sum_curb_window(curb_by_date: dict[date, dict], start_date: date, end_date: date) -> dict:
-    """Sum Curb settlement metrics across inclusive `[start_date, end_date]`."""
-    totals = {
+    """Sum Curb settlement metrics and collect daily processing rates across inclusive `[start_date, end_date]`."""
+    totals: dict = {
         "sub_total": ZERO,
         "processing_fees": ZERO,
         "deductions": ZERO,
@@ -186,6 +199,7 @@ def _sum_curb_window(curb_by_date: dict[date, dict], start_date: date, end_date:
         "disbursement_fee": ZERO,
         "chargebacks": ZERO,
         "total": ZERO,
+        "rates": [],
         "day_count": 0,
     }
     cur = start_date
@@ -202,9 +216,20 @@ def _sum_curb_window(curb_by_date: dict[date, dict], start_date: date, end_date:
                 "total",
             ):
                 totals[k] += day_row[k]
+            totals["rates"].extend(day_row["rates"])
             totals["day_count"] += 1
         cur += timedelta(days=1)
     return totals
+
+
+def _avg_window_rate(win: dict) -> Decimal | None:
+    """Average non-zero daily processing_rate values in a Curb window, falling back to fee/subtotal."""
+    rates = win.get("rates") or []
+    if rates:
+        return _q10(sum(rates, ZERO) / Decimal(len(rates)))
+    if win["sub_total"] != ZERO:
+        return _q10(win["processing_fees"] / win["sub_total"])
+    return None
 
 
 def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
@@ -225,7 +250,14 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
     medallion_expenses_annual = cat_totals.get("Medallion Expense", ZERO)
     overhead_annual = cat_totals.get("Overhead", ZERO)
     loans_annual = cat_totals.get("Loans", ZERO)
-    self_insurance_annual = cat_totals.get("Self Insurance", ZERO)
+    self_insurance_annual = sum(
+        (
+            r["annual"]
+            for r in budget_rows
+            if (r["category"] or "").strip().lower() in ("self insurance claims", "self insurance")
+        ),
+        ZERO,
+    )
     insider_lease_annual = snapshot["budget"]["excess_lease_annual"]
     exec_distributions_annual = snapshot["budget"]["exec_distributions_annual"]
     curb_category_annual = cat_totals.get("Curb", ZERO)
@@ -292,28 +324,34 @@ def _compute_weekly_rows_core(
         if has_live_receipts:
             source = "LIVE"
             meds_paid = rec["meds_paid_out"]
-            reimbursements = _q2(-rec["payment_sum"])
+            # V_RECEIPT.PAYMENT is natively negative for payouts to drivers (matching workbook Payments!K)
+            reimbursements = _q2(rec["payment_sum"])
             ez_pass = _q2(-rec["ez_pass_sum"])
             tickets = _q2(-rec["ticket_sum"])
             lease_income = _q2(rec["lease_sum"])
 
-            # Exact Curb date-offset windows:
-            # +2d settlement window -> curb_net & total_curb
-            win_2d = _sum_curb_window(curb_by_date, w_start + timedelta(days=2), w_end + timedelta(days=2))
-            # +1d government fees window -> deductions
-            win_1d = _sum_curb_window(curb_by_date, w_start + timedelta(days=1), w_end + timedelta(days=1))
-            # 0d CC rate window -> processing_fees / sub_total
-            win_0d = _sum_curb_window(curb_by_date, w_start, w_end)
+            # Exact workbook Weekly row `r` Curb settlement windows anchored to prior week
+            # (prev_start = w_start - 7d, prev_end = w_end - 7d):
+            prev_start = w_start - timedelta(days=7)
+            prev_end = w_end - timedelta(days=7)
+            # +2d from prior week -> [w_start - 5d, w_end - 5d] -> curb_net & total_curb
+            win_2d = _sum_curb_window(curb_by_date, prev_start + timedelta(days=2), prev_end + timedelta(days=2))
+            # +1d from prior week -> [w_start - 6d, w_end - 6d] -> govt_fees_total (deductions)
+            win_1d = _sum_curb_window(curb_by_date, prev_start + timedelta(days=1), prev_end + timedelta(days=1))
+            # 0d from prior week -> [w_start - 7d, w_end - 7d] -> average processing_rate
+            win_0d = _sum_curb_window(curb_by_date, prev_start, prev_end)
 
             curb_net = _q2(win_2d["total"])
             total_curb = _q2(win_2d["sub_total"])
             govt_fees_total = _q2(win_1d["deductions"])
             govt_fees_per_med = _q4(govt_fees_total / Decimal(meds_paid))
 
-            if win_0d["sub_total"] != ZERO:
-                cc_rate = _q10(win_0d["processing_fees"] / win_0d["sub_total"])
-            elif win_2d["sub_total"] != ZERO:
-                cc_rate = _q10(win_2d["processing_fees"] / win_2d["sub_total"])
+            avg_rate_0d = _avg_window_rate(win_0d)
+            avg_rate_2d = _avg_window_rate(win_2d)
+            if avg_rate_0d is not None:
+                cc_rate = avg_rate_0d
+            elif avg_rate_2d is not None:
+                cc_rate = avg_rate_2d
             else:
                 cc_rate = Decimal(cfg.cc_processing_rate or ZERO)
 
@@ -349,9 +387,13 @@ def _compute_weekly_rows_core(
                 + exec_dist
             )
 
-            current_medallions = run_rate_weekly["current_medallions"] or meds_paid
+            # Preserve historical current_medallions from WeeklyFinancialHistory when available
+            current_medallions = (
+                hist.current_medallions
+                if (hist is not None and hist.current_medallions > 0)
+                else (run_rate_weekly["current_medallions"] or meds_paid)
+            )
             # Prior completed week fare lookup (prev_end = w_end - 7 days)
-            prev_end = w_end - timedelta(days=7)
             avg_total_fares = fares_by_week.get(prev_end)
             if avg_total_fares is None:
                 avg_total_fares = fares_by_week.get(w_end)
@@ -488,17 +530,26 @@ def _compute_weekly_rows_core(
             "avg_total_fares": avg_total_fares,
             "govt_fees_per_med": govt_fees_per_med,
             "net_cash_flow_ytd": net_cash_flow_ytd,
-            "is_in_progress": w_end > as_of,
+            "is_in_progress": w_end >= as_of,
         }
         rows.append(row)
         by_week_end[w_end] = row
 
     # Compute rolling windows chronologically:
-    # Matches workbook `Weekly!R/S/W/AC` exact inclusive `row-6:row` (current + 6 prior = 7 weeks)
+    # Matches workbook `Weekly!R/S/W/AC` exact inclusive `row-6:row` (7 completed weeks where meds_paid_out > 0)
     # and `Weekly!Q` 25-week cash flow average.
     for idx, r in enumerate(rows):
-        win_trailing = rows[max(0, idx - 6) : idx + 1]
-        win25 = rows[max(0, idx - 24) : idx + 1]
+        if r["is_in_progress"]:
+            prior_completed = [x for x in rows[:idx] if not x["is_in_progress"] and x["meds_paid_out"] > 0]
+            win_trailing = prior_completed[-7:] if prior_completed else [r]
+            win25 = prior_completed[-25:] if prior_completed else [r]
+        else:
+            win_trailing = [
+                x for x in rows[max(0, idx - 6) : idx + 1] if x["meds_paid_out"] > 0 and not x["is_in_progress"]
+            ] or [r]
+            win25 = [
+                x for x in rows[max(0, idx - 24) : idx + 1] if x["meds_paid_out"] > 0 and not x["is_in_progress"]
+            ] or [r]
         n_tr = Decimal(len(win_trailing))
         n25 = Decimal(len(win25))
         r["average_lease"] = _q4(sum((x["actual_lease_charged"] for x in win_trailing), ZERO) / n_tr)
@@ -623,6 +674,7 @@ def build_weekly_report_context(
             "week_number": r["week_number"],
             "year": r["year"],
             "source": r["source"],
+            "is_in_progress": r["is_in_progress"],
         }
         for r in reversed(all_rows)
     ]
@@ -790,6 +842,7 @@ def build_driver_health_context(
             "week_number": r["week_number"],
             "year": r["year"],
             "source": r["source"],
+            "is_in_progress": r["is_in_progress"],
         }
         for r in reversed(all_rows)
     ]
@@ -895,8 +948,8 @@ def compute_per_medallion_weekly_pnl(
 
     if week_end is None:
         if receipt_week_ends:
-            # Prefer latest completed week if present, else latest available
-            completed_ends = [we for we in receipt_week_ends if we <= today]
+            # Prefer latest completed week (week_end < today) if present, else latest available
+            completed_ends = [we for we in receipt_week_ends if we < today]
             week_end = completed_ends[0] if completed_ends else receipt_week_ends[0]
         else:
             _, cur_end = week_bounds_for_date(today)
@@ -904,14 +957,18 @@ def compute_per_medallion_weekly_pnl(
 
     week_start = week_end - timedelta(days=6)
 
-    # Resolve CC rate for that week (0d window -> +2d window -> cfg fallback)
+    # Resolve CC rate for that week anchored to prior week [week_start - 7d .. week_end - 7d]
     curb_by_date = _load_curb_by_date()
-    win_0d = _sum_curb_window(curb_by_date, week_start, week_end)
-    win_2d = _sum_curb_window(curb_by_date, week_start + timedelta(days=2), week_end + timedelta(days=2))
-    if win_0d["sub_total"] != ZERO:
-        cc_rate = _q10(win_0d["processing_fees"] / win_0d["sub_total"])
-    elif win_2d["sub_total"] != ZERO:
-        cc_rate = _q10(win_2d["processing_fees"] / win_2d["sub_total"])
+    prev_start = week_start - timedelta(days=7)
+    prev_end = week_end - timedelta(days=7)
+    win_0d = _sum_curb_window(curb_by_date, prev_start, prev_end)
+    win_2d = _sum_curb_window(curb_by_date, prev_start + timedelta(days=2), prev_end + timedelta(days=2))
+    avg_rate_0d = _avg_window_rate(win_0d)
+    avg_rate_2d = _avg_window_rate(win_2d)
+    if avg_rate_0d is not None:
+        cc_rate = avg_rate_0d
+    elif avg_rate_2d is not None:
+        cc_rate = avg_rate_2d
     else:
         cc_rate = Decimal(cfg.cc_processing_rate or ZERO)
 
@@ -997,8 +1054,10 @@ def compute_per_medallion_weekly_pnl(
             if dist is not None
             else ZERO
         )
+        # V_RECEIPT.PAYMENT is natively negative for payouts to drivers, so add `pmt_amt`
+        # and subtract EZ-Pass, Tickets, and Savings deductions cleanly.
         grand_total = _q2(
-            cc_amt - pmt_amt - ez_amt - tix_amt + cc_processing + car_payment + medallion_lease
+            cc_amt + pmt_amt - ez_amt - tix_amt - sav_amt + cc_processing + car_payment + medallion_lease
         )
 
         med_lender = (dist["lender"] if dist else "") or ""

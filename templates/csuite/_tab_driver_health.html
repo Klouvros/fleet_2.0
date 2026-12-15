@@ -19,10 +19,15 @@
                     class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800">
                 {% for opt in dh.available_weeks %}
                     <option value="{{ opt.week_end|date:'Y-m-d' }}" {% if opt.week_end == w.week_end %}selected{% endif %}>
-                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({{ opt.source }})
+                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({% if opt.is_in_progress %}IN PROGRESS{% else %}{{ opt.source }}{% endif %})
                     </option>
                 {% endfor %}
             </select>
+            {% if w.is_in_progress %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    IN PROGRESS
+                </span>
+            {% endif %}
         </form>
         <div class="text-xs text-slate-500">
             Average per active medallion ({{ m.meds_paid_out }} cabs paid out)

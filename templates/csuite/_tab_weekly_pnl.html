@@ -95,10 +95,16 @@
                                 </a>
                             </td>
                             <td class="px-3 py-2 text-slate-600 whitespace-nowrap">{{ r.week_start|date:"M j" }}&ndash;{{ r.week_end|date:"M j" }}</td>
-                            <td class="px-3 py-2">
-                                <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if r.source == 'LIVE' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
-                                    {{ r.source }}
-                                </span>
+                            <td class="px-3 py-2 whitespace-nowrap">
+                                {% if r.is_in_progress %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                        IN PROGRESS
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if r.source == 'LIVE' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                        {{ r.source }}
+                                    </span>
+                                {% endif %}
                             </td>
                             <td class="px-3 py-2 text-right font-mono">${{ r.curb_net|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.reimbursements|floatformat:"0g" }}</td>

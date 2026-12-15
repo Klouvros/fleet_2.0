@@ -1008,7 +1008,7 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
     with seeded_pos_mirror.cursor() as cur:
         cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
         cur.execute("DELETE FROM pos_mirror.pos_weekly_fares;")
-        # 2B64 profitable cab on 2026-12-09 (Week 50)
+        # 2B64 profitable cab on 2026-12-09 (Week 50); V_RECEIPT.PAYMENT is natively negative for driver payouts
         cur.execute(
             """
             INSERT INTO pos_mirror.pos_receipt_summaries (
@@ -1017,9 +1017,9 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
                 ez_pass_amount, ticket_amount, savings_amount, synced_at
             ) VALUES
             (90001, '2026-12-09', '2B64', '5318178', 'John Driver',
-             1200.00, 3000.00, 950.00, 80.00, 20.00, 50.00, NOW()),
+             -1200.00, 3000.00, 950.00, 80.00, 20.00, 50.00, NOW()),
             (90002, '2026-12-10', '9F99', '5760683', 'Jane Driver',
-             900.00, 1000.00, 400.00, 100.00, 50.00, 0.00, NOW());
+             -900.00, 1000.00, 400.00, 100.00, 50.00, 0.00, NOW());
             """
         )
         # Prior week (2026-12-06) fares from V_triplog -> avg_total_fares = 2900.00
@@ -1032,11 +1032,12 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
         )
     seeded_pos_mirror.commit()
 
-    # Curb Settlement Days testing exact date-offset windows:
-    # - 2026-12-07 (Mon, inside 0d ONLY -> sets CC rate = -100 / 2500 = -0.04)
+    # Curb Settlement Days testing exact prior-week-anchored offset windows for W50 (Dec 7..13):
+    # prev_start = Nov 30, prev_end = Dec 6
+    # - 2026-11-30 (inside 0d [Nov 30..Dec 6] ONLY -> sets CC rate = -0.04)
     CurbSettlementDay.objects.create(
         payment_id="CURB-D0",
-        receipt_date=date(2026, 12, 7),
+        receipt_date=date(2026, 11, 30),
         sub_total=Decimal("2500.00"),
         processing_fees=Decimal("-100.00"),
         deductions=Decimal("-50.00"),
@@ -1044,10 +1045,10 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
         processing_rate=Decimal("-0.040000"),
         source=CurbSettlementDay.Source.CURB_API,
     )
-    # - 2026-12-14 (Mon +1d after Sun 12/13 -> inside +1d govt fees AND +2d settlement!)
+    # - 2026-12-07 (inside +1d govt fees [Dec 1..Dec 7] AND +2d settlement [Dec 2..Dec 8]!)
     CurbSettlementDay.objects.create(
         payment_id="CURB-D1",
-        receipt_date=date(2026, 12, 14),
+        receipt_date=date(2026, 12, 7),
         sub_total=Decimal("3000.00"),
         processing_fees=Decimal("-120.00"),
         deductions=Decimal("-400.00"),
@@ -1055,15 +1056,26 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
         processing_rate=Decimal("-0.040000"),
         source=CurbSettlementDay.Source.CURB_API,
     )
-    # - 2026-12-15 (Tue +2d after Sun 12/13 -> inside +2d settlement ONLY, NOT +1d govt fees!)
+    # - 2026-12-08 (inside +2d settlement [Dec 2..Dec 8] ONLY, NOT +1d govt fees!)
     CurbSettlementDay.objects.create(
         payment_id="CURB-D2",
-        receipt_date=date(2026, 12, 15),
+        receipt_date=date(2026, 12, 8),
         sub_total=Decimal("2000.00"),
         processing_fees=Decimal("-80.00"),
         deductions=Decimal("-999.00"),
         total=Decimal("1920.00"),
         processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - 2026-12-10 (W51's settlement — MUST NOT be included in W50!)
+    CurbSettlementDay.objects.create(
+        payment_id="CURB-W51-NOISE",
+        receipt_date=date(2026, 12, 10),
+        sub_total=Decimal("99999.00"),
+        processing_fees=Decimal("-3333.00"),
+        deductions=Decimal("-9999.00"),
+        total=Decimal("88888.00"),
+        processing_rate=Decimal("-0.033333"),
         source=CurbSettlementDay.Source.CURB_API,
     )
 
@@ -1073,15 +1085,15 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
     assert wk["source"] == "LIVE"
     assert wk["week_end"] == date(2026, 12, 13)
     assert wk["meds_paid_out"] == 2
-    # +2d settlement window (12/09..12/15) includes 12/14 + 12/15, excludes 12/07
+    # +2d from prior week (Dec 2..Dec 8) includes 12/07 + 12/08, excludes 11/30 & 12/10
     assert wk["curb_net"] == Decimal("4400.00")  # 2480 + 1920
     assert wk["total_curb"] == Decimal("5000.00")  # 3000 + 2000
     assert wk["cc_per_med"] == Decimal("2500.0000")  # 5000 / 2
-    # +1d govt fees window (12/08..12/14) includes 12/14 (-400), excludes 12/07 & 12/15
+    # +1d from prior week (Dec 1..Dec 7) includes 12/07 (-400), excludes 11/30 & 12/08
     assert wk["govt_fees_per_med"] == Decimal("-200.0000")  # -400 / 2
-    # 0d CC rate window (12/07..12/13) includes 12/07 (-100 / 2500 = -0.04)
+    # 0d from prior week (Nov 30..Dec 6) includes 11/30 (-0.04)
     assert wk["cc_rate"] == Decimal("-0.0400000000")
-    assert wk["reimbursements"] == Decimal("-2100.00")  # -(1200 + 900)
+    assert wk["reimbursements"] == Decimal("-2100.00")  # -1200 + -900 (native negative)
     assert wk["ez_pass"] == Decimal("-180.00")  # -(80 + 100)
     assert wk["tickets"] == Decimal("-70.00")  # -(20 + 50)
     # Actual lease = (4400 - 2100 - 180 - 70 - (-200)) / 2 = 2250 / 2 = 1125.00
@@ -1111,19 +1123,19 @@ def test_weekly_pnl_live_offsets_driver_health_and_per_medallion_pnl(seeded_pos_
         + dh["metrics"]["tickets"]
     )
 
-    # Per-Medallion Weekly P&L exact math
+    # Per-Medallion Weekly P&L exact math: cc + pmt - ez - tix - sav + cc_proc + car + med_lease
     mp = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), as_of=date(2026, 12, 16), snapshot=snap)
     by_med = {r["medallion_no"]: r for r in mp["rows"]}
     assert set(by_med.keys()) == {"2B64", "9F99"}
-    # 2B64: CC=3000, pmt=1200, ez=80, tix=20, cc_proc=3000*-0.04=-120, car=-300, med_lease=-300 -> 3000-1200-80-20-120-300-300 = 980.00
+    # 2B64: 3000 + (-1200) - 80 - 20 - 50 - 120 - 300 - 300 = 930.00
     r_2b64 = by_med["2B64"]
     assert r_2b64["cc_processing"] == Decimal("-120.00")
     assert r_2b64["car_payment"] == Decimal("-300.00")
     assert r_2b64["medallion_lease"] == Decimal("-300.00")
-    assert r_2b64["grand_total"] == Decimal("980.00")
+    assert r_2b64["grand_total"] == Decimal("930.00")
     assert r_2b64["owners"] == "Billy M"
 
-    # 9F99: CC=1000, pmt=900, ez=100, tix=50, cc_proc=-40, car=0, med_lease=-300 -> -390.00 (negative)
+    # 9F99: 1000 + (-900) - 100 - 50 - 0 - 40 - 0 - 300 = -390.00 (negative)
     assert by_med["9F99"]["grand_total"] == Decimal("-390.00")
 
     # Quick filters: negative & no_receipts
@@ -1426,5 +1438,278 @@ def test_exact_545_car_workbook_parity_and_preview_immunity_to_partial_live_rece
     assert by_acct["Credit Card Processing Fees"]["annual"] == Decimal("-2639071.96")
     assert by_acct["Executive Distributions"]["annual"] == Decimal("-1872000.00")
     assert by_acct["Future Cars"]["annual"] == Decimal("-2422960.00")
+
+
+@pytest.mark.django_db
+def test_week50_end_to_end_reconciliation_curb_offsets_self_insurance_driver_health_and_in_progress(
+    seeded_pos_mirror,
+):
+    """
+    End-to-end Week 50 (2026-12-07..2026-12-13) reconciliation against QML - CSUITE FINANCIALS.xlsx:
+    - Curb Net == $1,220,861.61 using Dec 2..Dec 8 (NOT Dec 9..Dec 15)
+    - Reimbursements == -$711,075.49 (native negative V_RECEIPT.PAYMENT)
+    - Self Insurance Claims == -$3,846.15 (-$200,000 / 52)
+    - Cash Flow == $11,954.74 (within $0.05)
+    - Govt Fees / Med == -$466.62 using Dec 1..Dec 7
+    - Driver Health: Cash = avg_net_cash (~$150.91), Total Fares (~$2,994.95), Driver Net (~$1,484.19)
+    - Historical current_medallions preserved on past weeks & W51 (Dec 14..Dec 20) tagged IN PROGRESS.
+    """
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.exec_payroll_annual = Decimal("738400.00")
+    cfg.save()
+
+    # Seed RecurringLineItem categories matching Week 50 exact weekly run-rate figures (annual = weekly * 52)
+    RecurringLineItem.objects.create(
+        account="Other Income Bundle",
+        category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("4413126.40"),  # /52 = 84,867.82
+    )
+    RecurringLineItem.objects.create(
+        account="Medallion Expense Bundle",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-13367347.39"),  # /52 = -257,064.37
+    )
+    RecurringLineItem.objects.create(
+        account="Overhead Bundle",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-5318058.88"),  # /52 = -102,270.36
+    )
+    RecurringLineItem.objects.create(
+        account="Loans Bundle",
+        category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-6085477.72"),  # /52 = -117,028.42
+    )
+    RecurringLineItem.objects.create(
+        account="Self Insurance Claims",
+        category="Self Insurance Claims",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-200000.00"),  # /52 = -3,846.15
+    )
+    RecurringLineItem.objects.create(
+        account="Excess Medallion Lease",
+        category="Excess Medallion Lease over Base",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-907900.44"),  # /52 = -17,459.62
+    )
+    RecurringLineItem.objects.create(
+        account="Executive Distributions",
+        category="Executive Distributions",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-36000.00"),  # /52 = -36,000.00
+    )
+    RecurringLineItem.objects.create(
+        account="Credit Card Processing Fees",
+        category="Curb",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-2647510.17"),  # /52 = -50,913.66 -> actual_lease = 952.83
+    )
+
+    # Historical Week 49 (current_medallions=544) & Week 50 (current_medallions=545) archive records
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 11, 30),
+        week_end=date(2026, 12, 6),
+        week_number=49,
+        curb_net=Decimal("1000000.00"),
+        total_curb=Decimal("1200000.00"),
+        meds_paid_out=539,
+        actual_lease_charged=Decimal("925.7090"),
+        cc_rate=Decimal("-0.034037"),
+        current_medallions=544,
+        cash_flow=Decimal("-5000.00"),
+    )
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 12, 7),
+        week_end=date(2026, 12, 13),
+        week_number=50,
+        curb_net=Decimal("1220861.61"),
+        total_curb=Decimal("1527246.94"),
+        meds_paid_out=537,
+        actual_lease_charged=Decimal("952.8299"),
+        cc_rate=Decimal("-0.033990"),
+        current_medallions=545,
+        cash_flow=Decimal("11954.74"),
+    )
+
+    # Seed 537 distinct medallions in pos_receipt_summaries for Week 50 (Dec 7..13)
+    # totaling payment_amount = -711075.49, ez_pass = 41668.12, tickets = 7362.14
+    # PLUS 1 receipt in W51 (Dec 14) to verify IN PROGRESS handling on as_of=2026-12-14.
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute("DELETE FROM pos_mirror.pos_weekly_fares;")
+        # 1 lead medallion carrying exact totals + 536 sibling medallions (zero amounts) -> 537 paid out
+        rows_to_insert = [
+            (
+                500001,
+                date(2026, 12, 7),
+                "M001",
+                "500001",
+                "Lead Driver",
+                Decimal("-711075.49"),
+                Decimal("1527246.94"),
+                Decimal("512631.69"),
+                Decimal("41668.12"),
+                Decimal("7362.14"),
+                Decimal("0.00"),
+            )
+        ]
+        for idx in range(2, 538):
+            rows_to_insert.append(
+                (
+                    500000 + idx,
+                    date(2026, 12, 9),
+                    f"M{idx:03d}",
+                    f"500{idx:03d}",
+                    f"Driver {idx}",
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                )
+            )
+        # W51 in-progress receipt on Monday Dec 14
+        rows_to_insert.append(
+            (
+                510001,
+                date(2026, 12, 14),
+                "M001",
+                "500001",
+                "Lead Driver",
+                Decimal("-1253.02"),
+                Decimal("2800.00"),
+                Decimal("950.00"),
+                Decimal("40.00"),
+                Decimal("0.00"),
+                Decimal("25.00"),
+            )
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            rows_to_insert,
+        )
+        # Prior week (2026-12-06) fares from V_triplog -> avg_total_fares = 2985.8324
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_weekly_fares (
+                week_end, medallions_running, drivers, trips, total_amount, avg_total_fares, synced_at
+            ) VALUES ('2026-12-06', 537, 537, 50000, 1603391.99, 2985.8324, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # Seed CurbSettlementDay across Nov 30..Dec 11:
+    # - Nov 30 (in 0d window [Nov 30..Dec 6] ONLY -> sets cc_rate = -0.033990)
+    CurbSettlementDay.objects.create(
+        payment_id="W50-NOV30",
+        receipt_date=date(2026, 11, 30),
+        sub_total=Decimal("100000.00"),
+        processing_fees=Decimal("-3399.00"),
+        deductions=Decimal("-10000.00"),
+        total=Decimal("86601.00"),
+        processing_rate=Decimal("-0.033990"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - Dec 1 (in +1d govt fees [Dec 1..Dec 7] ONLY, NOT +2d settlement [Dec 2..Dec 8]!)
+    CurbSettlementDay.objects.create(
+        payment_id="W50-DEC01",
+        receipt_date=date(2026, 12, 1),
+        sub_total=Decimal("200000.00"),
+        processing_fees=Decimal("-6798.00"),
+        deductions=Decimal("-50577.50"),  # Dec 1 (-50577.50) + Dec 7 (-200000.00) = -250577.50 -> /537 = -466.6248
+        total=Decimal("142624.50"),
+        processing_rate=Decimal("-0.033990"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - Dec 7 (in BOTH +1d [Dec 1..Dec 7] AND +2d [Dec 2..Dec 8])
+    CurbSettlementDay.objects.create(
+        payment_id="W50-DEC07",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("1000000.00"),
+        processing_fees=Decimal("-33990.00"),
+        deductions=Decimal("-200000.00"),
+        total=Decimal("766010.00"),
+        processing_rate=Decimal("-0.033990"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - Dec 8 (in +2d [Dec 2..Dec 8] ONLY -> completes Dec 2..8 Curb Net = 766010 + 454851.61 = 1,220,861.61
+    #   and Total Curb = 1,000,000 + 527,246.94 = 1,527,246.94!)
+    CurbSettlementDay.objects.create(
+        payment_id="W50-DEC08",
+        receipt_date=date(2026, 12, 8),
+        sub_total=Decimal("527246.94"),
+        processing_fees=Decimal("-17921.12"),
+        deductions=Decimal("-54474.21"),
+        total=Decimal("454851.61"),
+        processing_rate=Decimal("-0.033990"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    # - Dec 10 (W51 settlement — MUST NOT leak into W50!)
+    CurbSettlementDay.objects.create(
+        payment_id="W51-DEC10",
+        receipt_date=date(2026, 12, 10),
+        sub_total=Decimal("600000.00"),
+        processing_fees=Decimal("-20400.00"),
+        deductions=Decimal("-80554.75"),
+        total=Decimal("499045.25"),
+        processing_rate=Decimal("-0.034000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    as_of_mon = date(2026, 12, 14)
+    series = build_weekly_series(as_of=as_of_mon)
+    by_end = {r["week_end"]: r for r in series["all_rows"]}
+
+    # W51 (Dec 14..20) is clearly marked IN PROGRESS and NOT picked as default completed week
+    w51 = by_end[date(2026, 12, 20)]
+    assert w51["is_in_progress"] is True
+    assert series["latest"]["week_end"] == date(2026, 12, 13)
+
+    # W50 exact reconciliation
+    w50 = by_end[date(2026, 12, 13)]
+    assert w50["source"] == "LIVE"
+    assert w50["is_in_progress"] is False
+    assert w50["current_medallions"] == 545
+    assert by_end[date(2026, 12, 6)]["current_medallions"] == 544
+    assert w50["curb_net"] == Decimal("1220861.61")
+    assert w50["total_curb"] == Decimal("1527246.94")
+    assert w50["reimbursements"] == Decimal("-711075.49")
+    assert w50["self_insurance"] == Decimal("-3846.15")
+    assert abs(w50["cash_flow"] - Decimal("11954.74")) <= Decimal("0.05")
+    assert abs(w50["govt_fees_per_med"] - Decimal("-466.6248")) <= Decimal("0.01")
+    assert abs(w50["cc_rate"] - Decimal("-0.033990")) <= Decimal("0.000001")
+
+    # Weekly Report & Driver Health default to completed W50 (skipping W51 IN PROGRESS)
+    wr = build_weekly_report_context(as_of=as_of_mon)
+    assert wr["week"]["week_end"] == date(2026, 12, 13)
+
+    dh = build_driver_health_context(as_of=as_of_mon)
+    assert dh["week"]["week_end"] == date(2026, 12, 13)
+    assert abs(dh["metrics"]["credit_cards"] - Decimal("2844.04")) <= Decimal("0.02")
+    assert abs(dh["metrics"]["cash"] - Decimal("150.91")) <= Decimal("0.10")
+    assert abs(dh["metrics"]["total_fares"] - Decimal("2994.95")) <= Decimal("0.10")
+    assert abs(dh["metrics"]["govt_fees"] - Decimal("-466.62")) <= Decimal("0.02")
+    assert abs(dh["metrics"]["driver_net"] - Decimal("1484.19")) <= Decimal("0.10")
+
+    # Per-Medallion P&L on W51 uses native negative payment_amount (-1253.02) and subtracts savings (25.00)
+    # W51 prior week (Dec 7..13) avg rate = (-0.033990 + -0.033990 + -0.034000) / 3 = -0.0339933333
+    # -> cc_proc = 2800 * -0.0339933333 = -95.18 -> grand_total = 2800 - 1253.02 - 40 - 25 - 95.18 = 1386.80
+    mp_w51 = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 20), as_of=as_of_mon)
+    row_m001 = next(r for r in mp_w51["rows"] if r["medallion_no"] == "M001")
+    assert row_m001["payment_amount"] == Decimal("-1253.02")
+    assert row_m001["cc_processing"] == Decimal("-95.18")
+    assert row_m001["grand_total"] == Decimal("1386.80")
+
 
 
