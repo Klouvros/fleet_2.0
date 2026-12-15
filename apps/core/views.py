@@ -46,6 +46,7 @@ from apps.core.modules import (
     user_has_finance_access,
 )
 from apps.core.permissions import admin_required, staff_required
+from apps.csuite.services import get_csuite_medallion_ops_scorecard_summary
 from apps.driver_audit.services import get_driver_lease_audit
 from apps.driver_requests.services import (
     get_curb_reconciliation_summary,
@@ -87,6 +88,7 @@ def ops_dashboard(request):
     can_access_driver_requests = has_module_access(request.user, "driver_requests")
     can_access_sms = has_module_access(request.user, "sms")
     can_access_tif = has_module_access(request.user, "tif")
+    can_access_csuite = has_module_access(request.user, "csuite")
     has_any_module = bool(get_user_module_keys(request.user))
 
     attention_cards: list[dict] = []
@@ -435,6 +437,49 @@ def ops_dashboard(request):
                 }
             )
 
+    if can_access_csuite:
+        csuite_summary = get_csuite_medallion_ops_scorecard_summary()
+        csuite_gaps = int(csuite_summary.get("total_gaps", 0))
+        if csuite_gaps > 0:
+            csuite_details: list[str] = []
+            dist_setup = int(csuite_summary.get("dist_needs_setup", 0))
+            miss_own = int(csuite_summary.get("missing_ownership", 0))
+            bad_shares = int(csuite_summary.get("bad_ownership_shares", 0))
+            tif_miss = int(csuite_summary.get("tif_missing_wav", 0))
+            dep_open = int(csuite_summary.get("departed_open_records", 0))
+            if dist_setup > 0:
+                csuite_details.append(
+                    f"{dist_setup} medallion{'s' if dist_setup != 1 else ''} need distribution setup"
+                )
+            if miss_own > 0:
+                csuite_details.append(
+                    f"{miss_own} missing ownership split{'s' if miss_own != 1 else ''}"
+                )
+            if bad_shares > 0:
+                csuite_details.append(
+                    f"{bad_shares} ownership share mismatch{'es' if bad_shares != 1 else ''}"
+                )
+            if tif_miss > 0:
+                csuite_details.append(
+                    f"{tif_miss} active WAV{'s' if tif_miss != 1 else ''} missing TIF enrollment"
+                )
+            if dep_open > 0:
+                csuite_details.append(
+                    f"{dep_open} departed medallion{'s' if dep_open != 1 else ''} with open records"
+                )
+            attention_cards.append(
+                {
+                    "key": "csuite_medallion_sync",
+                    "module_label": "C-Suite Financials",
+                    "title": "C-Suite Medallion Sync",
+                    "count": csuite_gaps,
+                    "severity": "red" if csuite_summary.get("is_critical") else "amber",
+                    "details": csuite_details,
+                    "url": reverse("csuite:dashboard") + "?tab=medallions&filter=gaps",
+                    "cta_label": "Review",
+                }
+            )
+
     context = {
         "attention_cards": attention_cards,
         "has_any_module": has_any_module,
@@ -447,6 +492,7 @@ def ops_dashboard(request):
         "can_access_driver_requests": can_access_driver_requests,
         "can_access_sms": can_access_sms,
         "can_access_tif": can_access_tif,
+        "can_access_csuite": can_access_csuite,
     }
     return render(request, "ops/dashboard.html", context)
 

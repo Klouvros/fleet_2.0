@@ -1712,4 +1712,318 @@ def test_week50_end_to_end_reconciliation_curb_offsets_self_insurance_driver_hea
     assert row_m001["grand_total"] == Decimal("1386.80")
 
 
+# ============================================================================
+# Part 2 & 3 Tests: Loan Autofill APIs, Bekman's Medallion Sync & Tie-In
+# ============================================================================
+
+@pytest.mark.django_db
+def test_loan_autofill_apis_and_server_side_form_normalization(client, seeded_pos_mirror):
+    fin_edit = _make_user(
+        "cs_autofill_edit",
+        "Operations",
+        has_finance_access=True,
+        csuite_level=ACCESS_EDIT,
+    )
+    client.force_login(fin_edit)
+
+    # Seed a distribution for active medallion 2B14 (2023 TOYOTA SIENNA, VIN 5TDKRKEC8PS100102 in seeded_pos_mirror)
+    MedallionDistribution.objects.create(
+        medallion_no="2B14",
+        corporation="2B14 Transit LLC",
+        monthly_distribution=Decimal("1250.00"),
+    )
+
+    # 1. Bekman's lookup API by VIN & by Medallion
+    resp_vin = client.get(reverse("csuite:lookup_asset_api"), {"vin": "5tdkrkec8ps100102"})
+    assert resp_vin.status_code == 200
+    vin_data = resp_vin.json()
+    assert vin_data["found"] is True
+    assert vin_data["medallion_no"] == "2B14"
+    assert vin_data["is_wav"] is True
+    assert vin_data["vehicle_year"] == 2023
+    assert "SIENNA" in vin_data["model"].upper()
+
+    resp_med = client.get(reverse("csuite:lookup_asset_api"), {"medallion": "2b14"})
+    assert resp_med.status_code == 200
+    med_data = resp_med.json()
+    assert med_data["found"] is True
+    assert med_data["company"] == "2B14 Transit LLC"
+    assert med_data["monthly_distribution"] == "1250.00"
+
+    # 2. Exact Vehicle Loan preview math: $32,168 price / $55 fee / 70% LTV / 36 mo / 10.5%
+    resp_vprev = client.get(
+        reverse("csuite:loan_preview_api"),
+        {
+            "loan_type": "vehicle",
+            "purchase_price": "32168.00",
+            "fee_collected": "55.00",
+            "term_length": "36",
+            "origination_date": "2024-06-15",
+            "interest_rate": "10.50",
+            "as_of": "2026-06-15",
+        },
+    )
+    assert resp_vprev.status_code == 200
+    vp = resp_vprev.json()
+    assert vp["loan_amount"] == "22572.60"
+    assert vp["down_payment"] == "9595.40"
+    assert vp["monthly_payment"] == "-733.66"
+    assert vp["maturity_date"] == "2027-06-15"
+    assert vp["payments_left"] == 13
+
+    # 3. Exact Medallion Loan preview math (2B64) with positive monthly_payment auto-normalized
+    resp_mprev = client.get(
+        reverse("csuite:loan_preview_api"),
+        {
+            "loan_type": "medallion",
+            "initial_note": "200000.00",
+            "term_length": "60",
+            "origination_date": "2023-06-15",
+            "monthly_payment": "1024.21",
+            "note_a_interest_rate": "4.00",
+            "note_b_balloon": "-15000.00",
+            "as_of": "2026-06-15",
+        },
+    )
+    assert resp_mprev.status_code == 200
+    mp = resp_mprev.json()
+    assert mp["maturity_date"] == "2028-06-15"
+    assert mp["monthly_payment"] == "-1024.21"
+    assert mp["payments_left"] == 25
+    expected_fv = excel_fv(0.04 / 12, 61, -1024.21, 200000.00)
+    expected_pv = excel_pv(0.04 / 12, 25, -1024.21, expected_fv)
+    assert abs(Decimal(mp["note_a_balloon"]) - expected_fv) <= Decimal("0.05")
+    assert abs(Decimal(mp["current_balance"]) - expected_pv) <= Decimal("0.05")
+
+    # 4. POST VehicleLoan omitting loan_amount, down_payment, maturity_date -> server autofills accurately
+    resp_vpost = client.post(
+        reverse("csuite:vehicle_loan_create"),
+        {
+            "vin": "5TDKRKEC8PS100102",
+            "vehicle_year": "2023",
+            "make": "Toyota",
+            "model": "Sienna",
+            "purchase_price": "32168.00",
+            "fee_collected": "55.00",
+            "lender": "Alma Bank",
+            "loan_number": "VL-AUTO-1",
+            "term_length": "36",
+            "origination_date": "2024-06-15",
+            "interest_rate": "10.50",
+            "is_active": "on",
+        },
+    )
+    assert resp_vpost.status_code == 302
+    vl = VehicleLoan.objects.get(loan_number="VL-AUTO-1")
+    assert vl.loan_amount == Decimal("22572.60")
+    assert vl.down_payment == Decimal("9595.40")
+    assert vl.interest_rate == Decimal("0.10500")
+    assert vl.maturity_date == date(2027, 6, 15)
+    assert vl.is_wav is True
+
+    # 5. POST MedallionLoan with positive monthly_payment & percentage rate -> server normalizes & computes maturity
+    resp_mpost = client.post(
+        reverse("csuite:medallion_loan_create"),
+        {
+            "medallion_no": "2B14",
+            "lender": "Alma Bank",
+            "loan_number": "ML-AUTO-1",
+            "initial_note": "200000.00",
+            "term_length": "60",
+            "origination_date": "2023-06-15",
+            "monthly_payment": "1024.21",
+            "note_a_interest_rate": "4.00",
+            "is_active": "on",
+        },
+    )
+    assert resp_mpost.status_code == 302
+    ml = MedallionLoan.objects.get(loan_number="ML-AUTO-1")
+    assert ml.monthly_payment == Decimal("-1024.21")
+    assert ml.note_a_interest_rate == Decimal("0.04000")
+    assert ml.maturity_date == date(2028, 6, 15)
+    assert ml.company == "2B14 Transit LLC"
+
+
+@pytest.mark.django_db
+def test_bekmans_medallion_sync_needs_setup_departed_preservation_and_empty_guard(sync_writer_conn):
+    from apps.csuite.forms import MedallionDistributionForm
+    from apps.csuite.services import (
+        build_medallion_reconciliation_matrix,
+        sync_csuite_medallions_from_bekmans,
+    )
+
+    # 1. Empty-mirror safety guard: 0 ACTIVE PosMedallions -> skipped=True, existing rows untouched
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_medallions;")
+    sync_writer_conn.commit()
+
+    preloaded_zero = MedallionDistribution.objects.create(
+        medallion_no="1P01",
+        corporation="Preloaded Zero Corp",
+        monthly_distribution=Decimal("0.00"),
+        is_active=True,
+        needs_setup=False,
+    )
+    res_empty = sync_csuite_medallions_from_bekmans()
+    assert res_empty["skipped"] is True
+    preloaded_zero.refresh_from_db()
+    assert preloaded_zero.is_active is True
+
+    # 2. Seed 2 ACTIVE Bekman's medallions (1P01 preloaded $0 + 2N02 brand new) and 1 departed (9D09)
+    MedallionDistribution.objects.create(
+        medallion_no="9D09",
+        corporation="Departed LLC",
+        monthly_distribution=Decimal("900.00"),
+        is_active=True,
+        needs_setup=False,
+    )
+    MedallionLoan.objects.create(
+        medallion_no="9D09",
+        lender="Alma Bank",
+        initial_note=Decimal("100000.00"),
+        term_length=60,
+        origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-800.00"),
+        note_a_interest_rate=Decimal("0.04000"),
+        is_active=True,
+    )
+    MedallionOwnership.objects.create(medallion_no="1P01", owner="Billy M", shares=Decimal("1.0000"))
+
+    with sync_writer_conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, vin, plate, make_year, maker, model, status_id, status,
+                owner_id, owner_name, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, 0, 'ACTIVE', %s, %s, NOW());
+            """,
+            [
+                (88101, "1P01", "VIN1P010000000001", "T101", "2024", "TOYOTA", "CAMRY", 501, "Preloaded Zero Corp"),
+                (88102, "2N02", "VIN2N020000000002", "T102", "2025", "TOYOTA", "SIENNA", 502, "New WAV Corp"),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    try:
+        res = sync_csuite_medallions_from_bekmans()
+        assert res["skipped"] is False
+        assert res["created_count"] == 1
+        assert res["deactivated_count"] == 1
+
+        # Preloaded $0 distribution (needs_setup=False) stays active & NOT flagged
+        preloaded_zero.refresh_from_db()
+        assert preloaded_zero.is_active is True
+        assert preloaded_zero.needs_setup is False
+
+        # Brand new medallion auto-added with needs_setup=True
+        new_dist = MedallionDistribution.objects.get(medallion_no="2N02")
+        assert new_dist.is_active is True
+        assert new_dist.needs_setup is True
+        assert new_dist.corporation == "New WAV Corp"
+
+        # Departed medallion marked inactive (NOT deleted!)
+        dep_dist = MedallionDistribution.objects.get(medallion_no="9D09")
+        assert dep_dist.is_active is False
+
+        # Verify reconciliation matrix flags
+        matrix = build_medallion_reconciliation_matrix(filter_mode="gaps")
+        by_med = {r["medallion_no"]: r for r in matrix["rows"]}
+        assert "1P01" not in by_med  # Preloaded $0 + 100% ownership + non-WAV -> 0 gaps!
+        assert by_med["2N02"]["dist_needs_setup"] is True
+        assert by_med["2N02"]["missing_ownership"] is True
+        assert by_med["2N02"]["tif_missing_wav"] is True
+        assert by_med["9D09"]["departed_open_records"] is True
+
+        # Editing 2N02 distribution via form clears needs_setup automatically
+        form = MedallionDistributionForm(
+            data={
+                "medallion_no": "2N02",
+                "corporation": "New WAV Corp",
+                "monthly_distribution": "1100.00",
+                "is_active": "on",
+            },
+            instance=new_dist,
+        )
+        assert form.is_valid(), form.errors
+        form.save()
+        new_dist.refresh_from_db()
+        assert new_dist.needs_setup is False
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (88101, 88102);")
+        sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+def test_fleet_medallions_tab_csv_sync_action_and_ops_scorecard_finance_gate(
+    client, seeded_pos_mirror
+):
+    from apps.pos_mirror.models import PosMedallion
+    from apps.tif.models import TifEnrollment
+    from apps.tif.services import sync_tif_enrollments_from_bekmans
+
+    admin_no_fin = _make_user("cs_med_admin_nofin", "Admin", grant_all_ops=True)
+    fin_ro = _make_user(
+        "cs_med_fin_ro",
+        "Operations",
+        has_finance_access=True,
+        csuite_level=ACCESS_READ_ONLY,
+    )
+    fin_edit = _make_user(
+        "cs_med_fin_edit",
+        "Operations",
+        has_finance_access=True,
+        csuite_level=ACCESS_EDIT,
+    )
+
+    dash_url = reverse("csuite:dashboard")
+    sync_url = reverse("csuite:sync_medallions")
+    csv_url = reverse("csuite:export_medallions")
+    lookup_url = reverse("csuite:lookup_asset_api")
+    preview_url = reverse("csuite:loan_preview_api")
+
+    # 1. Non-superuser Admin WITHOUT Finance Gate -> 403 everywhere and NO C-Suite card on /ops/
+    client.force_login(admin_no_fin)
+    assert client.get(dash_url, {"tab": "medallions"}).status_code == 403
+    assert client.get(lookup_url, {"medallion": "2B14"}).status_code == 403
+    assert client.get(preview_url, {"loan_type": "vehicle"}).status_code == 403
+    assert client.get(csv_url).status_code == 403
+    assert client.post(sync_url).status_code == 403
+    ops_nofin_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "C-Suite Medallion Sync" not in ops_nofin_html
+
+    # 2. Finance READ_ONLY -> 200 on tab, APIs, CSV; 403 on POST sync; sees C-Suite scorecard card when gaps exist
+    client.force_login(fin_ro)
+    resp_ro_tab = client.get(dash_url, {"tab": "medallions"})
+    assert resp_ro_tab.status_code == 200
+    assert "Sync Fleet Medallions" not in resp_ro_tab.content.decode("utf-8")
+    assert client.get(lookup_url, {"medallion": "2B14"}).status_code == 200
+    assert client.get(preview_url, {"loan_type": "vehicle"}).status_code == 200
+    resp_csv = client.get(csv_url)
+    assert resp_csv.status_code == 200
+    assert "text/csv" in resp_csv["Content-Type"]
+    assert client.post(sync_url).status_code == 403
+
+    ops_ro_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "C-Suite Medallion Sync" in ops_ro_html
+
+    # 3. Finance EDIT -> POST sync runs both C-Suite & TIF sync cleanly
+    client.force_login(fin_edit)
+    resp_sync = client.post(sync_url, {"next_tab": "medallions"})
+    assert resp_sync.status_code == 302
+    assert TifEnrollment.objects.filter(medallion_no="2B14").exists()
+
+    # 4. Resolve all gaps for seeded active medallions -> C-Suite Medallion Sync card hides cleanly on /ops/
+    sync_tif_enrollments_from_bekmans(send_emails=False)
+    MedallionDistribution.objects.all().update(needs_setup=False)
+    for pm in PosMedallion.objects.filter(status__iexact="ACTIVE"):
+        med = pm.medallion_no.strip().upper()
+        if not MedallionOwnership.objects.filter(medallion_no=med).exists():
+            MedallionOwnership.objects.create(medallion_no=med, owner="Billy M", shares=Decimal("1.0000"))
+
+    ops_clean_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "C-Suite Medallion Sync" not in ops_clean_html
+
+
+
 

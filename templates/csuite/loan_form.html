@@ -1,0 +1,426 @@
+{% extends "base.html" %}
+
+{% block title %}{{ form_title }} &middot; C-Suite Financials{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-6xl space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'csuite:dashboard' %}" class="hover:underline">C-Suite Financials</a>
+                / <a href="{{ back_url }}" class="hover:underline">Loans</a>
+                / {{ form_title }}
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">{{ form_title }}</h1>
+            <p class="text-xs text-slate-500 mt-0.5">
+                Rates are entered as percentages (e.g. <span class="font-mono">10.50</span> for 10.5%).
+                Payments normalize automatically to negative cash outflows. Blank calculated fields autofill on save.
+            </p>
+        </div>
+        <a href="{{ back_url }}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back to Loans
+        </a>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+        <!-- Left 2 Columns: Loan Input Form -->
+        <section class="lg:col-span-2 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+            {% if loan_type == 'vehicle' or loan_type == 'medallion' %}
+                <div id="bekmans-lookup-badge"
+                     class="hidden mb-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium flex items-center justify-between gap-3">
+                    <span id="bekmans-lookup-text"></span>
+                    <span id="bekmans-lookup-pill" class="px-2 py-0.5 rounded-full text-[11px] font-semibold"></span>
+                </div>
+            {% endif %}
+
+            <form method="post" id="csuite-loan-form" class="space-y-5"
+                  data-loan-type="{{ loan_type }}"
+                  data-lookup-url="{% url 'csuite:lookup_asset_api' %}"
+                  data-preview-url="{% url 'csuite:loan_preview_api' %}">
+                {% csrf_token %}
+
+                {% if form.non_field_errors %}
+                    <div class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                        {% for err in form.non_field_errors %}<div>{{ err }}</div>{% endfor %}
+                    </div>
+                {% endif %}
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {% for field in primary_fields %}
+                        <div class="{% if field.name == 'notes' %}sm:col-span-2{% endif %}">
+                            {% if field.field.widget.input_type == 'checkbox' %}
+                                <label class="inline-flex items-center gap-2 pt-5 cursor-pointer">
+                                    {{ field }}
+                                    <span class="text-sm font-medium text-slate-800">{{ field.label }}</span>
+                                </label>
+                            {% else %}
+                                <label for="{{ field.id_for_label }}"
+                                       class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                    {{ field.label }}
+                                </label>
+                                {{ field }}
+                            {% endif %}
+                            {% if field.help_text %}
+                                <p class="text-[11px] text-slate-400 mt-1">{{ field.help_text }}</p>
+                            {% endif %}
+                            {% for err in field.errors %}
+                                <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                            {% endfor %}
+                        </div>
+                    {% endfor %}
+                </div>
+
+                {% if advanced_fields %}
+                    <details class="rounded-lg border border-slate-200 bg-slate-50/70 p-4"
+                             {% if has_advanced_errors or has_advanced_values %}open{% endif %}>
+                        <summary class="cursor-pointer select-none text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center justify-between">
+                            <span>Advanced Manual Overrides</span>
+                            <span class="text-[11px] font-normal normal-case text-slate-500">
+                                {% if loan_type == 'vehicle' %}
+                                    Optional LTV / Down Payment / Payment / Balance overrides
+                                {% elif loan_type == 'medallion' %}
+                                    Note B rate, Balloons, Accrued Interest, Manual Balance
+                                {% else %}
+                                    Manual Balance override
+                                {% endif %}
+                            </span>
+                        </summary>
+                        <div class="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            {% for field in advanced_fields %}
+                                <div class="{% if field.name == 'custom_loan_amount' %}sm:col-span-2{% endif %}">
+                                    {% if field.field.widget.input_type == 'checkbox' %}
+                                        <label class="inline-flex items-center gap-2 cursor-pointer">
+                                            {{ field }}
+                                            <span class="text-sm font-medium text-slate-800">{{ field.label }}</span>
+                                        </label>
+                                    {% else %}
+                                        <label for="{{ field.id_for_label }}"
+                                               class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                            {{ field.label }}
+                                        </label>
+                                        {{ field }}
+                                    {% endif %}
+                                    {% if field.help_text %}
+                                        <p class="text-[11px] text-slate-400 mt-1">{{ field.help_text }}</p>
+                                    {% endif %}
+                                    {% for err in field.errors %}
+                                        <p class="text-xs text-red-600 mt-1">{{ err }}</p>
+                                    {% endfor %}
+                                </div>
+                            {% endfor %}
+                        </div>
+                    </details>
+                {% endif %}
+
+                <div class="pt-3 flex items-center justify-between gap-3 border-t border-slate-100">
+                    <div class="flex items-center gap-2">
+                        <button type="submit"
+                                class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                            Save Loan
+                        </button>
+                        <a href="{{ back_url }}"
+                           class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+                            Cancel
+                        </a>
+                    </div>
+                </div>
+            </form>
+
+            {% if is_edit and delete_url %}
+                <div class="mt-6 pt-4 border-t border-slate-200 flex items-center justify-between">
+                    <div class="text-xs text-slate-500">Permanently remove this loan from C-Suite Financials.</div>
+                    <form method="post" action="{{ delete_url }}" onsubmit="return confirm('Permanently delete this loan?');">
+                        {% csrf_token %}
+                        <button type="submit"
+                                class="px-3.5 py-2 rounded-lg border border-red-300 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100">
+                            Delete Loan
+                        </button>
+                    </form>
+                </div>
+            {% endif %}
+        </section>
+
+        <!-- Right Sticky Column: Live Autofilled Schedule Preview -->
+        <aside class="bg-slate-900 text-white rounded-xl shadow-sm p-5 space-y-4 lg:sticky lg:top-6"
+               id="loan-preview-card">
+            <div class="flex items-center justify-between gap-2 border-b border-slate-700 pb-3">
+                <div>
+                    <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Excel-Identical Engine</div>
+                    <h2 class="text-base font-bold text-white">Live Autofilled Schedule Preview</h2>
+                </div>
+                <span id="preview-status-dot"
+                      class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    Live
+                </span>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+                <div class="rounded-lg bg-slate-800/80 p-3">
+                    <div class="text-[11px] text-slate-400">Current Balance (PV)</div>
+                    <div class="mt-0.5 text-lg font-bold font-mono text-white" data-preview="current_balance">
+                        ${{ initial_preview.current_balance }}
+                    </div>
+                </div>
+                <div class="rounded-lg bg-slate-800/80 p-3">
+                    <div class="text-[11px] text-slate-400">Monthly Payment</div>
+                    <div class="mt-0.5 text-lg font-bold font-mono text-rose-300" data-preview="monthly_payment">
+                        ${{ initial_preview.monthly_payment }}
+                    </div>
+                </div>
+            </div>
+
+            <dl class="divide-y divide-slate-800 text-xs">
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">Maturity Date (EDATE)</dt>
+                    <dd class="font-mono font-semibold text-white" data-preview="maturity_date">
+                        {{ initial_preview.maturity_date|default:"—" }}
+                    </dd>
+                </div>
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">
+                        {% if loan_type == 'vehicle' %}Loan Amount ({{ cfg.car_loan_ltv_pct|floatformat:"0" }}% LTV + Fee){% else %}Initial Note{% endif %}
+                    </dt>
+                    <dd class="font-mono font-semibold text-white" data-preview="loan_amount">
+                        ${{ initial_preview.loan_amount }}
+                    </dd>
+                </div>
+                {% if loan_type == 'vehicle' %}
+                    <div class="py-2 flex items-center justify-between">
+                        <dt class="text-slate-400">Down Payment</dt>
+                        <dd class="font-mono font-semibold text-white" data-preview="down_payment">
+                            ${{ initial_preview.down_payment }}
+                        </dd>
+                    </div>
+                {% endif %}
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">Payments Left / Payment #</dt>
+                    <dd class="font-mono font-semibold text-white">
+                        <span data-preview="payments_left">{{ initial_preview.payments_left }}</span>
+                        <span class="text-slate-500">/</span>
+                        #<span data-preview="payment_number">{{ initial_preview.payment_number }}</span>
+                    </dd>
+                </div>
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">Next / Last Payment Date</dt>
+                    <dd class="font-mono text-slate-200">
+                        <span data-preview="next_payment_date">{{ initial_preview.next_payment_date|default:"—" }}</span>
+                        <span class="text-slate-500">&middot;</span>
+                        <span data-preview="days">{{ initial_preview.days }}</span>d
+                    </dd>
+                </div>
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">Daily Interest</dt>
+                    <dd class="font-mono text-slate-200" data-preview="daily_interest">
+                        ${{ initial_preview.daily_interest }}
+                    </dd>
+                </div>
+                <div class="py-2 flex items-center justify-between">
+                    <dt class="text-slate-400">Upcoming Principal / Interest</dt>
+                    <dd class="font-mono text-slate-200">
+                        <span data-preview="upcoming_principal">${{ initial_preview.upcoming_principal }}</span>
+                        <span class="text-slate-500">/</span>
+                        <span data-preview="upcoming_interest">${{ initial_preview.upcoming_interest }}</span>
+                    </dd>
+                </div>
+                {% if loan_type == 'medallion' or loan_type == 'sba' %}
+                    <div class="py-2 flex items-center justify-between">
+                        <dt class="text-slate-400">Note A Balloon (FV)</dt>
+                        <dd class="font-mono text-amber-300" data-preview="note_a_balloon">
+                            ${{ initial_preview.note_a_balloon }}
+                        </dd>
+                    </div>
+                    <div class="py-2 flex items-center justify-between">
+                        <dt class="text-slate-400">Total Balloon</dt>
+                        <dd class="font-mono font-semibold text-amber-300" data-preview="total_balloon">
+                            ${{ initial_preview.total_balloon }}
+                        </dd>
+                    </div>
+                {% endif %}
+            </dl>
+        </aside>
+    </div>
+</div>
+
+<script>
+(function () {
+    const form = document.getElementById("csuite-loan-form");
+    if (!form) return;
+
+    const loanType = form.dataset.loanType;
+    const lookupUrl = form.dataset.lookupUrl;
+    const previewUrl = form.dataset.previewUrl;
+    const badge = document.getElementById("bekmans-lookup-badge");
+    const badgeText = document.getElementById("bekmans-lookup-text");
+    const badgePill = document.getElementById("bekmans-lookup-pill");
+    const statusDot = document.getElementById("preview-status-dot");
+
+    const currencyFields = new Set([
+        "current_balance", "monthly_payment", "loan_amount", "down_payment",
+        "daily_interest", "upcoming_principal", "upcoming_interest",
+        "note_a_balloon", "total_balloon"
+    ]);
+
+    function formatCurrency(val) {
+        const num = parseFloat(val);
+        if (Number.isNaN(num)) return "$0.00";
+        const neg = num < 0;
+        const absStr = Math.abs(num).toLocaleString("en-US", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        });
+        return (neg ? "-$" : "$") + absStr;
+    }
+
+    let previewTimer = null;
+    async function refreshPreview() {
+        const params = new URLSearchParams();
+        params.set("loan_type", loanType);
+        const fd = new FormData(form);
+        for (const [k, v] of fd.entries()) {
+            if (k === "csrfmiddlewaretoken") continue;
+            params.set(k, v);
+        }
+        const customBox = form.querySelector('input[name="custom_loan_amount"]');
+        if (customBox) {
+            params.set("custom_loan_amount", customBox.checked ? "1" : "0");
+        }
+        if (statusDot) statusDot.textContent = "Updating...";
+        try {
+            const resp = await fetch(previewUrl + "?" + params.toString(), {
+                headers: { "X-Requested-With": "XMLHttpRequest" }
+            });
+            if (!resp.ok) return;
+            const data = await resp.json();
+            document.querySelectorAll("[data-preview]").forEach(function (el) {
+                const key = el.dataset.preview;
+                if (!(key in data)) return;
+                const raw = data[key];
+                if (currencyFields.has(key)) {
+                    el.textContent = formatCurrency(raw);
+                } else {
+                    el.textContent = (raw === "" || raw === null || raw === undefined) ? "—" : String(raw);
+                }
+            });
+            if (statusDot) statusDot.textContent = "Live";
+        } catch (_err) {
+            if (statusDot) statusDot.textContent = "Offline";
+        }
+    }
+
+    function schedulePreview() {
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(refreshPreview, 160);
+    }
+
+    // Track user-edited fields so Bekman's lookup doesn't overwrite explicit user edits
+    const userTouched = new Set();
+    form.addEventListener("input", function (e) {
+        if (e.target && e.target.name) {
+            userTouched.add(e.target.name);
+        }
+        schedulePreview();
+    });
+    form.addEventListener("change", schedulePreview);
+
+    function setIfEmptyOrAuto(name, value) {
+        if (value === null || value === undefined || value === "") return;
+        const el = form.querySelector('[name="' + name + '"]');
+        if (!el) return;
+        if (el.type === "checkbox") {
+            if (!userTouched.has(name)) el.checked = Boolean(value);
+            return;
+        }
+        if (!el.value || !userTouched.has(name)) {
+            el.value = String(value);
+        }
+    }
+
+    function showLookupBadge(found, text, pillText) {
+        if (!badge || !badgeText || !badgePill) return;
+        badge.classList.remove("hidden", "bg-emerald-50", "border-emerald-200", "text-emerald-900", "bg-amber-50", "border-amber-200", "text-amber-900");
+        badgePill.classList.remove("bg-emerald-100", "text-emerald-800", "bg-amber-100", "text-amber-800");
+        if (found) {
+            badge.classList.add("bg-emerald-50", "border-emerald-200", "text-emerald-900");
+            badgePill.classList.add("bg-emerald-100", "text-emerald-800");
+        } else {
+            badge.classList.add("bg-amber-50", "border-amber-200", "text-amber-900");
+            badgePill.classList.add("bg-amber-100", "text-amber-800");
+        }
+        badgeText.textContent = text;
+        badgePill.textContent = pillText;
+    }
+
+    let lookupTimer = null;
+    if (loanType === "vehicle") {
+        const vinInput = form.querySelector('input[name="vin"]');
+        if (vinInput) {
+            const doVinLookup = async function () {
+                const vin = (vinInput.value || "").trim().toUpperCase();
+                if (vin.length < 6) return;
+                try {
+                    const resp = await fetch(lookupUrl + "?vin=" + encodeURIComponent(vin));
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    if (data.found) {
+                        setIfEmptyOrAuto("vehicle_year", data.vehicle_year);
+                        setIfEmptyOrAuto("make", data.make);
+                        setIfEmptyOrAuto("model", data.model);
+                        setIfEmptyOrAuto("is_wav", data.is_wav);
+                        setIfEmptyOrAuto("holding_corp", data.company || data.owner_name);
+                        const vehLabel = [data.vehicle_year, data.make, data.model].filter(Boolean).join(" ");
+                        const wavTag = data.is_wav ? " (WAV)" : "";
+                        showLookupBadge(
+                            true,
+                            "Bekman's Match: " + (vehLabel || "Vehicle") + wavTag +
+                            (data.medallion_no ? " · Medallion " + data.medallion_no : "") +
+                            (data.owner_name ? " · " + data.owner_name : ""),
+                            data.status || "ACTIVE"
+                        );
+                        schedulePreview();
+                    } else {
+                        showLookupBadge(false, "VIN not found in Bekman's mirror — manual vehicle entry enabled.", "Manual");
+                    }
+                } catch (_e) {}
+            };
+            vinInput.addEventListener("input", function () {
+                clearTimeout(lookupTimer);
+                lookupTimer = setTimeout(doVinLookup, 300);
+            });
+            vinInput.addEventListener("blur", doVinLookup);
+        }
+    } else if (loanType === "medallion") {
+        const medInput = form.querySelector('input[name="medallion_no"]');
+        if (medInput) {
+            const doMedLookup = async function () {
+                const med = (medInput.value || "").trim().toUpperCase();
+                if (med.length < 2) return;
+                try {
+                    const resp = await fetch(lookupUrl + "?medallion=" + encodeURIComponent(med));
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    if (data.found) {
+                        setIfEmptyOrAuto("company", data.company || data.owner_name);
+                        const distNote = data.monthly_distribution ? " · Dist $" + data.monthly_distribution + "/mo" : "";
+                        const lenderNote = data.existing_lender ? " · Current Lender: " + data.existing_lender : "";
+                        showLookupBadge(
+                            true,
+                            "Bekman's Match: " + data.medallion_no +
+                            (data.company ? " · " + data.company : "") + distNote + lenderNote,
+                            data.status || "Matched"
+                        );
+                    } else {
+                        showLookupBadge(false, "Medallion not found in Bekman's mirror — manual entry enabled.", "Manual");
+                    }
+                } catch (_e) {}
+            };
+            medInput.addEventListener("input", function () {
+                clearTimeout(lookupTimer);
+                lookupTimer = setTimeout(doMedLookup, 300);
+            });
+            medInput.addEventListener("blur", doMedLookup);
+        }
+    }
+})();
+</script>
+{% endblock %}

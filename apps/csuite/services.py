@@ -2,10 +2,12 @@
 
 from collections import defaultdict
 from datetime import date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.db import DatabaseError, transaction
 
+from apps.contracts.models import OwnerContract, OwnerContractExemption
+from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today
 from apps.csuite.finance_math import (
     TWO_PLACES,
@@ -25,9 +27,11 @@ from apps.csuite.models import (
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
+    detect_wav_vehicle,
 )
 from apps.pos_mirror.models import PosMedallion
-from apps.tif.services import compute_tif_forecast
+from apps.tif.models import TifEnrollment, TifSettings
+from apps.tif.services import compute_tif_forecast, is_wav_model
 
 ZERO = Decimal("0.00")
 TWELVE = Decimal("12")
@@ -1027,3 +1031,795 @@ def compute_csuite_snapshot(
             "net_profit_per_medallion_mo": net_profit_per_medallion_mo,
         },
     }
+
+
+# ============================================================================
+# Part 2: Live Bekman's Asset Lookup & Excel-Identical Loan Preview
+# ============================================================================
+
+def _parse_dec_input(val, default: Decimal = ZERO) -> Decimal:
+    if val is None or val == "":
+        return default
+    if isinstance(val, Decimal):
+        return val
+    text = str(val).strip().replace("$", "").replace(",", "").replace("%", "")
+    if not text:
+        return default
+    try:
+        return Decimal(text)
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def _parse_opt_dec(val) -> Decimal | None:
+    if val is None or str(val).strip() == "":
+        return None
+    text = str(val).strip().replace("$", "").replace(",", "").replace("%", "")
+    try:
+        return Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _parse_int_input(val, default: int = 0) -> int:
+    if val is None or str(val).strip() == "":
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_iso_date_input(val) -> date | None:
+    if isinstance(val, date):
+        return val
+    text = (str(val or "")).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def lookup_bekmans_asset(*, vin: str = "", medallion: str = "") -> dict:
+    """
+    Live read-only lookup against pos_mirror.pos_medallions + ops MedallionDistribution/Loan
+    for spreadsheet-grade loan form autofill.
+    """
+    vin_clean = (vin or "").strip().upper()
+    med_clean = (medallion or "").strip().upper()
+    tif_cfg = TifSettings.get_solo()
+
+    def _is_wav(maker: str, model: str, flag: bool | None = None) -> bool:
+        return bool(
+            flag
+            or is_wav_model(f"{maker or ''} {model or ''}", settings_obj=tif_cfg)
+            or detect_wav_vehicle(maker or "", model or "")
+        )
+
+    def _pick_best_pm(qs_list: list[PosMedallion]) -> PosMedallion | None:
+        if not qs_list:
+            return None
+        qs_list.sort(key=lambda m: (0 if m.is_active else 1, -(m.taxi_id or 0)))
+        return qs_list[0]
+
+    pm: PosMedallion | None = None
+    if vin_clean:
+        try:
+            with transaction.atomic():
+                matches = list(PosMedallion.objects.filter(vin__iexact=vin_clean))
+            pm = _pick_best_pm(matches)
+        except DatabaseError:
+            pm = None
+        if pm is None:
+            return {"found": False, "vin": vin_clean}
+        yr = _parse_int_input(pm.make_year, 0) or None
+        make = (pm.maker or "").strip()
+        model = (pm.model or "").strip()
+        owner_name = (pm.owner_name or "").strip()
+        med_no = (pm.medallion_no or "").strip().upper()
+        dist = MedallionDistribution.objects.filter(medallion_no=med_no).first() if med_no else None
+        return {
+            "found": True,
+            "medallion_no": med_no,
+            "plate": (pm.plate or "").strip(),
+            "vin": (pm.vin or vin_clean).strip().upper(),
+            "vehicle_year": yr,
+            "make": make,
+            "model": model,
+            "is_wav": _is_wav(make, model, pm.wav_accessible),
+            "owner_name": owner_name,
+            "company": (dist.corporation if dist and dist.corporation else owner_name),
+            "status": (pm.status or "").strip(),
+        }
+
+    if med_clean:
+        try:
+            with transaction.atomic():
+                matches = list(PosMedallion.objects.filter(medallion_no__iexact=med_clean))
+            pm = _pick_best_pm(matches)
+        except DatabaseError:
+            pm = None
+        dist = MedallionDistribution.objects.filter(medallion_no=med_clean).first()
+        existing_loan = MedallionLoan.objects.filter(medallion_no=med_clean, is_active=True).first()
+        if pm is None and dist is None and existing_loan is None:
+            return {"found": False, "medallion_no": med_clean}
+        make = (pm.maker or "").strip() if pm else ""
+        model = (pm.model or "").strip() if pm else ""
+        owner_name = (pm.owner_name or "").strip() if pm else ""
+        company = (
+            (dist.corporation if dist and dist.corporation else "")
+            or owner_name
+            or (existing_loan.company if existing_loan else "")
+        )
+        return {
+            "found": True,
+            "medallion_no": med_clean,
+            "company": company,
+            "owner_name": owner_name,
+            "vin": (pm.vin or "").strip().upper() if pm else "",
+            "plate": (pm.plate or "").strip() if pm else "",
+            "vehicle_year": (_parse_int_input(pm.make_year, 0) or None) if pm else None,
+            "make": make,
+            "model": model,
+            "is_wav": _is_wav(make, model, pm.wav_accessible) if pm else False,
+            "monthly_distribution": f"{dist.monthly_distribution:.2f}" if dist else "",
+            "existing_lender": (
+                (dist.lender_override if dist and dist.lender_override else "")
+                or (existing_loan.lender if existing_loan else "")
+            ),
+            "status": (pm.status or "").strip() if pm else "",
+        }
+
+    return {"found": False}
+
+
+def compute_loan_preview(
+    loan_type: str,
+    params: dict,
+    *,
+    as_of: date | None = None,
+) -> dict:
+    """
+    Server-side Excel-identical loan formula preview for Medallion, Vehicle, and SBA forms.
+    All interest rates in `params` are interpreted as percentages (e.g. '10.5' -> 10.5% -> 0.105).
+    """
+    today = as_of or eastern_today()
+    cfg = CsuiteSettings.get_solo()
+    kind = (loan_type or "medallion").strip().lower()
+
+    term = max(0, _parse_int_input(params.get("term_length"), 0))
+    orig_dt = _parse_iso_date_input(params.get("origination_date"))
+    mat_dt = _parse_iso_date_input(params.get("maturity_date"))
+    if mat_dt is None and orig_dt and term > 0:
+        mat_dt = edate(orig_dt, term)
+
+    if term > 0 and mat_dt and today < mat_dt:
+        payments_left = datedif_months(today, mat_dt) + 1
+    else:
+        payments_left = 0
+
+    payment_number = (
+        max(1, term - payments_left + 1)
+        if (term > 0 and payments_left > 0)
+        else term
+    )
+
+    next_payment_date = (
+        edate(mat_dt, -payments_left + 1) if (mat_dt and payments_left > 0) else None
+    )
+    last_payment_date = (
+        edate(mat_dt, -payments_left) if (mat_dt and payments_left > 0) else None
+    )
+    days = (
+        (next_payment_date - last_payment_date).days
+        if (payments_left >= 1 and next_payment_date and last_payment_date)
+        else 0
+    )
+
+    loan_amount = ZERO
+    down_payment = ZERO
+    monthly_payment = ZERO
+    current_balance = ZERO
+    note_a_balloon = ZERO
+    total_balloon = ZERO
+    rate_dec = Decimal("0.00000")
+    is_wav = False
+
+    if kind == "vehicle":
+        if term == 0:
+            term = cfg.car_loan_term_months or 36
+            if mat_dt is None and orig_dt:
+                mat_dt = edate(orig_dt, term)
+                if today < mat_dt:
+                    payments_left = datedif_months(today, mat_dt) + 1
+                    payment_number = max(1, term - payments_left + 1)
+                    next_payment_date = edate(mat_dt, -payments_left + 1)
+                    last_payment_date = edate(mat_dt, -payments_left)
+                    days = (next_payment_date - last_payment_date).days
+
+        price = _parse_dec_input(params.get("purchase_price"), ZERO)
+        fee = _parse_dec_input(params.get("fee_collected"), ZERO)
+        custom_flag = str(params.get("custom_loan_amount") or "").strip().lower() in ("1", "true", "on", "yes")
+        opt_loan_amt = _parse_opt_dec(params.get("loan_amount"))
+        if custom_flag and opt_loan_amt is not None and opt_loan_amt > ZERO:
+            loan_amount = _q2(opt_loan_amt)
+        else:
+            ltv = Decimal(cfg.car_loan_ltv_pct) / HUNDRED
+            loan_amount = _q2(price * ltv + fee)
+
+        opt_down = _parse_opt_dec(params.get("down_payment"))
+        down_payment = _q2(opt_down) if (custom_flag and opt_down is not None) else _q2(price - loan_amount)
+
+        raw_rate_pct = _parse_opt_dec(params.get("interest_rate"))
+        rate_pct = raw_rate_pct if raw_rate_pct is not None else Decimal(cfg.car_loan_interest_rate_pct)
+        rate_dec = (rate_pct / HUNDRED).quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP)
+        monthly_rate = float(rate_dec) / 12.0
+
+        manual_pmt = _parse_opt_dec(params.get("manual_payment_override"))
+        if manual_pmt is not None:
+            pmt_raw = -abs(manual_pmt)
+            monthly_payment = _q2(pmt_raw)
+        elif term > 0 and loan_amount > ZERO:
+            pmt_raw = Decimal(str(excel_pmt_raw(monthly_rate, term, loan_amount, 0.0)))
+            monthly_payment = _q2(pmt_raw)
+        else:
+            pmt_raw = ZERO
+            monthly_payment = ZERO
+
+        manual_bal = _parse_opt_dec(params.get("manual_balance_override"))
+        if manual_bal is not None:
+            current_balance = _q2(manual_bal)
+        elif payments_left > 0:
+            current_balance = _q2(excel_pv_raw(monthly_rate, payments_left, float(pmt_raw), 0.0))
+        else:
+            current_balance = ZERO
+
+        is_wav = detect_wav_vehicle(str(params.get("make") or ""), str(params.get("model") or ""))
+
+    elif kind == "sba":
+        note_a = _parse_dec_input(params.get("note_a"), ZERO)
+        balloon = _parse_dec_input(params.get("balloon"), ZERO)
+        rate_pct = _parse_dec_input(params.get("interest_rate"), Decimal("3.00"))
+        rate_dec = (rate_pct / HUNDRED).quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP)
+        monthly_rate = float(rate_dec) / 12.0
+
+        raw_pmt = _parse_dec_input(params.get("monthly_payment"), ZERO)
+        monthly_payment = _q2(-abs(raw_pmt)) if raw_pmt != ZERO else ZERO
+
+        manual_bal = _parse_opt_dec(params.get("manual_balance_override"))
+        if manual_bal is not None:
+            current_balance = _q2(manual_bal)
+        elif payments_left > 0:
+            current_balance = _q2(excel_pv_raw(monthly_rate, payments_left, monthly_payment, balloon))
+        else:
+            current_balance = ZERO
+
+        loan_amount = _q2(note_a)
+        note_a_balloon = _q2(balloon)
+        total_balloon = _q2(balloon)
+
+    else:  # medallion
+        initial_note = _parse_dec_input(params.get("initial_note"), ZERO)
+        note_b_balloon = _parse_dec_input(params.get("note_b_balloon"), ZERO)
+        accrued_interest = _parse_dec_input(params.get("accrued_interest"), ZERO)
+        principal_transfer = _parse_dec_input(params.get("principal_transfer"), ZERO)
+        rate_pct = _parse_dec_input(params.get("note_a_interest_rate"), ZERO)
+        rate_dec = (rate_pct / HUNDRED).quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP)
+        monthly_rate = float(rate_dec) / 12.0
+
+        raw_pmt = _parse_dec_input(params.get("monthly_payment"), ZERO)
+        monthly_payment = _q2(-abs(raw_pmt)) if raw_pmt != ZERO else ZERO
+
+        if term > 0:
+            note_a_balloon_raw = excel_fv_raw(monthly_rate, term + 1, monthly_payment, initial_note)
+        else:
+            note_a_balloon_raw = 0.0
+        note_a_balloon = _q2(note_a_balloon_raw)
+
+        manual_bal = _parse_opt_dec(params.get("manual_balance_override"))
+        if manual_bal is not None:
+            current_balance = _q2(manual_bal)
+        elif term > 0 and payments_left > 0:
+            current_balance = _q2(
+                excel_pv_raw(monthly_rate, payments_left, monthly_payment, note_a_balloon_raw)
+            )
+        else:
+            current_balance = ZERO
+
+        loan_amount = _q2(initial_note)
+        total_balloon = _q2(note_a_balloon + note_b_balloon + accrued_interest + principal_transfer)
+
+    daily_interest = ((current_balance * rate_dec) / Decimal("365")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    upcoming_interest = (
+        _q2(-((current_balance * rate_dec) / Decimal("365")) * Decimal(days))
+        if (payments_left >= 1 and days > 0)
+        else ZERO
+    )
+    upcoming_principal = _q2(monthly_payment - upcoming_interest) if payments_left >= 1 else ZERO
+
+    return {
+        "loan_type": kind,
+        "maturity_date": mat_dt.isoformat() if mat_dt else "",
+        "loan_amount": f"{loan_amount:.2f}",
+        "down_payment": f"{down_payment:.2f}",
+        "monthly_payment": f"{monthly_payment:.2f}",
+        "payments_left": payments_left,
+        "payment_number": payment_number,
+        "current_balance": f"{current_balance:.2f}",
+        "next_payment_date": next_payment_date.isoformat() if next_payment_date else "",
+        "last_payment_date": last_payment_date.isoformat() if last_payment_date else "",
+        "days": days,
+        "daily_interest": f"{daily_interest:.2f}",
+        "upcoming_interest": f"{upcoming_interest:.2f}",
+        "upcoming_principal": f"{upcoming_principal:.2f}",
+        "note_a_balloon": f"{note_a_balloon:.2f}",
+        "total_balloon": f"{total_balloon:.2f}",
+        "is_wav": is_wav,
+    }
+
+
+# ============================================================================
+# Part 3: Fleet-Wide Bekman's -> C-Suite Medallion Sync & Reconciliation
+# ============================================================================
+
+def sync_csuite_medallions_from_bekmans(*, actor=None) -> dict:
+    """
+    Synchronize MedallionDistribution automatically with active pos_mirror.pos_medallions.
+    - Empty-mirror guard: aborts cleanly without deactivating rows if 0 ACTIVE PosMedallions exist.
+    - New active medallions -> create MedallionDistribution(monthly_distribution=0, is_active=True, needs_setup=True).
+    - Returning inactive medallions -> reactivate (is_active=True, needs_setup=True).
+    - Departed medallions -> mark is_active=False (NEVER delete distributions, ownerships, or loans).
+    - Existing active medallions -> backfill blank corporation from owner_name only.
+    """
+    try:
+        with transaction.atomic():
+            has_active = PosMedallion.objects.filter(status__iexact="ACTIVE").exists()
+    except DatabaseError:
+        return {
+            "skipped": True,
+            "reason": "Bekman's pos_medallions mirror is unavailable.",
+            "active_count": 0,
+            "created_count": 0,
+            "reactivated_count": 0,
+            "deactivated_count": 0,
+            "updated_count": 0,
+        }
+
+    if not has_active:
+        return {
+            "skipped": True,
+            "reason": "Empty pos_medallions mirror (0 ACTIVE medallions).",
+            "active_count": 0,
+            "created_count": 0,
+            "reactivated_count": 0,
+            "deactivated_count": 0,
+            "updated_count": 0,
+        }
+
+    active_pos_map: dict[str, PosMedallion] = {}
+    with transaction.atomic():
+        for pm in PosMedallion.objects.filter(status__iexact="ACTIVE").order_by("medallion_no", "-taxi_id"):
+            med_key = (pm.medallion_no or "").strip().upper()
+            if med_key and med_key not in active_pos_map:
+                active_pos_map[med_key] = pm
+
+    existing_by_med: dict[str, MedallionDistribution] = {
+        d.medallion_no.upper(): d for d in MedallionDistribution.objects.all()
+    }
+
+    created_count = 0
+    reactivated_count = 0
+    deactivated_count = 0
+    updated_count = 0
+
+    with transaction.atomic():
+        for med_no, pm in active_pos_map.items():
+            owner_corp = (pm.owner_name or "").strip()[:150]
+            dist = existing_by_med.get(med_no)
+            if dist is None:
+                dist = MedallionDistribution.objects.create(
+                    medallion_no=med_no,
+                    corporation=owner_corp,
+                    monthly_distribution=ZERO,
+                    is_active=True,
+                    needs_setup=True,
+                    updated_by=actor,
+                )
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="csuite",
+                    record_id=str(dist.pk),
+                    action="CSUITE_MEDALLION_AUTO_ADDED",
+                    diff_json={"medallion_no": med_no, "corporation": owner_corp},
+                )
+                created_count += 1
+            elif not dist.is_active:
+                dist.is_active = True
+                dist.needs_setup = True
+                if not dist.corporation and owner_corp:
+                    dist.corporation = owner_corp
+                if actor is not None:
+                    dist.updated_by = actor
+                dist.save(update_fields=["is_active", "needs_setup", "corporation", "updated_by", "updated_at"])
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="csuite",
+                    record_id=str(dist.pk),
+                    action="CSUITE_MEDALLION_REACTIVATED",
+                    diff_json={"medallion_no": med_no, "corporation": dist.corporation},
+                )
+                reactivated_count += 1
+            else:
+                if not dist.corporation and owner_corp:
+                    dist.corporation = owner_corp
+                    if actor is not None:
+                        dist.updated_by = actor
+                    dist.save(update_fields=["corporation", "updated_by", "updated_at"])
+                    updated_count += 1
+
+        for med_no, dist in existing_by_med.items():
+            if dist.is_active and med_no not in active_pos_map:
+                dist.is_active = False
+                if actor is not None:
+                    dist.updated_by = actor
+                dist.save(update_fields=["is_active", "updated_by", "updated_at"])
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="csuite",
+                    record_id=str(dist.pk),
+                    action="CSUITE_MEDALLION_AUTO_DEACTIVATED",
+                    diff_json={"medallion_no": med_no, "is_active": {"old": True, "new": False}},
+                )
+                deactivated_count += 1
+
+    return {
+        "skipped": False,
+        "reason": "",
+        "active_count": len(active_pos_map),
+        "created_count": created_count,
+        "reactivated_count": reactivated_count,
+        "deactivated_count": deactivated_count,
+        "updated_count": updated_count,
+    }
+
+
+def safe_sync_csuite_medallions_from_bekmans(*, actor=None) -> dict:
+    """Safe wrapper ensuring Bekman's medallion sync never throws a 500 on /ops/ or C-Suite."""
+    try:
+        return sync_csuite_medallions_from_bekmans(actor=actor)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "skipped": True,
+            "reason": str(exc)[:200],
+            "active_count": 0,
+            "created_count": 0,
+            "reactivated_count": 0,
+            "deactivated_count": 0,
+            "updated_count": 0,
+        }
+
+
+def build_medallion_reconciliation_matrix(
+    *,
+    filter_mode: str = "all",
+    query: str = "",
+    as_of: date | None = None,
+    snapshot: dict | None = None,
+) -> dict:
+    """
+    Fleet-wide Medallion Tie-In & Reconciliation matrix joining Bekman's PosMedallion
+    against Distributions, Ownership, TIF Enrollments, Medallion/Vehicle Loans, and Owner Contracts
+    in bulk (zero N+1 queries).
+    """
+    today = as_of or eastern_today()
+    snap = snapshot or compute_csuite_snapshot(as_of=today)
+    tif_cfg = TifSettings.get_solo()
+
+    active_pos_by_med: dict[str, PosMedallion] = {}
+    all_pos_by_med: dict[str, PosMedallion] = {}
+    active_vins: set[str] = set()
+    try:
+        with transaction.atomic():
+            all_pms = list(PosMedallion.objects.all().order_by("medallion_no", "-taxi_id"))
+        for pm in all_pms:
+            m_key = (pm.medallion_no or "").strip().upper()
+            if not m_key:
+                continue
+            is_act = (pm.status or "").strip().upper() == "ACTIVE"
+            if is_act:
+                if m_key not in active_pos_by_med:
+                    active_pos_by_med[m_key] = pm
+                if pm.vin:
+                    active_vins.add(pm.vin.strip().upper())
+            if m_key not in all_pos_by_med or is_act:
+                all_pos_by_med[m_key] = pm
+    except DatabaseError:
+        pass
+
+    dist_by_med: dict[str, MedallionDistribution] = {
+        d.medallion_no.upper(): d for d in MedallionDistribution.objects.all()
+    }
+
+    own_by_med: dict[str, list[MedallionOwnership]] = defaultdict(list)
+    for o in MedallionOwnership.objects.all().order_by("medallion_no", "-shares", "owner"):
+        own_by_med[o.medallion_no.upper()].append(o)
+
+    tif_by_med: dict[str, TifEnrollment] = {}
+    for enr in TifEnrollment.objects.exclude(status=TifEnrollment.Status.REMOVED).order_by(
+        "-initial_hack_up_date", "-id"
+    ):
+        m_key = enr.medallion_no.upper()
+        if m_key not in tif_by_med:
+            tif_by_med[m_key] = enr
+
+    med_loans_by_med: dict[str, list[dict]] = defaultdict(list)
+    for ml in snap["loans"]["medallion_rows"]:
+        med_loans_by_med[ml["medallion_no"].upper()].append(ml)
+
+    veh_loans_by_med: dict[str, list[dict]] = defaultdict(list)
+    veh_loans_by_vin: dict[str, list[dict]] = defaultdict(list)
+    unassigned_vehicle_loans: list[dict] = []
+    for vl in snap["loans"]["vehicle_rows"]:
+        v_clean = (vl["vin"] or "").strip().upper()
+        m_clean = (vl["medallion_no"] or "").strip().upper()
+        if v_clean:
+            veh_loans_by_vin[v_clean].append(vl)
+        if m_clean and m_clean != "UNASSIGNED":
+            veh_loans_by_med[m_clean].append(vl)
+        if active_vins and v_clean and v_clean not in active_vins:
+            unassigned_vehicle_loans.append(vl)
+
+    # Contracts bulk lookup by pos_owner_id
+    contract_by_owner: dict[int, OwnerContract] = {}
+    for c in OwnerContract.objects.all().order_by("pos_owner_id", "-effective_date", "-id"):
+        if c.pos_owner_id not in contract_by_owner or c.status == OwnerContract.Status.EXECUTED:
+            contract_by_owner[c.pos_owner_id] = c
+    exempt_owner_ids = set(OwnerContractExemption.objects.values_list("pos_owner_id", flat=True))
+
+    # Anchor universe: active Bekman's medallions + departed medallions with open loans or open TIF
+    departed_with_open: set[str] = set()
+    for m_key in set(med_loans_by_med.keys()) | set(veh_loans_by_med.keys()) | set(tif_by_med.keys()):
+        if m_key not in active_pos_by_med:
+            has_open_tif = bool(
+                m_key in tif_by_med
+                and not tif_by_med[m_key].is_owner_direct_override
+                and tif_by_med[m_key].status
+                in (
+                    TifEnrollment.Status.PENDING_APP,
+                    TifEnrollment.Status.APP_SENT,
+                    TifEnrollment.Status.ACTIVE,
+                )
+            )
+            if m_key in med_loans_by_med or m_key in veh_loans_by_med or has_open_tif:
+                departed_with_open.add(m_key)
+
+    anchor_meds = sorted(set(active_pos_by_med.keys()) | departed_with_open)
+
+    all_rows: list[dict] = []
+    counts = {
+        "active_bekmans": len(active_pos_by_med),
+        "distributions_synced": 0,
+        "ownership_complete": 0,
+        "wavs_active": 0,
+        "wavs_tracked_in_tif": 0,
+        "dist_needs_setup": 0,
+        "missing_ownership": 0,
+        "bad_ownership_shares": 0,
+        "tif_missing_wav": 0,
+        "tif_needs_hack_up_date": 0,
+        "departed_open_records": 0,
+        "unassigned_vehicle_loans": len(unassigned_vehicle_loans),
+        "rows_with_gaps": 0,
+    }
+
+    for med in anchor_meds:
+        pm = active_pos_by_med.get(med) or all_pos_by_med.get(med)
+        is_active_pos = med in active_pos_by_med
+        dist = dist_by_med.get(med)
+        owns = own_by_med.get(med, [])
+        total_shares = sum((Decimal(o.shares) for o in owns), Decimal("0.0000"))
+        tif_enr = tif_by_med.get(med)
+
+        pm_vin = (pm.vin or "").strip().upper() if pm else ""
+        pm_plate = (pm.plate or "").strip() if pm else ""
+        pm_year = (pm.make_year or "").strip() if pm else ""
+        pm_maker = (pm.maker or "").strip() if pm else ""
+        pm_model = (pm.model or "").strip() if pm else ""
+        vehicle_label = " ".join(p for p in (pm_year, pm_maker, pm_model) if p)
+        is_wav = bool(
+            pm
+            and (
+                is_wav_model(f"{pm_maker} {pm_model}", settings_obj=tif_cfg)
+                or detect_wav_vehicle(pm_maker, pm_model)
+            )
+        )
+
+        m_loans = med_loans_by_med.get(med, [])
+        v_loans = veh_loans_by_vin.get(pm_vin, []) if pm_vin else veh_loans_by_med.get(med, [])
+        if not v_loans and not is_active_pos:
+            v_loans = veh_loans_by_med.get(med, [])
+
+        contract = contract_by_owner.get(pm.owner_id) if (pm and pm.owner_id) else None
+        is_contract_exempt = bool(pm and pm.owner_id in exempt_owner_ids)
+
+        # Gap flags
+        dist_needs_setup = bool(is_active_pos and (dist is None or not dist.is_active or dist.needs_setup))
+        missing_ownership = bool(is_active_pos and len(owns) == 0)
+        bad_ownership_shares = bool(
+            is_active_pos
+            and len(owns) > 0
+            and abs(total_shares - Decimal("1.0000")) > Decimal("0.005")
+        )
+        tif_missing_wav = bool(is_active_pos and is_wav and tif_enr is None)
+        tif_needs_hack_up_date = bool(
+            is_active_pos
+            and is_wav
+            and tif_enr is not None
+            and not tif_enr.is_owner_direct_override
+            and tif_enr.status
+            not in (
+                TifEnrollment.Status.OWNER_DIRECT,
+                TifEnrollment.Status.EXPIRED,
+                TifEnrollment.Status.REMOVED,
+            )
+            and tif_enr.initial_hack_up_date is None
+        )
+        has_open_tif = bool(
+            tif_enr is not None
+            and not tif_enr.is_owner_direct_override
+            and tif_enr.status
+            in (
+                TifEnrollment.Status.PENDING_APP,
+                TifEnrollment.Status.APP_SENT,
+                TifEnrollment.Status.ACTIVE,
+            )
+        )
+        departed_open_records = bool(
+            (not is_active_pos) and (bool(m_loans) or bool(v_loans) or has_open_tif)
+        )
+
+        gap_labels: list[str] = []
+        if dist_needs_setup:
+            gap_labels.append("Dist Needs Setup")
+        if missing_ownership:
+            gap_labels.append("Missing Ownership")
+        if bad_ownership_shares:
+            gap_labels.append(f"Shares {total_shares * HUNDRED:.1f}%")
+        if tif_missing_wav:
+            gap_labels.append("WAV Missing TIF")
+        if tif_needs_hack_up_date:
+            gap_labels.append("TIF Needs Hack-Up Date")
+        if departed_open_records:
+            gap_labels.append("Departed w/ Open Records")
+
+        has_any_gap = bool(gap_labels)
+
+        if is_active_pos:
+            if not dist_needs_setup:
+                counts["distributions_synced"] += 1
+            if not missing_ownership and not bad_ownership_shares:
+                counts["ownership_complete"] += 1
+            if is_wav:
+                counts["wavs_active"] += 1
+                if tif_enr is not None:
+                    counts["wavs_tracked_in_tif"] += 1
+
+        if dist_needs_setup:
+            counts["dist_needs_setup"] += 1
+        if missing_ownership:
+            counts["missing_ownership"] += 1
+        if bad_ownership_shares:
+            counts["bad_ownership_shares"] += 1
+        if tif_missing_wav:
+            counts["tif_missing_wav"] += 1
+        if tif_needs_hack_up_date:
+            counts["tif_needs_hack_up_date"] += 1
+        if departed_open_records:
+            counts["departed_open_records"] += 1
+        if has_any_gap:
+            counts["rows_with_gaps"] += 1
+
+        all_rows.append(
+            {
+                "medallion_no": med,
+                "is_active_pos": is_active_pos,
+                "pos_status": (pm.status or "").strip() if pm else "DEPARTED",
+                "vin": pm_vin,
+                "plate": pm_plate,
+                "vehicle_label": vehicle_label,
+                "is_wav": is_wav,
+                "owner_name": (pm.owner_name or "").strip() if pm else (dist.corporation if dist else ""),
+                "owner_id": pm.owner_id if pm else None,
+                "distribution": dist,
+                "ownerships": owns,
+                "total_shares": total_shares,
+                "total_shares_pct": _q2(total_shares * HUNDRED),
+                "tif_enrollment": tif_enr,
+                "medallion_loans": m_loans,
+                "vehicle_loans": v_loans,
+                "contract": contract,
+                "is_contract_exempt": is_contract_exempt,
+                "dist_needs_setup": dist_needs_setup,
+                "missing_ownership": missing_ownership,
+                "bad_ownership_shares": bad_ownership_shares,
+                "tif_missing_wav": tif_missing_wav,
+                "tif_needs_hack_up_date": tif_needs_hack_up_date,
+                "departed_open_records": departed_open_records,
+                "gap_labels": gap_labels,
+                "has_any_gap": has_any_gap,
+            }
+        )
+
+    counts["total_gaps"] = (
+        counts["dist_needs_setup"]
+        + counts["missing_ownership"]
+        + counts["bad_ownership_shares"]
+        + counts["tif_missing_wav"]
+        + counts["departed_open_records"]
+    )
+    counts["ownership_gaps"] = counts["missing_ownership"] + counts["bad_ownership_shares"]
+    counts["tif_gaps"] = counts["tif_missing_wav"] + counts["tif_needs_hack_up_date"]
+
+    mode = (filter_mode or "all").strip().lower()
+    if mode == "gaps":
+        filtered = [r for r in all_rows if r["has_any_gap"]]
+    elif mode == "dist_setup":
+        filtered = [r for r in all_rows if r["dist_needs_setup"]]
+    elif mode == "ownership":
+        filtered = [r for r in all_rows if r["missing_ownership"] or r["bad_ownership_shares"]]
+    elif mode == "tif":
+        filtered = [r for r in all_rows if r["tif_missing_wav"] or r["tif_needs_hack_up_date"]]
+    elif mode == "departed":
+        filtered = [r for r in all_rows if r["departed_open_records"]]
+    else:
+        filtered = [r for r in all_rows if r["is_active_pos"]]
+
+    q_lower = (query or "").strip().lower()
+    if q_lower:
+        filtered = [
+            r
+            for r in filtered
+            if q_lower in r["medallion_no"].lower()
+            or q_lower in r["vin"].lower()
+            or q_lower in r["owner_name"].lower()
+            or q_lower in (r["distribution"].corporation.lower() if r["distribution"] else "")
+            or any(q_lower in o.owner.lower() for o in r["ownerships"])
+        ]
+
+    return {
+        "rows": filtered,
+        "counts": counts,
+        "unassigned_vehicle_loans": unassigned_vehicle_loans,
+        "filter_mode": mode,
+    }
+
+
+def get_csuite_medallion_ops_scorecard_summary() -> dict:
+    """Defensively compute Finance-gated /ops/ scorecard summary for C-Suite Medallion Sync."""
+    try:
+        safe_sync_csuite_medallions_from_bekmans()
+        matrix = build_medallion_reconciliation_matrix(filter_mode="gaps")
+        c = matrix["counts"]
+        return {
+            "total_gaps": c["total_gaps"],
+            "dist_needs_setup": c["dist_needs_setup"],
+            "missing_ownership": c["missing_ownership"],
+            "bad_ownership_shares": c["bad_ownership_shares"],
+            "tif_missing_wav": c["tif_missing_wav"],
+            "departed_open_records": c["departed_open_records"],
+            "is_critical": bool(c["missing_ownership"] > 0 or c["departed_open_records"] > 0),
+        }
+    except Exception:  # noqa: BLE001
+        return {
+            "total_gaps": 0,
+            "dist_needs_setup": 0,
+            "missing_ownership": 0,
+            "bad_ownership_shares": 0,
+            "tif_missing_wav": 0,
+            "departed_open_records": 0,
+            "is_critical": False,
+        }
