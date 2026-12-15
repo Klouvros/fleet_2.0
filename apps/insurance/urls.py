@@ -47,6 +47,7 @@ urlpatterns = [
     ),
     path("insurance/export/not-approved/", views.export_not_approved_csv, name="export_not_approved"),
     path("insurance/accidents/new/", views.accident_create, name="accident_create"),
+    path("insurance/accidents/sync/", views.accidents_sync_from_bekmans, name="accidents_sync_bekmans"),
     path("insurance/accidents/upload/", views.accidents_upload_view, name="accidents_upload"),
     path("insurance/export/accidents/", views.export_accidents_csv, name="export_accidents"),
     path("insurance/peters-list/new/", views.watch_list_create, name="watch_list_create"),

@@ -564,6 +564,10 @@ class AccidentRecord(models.Model):
     secondary_note = models.CharField(max_length=255, blank=True, default="")
     lease_type = models.CharField(max_length=30, blank=True, default="", db_index=True)
     driver_role = models.CharField(max_length=24, blank=True, default="", db_index=True)
+    location = models.CharField(max_length=200, blank=True, default="")
+    narrative = models.TextField(blank=True, default="")
+    police_report = models.BooleanField(default=False)
+    injured_count = models.PositiveSmallIntegerField(default=0)
     source = models.CharField(
         max_length=20, choices=Source.choices, default=Source.WORKBOOK
     )

@@ -6,12 +6,15 @@ import pytest
 
 from sync_worker.sync_pos import (
     ALL_SYNC_QUERIES,
+    DEFAULT_ACCIDENT_DAYS,
     DEFAULT_FARES_DAYS,
     DEFAULT_RECEIPT_DAYS,
     HEARTBEAT_JOB_NAME,
     QUERY_TIMEOUT_SECONDS,
     fetch_receipt_summaries_chunked,
     fetch_weekly_fares_chunked,
+    map_accident_status,
+    normalize_accident_row,
     normalize_driver_balance_row,
     normalize_driver_lease_card_row,
     normalize_driver_live_metric_row,
@@ -22,6 +25,7 @@ from sync_worker.sync_pos import (
     normalize_receipt_summary_row,
     normalize_savings_transaction_row,
     normalize_weekly_fare_row,
+    parse_accident_report_xml,
     record_sync_error,
     upsert_pos_mirror,
 )
@@ -45,6 +49,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
     assert QUERY_TIMEOUT_SECONDS == 45
     assert DEFAULT_RECEIPT_DAYS == 14
     assert DEFAULT_FARES_DAYS == 35
+    assert DEFAULT_ACCIDENT_DAYS == 60
     assert set(ALL_SYNC_QUERIES.keys()) == {
         "pos_owners",
         "pos_medallions",
@@ -58,6 +63,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_receipt_expenses_chunk",
         "pos_weekly_fares",
         "pos_weekly_fares_range",
+        "pos_accidents",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -102,6 +108,10 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         assert "amount < 100000000" in ALL_SYNC_QUERIES[key]
         assert "DRIVERLIC <> 111333" in ALL_SYNC_QUERIES[key]
         assert "Eastern Standard Time" in ALL_SYNC_QUERIES[key]
+
+    assert "dbo.ACCIDENTS" in ALL_SYNC_QUERIES["pos_accidents"]
+    assert "ACCIDENTDATE IS NOT NULL" in ALL_SYNC_QUERIES["pos_accidents"]
+    assert "ORDER BY ACCIDENTID" in ALL_SYNC_QUERIES["pos_accidents"]
 
 
 def test_row_normalization_trims_whitespace_and_coerces_types():
@@ -782,3 +792,142 @@ def test_auxiliary_weekly_fares_heartbeat_never_masks_stale_pos_full_sync(seeded
                 (WEEKLY_FARES_JOB_NAME,),
             )
         seeded_pos_mirror.commit()
+
+
+def test_accident_report_xml_parsing_and_status_set_mapping():
+    # STATUS_SET mapping (0..5 + default)
+    assert map_accident_status(0) == "DRAFT"
+    assert map_accident_status(1) == "NO_CLAIM"
+    assert map_accident_status(2) == "CLAIM"
+    assert map_accident_status(3) == "SETTLED"
+    assert map_accident_status(4) == "DEAD"
+    assert map_accident_status(5) == "NO_CLAIM"
+    assert map_accident_status(99) == "NO_CLAIM"
+    assert map_accident_status(None) == "NO_CLAIM"
+
+    # Valid REPORT XML
+    sample_xml = (
+        "<REPORT>"
+        "<ROAD>5th Ave</ROAD>"
+        "<INTERROAD>W 42nd St</INTERROAD>"
+        "<COUNTY>New York</COUNTY>"
+        "<POLICEYN>True</POLICEYN>"
+        "<NINJURED>2</NINJURED>"
+        "<HAPPEND>  Other vehicle changed lanes abruptly and struck left fender.  </HAPPEND>"
+        "</REPORT>"
+    )
+    meta = parse_accident_report_xml(sample_xml)
+    assert meta["location"] == "5th Ave & W 42nd St, New York"
+    assert meta["narrative"] == "Other vehicle changed lanes abruptly and struck left fender."
+    assert meta["police_report"] is True
+    assert meta["injured_count"] == 2
+
+    # Malformed XML falls back gracefully without raising
+    bad = parse_accident_report_xml("<REPORT><HAPPEND>broken xml <<unclosed")
+    assert bad == {"location": "", "narrative": "", "police_report": False, "injured_count": 0}
+    assert parse_accident_report_xml(None) == bad
+
+    # normalize_accident_row attaches America/New_York tzinfo & prefers isur_cl_note over atty_status
+    row = normalize_accident_row(
+        (
+            88001,
+            datetime(2026, 12, 10, 14, 30),
+            " 1a32 ",
+            " 5410001 ",
+            "  Marcus   Alvarez ",
+            2,
+            " Rear End ",
+            " Carrier review open ",
+            " Atty fallback ",
+            " Peter ",
+            sample_xml,
+        )
+    )
+    assert row[0] == 88001
+    assert row[1].hour == 14
+    assert row[2] == date(2026, 12, 10)
+    assert row[3] == "1A32"
+    assert row[4] == "5410001"
+    assert row[5] == "Marcus Alvarez"
+    assert row[6] == 2
+    assert row[7] == "CLAIM"
+    assert row[8] == "Rear End"
+    assert row[9] == "Carrier review open"
+    assert row[10] == "5th Ave & W 42nd St, New York"
+    assert "struck left fender" in row[11]
+    assert "<REPORT>" not in row[11]
+    assert row[12] is True
+    assert row[13] == 2
+    assert row[14] == "Peter"
+
+
+@pytest.mark.django_db
+def test_upsert_pos_accidents_batched_idempotent_and_preserves_older_rows(sync_writer_conn):
+    row_old = normalize_accident_row(
+        (
+            999001,
+            datetime(2025, 4, 15, 9, 0),
+            "1A32",
+            "5410001",
+            "Marcus Alvarez",
+            1,
+            "Sideswipe",
+            "",
+            "Attorney note",
+            "Admin",
+            "<REPORT><ROAD>Broadway</ROAD><POLICEYN>false</POLICEYN><NINJURED>0</NINJURED></REPORT>",
+        )
+    )
+    row_new = normalize_accident_row(
+        (
+            999002,
+            datetime(2026, 12, 10, 16, 45),
+            "2B14",
+            "5410002",
+            "Priya Patel",
+            2,
+            "Rear End",
+            "Claim opened",
+            "",
+            "Admin",
+            "<REPORT><ROAD>Queens Blvd</ROAD><INTERROAD>Woodhaven Blvd</INTERROAD><POLICEYN>true</POLICEYN><NINJURED>1</NINJURED><HAPPEND>Rear-ended at red light.</HAPPEND></REPORT>",
+        )
+    )
+    try:
+        c1 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[],
+            medallions=[],
+            drivers=[],
+            presets=[],
+            accidents=[row_old, row_new],
+        )
+        assert c1["accidents"] == 2
+        assert c1["accidents_modified"] == 2
+
+        # Second sync with only newer rolling-window row: modifies 0 rows and preserves row_old
+        c2 = upsert_pos_mirror(
+            sync_writer_conn,
+            owners=[],
+            medallions=[],
+            drivers=[],
+            presets=[],
+            accidents=[row_new],
+        )
+        assert c2["accidents"] == 1
+        assert c2["accidents_modified"] == 0
+
+        with sync_writer_conn.cursor() as cur:
+            cur.execute(
+                "SELECT accident_id, accident_status, location, police_report, injured_count "
+                "FROM pos_mirror.pos_accidents WHERE accident_id IN (999001, 999002) ORDER BY accident_id;"
+            )
+            fetched = cur.fetchall()
+        assert len(fetched) == 2
+        assert fetched[0][0] == 999001
+        assert fetched[1] == (999002, "CLAIM", "Queens Blvd & Woodhaven Blvd", True, 1)
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_accidents WHERE accident_id IN (999001, 999002);")
+        sync_writer_conn.commit()
+

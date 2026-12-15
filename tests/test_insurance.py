@@ -53,6 +53,7 @@ from apps.insurance.services import (
     compute_wc_summary,
     get_not_approved_driver_alert,
     parse_bekmans_surcharge_note,
+    sync_accidents_from_bekmans,
 )
 
 
@@ -1126,4 +1127,146 @@ def test_insurance_xlsx_phase2_importer_ddc_not_approved_accidents_and_peters_li
     assert inc_res["new_count"] == 1
     assert inc_res["duplicate_count"] == 1
     assert AccidentRecord.objects.count() == 3
+
+
+# ============================================================================
+# 9. Bekman's pos_accidents -> AccidentRecord Auto-Sync (Zero Duplicates & RBAC)
+# ============================================================================
+
+@pytest.mark.django_db
+def test_sync_accidents_from_bekmans_zero_duplicate_upgrade_watch_list_and_rbac(client, seeded_pos_mirror):
+    ops_edit = _make_user("ins_bek_edit", "Operations", module_levels={"insurance_ops": ACCESS_EDIT})
+    ops_ro = _make_user("ins_bek_ro", "Operations", module_levels={"insurance_ops": ACCESS_READ_ONLY})
+    unauth = _make_user("ins_bek_unauth", "Operations", module_levels={"contracts": ACCESS_EDIT})
+
+    # Seed MedallionInsuranceLink so lease_type auto-resolves on new Bekman's accidents
+    MedallionInsuranceLink.objects.create(medallion_no="1A32", lease_type="DOV")
+
+    # Preloaded WORKBOOK accident with existing secondary_note that MUST NOT be wiped
+    wb_dt = datetime(2026, 11, 10, 10, 0, tzinfo=EASTERN_TZ)
+    wb_rec = AccidentRecord.objects.create(
+        external_key="XLSX-20261110T150000-1A32-5410001-NO_CLAIM",
+        accident_datetime=wb_dt.astimezone(dt_timezone.utc),
+        accident_date=date(2026, 11, 10),
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        accident_status=AccidentRecord.AccidentStatus.NO_CLAIM,
+        incident_type="Sideswipe",
+        secondary_note="Keep existing manual adjuster note",
+        lease_type="DOV",
+        driver_role="Primary",
+        source=AccidentRecord.Source.WORKBOOK,
+    )
+
+    # Peter's Watch List entry with baseline=1 (matches the 1 preloaded workbook accident -> 0 new)
+    DriverWatchListEntry.objects.create(
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        driver_role="PRIMARY",
+        baseline_accidents=1,
+        status=DriverWatchListEntry.Status.WATCHING,
+    )
+    assert build_peters_watch_list()["rows"][0]["new_accidents"] == 0
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_accidents;")
+            # Row 1: Matches preloaded WORKBOOK row on (2026-11-10, 1A32, 5410001), blank secondary_note
+            # Row 2: Brand-new Bekman's accident for 5410001 on 2026-12-12
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_accidents (
+                    accident_id, accident_datetime, accident_date,
+                    medallion_no, driver_hack, driver_name,
+                    status_set, accident_status, incident_type,
+                    secondary_note, location, narrative,
+                    police_report, injured_count, approved_by, synced_at
+                ) VALUES
+                (70001, '2026-11-10 10:15:00-05', '2026-11-10',
+                 '1A32', '5410001', 'Marcus Alvarez',
+                 2, 'CLAIM', 'Sideswipe',
+                 '', '5th Ave & W 42nd St, New York', 'Merged into lane near Bryant Park.',
+                 TRUE, 2, 'Peter', NOW()),
+                (70002, '2026-12-12 16:00:00-05', '2026-12-12',
+                 '1A32', '5410001', 'Marcus Alvarez',
+                 2, 'CLAIM', 'Rear End',
+                 'Open carrier file', 'Queens Blvd & 39th Pl, Queens', 'Hit from behind at signal.',
+                 TRUE, 0, 'Peter', NOW());
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        # First sync upgrades WORKBOOK row in-place (zero duplicates!) and inserts 70002
+        res1 = sync_accidents_from_bekmans()
+        assert res1["skipped"] is False
+        assert res1["upgraded"] == 1
+        assert res1["created"] == 1
+        assert res1["updated"] == 0
+        assert AccidentRecord.objects.count() == 2
+
+        wb_rec.refresh_from_db()
+        assert wb_rec.external_key == "BEK-70001"
+        assert wb_rec.source == AccidentRecord.Source.BEKMANS
+        assert wb_rec.accident_status == AccidentRecord.AccidentStatus.CLAIM
+        assert wb_rec.secondary_note == "Keep existing manual adjuster note"  # Never wiped!
+        assert wb_rec.location == "5th Ave & W 42nd St, New York"
+        assert wb_rec.narrative == "Merged into lane near Bryant Park."
+        assert wb_rec.police_report is True
+        assert wb_rec.injured_count == 2
+
+        new_rec = AccidentRecord.objects.get(external_key="BEK-70002")
+        assert new_rec.source == AccidentRecord.Source.BEKMANS
+        assert new_rec.lease_type == "DOV"
+        assert new_rec.location == "Queens Blvd & 39th Pl, Queens"
+
+        # Immediately reflected in Accidents Analytics & Peter's Watch List (new_accidents: 0 -> 1!)
+        analytics = build_accidents_analytics()
+        assert analytics["kpis"]["total_accidents"] == 2
+        assert analytics["kpis"]["open_claims"] == 2
+        wl_board = build_peters_watch_list()
+        assert wl_board["rows"][0]["total_accidents"] == 2
+        assert wl_board["rows"][0]["new_accidents"] == 1
+
+        # Second sync is strictly idempotent
+        res2 = sync_accidents_from_bekmans()
+        assert res2["created"] == 0
+        assert res2["upgraded"] == 0
+        assert res2["updated"] == 0
+        assert res2["unchanged"] == 2
+        assert AccidentRecord.objects.count() == 2
+
+        # Management command executes cleanly
+        call_command("sync_bekmans_accidents")
+
+        # RBAC on POST /ops/insurance/accidents/sync/
+        sync_url = reverse("insurance:accidents_sync_bekmans")
+        client.force_login(unauth)
+        assert client.post(sync_url, {}).status_code == 403
+
+        client.force_login(ops_ro)
+        assert client.post(sync_url, {}).status_code == 403
+        # READ_ONLY can still view log with Auto-synced pill, badges & narrative
+        log_resp = client.get(reverse("insurance:ops_dashboard"), {"tab": "accidents", "sub": "log", "range": "all"})
+        assert log_resp.status_code == 200
+        log_html = log_resp.content.decode("utf-8")
+        assert "Auto-synced from Bekman&#x27;s" in log_html or "Auto-synced from Bekman's" in log_html
+        assert "5th Ave &amp; W 42nd St, New York" in log_html
+        assert "Injured (2)" in log_html
+        assert "View Incident Narrative" in log_html
+        assert "Merged into lane near Bryant Park." in log_html
+
+        client.force_login(ops_edit)
+        sync_resp = client.post(sync_url, {"next_tab": "accidents", "next_sub": "log"})
+        assert sync_resp.status_code == 302
+        assert AuditLog.objects.filter(
+            module="insurance_ops",
+            action="INSURANCE_ACCIDENTS_SYNCED_FROM_BEKMANS",
+            actor=ops_edit,
+        ).exists()
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_accidents;")
+        seeded_pos_mirror.commit()
+
 

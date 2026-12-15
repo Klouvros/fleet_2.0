@@ -61,7 +61,21 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800"
+                  title="{% if bekmans_sync_status.last_synced_at %}Last mirrored: {{ bekmans_sync_status.last_synced_at|date:'M j, Y g:i A T' }}{% else %}Waiting for sync_pos.py mirror{% endif %}">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                Auto-synced from Bekman's ({{ bekmans_sync_status.bekmans_records|default:0 }})
+            </span>
             {% if can_edit %}
+                <form method="post" action="{% url 'insurance:accidents_sync_bekmans' %}" class="inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="next_tab" value="accidents">
+                    <input type="hidden" name="next_sub" value="{{ acc_sub }}">
+                    <button type="submit"
+                            class="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-900 hover:bg-emerald-100">
+                        Sync Now
+                    </button>
+                </form>
                 <a href="{% url 'insurance:accident_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Log Accident</a>
                 <a href="{% url 'insurance:accidents_upload' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Upload CSV/XLSX</a>
             {% endif %}
@@ -309,15 +323,43 @@
                                 <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {% if rec.accident_status == 'CLAIM' %}bg-red-100 text-red-800{% elif rec.accident_status == 'SETTLED' %}bg-amber-100 text-amber-900{% elif rec.accident_status == 'NO_CLAIM' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
                                     {{ rec.get_accident_status_display }}
                                 </span>
+                                {% if rec.police_report or rec.injured_count > 0 %}
+                                    <div class="mt-1 flex flex-wrap gap-1">
+                                        {% if rec.police_report %}
+                                            <span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-semibold">Police</span>
+                                        {% endif %}
+                                        {% if rec.injured_count > 0 %}
+                                            <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">Injured ({{ rec.injured_count }})</span>
+                                        {% endif %}
+                                    </div>
+                                {% endif %}
                             </td>
                             <td class="px-4 py-2.5">
                                 <div class="font-medium text-slate-800">{{ rec.incident_type|default:"—" }}</div>
+                                {% if rec.location %}<div class="text-[11px] text-slate-600">{{ rec.location }}</div>{% endif %}
                                 {% if rec.secondary_note %}<div class="text-slate-500">{{ rec.secondary_note }}</div>{% endif %}
+                                {% if rec.narrative %}
+                                    <button type="button"
+                                            onclick="var r=document.getElementById('acc-narrative-{{ rec.pk }}'); if(r){r.classList.toggle('hidden');}"
+                                            class="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 underline">
+                                        View Incident Narrative
+                                    </button>
+                                {% endif %}
                             </td>
                             <td class="px-4 py-2.5 text-slate-600">
                                 {{ rec.lease_type|default:"—" }} {% if rec.driver_role %}&middot; {{ rec.driver_role }}{% endif %}
                             </td>
                         </tr>
+                        {% if rec.narrative %}
+                            <tr id="acc-narrative-{{ rec.pk }}" class="hidden bg-slate-50/90">
+                                <td colspan="6" class="px-5 py-3 text-xs text-slate-700 border-t border-slate-100">
+                                    <div class="font-semibold uppercase tracking-wider text-[10px] text-slate-500 mb-1">
+                                        Bekman's Incident Narrative{% if rec.location %} &mdash; {{ rec.location }}{% endif %}
+                                    </div>
+                                    <p class="leading-relaxed whitespace-pre-line text-slate-800">{{ rec.narrative }}</p>
+                                </td>
+                            </tr>
+                        {% endif %}
                     {% empty %}
                         <tr><td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No accident records found.</td></tr>
                     {% endfor %}

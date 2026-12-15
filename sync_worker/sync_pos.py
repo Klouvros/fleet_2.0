@@ -13,8 +13,10 @@ Usage:
 
 import argparse
 import os
+import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -42,7 +44,18 @@ RECEIPT_ID_CHUNK_SIZE = 1000
 DEFAULT_FARES_DAYS = 35
 FARES_SINGLE_QUERY_MAX_DAYS = 45
 FARES_CHUNK_DAYS = 28  # 4 full Mon-Sun weeks (<= 30 days) so weeks never split across chunks
+DEFAULT_ACCIDENT_DAYS = 60
 PG_UPSERT_PAGE_SIZE = 500
+
+ACCIDENT_STATUS_MAP: dict[int, str] = {
+    0: "DRAFT",
+    1: "NO_CLAIM",
+    2: "CLAIM",
+    3: "SETTLED",
+    4: "DEAD",
+    5: "NO_CLAIM",
+}
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # ============================================================================
 # Explicit Allowlisted Read-Only SQL Server Queries (WITH (NOLOCK))
@@ -377,6 +390,25 @@ GROUP BY weekend
 ORDER BY weekend
 """.strip()
 
+SQL_ACCIDENTS = """
+SELECT
+    ACCIDENTID,
+    ACCIDENTDATE,
+    UPPER(LTRIM(RTRIM(ISNULL(MEDALLION, '')))) AS medallion_no,
+    UPPER(LTRIM(RTRIM(ISNULL(PROF_LIC, '')))) AS driver_hack,
+    LTRIM(RTRIM(ISNULL(DRNAME, ''))) AS driver_name,
+    STATUS_SET,
+    LTRIM(RTRIM(ISNULL(ATTYPERSONINCH, ''))) AS incident_type,
+    LTRIM(RTRIM(ISNULL(ISUR_CL_NOTE, ''))) AS isur_cl_note,
+    LTRIM(RTRIM(ISNULL(ATTYSTATUS, ''))) AS atty_status,
+    LTRIM(RTRIM(ISNULL(APPOVED, ''))) AS approved_by,
+    REPORT
+FROM dbo.ACCIDENTS WITH (NOLOCK)
+WHERE ACCIDENTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+  AND ACCIDENTDATE IS NOT NULL
+ORDER BY ACCIDENTID
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -390,6 +422,7 @@ ALL_SYNC_QUERIES = {
     "pos_receipt_expenses_chunk": SQL_RECEIPT_EXPENSES_CHUNK,
     "pos_weekly_fares": SQL_WEEKLY_FARES,
     "pos_weekly_fares_range": SQL_WEEKLY_FARES_RANGE,
+    "pos_accidents": SQL_ACCIDENTS,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -494,6 +527,33 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_weekly_fares (
     avg_total_fares NUMERIC(12, 4) NOT NULL DEFAULT 0.0000,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
+"""
+
+DDL_ENSURE_ACCIDENTS = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_accidents (
+    accident_id BIGINT PRIMARY KEY,
+    accident_datetime TIMESTAMPTZ NOT NULL,
+    accident_date DATE NOT NULL,
+    medallion_no VARCHAR(20) NOT NULL DEFAULT '',
+    driver_hack VARCHAR(40) NOT NULL DEFAULT '',
+    driver_name VARCHAR(150) NOT NULL DEFAULT '',
+    status_set SMALLINT,
+    accident_status VARCHAR(24) NOT NULL DEFAULT 'NO_CLAIM',
+    incident_type VARCHAR(120) NOT NULL DEFAULT '',
+    secondary_note VARCHAR(255) NOT NULL DEFAULT '',
+    location VARCHAR(200) NOT NULL DEFAULT '',
+    narrative TEXT NOT NULL DEFAULT '',
+    police_report BOOLEAN NOT NULL DEFAULT FALSE,
+    injured_count SMALLINT NOT NULL DEFAULT 0,
+    approved_by VARCHAR(100) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_accidents_date
+    ON pos_mirror.pos_accidents (accident_date);
+CREATE INDEX IF NOT EXISTS idx_pos_accidents_medallion
+    ON pos_mirror.pos_accidents (medallion_no);
+CREATE INDEX IF NOT EXISTS idx_pos_accidents_driver_hack
+    ON pos_mirror.pos_accidents (driver_hack);
 """
 
 
@@ -880,6 +940,123 @@ def ensure_pos_csuite_tables(cur) -> None:
                 cur.execute(cleaned + ";")
 
 
+def map_accident_status(status_set: Any) -> str:
+    """Map Bekman's ACCIDENTS.STATUS_SET code (0..5) to normalized AccidentStatus."""
+    code = _clean_int(status_set)
+    if code is None:
+        return "NO_CLAIM"
+    return ACCIDENT_STATUS_MAP.get(code, "NO_CLAIM")
+
+
+def parse_accident_report_xml(report_xml: str | None) -> dict[str, Any]:
+    """
+    Tolerantly parse Bekman's ACCIDENTS.REPORT XML to extract structured incident
+    details without ever persisting raw XML into PostgreSQL.
+    """
+    empty = {
+        "location": "",
+        "narrative": "",
+        "police_report": False,
+        "injured_count": 0,
+    }
+    if not report_xml:
+        return empty
+    raw = _XML_ILLEGAL_CTRL_RE.sub("", str(report_xml)).strip()
+    if not raw or "<" not in raw:
+        return empty
+
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        # Try wrapping fragment XML in a synthetic root before falling back
+        try:
+            root = ET.fromstring(f"<ROOT>{raw}</ROOT>")
+        except ET.ParseError:
+            return empty
+
+    tags: dict[str, str] = {}
+    for elem in root.iter():
+        tag_name = elem.tag.split("}", 1)[-1].strip().upper()
+        if tag_name and tag_name not in tags:
+            val = (elem.text or "").strip()
+            if val:
+                tags[tag_name] = val
+
+    road = " ".join(tags.get("ROAD", "").split())
+    interroad = " ".join(tags.get("INTERROAD", "").split())
+    county = " ".join(tags.get("COUNTY", "").split())
+
+    intersection = " & ".join(filter(None, [road, interroad]))
+    if intersection and county:
+        location = f"{intersection}, {county}"
+    else:
+        location = intersection or county
+    location = location[:200]
+
+    narrative = " ".join(tags.get("HAPPEND", "").split())[:1500]
+    police_report = tags.get("POLICEYN", "").strip().lower() == "true"
+
+    injured_count = 0
+    raw_inj = tags.get("NINJURED", "").strip()
+    if raw_inj:
+        try:
+            injured_count = max(0, min(32767, int(float(raw_inj))))
+        except ValueError:
+            injured_count = 0
+
+    return {
+        "location": location,
+        "narrative": narrative,
+        "police_report": police_report,
+        "injured_count": injured_count,
+    }
+
+
+def normalize_accident_row(row: Iterable[Any]) -> tuple:
+    """Normalize a dbo.ACCIDENTS row for pos_mirror.pos_accidents (never storing raw XML)."""
+    vals = list(row)
+    accident_id = _clean_int(vals[0], default=0) or 0
+    acc_dt = _attach_eastern_tz(vals[1])
+    acc_date = acc_dt.astimezone(EASTERN_TZ).date() if acc_dt is not None else None
+    med = (_clean_str(vals[2], 20, default="") or "").upper()
+    hack = (_clean_str(vals[3], 40, default="") or "").upper()
+    name = " ".join((_clean_str(vals[4], 150, default="") or "").split())[:150]
+    status_set = _clean_int(vals[5])
+    accident_status = map_accident_status(status_set)
+    incident_type = (_clean_str(vals[6], 120, default="") or "")
+    isur_cl_note = _clean_str(vals[7], 255, default="") or ""
+    atty_status = _clean_str(vals[8], 255, default="") or ""
+    secondary_note = (isur_cl_note or atty_status)[:255]
+    approved_by = (_clean_str(vals[9], 100, default="") or "")
+    report_meta = parse_accident_report_xml(vals[10] if len(vals) > 10 else None)
+
+    return (
+        accident_id,
+        acc_dt,
+        acc_date,
+        med,
+        hack,
+        name,
+        status_set,
+        accident_status,
+        incident_type,
+        secondary_note,
+        report_meta["location"],
+        report_meta["narrative"],
+        report_meta["police_report"],
+        report_meta["injured_count"],
+        approved_by,
+    )
+
+
+def ensure_pos_accidents_table(cur) -> None:
+    """Auto-create pos_mirror.pos_accidents and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_ACCIDENTS.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
 def should_sync_weekly_fares(pg_conn: psycopg.Connection, *, force: bool = False) -> bool:
     """Return True if weekly fares should run (forced, never synced, or older than 60 minutes)."""
     if force:
@@ -1091,6 +1268,7 @@ def fetch_pos_data(
     *,
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
     fares_days: int = DEFAULT_FARES_DAYS,
+    accident_days: int = DEFAULT_ACCIDENT_DAYS,
     include_weekly_fares: bool = True,
 ) -> dict[str, list[tuple] | None]:
     """Fetch and normalize all allowlisted datasets from SQL Server."""
@@ -1139,6 +1317,13 @@ def fetch_pos_data(
             fares_days=fares_days,
         )
 
+    cur.execute(SQL_ACCIDENTS, (max(1, int(accident_days)),))
+    accidents = [
+        row
+        for row in (normalize_accident_row(r) for r in cur.fetchall())
+        if row[0] and row[1] is not None and row[2] is not None
+    ]
+
     cur.close()
     return {
         "owners": owners,
@@ -1151,6 +1336,7 @@ def fetch_pos_data(
         "driver_lease_cards": driver_lease_cards,
         "receipt_summaries": receipt_summaries,
         "weekly_fares": weekly_fares,
+        "accidents": accidents,
     }
 
 
@@ -1260,6 +1446,7 @@ def upsert_pos_mirror(
     driver_lease_cards: list[tuple] | None = None,
     receipt_summaries: list[tuple] | None = None,
     weekly_fares: list[tuple] | None = None,
+    accidents: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
@@ -1279,12 +1466,14 @@ def upsert_pos_mirror(
     lease_cards_modified = 0
     receipts_modified = 0
     weekly_fares_modified = 0
+    accidents_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
     lease_cards_count = len(driver_lease_cards) if driver_lease_cards is not None else 0
     receipts_count = len(receipt_summaries) if receipt_summaries is not None else 0
     weekly_fares_count = len(weekly_fares) if weekly_fares is not None else 0
+    accidents_count = len(accidents) if accidents is not None else 0
 
     with pg_conn.cursor() as cur:
         ensure_pos_medallions_inspection_columns(cur)
@@ -1292,6 +1481,7 @@ def upsert_pos_mirror(
         ensure_pos_balance_tables(cur)
         ensure_pos_driver_lease_cards_table(cur)
         ensure_pos_csuite_tables(cur)
+        ensure_pos_accidents_table(cur)
         if owners:
             cur.executemany(
                 """
@@ -1923,6 +2113,75 @@ def upsert_pos_mirror(
                 (WEEKLY_FARES_JOB_NAME, weekly_fares_count),
             )
 
+        if accidents:
+            deduped_accidents = _dedupe_by_first_key(accidents)
+            accidents_count = len(deduped_accidents)
+            accidents_modified = _execute_values_batched(
+                cur,
+                """
+                INSERT INTO pos_mirror.pos_accidents (
+                    accident_id, accident_datetime, accident_date,
+                    medallion_no, driver_hack, driver_name,
+                    status_set, accident_status, incident_type,
+                    secondary_note, location, narrative,
+                    police_report, injured_count, approved_by, synced_at
+                )
+                VALUES
+                """,
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                """
+                ON CONFLICT (accident_id) DO UPDATE SET
+                    accident_datetime = EXCLUDED.accident_datetime,
+                    accident_date = EXCLUDED.accident_date,
+                    medallion_no = EXCLUDED.medallion_no,
+                    driver_hack = EXCLUDED.driver_hack,
+                    driver_name = EXCLUDED.driver_name,
+                    status_set = EXCLUDED.status_set,
+                    accident_status = EXCLUDED.accident_status,
+                    incident_type = EXCLUDED.incident_type,
+                    secondary_note = EXCLUDED.secondary_note,
+                    location = EXCLUDED.location,
+                    narrative = EXCLUDED.narrative,
+                    police_report = EXCLUDED.police_report,
+                    injured_count = EXCLUDED.injured_count,
+                    approved_by = EXCLUDED.approved_by,
+                    synced_at = NOW()
+                WHERE (
+                    pos_mirror.pos_accidents.accident_datetime,
+                    pos_mirror.pos_accidents.accident_date,
+                    pos_mirror.pos_accidents.medallion_no,
+                    pos_mirror.pos_accidents.driver_hack,
+                    pos_mirror.pos_accidents.driver_name,
+                    pos_mirror.pos_accidents.status_set,
+                    pos_mirror.pos_accidents.accident_status,
+                    pos_mirror.pos_accidents.incident_type,
+                    pos_mirror.pos_accidents.secondary_note,
+                    pos_mirror.pos_accidents.location,
+                    pos_mirror.pos_accidents.narrative,
+                    pos_mirror.pos_accidents.police_report,
+                    pos_mirror.pos_accidents.injured_count,
+                    pos_mirror.pos_accidents.approved_by
+                ) IS DISTINCT FROM (
+                    EXCLUDED.accident_datetime,
+                    EXCLUDED.accident_date,
+                    EXCLUDED.medallion_no,
+                    EXCLUDED.driver_hack,
+                    EXCLUDED.driver_name,
+                    EXCLUDED.status_set,
+                    EXCLUDED.accident_status,
+                    EXCLUDED.incident_type,
+                    EXCLUDED.secondary_note,
+                    EXCLUDED.location,
+                    EXCLUDED.narrative,
+                    EXCLUDED.police_report,
+                    EXCLUDED.injured_count,
+                    EXCLUDED.approved_by
+                );
+                """,
+                deduped_accidents,
+                page_size=PG_UPSERT_PAGE_SIZE,
+            )
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -1934,6 +2193,7 @@ def upsert_pos_mirror(
             + lease_cards_count
             + receipts_count
             + weekly_fares_count
+            + accidents_count
         )
         total_modified = (
             owners_modified
@@ -1947,6 +2207,7 @@ def upsert_pos_mirror(
             + lease_cards_modified
             + receipts_modified
             + weekly_fares_modified
+            + accidents_modified
         )
         cur.execute(
             """
@@ -1979,6 +2240,7 @@ def upsert_pos_mirror(
         "driver_lease_cards": lease_cards_count,
         "receipt_summaries": receipts_count,
         "weekly_fares": weekly_fares_count,
+        "accidents": accidents_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -1990,6 +2252,7 @@ def upsert_pos_mirror(
         "driver_lease_cards_modified": lease_cards_modified,
         "receipt_summaries_modified": receipts_modified,
         "weekly_fares_modified": weekly_fares_modified,
+        "accidents_modified": accidents_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -2028,6 +2291,7 @@ def run_sync(
     dbname: str | None = None,
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
     fares_days: int = DEFAULT_FARES_DAYS,
+    accident_days: int = DEFAULT_ACCIDENT_DAYS,
     force_weekly_fares: bool = True,
 ) -> int:
     started_at = time.monotonic()
@@ -2044,12 +2308,14 @@ def run_sync(
             sql_conn,
             receipt_days=receipt_days,
             fares_days=fares_days,
+            accident_days=accident_days,
             include_weekly_fares=include_weekly_fares,
         )
         fetch_elapsed = time.monotonic() - started_at
 
         if dry_run:
             wf_count = len(data["weekly_fares"]) if data["weekly_fares"] is not None else 0
+            acc_count = len(data["accidents"]) if data["accidents"] is not None else 0
             total = (
                 len(data["owners"])
                 + len(data["medallions"])
@@ -2061,6 +2327,7 @@ def run_sync(
                 + len(data["driver_lease_cards"])
                 + len(data["receipt_summaries"])
                 + wf_count
+                + acc_count
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
@@ -2073,7 +2340,8 @@ def run_sync(
                 f"driver_live_metrics={len(data['driver_live_metrics'])}, "
                 f"driver_lease_cards={len(data['driver_lease_cards'])}, "
                 f"receipt_summaries={len(data['receipt_summaries'])}, "
-                f"weekly_fares={wf_count} (total={total}). "
+                f"weekly_fares={wf_count}, "
+                f"accidents={acc_count} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
@@ -2093,6 +2361,7 @@ def run_sync(
             driver_lease_cards=data["driver_lease_cards"],
             receipt_summaries=data["receipt_summaries"],
             weekly_fares=data["weekly_fares"],
+            accidents=data["accidents"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -2108,7 +2377,8 @@ def run_sync(
             f"driver_live_metrics={counts['driver_live_metrics']}, "
             f"driver_lease_cards={counts['driver_lease_cards']}, "
             f"receipt_summaries={counts['receipt_summaries']}, "
-            f"weekly_fares={counts['weekly_fares']}], "
+            f"weekly_fares={counts['weekly_fares']}, "
+            f"accidents={counts['accidents']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
@@ -2118,7 +2388,8 @@ def run_sync(
             f"driver_live_metrics={counts['driver_live_metrics_modified']}, "
             f"driver_lease_cards={counts['driver_lease_cards_modified']}, "
             f"receipt_summaries={counts['receipt_summaries_modified']}, "
-            f"weekly_fares={counts['weekly_fares_modified']}]."
+            f"weekly_fares={counts['weekly_fares_modified']}, "
+            f"accidents={counts['accidents_modified']}]."
         )
         return 0
 
@@ -2182,6 +2453,12 @@ def main() -> None:
         help=f"Trailing day window for pos_weekly_fares V_triplog query (default: {DEFAULT_FARES_DAYS}).",
     )
     parser.add_argument(
+        "--accident-days",
+        type=int,
+        default=DEFAULT_ACCIDENT_DAYS,
+        help=f"Trailing day window for pos_accidents dbo.ACCIDENTS query (default: {DEFAULT_ACCIDENT_DAYS}).",
+    )
+    parser.add_argument(
         "--throttle-weekly-fares",
         action="store_true",
         help="Skip V_triplog weekly fares query when synced within the last 60 minutes.",
@@ -2193,6 +2470,7 @@ def main() -> None:
             dbname=args.database,
             receipt_days=args.receipt_days,
             fares_days=args.fares_days,
+            accident_days=args.accident_days,
             force_weekly_fares=not args.throttle_weekly_fares,
         )
     )

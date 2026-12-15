@@ -7,7 +7,8 @@ from django.core.paginator import Paginator
 from django.db import DatabaseError, transaction
 from django.db.models import Count, Max, Q
 
-from apps.core.time_utils import eastern_today
+from apps.core.models import AuditLog
+from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
     AccidentRecord,
     DdcComplianceItem,
@@ -22,8 +23,10 @@ from apps.insurance.models import (
     normalize_derived_policy,
     normalize_hack_license,
     normalize_lease_type,
+    normalize_medallion_excel,
 )
 from apps.pos_mirror.models import (
+    PosAccident,
     PosDriver,
     PosDriverLeaseCard,
     PosDriverPreset,
@@ -1814,12 +1817,317 @@ def build_peters_watch_list(*, filter_mode: str = "all", q: str = "") -> dict:
     }
 
 
+_VALID_ACCIDENT_STATUSES = {choice[0] for choice in AccidentRecord.AccidentStatus.choices}
+
+
+def get_bekmans_accidents_sync_status() -> dict:
+    """Return mirror row count and last sync timestamp for the UI status pill."""
+    bekmans_records = AccidentRecord.objects.filter(source=AccidentRecord.Source.BEKMANS).count()
+    total_records = AccidentRecord.objects.count()
+    pos_count = 0
+    last_synced_at = None
+    try:
+        agg = PosAccident.objects.aggregate(
+            cnt=Count("accident_id"),
+            last_sync=Max("synced_at"),
+        )
+        pos_count = int(agg.get("cnt") or 0)
+        last_synced_at = agg.get("last_sync")
+    except DatabaseError:
+        pass
+    return {
+        "pos_count": pos_count,
+        "bekmans_records": bekmans_records,
+        "total_records": total_records,
+        "last_synced_at": last_synced_at,
+    }
+
+
+def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dict:
+    """
+    Idempotently sync `pos_mirror.pos_accidents` into `ops.insurance_accidentrecord`:
+      - Case 1: `BEK-<id>` already exists -> update live fields (never wiping non-empty secondary_note).
+      - Case 2: Matches an existing `WORKBOOK` row on `(accident_date, medallion_no, driver_hack)`
+                (or `(accident_date, medallion_no)` when `driver_hack` is blank) -> upgrade in-place
+                to `external_key = BEK-<id>`, `source = BEKMANS` with zero duplicates.
+      - Case 3: New Bekman's accident -> create `AccidentRecord` with auto-resolved lease_type & role.
+    """
+    try:
+        pos_rows = list(PosAccident.objects.all().order_by("accident_id"))
+    except DatabaseError:
+        return {
+            "skipped": True,
+            "reason": "pos_accidents mirror unavailable",
+            "pos_total": 0,
+            "created": 0,
+            "updated": 0,
+            "upgraded": 0,
+            "unchanged": 0,
+        }
+
+    if not pos_rows:
+        return {
+            "skipped": True,
+            "reason": "pos_accidents mirror empty",
+            "pos_total": 0,
+            "created": 0,
+            "updated": 0,
+            "upgraded": 0,
+            "unchanged": 0,
+        }
+
+    # Bulk-load existing AccidentRecord rows (zero N+1)
+    existing_by_key: dict[str, AccidentRecord] = {}
+    workbook_by_triple: dict[tuple[date, str, str], list[AccidentRecord]] = defaultdict(list)
+    workbook_by_med_date: dict[tuple[date, str], list[AccidentRecord]] = defaultdict(list)
+
+    for rec in AccidentRecord.objects.all().order_by("id"):
+        existing_by_key[rec.external_key] = rec
+        if rec.source == AccidentRecord.Source.WORKBOOK:
+            med_k = normalize_medallion_excel(rec.medallion_no)
+            hack_k = normalize_hack_license(rec.driver_hack)
+            workbook_by_triple[(rec.accident_date, med_k, hack_k)].append(rec)
+            workbook_by_med_date[(rec.accident_date, med_k)].append(rec)
+
+    # Bulk-load lease_type map (MedallionInsuranceLink -> active LiabilityPolicy -> PosDriver)
+    lease_type_by_med: dict[str, str] = {}
+    for med_no, lt in MedallionInsuranceLink.objects.values_list("medallion_no", "lease_type"):
+        norm_lt = normalize_lease_type(lt)
+        if med_no and norm_lt:
+            lease_type_by_med[med_no.strip().upper()] = norm_lt
+    for med_no, lt in LiabilityPolicy.objects.filter(is_active=True).values_list("medallion_no", "lease_type"):
+        med_k = (med_no or "").strip().upper()
+        norm_lt = normalize_lease_type(lt)
+        if med_k and norm_lt and med_k not in lease_type_by_med:
+            lease_type_by_med[med_k] = norm_lt
+
+    # Bulk-load active driver role map from PosDriverLeaseCard & PosDriverPreset (zero N+1)
+    role_by_med_hack: dict[tuple[str, str], str] = {}
+    role_by_hack: dict[str, str] = {}
+    try:
+        for med_no, hack_lic, status_id in PosDriverLeaseCard.objects.values_list(
+            "medallion_no", "hack_license", "status_id"
+        ):
+            med_k = normalize_medallion_excel(med_no)
+            hack_k = normalize_hack_license(hack_lic)
+            if not hack_k:
+                continue
+            role = "Primary" if status_id == 0 else ("Secondary" if status_id == 1 else "")
+            if not role:
+                continue
+            if med_k:
+                if (med_k, hack_k) not in role_by_med_hack or role == "Primary":
+                    role_by_med_hack[(med_k, hack_k)] = role
+            if hack_k not in role_by_hack or role == "Primary":
+                role_by_hack[hack_k] = role
+    except DatabaseError:
+        pass
+
+    try:
+        active_preset_driver_ids = set(
+            PosDriverPreset.objects.active_medallion_leases().values_list("driver_id", flat=True)
+        )
+        for drv_id, med_no, hack_lic, status_id, lt_txt in PosDriver.objects.values_list(
+            "driver_id", "medallion_no", "hack_license", "status_id", "lease_type_txt"
+        ):
+            med_k = normalize_medallion_excel(med_no)
+            hack_k = normalize_hack_license(hack_lic)
+            norm_lt = normalize_lease_type(lt_txt)
+            if med_k and norm_lt and med_k not in lease_type_by_med:
+                lease_type_by_med[med_k] = norm_lt
+            if not hack_k:
+                continue
+            if drv_id in active_preset_driver_ids or status_id == 0:
+                role = "Primary"
+            elif status_id == 1:
+                role = "Secondary"
+            else:
+                role = ""
+            if not role:
+                continue
+            if med_k and (med_k, hack_k) not in role_by_med_hack:
+                role_by_med_hack[(med_k, hack_k)] = role
+            if hack_k not in role_by_hack:
+                role_by_hack[hack_k] = role
+    except DatabaseError:
+        pass
+
+    created_count = 0
+    updated_count = 0
+    upgraded_count = 0
+    unchanged_count = 0
+    used_workbook_ids: set[int] = set()
+    to_create: list[AccidentRecord] = []
+
+    def _pop_workbook_match(acc_date: date, med_k: str, hack_k: str) -> AccidentRecord | None:
+        # 1. Exact (accident_date, medallion_no, driver_hack) match
+        for cand in workbook_by_triple.get((acc_date, med_k, hack_k), ()):
+            if cand.pk not in used_workbook_ids:
+                used_workbook_ids.add(cand.pk)
+                return cand
+        # 2. Fallback when driver_hack is blank on either Bekman's or workbook row
+        if med_k:
+            for cand in workbook_by_med_date.get((acc_date, med_k), ()):
+                if cand.pk in used_workbook_ids:
+                    continue
+                cand_hack = normalize_hack_license(cand.driver_hack)
+                if not hack_k or not cand_hack:
+                    used_workbook_ids.add(cand.pk)
+                    return cand
+        return None
+
+    with transaction.atomic():
+        for pa in pos_rows:
+            bek_key = f"BEK-{pa.accident_id}"
+            med = normalize_medallion_excel(pa.medallion_no)
+            hack = normalize_hack_license(pa.driver_hack)
+            dname = (pa.driver_name or "").strip()[:150]
+            acc_dt = pa.accident_datetime
+            acc_date = pa.accident_date or (
+                acc_dt.astimezone(EASTERN_TZ).date() if acc_dt else eastern_today()
+            )
+            acc_status = (
+                pa.accident_status
+                if pa.accident_status in _VALID_ACCIDENT_STATUSES
+                else AccidentRecord.AccidentStatus.NO_CLAIM
+            )
+            inc_type = (pa.incident_type or "").strip()[:120]
+            sec_note = (pa.secondary_note or "").strip()[:255]
+            loc = (pa.location or "").strip()[:200]
+            narr = (pa.narrative or "").strip()
+            police = bool(pa.police_report)
+            injured = max(0, int(pa.injured_count or 0))
+            inferred_lt = lease_type_by_med.get(med, "")
+            inferred_role = role_by_med_hack.get((med, hack), "") or role_by_hack.get(hack, "")
+
+            # Case 1: BEK-<id> already exists
+            existing = existing_by_key.get(bek_key)
+            if existing is not None:
+                changed_fields: list[str] = []
+                updates = {
+                    "accident_datetime": acc_dt,
+                    "accident_date": acc_date,
+                    "medallion_no": med,
+                    "driver_hack": hack,
+                    "driver_name": dname,
+                    "accident_status": acc_status,
+                    "incident_type": inc_type or existing.incident_type,
+                    "location": loc,
+                    "narrative": narr,
+                    "police_report": police,
+                    "injured_count": injured,
+                }
+                if sec_note:
+                    updates["secondary_note"] = sec_note
+                if not existing.lease_type and inferred_lt:
+                    updates["lease_type"] = inferred_lt
+                if not existing.driver_role and inferred_role:
+                    updates["driver_role"] = inferred_role
+                if existing.source != AccidentRecord.Source.BEKMANS:
+                    updates["source"] = AccidentRecord.Source.BEKMANS
+
+                for field_name, new_val in updates.items():
+                    if getattr(existing, field_name) != new_val:
+                        setattr(existing, field_name, new_val)
+                        changed_fields.append(field_name)
+
+                if changed_fields:
+                    existing.save(update_fields=[*changed_fields, "updated_at"])
+                    updated_count += 1
+                else:
+                    unchanged_count += 1
+                continue
+
+            # Case 2: Upgrade matching WORKBOOK row in-place (zero duplicates!)
+            wb_match = _pop_workbook_match(acc_date, med, hack)
+            if wb_match is not None:
+                wb_match.external_key = bek_key
+                wb_match.source = AccidentRecord.Source.BEKMANS
+                wb_match.accident_datetime = acc_dt
+                wb_match.accident_date = acc_date
+                if med:
+                    wb_match.medallion_no = med
+                if hack and not wb_match.driver_hack:
+                    wb_match.driver_hack = hack
+                if dname:
+                    wb_match.driver_name = dname
+                wb_match.accident_status = acc_status
+                if inc_type:
+                    wb_match.incident_type = inc_type
+                if sec_note:
+                    wb_match.secondary_note = sec_note
+                wb_match.location = loc
+                wb_match.narrative = narr
+                wb_match.police_report = police
+                wb_match.injured_count = injured
+                if not wb_match.lease_type and inferred_lt:
+                    wb_match.lease_type = inferred_lt
+                if not wb_match.driver_role and inferred_role:
+                    wb_match.driver_role = inferred_role
+                wb_match.save()
+                existing_by_key[bek_key] = wb_match
+                upgraded_count += 1
+                continue
+
+            # Case 3: Brand-new Bekman's accident
+            to_create.append(
+                AccidentRecord(
+                    external_key=bek_key,
+                    accident_datetime=acc_dt,
+                    accident_date=acc_date,
+                    medallion_no=med,
+                    driver_hack=hack,
+                    driver_name=dname,
+                    accident_status=acc_status,
+                    incident_type=inc_type,
+                    secondary_note=sec_note,
+                    lease_type=inferred_lt,
+                    driver_role=inferred_role,
+                    location=loc,
+                    narrative=narr,
+                    police_report=police,
+                    injured_count=injured,
+                    source=AccidentRecord.Source.BEKMANS,
+                    created_by=actor,
+                )
+            )
+
+        if to_create:
+            AccidentRecord.objects.bulk_create(to_create, ignore_conflicts=True)
+            created_count = len(to_create)
+
+        if write_audit or (actor is not None and (created_count + upgraded_count + updated_count) > 0):
+            AuditLog.objects.create(
+                actor=actor,
+                module="insurance_ops",
+                record_id="bekmans_accidents_sync",
+                action="INSURANCE_ACCIDENTS_SYNCED_FROM_BEKMANS",
+                diff_json={
+                    "pos_total": len(pos_rows),
+                    "created": created_count,
+                    "upgraded": upgraded_count,
+                    "updated": updated_count,
+                    "unchanged": unchanged_count,
+                },
+            )
+
+    return {
+        "skipped": False,
+        "pos_total": len(pos_rows),
+        "created": created_count,
+        "updated": updated_count,
+        "upgraded": upgraded_count,
+        "unchanged": unchanged_count,
+    }
+
+
 def get_insurance_ops_scorecard_summary() -> dict:
     """
     Operations-safe summary for /ops/ scorecard (gated strictly behind `insurance_ops`).
     NEVER computes or returns any Finance-only insurance figures.
     """
     try:
+        sync_accidents_from_bekmans()
         not_app = build_not_approved_board(filter_mode="still_active")
         declined_active = int(not_app["kpis"]["still_active_count"])
 

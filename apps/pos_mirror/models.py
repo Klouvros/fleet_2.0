@@ -385,6 +385,35 @@ class PosWeeklyFare(models.Model):
         return f"Week Ending {self.week_end}: ${self.total_amount} ({self.medallions_running} meds)"
 
 
+class PosAccident(models.Model):
+    accident_id = models.BigIntegerField(primary_key=True)
+    accident_datetime = models.DateTimeField()
+    accident_date = models.DateField(db_index=True)
+    medallion_no = models.CharField(max_length=20, db_index=True, default="")
+    driver_hack = models.CharField(max_length=40, db_index=True, default="")
+    driver_name = models.CharField(max_length=150, default="")
+    status_set = models.SmallIntegerField(null=True, blank=True)
+    accident_status = models.CharField(max_length=24, default="NO_CLAIM")
+    incident_type = models.CharField(max_length=120, default="")
+    secondary_note = models.CharField(max_length=255, default="")
+    location = models.CharField(max_length=200, default="")
+    narrative = models.TextField(default="")
+    police_report = models.BooleanField(default=False)
+    injured_count = models.SmallIntegerField(default=0)
+    approved_by = models.CharField(max_length=100, default="")
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_accidents"
+        ordering = ["-accident_datetime", "-accident_id"]
+        verbose_name = "POS Accident"
+        verbose_name_plural = "POS Accidents"
+
+    def __str__(self) -> str:
+        return f"POS Accident #{self.accident_id} ({self.accident_date} {self.medallion_no})"
+
+
 class PosSyncHeartbeat(models.Model):
     PRIMARY_JOB_NAME = "pos_full_sync"
 
