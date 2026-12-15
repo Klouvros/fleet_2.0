@@ -84,6 +84,7 @@
                     <th class="px-3 py-2.5 text-right">Driver Payout</th>
                     <th class="px-3 py-2.5 text-right">EZ-Pass</th>
                     <th class="px-3 py-2.5 text-right">Tickets</th>
+                    <th class="px-3 py-2.5 text-right">Savings</th>
                     <th class="px-3 py-2.5 text-right">CC Proc</th>
                     <th class="px-3 py-2.5 text-right">Car Loan</th>
                     <th class="px-3 py-2.5 text-right">Med Lease</th>
@@ -97,9 +98,10 @@
                         <td class="px-3 py-2 text-slate-600">{{ r.lender|default:"—" }}</td>
                         <td class="px-3 py-2 text-slate-600 max-w-[160px] truncate" title="{{ r.owners }}">{{ r.owners|default:"—" }}</td>
                         <td class="px-3 py-2 text-right font-mono">${{ r.cc_card_amount|floatformat:"2g" }}</td>
-                        <td class="px-3 py-2 text-right font-mono">${{ r.payment_amount|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2 text-right font-mono {% if r.payment_amount < 0 %}text-red-700{% endif %}">${{ r.payment_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2 text-right font-mono">${{ r.ez_pass_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2 text-right font-mono">${{ r.ticket_amount|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2 text-right font-mono">${{ r.savings_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.cc_processing|floatformat:"2g" }}</td>
                         <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.car_payment|floatformat:"2g" }}</td>
                         <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.medallion_lease|floatformat:"2g" }}</td>
@@ -109,7 +111,7 @@
                     </tr>
                 {% empty %}
                     <tr>
-                        <td colspan="11" class="px-5 py-8 text-center text-slate-500">
+                        <td colspan="12" class="px-5 py-8 text-center text-slate-500">
                             No medallion P&amp;L rows match the selected week &amp; filter. Ensure Bekman's <code>pos_receipt_summaries</code> sync has run.
                         </td>
                     </tr>
@@ -123,6 +125,7 @@
                         <td class="px-3 py-2.5 text-right font-mono">${{ tot.payment_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2.5 text-right font-mono">${{ tot.ez_pass_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2.5 text-right font-mono">${{ tot.ticket_amount|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono">${{ tot.savings_amount|floatformat:"2g" }}</td>
                         <td class="px-3 py-2.5 text-right font-mono text-red-700">${{ tot.cc_processing|floatformat:"2g" }}</td>
                         <td class="px-3 py-2.5 text-right font-mono text-red-700">${{ tot.car_payment|floatformat:"2g" }}</td>
                         <td class="px-3 py-2.5 text-right font-mono text-red-700">${{ tot.medallion_lease|floatformat:"2g" }}</td>

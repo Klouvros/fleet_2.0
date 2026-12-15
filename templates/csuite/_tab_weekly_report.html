@@ -19,13 +19,19 @@
                     class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800">
                 {% for opt in wr.available_weeks %}
                     <option value="{{ opt.week_end|date:'Y-m-d' }}" {% if opt.week_end == w.week_end %}selected{% endif %}>
-                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({{ opt.source }})
+                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({% if opt.is_in_progress %}IN PROGRESS{% else %}{{ opt.source }}{% endif %})
                     </option>
                 {% endfor %}
             </select>
-            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if w.source == 'LIVE' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}">
-                {% if w.source == 'LIVE' %}Live Sync{% else %}Archived Workbook{% endif %}
-            </span>
+            {% if w.is_in_progress %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    IN PROGRESS
+                </span>
+            {% else %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if w.source == 'LIVE' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}">
+                    {% if w.source == 'LIVE' %}Live Sync{% else %}Archived Workbook{% endif %}
+                </span>
+            {% endif %}
         </form>
         <div class="flex items-center gap-2">
             <a href="{% url 'csuite:weekly_report_print' %}?week_end={{ w.week_end|date:'Y-m-d' }}"
