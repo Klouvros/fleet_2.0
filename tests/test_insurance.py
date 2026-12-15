@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 import io
 import zipfile
@@ -9,10 +9,11 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
 
+from apps.check_ins.models import CheckInRecord
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import get_operations_module_keys
 from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.csuite.models import (
     CsuiteSettings,
     MedallionDistribution,
@@ -22,24 +23,35 @@ from apps.csuite.services import (
     build_medallion_reconciliation_matrix,
     compute_csuite_snapshot,
 )
+from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
 from apps.insurance.importers import (
     extract_surcharge_reasons_and_expiration,
+    import_accidents_file,
     import_hereford_statement,
     preload_insurance_workbook,
     preload_wc_workbook,
 )
 from apps.insurance.models import (
+    AccidentRecord,
+    DdcComplianceItem,
+    DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
     MedallionSurcharge,
+    NotApprovedDriver,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
 from apps.insurance.services import (
+    build_accidents_analytics,
+    build_ddc_board,
+    build_not_approved_board,
+    build_peters_watch_list,
     build_surcharge_medallion_board,
     compute_liability_summary,
     compute_wc_summary,
+    get_not_approved_driver_alert,
     parse_bekmans_surcharge_note,
 )
 
@@ -648,3 +660,470 @@ def test_hereford_csv_statement_uploader_and_workbook_preloaders_are_idempotent(
     )
     assert commit_resp.status_code == 302
     assert AuditLog.objects.filter(module="insurance_finance", action="INSURANCE_LIABILITY_STATEMENT_IMPORTED").exists()
+
+
+# ============================================================================
+# 5. Phase 2 Ops RBAC Isolation & Read-Only Enforcement
+# ============================================================================
+
+@pytest.mark.django_db
+def test_phase2_ops_rbac_isolation_and_readonly_enforcement(client, seeded_pos_mirror):
+    ops_edit = _make_user(
+        "ins_p2_ops_edit",
+        "Operations",
+        module_levels={"insurance_ops": ACCESS_EDIT},
+    )
+    ops_ro = _make_user(
+        "ins_p2_ops_ro",
+        "Operations",
+        module_levels={"insurance_ops": ACCESS_READ_ONLY},
+    )
+    unauth = _make_user(
+        "ins_p2_unauth",
+        "Operations",
+        module_levels={"contracts": ACCESS_EDIT},
+    )
+
+    ops_url = reverse("insurance:ops_dashboard")
+    fin_url = reverse("insurance:finance_dashboard")
+
+    # 1. insurance_ops=EDIT: full access to all 4 new tabs + mutations + CSV uploads, 403 on Finance
+    client.force_login(ops_edit)
+    for tab in ("ddc", "not_approved", "accidents", "peters_list"):
+        assert client.get(ops_url, {"tab": tab}).status_code == 200
+    assert client.get(ops_url, {"tab": "accidents", "sub": "worst_drivers"}).status_code == 200
+    assert client.get(ops_url, {"tab": "accidents", "sub": "log"}).status_code == 200
+    assert client.get(fin_url).status_code == 403
+
+    # Create DDC item + log outreach + mark received
+    resp_ddc = client.post(
+        reverse("insurance:ddc_create"),
+        {
+            "medallion_no": "1A32",
+            "driver_hack": "5410001",
+            "driver_name": "Marcus Alvarez",
+            "status": "RECEIPT_ONLY",
+            "notes": "Initial receipt",
+        },
+    )
+    assert resp_ddc.status_code == 302
+    ddc_item = DdcComplianceItem.objects.get(driver_hack="5410001")
+    assert client.post(
+        reverse("insurance:ddc_log_outreach", args=[ddc_item.pk]),
+        {"outreach_status": "MESSAGE_SENT", "note": "Texted driver"},
+    ).status_code == 302
+    ddc_item.refresh_from_db()
+    assert ddc_item.status == DdcComplianceItem.Status.MESSAGE_SENT
+    assert ddc_item.last_contacted_date == eastern_today()
+
+    assert client.post(reverse("insurance:ddc_mark_received", args=[ddc_item.pk]), {}).status_code == 302
+    ddc_item.refresh_from_db()
+    assert ddc_item.status == DdcComplianceItem.Status.COMPLETED
+    assert ddc_item.completed_by == ops_edit
+
+    # Create Not Approved driver
+    resp_na = client.post(
+        reverse("insurance:not_approved_create"),
+        {
+            "driver_hack": "6139468",
+            "driver_name": "Test Declined",
+            "medallion_no": "1E60",
+            "reason": "excessive points",
+            "disposition": "ACTIVE_BLOCK",
+        },
+    )
+    assert resp_na.status_code == 302
+    na_item = NotApprovedDriver.objects.get(driver_hack="6139468")
+
+    # Log manual Accident + upload Accidents CSV
+    resp_acc = client.post(
+        reverse("insurance:accident_create"),
+        {
+            "accident_date_input": "2026-12-01",
+            "accident_time_input": "14:30",
+            "medallion_no": "1A32",
+            "driver_hack": "5410001",
+            "driver_name": "Marcus Alvarez",
+            "accident_status": "CLAIM",
+            "incident_type": "Rear End",
+            "driver_role": "PRIMARY",
+            "lease_type": "DOV",
+        },
+    )
+    assert resp_acc.status_code == 302
+    assert AccidentRecord.objects.filter(driver_hack="5410001", incident_type="Rear End").exists()
+
+    acc_csv = (
+        "Date Time,Medallion,Driver,Driver Name,Status,Type,Role,Lease Type\n"
+        "2026-12-02 09:15,2B14,5410002,Rosa Delgado,No Claim,Sideswipe,Secondary,WKLY\n"
+    ).encode("utf-8")
+    assert client.get(reverse("insurance:accidents_upload")).status_code == 200
+    prev_acc = client.post(
+        reverse("insurance:accidents_upload"),
+        {"step": "preview", "accidents_file": SimpleUploadedFile("acc.csv", acc_csv, content_type="text/csv")},
+    )
+    assert prev_acc.status_code == 200
+    acc_token = client.session["ins_acc_staged_token"]
+    commit_acc = client.post(
+        reverse("insurance:accidents_upload"),
+        {"step": "commit", "staged_token": acc_token, "staged_ext": ".csv"},
+    )
+    assert commit_acc.status_code == 302
+    assert AccidentRecord.objects.filter(driver_hack="5410002", incident_type="Sideswipe").exists()
+
+    # Create Watch List entry
+    resp_wl = client.post(
+        reverse("insurance:watch_list_create"),
+        {
+            "driver_hack": "5410001",
+            "driver_name": "Marcus Alvarez",
+            "driver_role": "PRIMARY",
+            "baseline_accidents": "0",
+            "status": "WATCHING",
+        },
+    )
+    assert resp_wl.status_code == 302
+    wl_item = DriverWatchListEntry.objects.get(driver_hack="5410001")
+
+    # 2. insurance_ops=READ_ONLY: 200 on all 4 tabs + CSV exports, 403 on every mutation & upload
+    client.force_login(ops_ro)
+    for tab in ("ddc", "not_approved", "accidents", "peters_list"):
+        assert client.get(ops_url, {"tab": tab}).status_code == 200
+    assert client.get(reverse("insurance:export_ddc")).status_code == 200
+    assert client.get(reverse("insurance:export_not_approved")).status_code == 200
+    assert client.get(reverse("insurance:export_accidents")).status_code == 200
+    assert client.get(reverse("insurance:export_watch_list")).status_code == 200
+
+    assert client.post(reverse("insurance:ddc_create"), {}).status_code == 403
+    assert client.post(reverse("insurance:ddc_log_outreach", args=[ddc_item.pk]), {}).status_code == 403
+    assert client.post(reverse("insurance:ddc_mark_received", args=[ddc_item.pk]), {}).status_code == 403
+    assert client.post(reverse("insurance:not_approved_create"), {}).status_code == 403
+    assert client.post(reverse("insurance:not_approved_set_disposition", args=[na_item.pk]), {}).status_code == 403
+    assert client.post(reverse("insurance:accident_create"), {}).status_code == 403
+    assert client.get(reverse("insurance:accidents_upload")).status_code == 403
+    assert client.post(reverse("insurance:accidents_upload"), {}).status_code == 403
+    assert client.post(reverse("insurance:watch_list_create"), {}).status_code == 403
+    assert client.post(reverse("insurance:watch_list_reset_baseline", args=[wl_item.pk]), {}).status_code == 403
+
+    # 3. Unauthorized user -> 403 across every Ops tab & export
+    client.force_login(unauth)
+    for tab in ("surcharges", "ddc", "not_approved", "accidents", "peters_list"):
+        assert client.get(ops_url, {"tab": tab}).status_code == 403
+    assert client.get(reverse("insurance:export_ddc")).status_code == 403
+    assert client.get(reverse("insurance:export_accidents")).status_code == 403
+
+
+# ============================================================================
+# 6. Not Approved Driver Cross-Module Warnings, Reinstatement & /ops/ Scorecard
+# ============================================================================
+
+@pytest.mark.django_db
+def test_not_approved_cross_module_warnings_reinstatement_and_ops_scorecard(client, seeded_pos_mirror):
+    # 5410001 (Marcus Alvarez) is active in seeded_pos_mirror on 1A32
+    na = NotApprovedDriver.objects.create(
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        medallion_no="1A32",
+        reason="excessive points",
+        disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK,
+    )
+    DdcComplianceItem.objects.create(
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        status=DdcComplianceItem.Status.RECEIPT_ONLY,
+    )
+
+    # 1. Board detects driver is still active in fleet + cross-linked on Surcharges
+    board = build_not_approved_board(filter_mode="still_active")
+    assert board["kpis"]["still_active_count"] == 1
+    assert board["rows"][0]["driver_hack"] == "5410001"
+    assert board["rows"][0]["is_still_active_in_fleet"] is True
+    assert "1A32" in board["rows"][0]["live_medallions"]
+
+    sc_board = build_surcharge_medallion_board(filter_mode="all")
+    by_med = {r["medallion_no"]: r for r in sc_board["rows"]}
+    assert by_med["1A32"]["has_not_approved_driver"] is True
+    assert by_med["1A32"]["has_open_ddc"] is True
+
+    # 2. Helper returns alert while ACTIVE_BLOCK
+    alert = get_not_approved_driver_alert("5410001")
+    assert alert is not None
+    assert alert["reason"] == "excessive points"
+
+    # 3. /ops/ scorecard visibility: ONLY users with insurance_ops see the cards
+    ins_ops_user = _make_user("sc_ins_ops", "Operations", module_levels={"insurance_ops": ACCESS_READ_ONLY})
+    dr_only_user = _make_user(
+        "sc_dr_only",
+        "Operations",
+        module_levels={"driver_requests": ACCESS_EDIT, "check_ins": ACCESS_EDIT},
+    )
+
+    client.force_login(ins_ops_user)
+    ops_home_ins = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "Declined Drivers Active in Fleet" in ops_home_ins
+    assert "Insurance Ops Alerts" in ops_home_ins
+
+    client.force_login(dr_only_user)
+    ops_home_dr = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    assert "Declined Drivers Active in Fleet" not in ops_home_dr
+    assert "Insurance Ops Alerts" not in ops_home_dr
+
+    # 4. Cross-module warnings STILL fire for driver_requests & check_ins staff without Insurance access
+    dr_lookup = client.get(reverse("driver_requests:lookup_driver"), {"hack_license": "5410001"})
+    assert dr_lookup.status_code == 200
+    dr_lookup_html = dr_lookup.content.decode("utf-8")
+    assert "CARRIER NOT APPROVED:" in dr_lookup_html
+    assert "excessive points" in dr_lookup_html
+
+    # DriverChangeRequest ADD row displays warning banner
+    dr_req = DriverChangeRequest.objects.create(
+        request_type=DriverChangeRequest.RequestType.ADD,
+        medallion_no="1A32",
+        submitted_by=dr_only_user,
+    )
+    DriverChangeItem.objects.create(
+        request=dr_req,
+        action=DriverChangeItem.Action.ADD,
+        hack_license="5410001",
+        driver_name_snapshot="Marcus Alvarez",
+    )
+    dr_dash = client.get(reverse("driver_requests:dashboard")).content.decode("utf-8")
+    assert "CARRIER NOT APPROVED:" in dr_dash
+
+    # Check-ins lookup & live table display "Insurance: Not Approved" badge
+    ci_lookup = client.get(reverse("check_ins:lookup_hack"), {"hack_license": "5410001"})
+    assert ci_lookup.status_code == 200
+    assert "Insurance: Not Approved" in ci_lookup.content.decode("utf-8")
+
+    CheckInRecord.objects.create(
+        relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
+        medallion_no="1A32",
+        hack_license="5410001",
+        visitor_name="Marcus Alvarez",
+        reason_for_visit="Insurance question",
+        checked_in_by=dr_only_user,
+    )
+    ci_dash = client.get(reverse("check_ins:dashboard")).content.decode("utf-8")
+    assert "Insurance: Not Approved" in ci_dash
+
+    # 5. Reinstating the driver clears cross-module warnings immediately
+    na.disposition = NotApprovedDriver.Disposition.REINSTATED
+    na.save()
+    assert get_not_approved_driver_alert("5410001") is None
+    assert "CARRIER NOT APPROVED:" not in client.get(
+        reverse("driver_requests:lookup_driver"), {"hack_license": "5410001"}
+    ).content.decode("utf-8")
+    assert "Insurance: Not Approved" not in client.get(
+        reverse("check_ins:lookup_hack"), {"hack_license": "5410001"}
+    ).content.decode("utf-8")
+
+
+# ============================================================================
+# 7. Accidents Analytics Breakdowns & Peter's Watch List Math
+# ============================================================================
+
+@pytest.mark.django_db
+def test_accidents_analytics_breakdowns_and_peters_watch_list_math(client, seeded_pos_mirror):
+    ops_edit = _make_user("ins_wl_edit", "Operations", module_levels={"insurance_ops": ACCESS_EDIT})
+    now_et = datetime(2026, 12, 10, 10, 0, tzinfo=EASTERN_TZ)
+
+    # Seed 5 accidents across 2 drivers, 2 months, different statuses/roles/lease types/causes
+    rows = [
+        ("K1", datetime(2026, 11, 5, 9, 0, tzinfo=EASTERN_TZ), "1A32", "5410001", "Marcus Alvarez", "CLAIM", "Rear End", "PRIMARY", "DOV"),
+        ("K2", datetime(2026, 11, 18, 14, 0, tzinfo=EASTERN_TZ), "1A32", "5410001", "Marcus Alvarez", "SETTLED", "Rear End", "PRIMARY", "DOV"),
+        ("K3", datetime(2026, 12, 2, 11, 30, tzinfo=EASTERN_TZ), "1A32", "5410001", "Marcus Alvarez", "NO_CLAIM", "Sideswipe", "PRIMARY", "DOV"),
+        ("K4", datetime(2026, 12, 5, 16, 15, tzinfo=EASTERN_TZ), "1A32", "5410001", "Marcus Alvarez", "CLAIM", "Rear End", "PRIMARY", "DOV"),
+        ("K5", now_et, "2B14", "5410002", "Rosa Delgado", "DRAFT", "Parked Car", "SECONDARY", "WKLY"),
+    ]
+    for ext, dt_et, med, hk, name, st, cause, role, lt in rows:
+        AccidentRecord.objects.create(
+            external_key=ext,
+            accident_datetime=dt_et.astimezone(dt_timezone.utc),
+            accident_date=dt_et.date(),
+            medallion_no=med,
+            driver_hack=hk,
+            driver_name=name,
+            accident_status=st,
+            incident_type=cause,
+            driver_role=role,
+            lease_type=lt,
+        )
+
+    # Watch list entry with baseline=1 -> total=4 -> new_accidents=3 (HIGH ALERT!)
+    wl = DriverWatchListEntry.objects.create(
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        driver_role="PRIMARY",
+        baseline_accidents=1,
+        status=DriverWatchListEntry.Status.WATCHING,
+    )
+
+    analytics = build_accidents_analytics()
+    assert analytics["kpis"]["total_accidents"] == 5
+    assert analytics["kpis"]["open_claims"] == 2
+    assert analytics["kpis"]["settled_count"] == 1
+    assert analytics["kpis"]["no_claim_count"] == 1
+    assert analytics["kpis"]["claim_rate_pct"] == Decimal("60.00")  # (2 + 1) / 5 * 100
+    assert analytics["kpis"]["unique_drivers"] == 2
+    assert analytics["kpis"]["watch_list_new_count"] == 1
+
+    # Monthly trend groups into 2026-11 and 2026-12
+    months = {m["month"]: m for m in analytics["monthly_trend"]}
+    assert months["2026-11"]["total"] == 2
+    assert months["2026-11"]["claim"] == 1
+    assert months["2026-11"]["settled"] == 1
+    assert months["2026-12"]["total"] == 3
+
+    # Lease type, role, and cause breakdowns
+    lt_map = {r["lease_type"]: r for r in analytics["by_lease_type"]}
+    assert lt_map["DOV"]["count"] == 4
+    assert lt_map["DOV"]["pct"] == Decimal("80.00")
+    assert lt_map["WKLY"]["count"] == 1
+
+    role_map = {r["role"]: r for r in analytics["by_driver_role"]}
+    assert role_map["Primary"]["count"] == 4
+    assert role_map["Secondary"]["count"] == 1
+
+    assert analytics["by_incident_type"][0]["incident_type"] == "Rear End"
+    assert analytics["by_incident_type"][0]["count"] == 3
+
+    assert analytics["worst_drivers"][0]["driver_hack"] == "5410001"
+    assert analytics["worst_drivers"][0]["total_accidents"] == 4
+    assert analytics["worst_drivers"][0]["on_peters_list"] is True
+
+    # Peter's Watch List dynamic new_accidents & baseline reset action
+    wl_board = build_peters_watch_list(filter_mode="high_alert")
+    assert wl_board["kpis"]["new_accidents_count"] == 1
+    assert wl_board["kpis"]["high_alert_count"] == 1
+    assert wl_board["rows"][0]["total_accidents"] == 4
+    assert wl_board["rows"][0]["baseline_accidents"] == 1
+    assert wl_board["rows"][0]["new_accidents"] == 3
+
+    # Reset baseline via view -> baseline becomes 4, new_accidents becomes 0
+    client.force_login(ops_edit)
+    reset_resp = client.post(reverse("insurance:watch_list_reset_baseline", args=[wl.pk]), {})
+    assert reset_resp.status_code == 302
+    wl.refresh_from_db()
+    assert wl.baseline_accidents == 4
+    assert wl.baseline_date == eastern_today()
+    wl_after = build_peters_watch_list(filter_mode="new_accidents")
+    assert wl_after["kpis"]["new_accidents_count"] == 0
+    assert AuditLog.objects.filter(module="insurance_ops", action="INSURANCE_WATCH_LIST_BASELINE_RESET").exists()
+
+
+# ============================================================================
+# 8. Streaming Insurance.xlsx Phase 2 Importer (DDC, Not Approved, Accidents, PetersList)
+# ============================================================================
+
+@pytest.mark.django_db
+def test_insurance_xlsx_phase2_importer_ddc_not_approved_accidents_and_peters_list(tmp_path):
+    superuser = _make_user("ins_p2_imp_super", "Admin", is_superuser=True)
+
+    # Excel serial 46000.5 -> 2025-12-09 12:00:00 ET
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            (
+                "DDC LIST",
+                [
+                    ["Medallion", "Driver", "Status", "Notes", "Outreach"],
+                    ["1A32", "JERRY ABDELAZIZI 6021986", "RECEIPT ONLY", "Sent receipt copy", "11/5/26, 11/26/26"],
+                    ["2B14", "AHMED HASSAN 5578190", "SENT A MESSAGE", "SMS sent", "12/1/26"],
+                    ["3C47", "OLD DRIVER 5100111", "DOESNT DRIVE", "Retired", None],
+                ],
+            ),
+            (
+                "Not Approved Drivers",
+                [
+                    ["Medallion", "Driver Name", "Hack", "Date", "Reason", "Status"],
+                    ["1.0E60", "Declined One", "6139468", 46000, "loss history", "Not Approved"],
+                    ["2B14", "Declined Two", "5578190", "2026-10-15", "suspended license", "Removed"],
+                ],
+            ),
+            (
+                "Accidents Raw",
+                [
+                    ["Date Time", "Medallion", "Driver", "Driver Name", "Status", "Type", "Role", "Lease Type"],
+                    [46000.5, "1.0E60", "6021986", "Jerry Abdelazizi", "Claim", "Rear End", "Primary", "DOV"],
+                    ["2026-11-15 15:45", "2B14", "5578190", "Ahmed Hassan", "No Claim", "Sideswipe", "Secondary", "WKLY"],
+                ],
+            ),
+            (
+                "PetersList",
+                [
+                    ["Hack", "Driver Name", "Role", "Baseline", "Note 1", "Note 2", "Note 3", "Status"],
+                    ["6021986", "Jerry Abdelazizi", "Primary", 1, "Watch closely", "Called 12/1", "", "Watching"],
+                    ["5578190", "Ahmed Hassan", "Secondary", 0, "Second driver", "", "", "Surcharged"],
+                ],
+            ),
+        ]
+    )
+    wb_path = tmp_path / "Insurance_Phase2.xlsx"
+    wb_path.write_bytes(xlsx_bytes)
+
+    # Dry-run writes 0 rows
+    dry = preload_insurance_workbook(wb_path, dry_run=True)
+    assert dry["counts"]["ddc_items"] == 3
+    assert dry["counts"]["not_approved_drivers"] == 2
+    assert dry["counts"]["accidents"] == 2
+    assert dry["counts"]["peters_watch_list"] == 2
+    assert DdcComplianceItem.objects.count() == 0
+    assert NotApprovedDriver.objects.count() == 0
+    assert AccidentRecord.objects.count() == 0
+    assert DriverWatchListEntry.objects.count() == 0
+
+    # Commit #1 & Commit #2 (strict idempotency -> 0 duplicates)
+    preload_insurance_workbook(wb_path, dry_run=False, actor=superuser)
+    preload_insurance_workbook(wb_path, dry_run=False, actor=superuser)
+
+    assert DdcComplianceItem.objects.count() == 3
+    jerry_ddc = DdcComplianceItem.objects.get(driver_hack="6021986")
+    assert jerry_ddc.driver_name == "JERRY ABDELAZIZI"
+    assert jerry_ddc.status == DdcComplianceItem.Status.RECEIPT_ONLY
+    assert jerry_ddc.first_requested_date == date(2026, 11, 5)
+    assert jerry_ddc.last_contacted_date == date(2026, 11, 26)
+
+    ahmed_ddc = DdcComplianceItem.objects.get(driver_hack="5578190")
+    assert ahmed_ddc.status == DdcComplianceItem.Status.MESSAGE_SENT
+    old_ddc = DdcComplianceItem.objects.get(driver_hack="5100111")
+    assert old_ddc.status == DdcComplianceItem.Status.DOES_NOT_DRIVE
+
+    # Not Approved: scientific notation "1.0E60" normalized to "1E60"
+    assert NotApprovedDriver.objects.count() == 2
+    d1 = NotApprovedDriver.objects.get(driver_hack="6139468")
+    assert d1.medallion_no == "1E60"
+    assert d1.reason == "loss history"
+    assert d1.disposition == NotApprovedDriver.Disposition.ACTIVE_BLOCK
+    d2 = NotApprovedDriver.objects.get(driver_hack="5578190")
+    assert d2.disposition == NotApprovedDriver.Disposition.REMOVED
+
+    # Accidents Raw: Excel float serial parsed into Eastern date/time, zero duplicates on re-import
+    assert AccidentRecord.objects.count() == 2
+    acc_serial = AccidentRecord.objects.get(driver_hack="6021986")
+    assert acc_serial.medallion_no == "1E60"
+    assert acc_serial.accident_date == date(2025, 12, 9)
+    assert acc_serial.accident_datetime.astimezone(EASTERN_TZ).hour == 12
+    assert acc_serial.accident_status == AccidentRecord.AccidentStatus.CLAIM
+
+    # PetersList: Primary/Secondary role & baseline imported cleanly
+    assert DriverWatchListEntry.objects.count() == 2
+    wl_j = DriverWatchListEntry.objects.get(driver_hack="6021986")
+    assert wl_j.driver_role == "PRIMARY"
+    assert wl_j.baseline_accidents == 1
+    assert wl_j.note_1 == "Watch closely"
+    wl_a = DriverWatchListEntry.objects.get(driver_hack="5578190")
+    assert wl_a.driver_role == "SECONDARY"
+    assert wl_a.status == DriverWatchListEntry.Status.SURCHARGED
+
+    # Incremental Accidents CSV upload deduplicates existing rows and inserts only new ones
+    inc_csv = (
+        "Date Time,Medallion,Driver,Driver Name,Status,Type,Role,Lease Type\n"
+        "2026-11-15 15:45,2B14,5578190,Ahmed Hassan,No Claim,Sideswipe,Secondary,WKLY\n"
+        "2026-12-08 08:00,1A32,6021986,Jerry Abdelazizi,Claim,Intersection,Primary,DOV\n"
+    ).encode("utf-8")
+    inc_res = import_accidents_file(inc_csv, "inc_acc.csv", dry_run=False, actor=superuser)
+    assert inc_res["parsed_count"] == 2
+    assert inc_res["new_count"] == 1
+    assert inc_res["duplicate_count"] == 1
+    assert AccidentRecord.objects.count() == 3
+

@@ -14,39 +14,40 @@
         </div>
     </div>
 
-    <!-- Navigation Tabs (Phase 1 Live + Phase 2 Scaffolding) -->
+    <!-- Unified 5-Tab Navigation -->
     <div class="border-b border-slate-200">
         <nav class="-mb-px flex flex-wrap gap-1" aria-label="Insurance Operations Tabs">
             <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges"
                class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'surcharges' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-                Medallion Surcharges
+                Surcharges
             </a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ddc' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
-                DDC List <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ddc' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                DDC List
             </a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=not_approved"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'not_approved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
-                Not Approved Drivers <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'not_approved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Not Approved
             </a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'accidents' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
-                Accidents / Peter's List <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'accidents' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Accidents &amp; Analytics
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'peters_list' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Peter's Watch List
             </a>
         </nav>
     </div>
 
-    {% if active_tab != 'surcharges' %}
-        <section class="bg-white rounded-xl border border-slate-200 p-10 text-center shadow-sm">
-            <div class="text-sm font-semibold text-slate-800">Coming in Insurance Phase 2</div>
-            <p class="mt-1 text-xs text-slate-500">
-                DDC List, Not Approved Drivers, and Accidents / Peter's List workflows will be enabled here in Phase 2.
-            </p>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges"
-               class="inline-block mt-4 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
-                Return to Medallion Surcharges
-            </a>
-        </section>
+    {% if active_tab == 'ddc' %}
+        {% include "insurance/_ops_ddc.html" %}
+    {% elif active_tab == 'not_approved' %}
+        {% include "insurance/_ops_not_approved.html" %}
+    {% elif active_tab == 'accidents' %}
+        {% include "insurance/_ops_accidents.html" %}
+    {% elif active_tab == 'peters_list' %}
+        {% include "insurance/_ops_peters_list.html" %}
     {% else %}
         {% with k=board.kpis %}
         <!-- Top KPI Strip -->
@@ -232,6 +233,18 @@
                                         {% for alert in row.driver_switch_alerts %}
                                             <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-800 text-[10px] font-semibold">{{ alert }}</span>
                                         {% endfor %}
+                                        {% if row.has_not_approved_driver %}
+                                            <a href="{% url 'insurance:ops_dashboard' %}?tab=not_approved&filter=still_active"
+                                               class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">Not Approved Driver</a>
+                                        {% endif %}
+                                        {% if row.has_open_ddc %}
+                                            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&q={{ row.medallion_no|urlencode }}"
+                                               class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">Open DDC</a>
+                                        {% endif %}
+                                        {% if row.has_watch_list_new_accidents %}
+                                            <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents"
+                                               class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold">Watch List: New Acc</a>
+                                        {% endif %}
                                     </div>
                                 </td>
 

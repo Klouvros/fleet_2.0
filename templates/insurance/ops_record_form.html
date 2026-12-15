@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block title %}{{ form_title }} &middot; Insurance &amp; Surcharges{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-3xl space-y-5">
+    <div class="flex items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'insurance:ops_dashboard' %}" class="hover:underline">Insurance &amp; Surcharges</a> / {{ form_title }}
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">{{ form_title }}</h1>
+        </div>
+        <a href="{{ back_url }}" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back
+        </a>
+    </div>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+        <form method="post" class="space-y-4">
+            {% csrf_token %}
+            {% if form.non_field_errors %}
+                <div class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                    {% for err in form.non_field_errors %}<div>{{ err }}</div>{% endfor %}
+                </div>
+            {% endif %}
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {% for field in form %}
+                    <div class="{% if field.name == 'notes' or field.name == 'contact_history' or field.name == 'reason' or field.name == 'secondary_note' %}sm:col-span-2{% endif %}">
+                        <label for="{{ field.id_for_label }}" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                            {{ field.label }}
+                        </label>
+                        {{ field }}
+                        {% for err in field.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                    </div>
+                {% endfor %}
+            </div>
+            <div class="pt-3 border-t border-slate-100 flex items-center gap-2">
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold">
+                    Save
+                </button>
+                <a href="{{ back_url }}" class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+                    Cancel
+                </a>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

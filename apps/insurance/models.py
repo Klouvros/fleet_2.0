@@ -1,13 +1,39 @@
 from datetime import timedelta
 from decimal import Decimal
+import re
+import uuid
 
 from django.conf import settings
 from django.db import models
 
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today
 
 ZERO = Decimal("0.00")
 HUNDRED = Decimal("100")
+
+
+def normalize_medallion_excel(raw: str | None) -> str:
+    """
+    Normalize medallion numbers, repairing Excel scientific notation corruption
+    such as '1.0E60' / '1E+60' / '1.00E+60' -> '1E60'.
+    """
+    text = (raw or "").strip().upper()
+    if not text:
+        return ""
+    m = re.fullmatch(r"(\d+)(?:\.0+)?E\+?(\d+)", text)
+    if m:
+        return f"{m.group(1)}E{m.group(2)}"
+    return text[:20]
+
+
+def normalize_hack_license(raw: str | None) -> str:
+    """Normalize driver hack license (strip trailing .0 from Excel floats, uppercase)."""
+    text = (raw or "").strip().upper()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    return text[:40]
 
 
 def normalize_derived_policy(policy_number: str | None) -> str:
@@ -383,3 +409,241 @@ class MedallionSurcharge(models.Model):
     def __str__(self) -> str:
         who = self.driver_name or self.driver_hack or "Medallion-Level"
         return f"{self.medallion_no} - {who}: ${self.weekly_amount}/wk ({self.status})"
+
+
+# ============================================================================
+# Phase 2 Models: DDC List, Not Approved Drivers, Accidents & Peter's Watch List
+# ============================================================================
+
+class DdcComplianceItem(models.Model):
+    """Defensive Driving Course (DDC) compliance follow-up tracker (DDC LIST)."""
+
+    class Status(models.TextChoices):
+        RECEIPT_ONLY = "RECEIPT_ONLY", "Receipt Only on File"
+        MESSAGE_SENT = "MESSAGE_SENT", "Message Sent"
+        NO_ANSWER = "NO_ANSWER", "No Answer"
+        DOES_NOT_DRIVE = "DOES_NOT_DRIVE", "Does Not Drive"
+        PENDING = "PENDING", "Pending Follow-Up"
+        COMPLETED = "COMPLETED", "DDC Received / Completed"
+
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    driver_name = models.CharField(max_length=150)
+    status = models.CharField(
+        max_length=24, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    first_requested_date = models.DateField(null=True, blank=True)
+    last_contacted_date = models.DateField(null=True, blank=True)
+    contact_history = models.TextField(blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    completed_at = models.DateTimeField(null=True, blank=True)
+    completed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_ddc_items",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_ddc_items",
+    )
+
+    class Meta:
+        ordering = ["status", "-last_contacted_date", "driver_name"]
+        verbose_name = "DDC Compliance Item"
+        verbose_name_plural = "DDC Compliance Items"
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = normalize_medallion_excel(self.medallion_no)
+        self.driver_hack = normalize_hack_license(self.driver_hack)
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        super().save(*args, **kwargs)
+
+    @property
+    def is_open(self) -> bool:
+        return self.status not in (self.Status.COMPLETED, self.Status.DOES_NOT_DRIVE)
+
+    def __str__(self) -> str:
+        return f"{self.driver_name} ({self.driver_hack or self.medallion_no}) - {self.get_status_display()}"
+
+
+class NotApprovedDriver(models.Model):
+    """Carrier-declined driver list with fleet-wide active-driver block alerts."""
+
+    class Disposition(models.TextChoices):
+        ACTIVE_BLOCK = "ACTIVE_BLOCK", "Not Approved (Active Block)"
+        REMOVED = "REMOVED", "Removed from Fleet"
+        REINSTATED = "REINSTATED", "Reinstated / Cleared"
+
+    driver_hack = models.CharField(max_length=40, unique=True)
+    driver_name = models.CharField(max_length=150)
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    declined_date = models.DateField(null=True, blank=True)
+    reason = models.CharField(max_length=255, blank=True, default="")
+    disposition = models.CharField(
+        max_length=24,
+        choices=Disposition.choices,
+        default=Disposition.ACTIVE_BLOCK,
+        db_index=True,
+    )
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_not_approved_drivers",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_not_approved_drivers",
+    )
+
+    class Meta:
+        ordering = ["disposition", "-declined_date", "driver_name"]
+        verbose_name = "Not Approved Driver"
+        verbose_name_plural = "Not Approved Drivers"
+
+    def save(self, *args, **kwargs):
+        self.driver_hack = normalize_hack_license(self.driver_hack)
+        self.medallion_no = normalize_medallion_excel(self.medallion_no)
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.driver_name} ({self.driver_hack}) - {self.get_disposition_display()}"
+
+
+class AccidentRecord(models.Model):
+    """Fleet accident & claim ledger supporting workbook preload, CSV upload, manual log, and future Bekman's sync."""
+
+    class AccidentStatus(models.TextChoices):
+        CLAIM = "CLAIM", "Claim"
+        NO_CLAIM = "NO_CLAIM", "No Claim"
+        SETTLED = "SETTLED", "Settled"
+        DRAFT = "DRAFT", "Draft"
+        DEAD = "DEAD", "Dead"
+
+    class Source(models.TextChoices):
+        WORKBOOK = "WORKBOOK", "Workbook"
+        CSV_UPLOAD = "CSV_UPLOAD", "CSV Upload"
+        MANUAL = "MANUAL", "Manual"
+        BEKMANS = "BEKMANS", "Bekman's Sync"
+
+    external_key = models.CharField(max_length=120, unique=True)
+    accident_datetime = models.DateTimeField(db_index=True)
+    accident_date = models.DateField(db_index=True)
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    accident_status = models.CharField(
+        max_length=24,
+        choices=AccidentStatus.choices,
+        default=AccidentStatus.NO_CLAIM,
+        db_index=True,
+    )
+    incident_type = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    secondary_note = models.CharField(max_length=255, blank=True, default="")
+    lease_type = models.CharField(max_length=30, blank=True, default="", db_index=True)
+    driver_role = models.CharField(max_length=24, blank=True, default="", db_index=True)
+    source = models.CharField(
+        max_length=20, choices=Source.choices, default=Source.WORKBOOK
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_accident_records",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-accident_datetime", "-id"]
+        verbose_name = "Accident Record"
+        verbose_name_plural = "Accident Records"
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = normalize_medallion_excel(self.medallion_no)
+        self.driver_hack = normalize_hack_license(self.driver_hack)
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        self.lease_type = normalize_lease_type(self.lease_type)
+        if not self.external_key:
+            self.external_key = f"MAN-{uuid.uuid4().hex[:12]}"
+        if self.accident_datetime and not self.accident_date:
+            self.accident_date = self.accident_datetime.astimezone(EASTERN_TZ).date()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.accident_date} {self.medallion_no} {self.driver_name or self.driver_hack} ({self.get_accident_status_display()})"
+
+
+class DriverWatchListEntry(models.Model):
+    """Peter's High-Risk Accident Watch List (PetersList)."""
+
+    class Status(models.TextChoices):
+        WATCHING = "WATCHING", "Watching"
+        SURCHARGED = "SURCHARGED", "Surcharged"
+        REMOVED = "REMOVED", "Removed from Fleet"
+        CLEARED = "CLEARED", "Cleared"
+
+    driver_hack = models.CharField(max_length=40, unique=True)
+    driver_name = models.CharField(max_length=150)
+    driver_role = models.CharField(max_length=24, blank=True, default="")
+    baseline_accidents = models.PositiveSmallIntegerField(default=0)
+    baseline_date = models.DateField(null=True, blank=True)
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.WATCHING, db_index=True
+    )
+    note_1 = models.CharField(max_length=255, blank=True, default="")
+    note_2 = models.CharField(max_length=255, blank=True, default="")
+    note_3 = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_watch_list_entries",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_watch_list_entries",
+    )
+
+    class Meta:
+        ordering = ["status", "driver_name"]
+        verbose_name = "Driver Watch List Entry"
+        verbose_name_plural = "Driver Watch List Entries"
+
+    def save(self, *args, **kwargs):
+        self.driver_hack = normalize_hack_license(self.driver_hack)
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        self.driver_role = (self.driver_role or "").strip().upper()[:24]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.driver_name} ({self.driver_hack}) - Baseline {self.baseline_accidents}"

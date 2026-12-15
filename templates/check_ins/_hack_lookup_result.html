@@ -1,3 +1,8 @@
+{% if not_approved_alert %}
+    <div class="mt-2 rounded-lg border-2 border-red-400 bg-red-50 px-3 py-2 text-xs font-bold text-red-900" data-not-approved-badge="true">
+        Insurance: Not Approved &mdash; {{ not_approved_alert.driver_name }} ({{ not_approved_alert.driver_hack }}): {{ not_approved_alert.reason }}
+    </div>
+{% endif %}
 {% if result %}
     <div id="hack-lookup-banner"
          data-found="true"

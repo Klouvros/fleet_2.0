@@ -1227,18 +1227,31 @@ def lookup_driver(request):
         or ""
     ).strip()
     data = lookup_driver_profile(hack)
+    from apps.insurance.services import get_not_approved_driver_alert
+
+    not_approved_alert = get_not_approved_driver_alert(hack)
 
     wants_json = (
         request.GET.get("format") == "json"
         or "application/json" in (request.headers.get("Accept") or "")
     )
     if wants_json:
-        return JsonResponse(data)
+        payload = dict(data)
+        if not_approved_alert:
+            payload["not_approved_alert"] = {
+                "driver_name": not_approved_alert["driver_name"],
+                "driver_hack": not_approved_alert["driver_hack"],
+                "reason": not_approved_alert["reason"],
+                "disposition": not_approved_alert["disposition"],
+            }
+        else:
+            payload["not_approved_alert"] = None
+        return JsonResponse(payload)
 
     return render(
         request,
         "driver_requests/_driver_lookup_result.html",
-        {"data": data, "query": hack},
+        {"data": data, "query": hack, "not_approved_alert": not_approved_alert},
     )
 
 

@@ -130,6 +130,22 @@
                             <div class="text-[11px] text-indigo-700">Sheet37: ${{ workbook_preview.workbook_benchmark.monthly_net_per_car|floatformat:4 }}</div>
                         {% endif %}
                     </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">DDC Items</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.ddc_items|default:0 }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Not Approved Drivers</div>
+                        <div class="font-mono text-lg font-bold text-red-700">{{ workbook_preview.counts.not_approved_drivers|default:0 }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Accidents Raw</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.accidents|default:0 }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Peter's Watch List</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.peters_watch_list|default:0 }}</div>
+                    </div>
                 {% else %}
                     <div class="bg-white rounded-lg border border-indigo-200 p-3">
                         <div class="text-xs text-slate-500">WC Policies</div>

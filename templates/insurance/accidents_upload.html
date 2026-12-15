@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}Upload Accidents CSV/XLSX &middot; Insurance &amp; Surcharges{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-4xl space-y-6">
+    <div class="flex items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents" class="hover:underline">Accidents &amp; Analytics</a> / Upload Export
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Upload Bekman's Accidents Export (.csv / .xlsx)</h1>
+            <p class="text-sm text-slate-500 mt-0.5">
+                Deduplicates automatically via deterministic external keys so re-uploading overlapping exports never creates duplicates.
+            </p>
+        </div>
+        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+            Back to Accidents
+        </a>
+    </div>
+
+    {% if preview_data %}
+        <section class="bg-emerald-50/70 rounded-xl border border-emerald-200 p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">DRY-RUN PREVIEW</span>
+                    <h2 class="text-lg font-bold text-slate-900 mt-1">{{ staged_filename }}</h2>
+                </div>
+                <form method="post" class="flex items-center gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="step" value="commit">
+                    <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                    <input type="hidden" name="staged_ext" value="{{ staged_ext }}">
+                    <button type="submit" class="px-5 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold">
+                        Confirm &amp; Import {{ preview_data.new_count }} New Rows
+                    </button>
+                    <a href="{% url 'insurance:accidents_upload' %}" class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+                        Cancel
+                    </a>
+                </form>
+            </div>
+            <div class="grid grid-cols-3 gap-3 text-sm">
+                <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                    <div class="text-xs text-slate-500">Rows Parsed</div>
+                    <div class="font-mono text-lg font-bold">{{ preview_data.parsed_count }}</div>
+                </div>
+                <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                    <div class="text-xs text-slate-500">New Records to Insert</div>
+                    <div class="font-mono text-lg font-bold text-emerald-800">{{ preview_data.new_count }}</div>
+                </div>
+                <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                    <div class="text-xs text-slate-500">Existing Duplicates Skipped</div>
+                    <div class="font-mono text-lg font-bold text-slate-500">{{ preview_data.duplicate_count }}</div>
+                </div>
+            </div>
+        </section>
+    {% endif %}
+
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" enctype="multipart/form-data" class="space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="step" value="preview">
+            <div>
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Accidents File (.csv or .xlsx)</label>
+                <input type="file" name="accidents_file" accept=".csv,.xlsx" required
+                       class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                <p class="text-xs text-slate-400 mt-1">
+                    Expected columns: <span class="font-mono">ACCIDENTDATE, MEDALLION, PROF_LIC, DRNAME, accidentstatus, NOTE, SECONDARY_NOTE, lease_type_txt, Driver_Role</span>.
+                </p>
+            </div>
+            <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold">
+                Dry-Run Preview Accidents
+            </button>
+        </form>
+    </section>
+</div>
+{% endblock %}
