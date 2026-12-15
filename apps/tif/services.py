@@ -14,6 +14,11 @@ from django.db import DatabaseError, close_old_connections, transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from apps.core.cache_utils import (
+    CACHE_NS_TIF,
+    cached_call,
+    invalidate_tif_cache,
+)
 from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.driver_requests.models import CurbApiSettings
@@ -783,6 +788,9 @@ def sync_tif_enrollments_from_bekmans(*, send_emails: bool = True, actor=None) -
         if res.get("sent"):
             emails_sent += 1
 
+    if created_count + removed_count + rehack_count + updated_count > 0:
+        invalidate_tif_cache()
+
     return {
         "skipped": False,
         "reason": "",
@@ -1441,7 +1449,39 @@ def compute_tif_forecast(
     Compute annual TIF income forecast (Hack-Up Grants + Quarterly Operational) with
     optional non-destructive what-if parameter overrides.
     Growth rate & retirement years default to CsuiteSettings (single source of truth).
+    Default-parameter calls are version-cached for 180s in namespace `tif`.
     """
+    target_year = int(year or eastern_today().year)
+    is_default = (
+        miss_rate_pct is None
+        and growth_rate_pct is None
+        and retirement_years is None
+        and fleet_scope is None
+    )
+    if is_default:
+        return cached_call(
+            CACHE_NS_TIF,
+            f"forecast:{target_year}",
+            lambda: _compute_tif_forecast_uncached(year=target_year),
+            timeout=180,
+        )
+    return _compute_tif_forecast_uncached(
+        year=target_year,
+        miss_rate_pct=miss_rate_pct,
+        growth_rate_pct=growth_rate_pct,
+        retirement_years=retirement_years,
+        fleet_scope=fleet_scope,
+    )
+
+
+def _compute_tif_forecast_uncached(
+    *,
+    year: int | None = None,
+    miss_rate_pct: Decimal | None = None,
+    growth_rate_pct: Decimal | None = None,
+    retirement_years: Decimal | None = None,
+    fleet_scope: str | None = None,
+) -> dict:
     cfg = TifSettings.get_solo()
     target_year = int(year or eastern_today().year)
     csuite_growth_pct, csuite_ret_years, has_csuite = _load_csuite_growth_and_retirement(cfg)

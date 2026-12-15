@@ -2,12 +2,21 @@ import os
 
 import pytest
 from django.conf import settings
+from django.core.cache import cache
 from django.core.management import call_command
 from django.db import connections
 
 from sync_worker.seed_mock_pos import get_sync_writer_connection, seed_mock_pos
 
 TEST_DB_NAME = os.getenv("POSTGRES_TEST_DB", "test_fleet_2_0")
+
+
+@pytest.fixture(autouse=True)
+def clear_django_cache():
+    """Ensure isolated Django cache state before and after every test."""
+    cache.clear()
+    yield
+    cache.clear()
 
 
 @pytest.fixture(scope="session", autouse=True)

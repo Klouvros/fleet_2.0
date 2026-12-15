@@ -16,6 +16,7 @@ from apps.balances.services import get_latest_sheet_ops_summary
 from apps.check_ins.services import get_live_queue_kpis
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.services import get_bekmans_roster_audit
+from apps.core.cache_utils import CACHE_NS_OPS_DASHBOARD, cached_call
 from apps.core.forms import (
     ALL_STAFF_ROLE_GROUPS,
     STAFF_ROLE_ADMIN,
@@ -58,10 +59,7 @@ from apps.insurance.services import get_insurance_ops_scorecard_summary
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
-from apps.tif.services import (
-    get_tif_ops_scorecard_summary,
-    safe_sync_tif_enrollments_from_bekmans,
-)
+from apps.tif.services import get_tif_ops_scorecard_summary
 
 
 @require_GET
@@ -80,457 +78,474 @@ def healthz(request):
 @require_GET
 def ops_dashboard(request):
     """Exception-only Operations Dashboard displaying only open items requiring attention."""
-    can_access_contracts = has_module_access(request.user, "contracts")
-    can_access_driver_audit = has_module_access(request.user, "driver_audit")
-    can_access_savings = has_module_access(request.user, "savings")
-    can_access_hack_ups = has_module_access(request.user, "hack_ups")
-    can_access_balances = has_module_access(request.user, "balances")
-    can_access_check_ins = has_module_access(request.user, "check_ins")
-    can_access_driver_requests = has_module_access(request.user, "driver_requests")
-    can_access_sms = has_module_access(request.user, "sms")
-    can_access_tif = has_module_access(request.user, "tif")
-    can_access_csuite = has_module_access(request.user, "csuite")
-    can_access_insurance_ops = has_module_access(request.user, "insurance_ops")
-    has_any_module = bool(get_user_module_keys(request.user))
+    allowed_keys_sorted = sorted(get_user_module_keys(request.user))
+    allowed_set = set(allowed_keys_sorted)
+    can_access_contracts = "contracts" in allowed_set
+    can_access_driver_audit = "driver_audit" in allowed_set
+    can_access_savings = "savings" in allowed_set
+    can_access_hack_ups = "hack_ups" in allowed_set
+    can_access_balances = "balances" in allowed_set
+    can_access_check_ins = "check_ins" in allowed_set
+    can_access_driver_requests = "driver_requests" in allowed_set
+    can_access_sms = "sms" in allowed_set
+    can_access_tif = "tif" in allowed_set
+    can_access_csuite = "csuite" in allowed_set
+    can_access_insurance_ops = "insurance_ops" in allowed_set
+    has_any_module = bool(allowed_set)
 
-    attention_cards: list[dict] = []
+    perm_sig = (
+        f"su={int(bool(request.user.is_superuser))}"
+        f"|fin={int(user_has_finance_access(request.user))}"
+        f"|mods={','.join(allowed_keys_sorted)}"
+    )
 
-    if can_access_contracts:
-        today = timezone.localdate()
-        window_60 = today + timedelta(days=60)
+    def _build_attention_cards() -> list[dict]:
+        cards: list[dict] = []
 
-        # 1. Missing Contracts Card
-        covered_owner_ids = set(
-            OwnerContract.objects.filter(
-                status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED]
-            ).values_list("pos_owner_id", flat=True)
-        )
-        exempt_owner_ids = set(
-            OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
-        )
-        missing_count = (
-            PosOwner.objects.with_active_medallions()
-            .exclude(owner_id__in=covered_owner_ids)
-            .exclude(owner_id__in=exempt_owner_ids)
-            .count()
-        )
-        if missing_count > 0:
-            attention_cards.append(
-                {
-                    "key": "missing_contracts",
-                    "module_label": "Medallion Owner Contracts",
-                    "title": "Missing Contracts",
-                    "count": missing_count,
-                    "severity": "red",
-                    "details": [
-                        "Active owners with active medallions missing a contract"
-                    ],
-                    "url": reverse("contracts_dashboard") + "?tab=missing",
-                    "cta_label": "Review",
-                }
+        if can_access_contracts:
+            today = timezone.localdate()
+            window_60 = today + timedelta(days=60)
+
+            # 1. Missing Contracts Card
+            covered_owner_ids = set(
+                OwnerContract.objects.filter(
+                    status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED]
+                ).values_list("pos_owner_id", flat=True)
             )
-
-        # 2. Expired / Coming Due (No Renewal) Card — excludes auto_renew=True contracts
-        expired_count = OwnerContract.objects.filter(
-            status=OwnerContract.Status.EXPIRED
-        ).count()
-        due_no_renewal_count = (
-            OwnerContract.objects.filter(
-                status=OwnerContract.Status.EXECUTED,
-                auto_renew=False,
+            exempt_owner_ids = set(
+                OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
             )
-            .filter(
-                Q(notice_cutoff_date__lte=window_60)
-                | Q(expiration_date__lte=window_60)
+            missing_count = (
+                PosOwner.objects.with_active_medallions()
+                .exclude(owner_id__in=covered_owner_ids)
+                .exclude(owner_id__in=exempt_owner_ids)
+                .count()
             )
-            .count()
-        )
-        due_total = expired_count + due_no_renewal_count
-        if due_total > 0:
-            due_details = []
-            if expired_count > 0:
-                due_details.append(f"{expired_count} Expired")
-            if due_no_renewal_count > 0:
-                due_details.append(f"{due_no_renewal_count} Coming Due (No Auto-Renew)")
-            attention_cards.append(
-                {
-                    "key": "contracts_due_no_renewal",
-                    "module_label": "Medallion Owner Contracts",
-                    "title": "Expired / Coming Due (No Renewal)",
-                    "count": due_total,
-                    "severity": "red" if expired_count > 0 else "amber",
-                    "details": due_details,
-                    "url": reverse("contracts_dashboard") + "?tab=tracked",
-                    "cta_label": "Review",
-                }
-            )
-
-        # 3. Bekman's Roster Health Card
-        roster_audit = get_bekmans_roster_audit()
-        roster_counts = roster_audit["counts"]
-        if roster_counts["total_issues"] > 0:
-            roster_details = []
-            if roster_counts["inactive_with_meds_count"] > 0:
-                roster_details.append(
-                    f"{roster_counts['inactive_with_meds_count']} Inactive w/ Active Meds"
-                )
-            if roster_counts["orphan_meds_count"] > 0:
-                roster_details.append(
-                    f"{roster_counts['orphan_meds_count']} Orphan Active Meds"
-                )
-            if roster_counts["ready_to_archive_count"] > 0:
-                roster_details.append(
-                    f"{roster_counts['ready_to_archive_count']} Active w/ 0 Meds to Archive"
-                )
-            attention_cards.append(
-                {
-                    "key": "bekmans_roster_health",
-                    "module_label": "Medallion Owner Contracts",
-                    "title": "Bekman's Roster Health",
-                    "count": roster_counts["total_issues"],
-                    "severity": "red" if roster_counts["critical_count"] > 0 else "amber",
-                    "details": roster_details,
-                    "url": reverse("contracts_dashboard") + "?tab=cleanup",
-                    "cta_label": "Review",
-                }
-            )
-
-    if can_access_driver_audit:
-        driver_audit = get_driver_lease_audit()
-        missing_count = driver_audit["missing_count"]
-        paused_presets_count = driver_audit["paused_presets_count"]
-        paused_drivers_count = driver_audit["paused_drivers_count"]
-        if missing_count > 0 or paused_presets_count > 0:
-            driver_details = []
             if missing_count > 0:
-                driver_details.append(f"{missing_count} Missing Medallion Lease")
-            if paused_presets_count > 0:
-                preset_word = "Preset" if paused_presets_count == 1 else "Presets"
-                driver_word = "driver" if paused_drivers_count == 1 else "drivers"
-                driver_details.append(
-                    f"{paused_presets_count} Paused {preset_word} ({paused_drivers_count} {driver_word})"
-                )
-            attention_cards.append(
-                {
-                    "key": "driver_lease_audit",
-                    "module_label": "Driver Lease Audit",
-                    "title": "Driver Lease Audit",
-                    "count": driver_audit["flagged_count"],
-                    "severity": "red" if missing_count > 0 else "amber",
-                    "details": driver_details,
-                    "url": reverse("driver_audit:dashboard") + "?tab=flagged",
-                    "cta_label": "Review",
-                }
-            )
-
-    if can_access_savings:
-        savings_summary = get_driver_savings_summary()
-        neg_count = savings_summary["negative_count"]
-        if neg_count > 0:
-            driver_word = "driver" if neg_count == 1 else "drivers"
-            attention_cards.append(
-                {
-                    "key": "negative_driver_savings",
-                    "module_label": "Driver Savings",
-                    "title": "Negative Driver Savings",
-                    "count": neg_count,
-                    "severity": "red",
-                    "details": [
-                        f"{neg_count} {driver_word} with negative balance",
-                        f"Total negative exposure: {savings_summary['negative_exposure_formatted']}",
-                    ],
-                    "url": reverse("savings:dashboard") + "?tab=negative",
-                    "cta_label": "Review",
-                }
-            )
-
-    if can_access_hack_ups:
-        hack_kpis = get_hack_ups_kpis()
-        overdue_appts = hack_kpis["overdue_appt_count"]
-        onsite_unreserved = hack_kpis["onsite_unreserved_count"]
-        hack_total = overdue_appts + onsite_unreserved
-        if hack_total > 0:
-            hack_details = []
-            if overdue_appts > 0:
-                hack_details.append(
-                    f"{overdue_appts} Overdue TLC Appt{'s' if overdue_appts != 1 else ''}"
-                )
-            if onsite_unreserved > 0:
-                hack_details.append(
-                    f"{onsite_unreserved} On-Site Ready & Unreserved"
-                )
-            attention_cards.append(
-                {
-                    "key": "hack_ups",
-                    "module_label": "Hack Ups",
-                    "title": "Hack Ups",
-                    "count": hack_total,
-                    "severity": "red" if overdue_appts > 0 else "amber",
-                    "details": hack_details,
-                    "url": reverse("hack_ups:dashboard") + "?tab=active",
-                    "cta_label": "Review",
-                }
-            )
-
-    if can_access_balances:
-        try:
-            bal_summary = get_latest_sheet_ops_summary()
-        except DatabaseError:
-            bal_summary = None
-        if bal_summary is not None:
-            bal_kpis = bal_summary["kpis"]
-            unpaid_count = bal_kpis["unpaid_count"]
-            if unpaid_count > 0:
-                not_covered = bal_kpis["unpaid_not_covered_count"]
-                bal_details = [
-                    f"{bal_summary['sheet'].title}: {unpaid_count} unpaid ({bal_kpis['open_balance_total_formatted']})",
-                ]
-                if not_covered > 0:
-                    bal_details.append(f"{not_covered} not covered by Open CC")
-                else:
-                    bal_details.append("All unpaid drivers covered by Open CC")
-                attention_cards.append(
+                cards.append(
                     {
-                        "key": "driver_balances",
-                        "module_label": "Driver Balances",
-                        "title": "Driver Balances",
-                        "count": unpaid_count,
-                        "severity": "red" if not_covered > 0 else "amber",
-                        "details": bal_details,
-                        "url": reverse("balances:dashboard"),
+                        "key": "missing_contracts",
+                        "module_label": "Medallion Owner Contracts",
+                        "title": "Missing Contracts",
+                        "count": missing_count,
+                        "severity": "red",
+                        "details": [
+                            "Active owners with active medallions missing a contract"
+                        ],
+                        "url": reverse("contracts_dashboard") + "?tab=missing",
                         "cta_label": "Review",
                     }
                 )
 
-    if can_access_check_ins:
-        try:
-            ci_kpis = get_live_queue_kpis()
-        except DatabaseError:
-            ci_kpis = None
-        if ci_kpis is not None and ci_kpis["waiting_count"] > 0:
-            waiting_count = ci_kpis["waiting_count"]
-            unassigned_count = ci_kpis["unassigned_count"]
-            max_wait_minutes = ci_kpis["max_wait_minutes"]
-            ci_details = [f"{waiting_count} waiting in lobby"]
-            if unassigned_count > 0:
-                ci_details.append(f"{unassigned_count} unassigned")
-            if max_wait_minutes > 0:
-                ci_details.append(f"Longest wait: {ci_kpis['max_wait_display']}")
-            attention_cards.append(
-                {
-                    "key": "check_in",
-                    "module_label": "Check-In",
-                    "title": "Check-In",
-                    "count": waiting_count,
-                    "severity": "red" if (unassigned_count > 0 or max_wait_minutes >= 20) else "amber",
-                    "details": ci_details,
-                    "url": reverse("check_ins:dashboard") + "?tab=live",
-                    "cta_label": "Review",
+            # 2. Expired / Coming Due (No Renewal) Card — excludes auto_renew=True contracts
+            expired_count = OwnerContract.objects.filter(
+                status=OwnerContract.Status.EXPIRED
+            ).count()
+            due_no_renewal_count = (
+                OwnerContract.objects.filter(
+                    status=OwnerContract.Status.EXECUTED,
+                    auto_renew=False,
+                )
+                .filter(
+                    Q(notice_cutoff_date__lte=window_60)
+                    | Q(expiration_date__lte=window_60)
+                )
+                .count()
+            )
+            due_total = expired_count + due_no_renewal_count
+            if due_total > 0:
+                due_details = []
+                if expired_count > 0:
+                    due_details.append(f"{expired_count} Expired")
+                if due_no_renewal_count > 0:
+                    due_details.append(f"{due_no_renewal_count} Coming Due (No Auto-Renew)")
+                cards.append(
+                    {
+                        "key": "contracts_due_no_renewal",
+                        "module_label": "Medallion Owner Contracts",
+                        "title": "Expired / Coming Due (No Renewal)",
+                        "count": due_total,
+                        "severity": "red" if expired_count > 0 else "amber",
+                        "details": due_details,
+                        "url": reverse("contracts_dashboard") + "?tab=tracked",
+                        "cta_label": "Review",
+                    }
+                )
+
+            # 3. Bekman's Roster Health Card
+            roster_audit = get_bekmans_roster_audit()
+            roster_counts = roster_audit["counts"]
+            if roster_counts["total_issues"] > 0:
+                roster_details = []
+                if roster_counts["inactive_with_meds_count"] > 0:
+                    roster_details.append(
+                        f"{roster_counts['inactive_with_meds_count']} Inactive w/ Active Meds"
+                    )
+                if roster_counts["orphan_meds_count"] > 0:
+                    roster_details.append(
+                        f"{roster_counts['orphan_meds_count']} Orphan Active Meds"
+                    )
+                if roster_counts["ready_to_archive_count"] > 0:
+                    roster_details.append(
+                        f"{roster_counts['ready_to_archive_count']} Active w/ 0 Meds to Archive"
+                    )
+                cards.append(
+                    {
+                        "key": "bekmans_roster_health",
+                        "module_label": "Medallion Owner Contracts",
+                        "title": "Bekman's Roster Health",
+                        "count": roster_counts["total_issues"],
+                        "severity": "red" if roster_counts["critical_count"] > 0 else "amber",
+                        "details": roster_details,
+                        "url": reverse("contracts_dashboard") + "?tab=cleanup",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_driver_audit:
+            driver_audit = get_driver_lease_audit()
+            missing_count = driver_audit["missing_count"]
+            paused_presets_count = driver_audit["paused_presets_count"]
+            paused_drivers_count = driver_audit["paused_drivers_count"]
+            if missing_count > 0 or paused_presets_count > 0:
+                driver_details = []
+                if missing_count > 0:
+                    driver_details.append(f"{missing_count} Missing Medallion Lease")
+                if paused_presets_count > 0:
+                    preset_word = "Preset" if paused_presets_count == 1 else "Presets"
+                    driver_word = "driver" if paused_drivers_count == 1 else "drivers"
+                    driver_details.append(
+                        f"{paused_presets_count} Paused {preset_word} ({paused_drivers_count} {driver_word})"
+                    )
+                cards.append(
+                    {
+                        "key": "driver_lease_audit",
+                        "module_label": "Driver Lease Audit",
+                        "title": "Driver Lease Audit",
+                        "count": driver_audit["flagged_count"],
+                        "severity": "red" if missing_count > 0 else "amber",
+                        "details": driver_details,
+                        "url": reverse("driver_audit:dashboard") + "?tab=flagged",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_savings:
+            savings_summary = get_driver_savings_summary()
+            neg_count = savings_summary["negative_count"]
+            if neg_count > 0:
+                driver_word = "driver" if neg_count == 1 else "drivers"
+                cards.append(
+                    {
+                        "key": "negative_driver_savings",
+                        "module_label": "Driver Savings",
+                        "title": "Negative Driver Savings",
+                        "count": neg_count,
+                        "severity": "red",
+                        "details": [
+                            f"{neg_count} {driver_word} with negative balance",
+                            f"Total negative exposure: {savings_summary['negative_exposure_formatted']}",
+                        ],
+                        "url": reverse("savings:dashboard") + "?tab=negative",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_hack_ups:
+            hack_kpis = get_hack_ups_kpis()
+            overdue_appts = hack_kpis["overdue_appt_count"]
+            onsite_unreserved = hack_kpis["onsite_unreserved_count"]
+            hack_total = overdue_appts + onsite_unreserved
+            if hack_total > 0:
+                hack_details = []
+                if overdue_appts > 0:
+                    hack_details.append(
+                        f"{overdue_appts} Overdue TLC Appt{'s' if overdue_appts != 1 else ''}"
+                    )
+                if onsite_unreserved > 0:
+                    hack_details.append(
+                        f"{onsite_unreserved} On-Site Ready & Unreserved"
+                    )
+                cards.append(
+                    {
+                        "key": "hack_ups",
+                        "module_label": "Hack Ups",
+                        "title": "Hack Ups",
+                        "count": hack_total,
+                        "severity": "red" if overdue_appts > 0 else "amber",
+                        "details": hack_details,
+                        "url": reverse("hack_ups:dashboard") + "?tab=active",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_balances:
+            try:
+                bal_summary = get_latest_sheet_ops_summary()
+            except DatabaseError:
+                bal_summary = None
+            if bal_summary is not None:
+                bal_kpis = bal_summary["kpis"]
+                unpaid_count = bal_kpis["unpaid_count"]
+                if unpaid_count > 0:
+                    not_covered = bal_kpis["unpaid_not_covered_count"]
+                    bal_details = [
+                        f"{bal_summary['sheet'].title}: {unpaid_count} unpaid ({bal_kpis['open_balance_total_formatted']})",
+                    ]
+                    if not_covered > 0:
+                        bal_details.append(f"{not_covered} not covered by Open CC")
+                    else:
+                        bal_details.append("All unpaid drivers covered by Open CC")
+                    cards.append(
+                        {
+                            "key": "driver_balances",
+                            "module_label": "Driver Balances",
+                            "title": "Driver Balances",
+                            "count": unpaid_count,
+                            "severity": "red" if not_covered > 0 else "amber",
+                            "details": bal_details,
+                            "url": reverse("balances:dashboard"),
+                            "cta_label": "Review",
+                        }
+                    )
+
+        if can_access_check_ins:
+            try:
+                ci_kpis = get_live_queue_kpis()
+            except DatabaseError:
+                ci_kpis = None
+            if ci_kpis is not None and ci_kpis["waiting_count"] > 0:
+                waiting_count = ci_kpis["waiting_count"]
+                unassigned_count = ci_kpis["unassigned_count"]
+                max_wait_minutes = ci_kpis["max_wait_minutes"]
+                ci_details = [f"{waiting_count} waiting in lobby"]
+                if unassigned_count > 0:
+                    ci_details.append(f"{unassigned_count} unassigned")
+                if max_wait_minutes > 0:
+                    ci_details.append(f"Longest wait: {ci_kpis['max_wait_display']}")
+                cards.append(
+                    {
+                        "key": "check_in",
+                        "module_label": "Check-In",
+                        "title": "Check-In",
+                        "count": waiting_count,
+                        "severity": "red" if (unassigned_count > 0 or max_wait_minutes >= 20) else "amber",
+                        "details": ci_details,
+                        "url": reverse("check_ins:dashboard") + "?tab=live",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_driver_requests:
+            safe_reconcile_open_driver_requests()
+            try:
+                dr_kpis = get_driver_requests_kpis()
+            except DatabaseError:
+                dr_kpis = None
+            try:
+                recon_summary = get_curb_reconciliation_summary()
+                unaddressed_mismatches = int(recon_summary.get("unaddressed_mismatch_count", 0))
+            except DatabaseError:
+                unaddressed_mismatches = 0
+
+            open_count = int(dr_kpis["open_count"]) if dr_kpis is not None else 0
+            urgent_count = int(dr_kpis["urgent_open_count"]) if dr_kpis is not None else 0
+
+            if open_count > 0 or unaddressed_mismatches > 0:
+                dr_details = []
+                if urgent_count > 0:
+                    dr_details.append(
+                        f"{urgent_count} urgent add{'s' if urgent_count != 1 else ''} waiting"
+                    )
+                if open_count > 0:
+                    dr_details.append(
+                        f"{open_count} open request{'s' if open_count != 1 else ''} pending checkoff"
+                    )
+                if unaddressed_mismatches > 0:
+                    dr_details.append(
+                        f"{unaddressed_mismatches} Curb vs. Bekman's mismatch{'es' if unaddressed_mismatches != 1 else ''}"
+                    )
+                target_tab = (
+                    "reconciliation"
+                    if (open_count == 0 and unaddressed_mismatches > 0)
+                    else "open"
+                )
+                cards.append(
+                    {
+                        "key": "driver_requests",
+                        "module_label": "Add / Remove Drivers",
+                        "title": "Add / Remove Drivers",
+                        "count": open_count + unaddressed_mismatches,
+                        "severity": "red" if (urgent_count > 0 or unaddressed_mismatches > 0) else "amber",
+                        "details": dr_details,
+                        "url": reverse("driver_requests:dashboard") + f"?tab={target_tab}",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_sms:
+            try:
+                failed_today_count = int(get_sms_failed_today_count())
+            except DatabaseError:
+                failed_today_count = 0
+            if failed_today_count > 0:
+                cards.append(
+                    {
+                        "key": "justcall_sms",
+                        "module_label": "JustCall SMS",
+                        "title": "JustCall SMS",
+                        "count": failed_today_count,
+                        "severity": "red",
+                        "details": [
+                            f"{failed_today_count} failed SMS deliver{'y' if failed_today_count == 1 else 'ies'} today"
+                        ],
+                        "url": reverse("sms:dashboard") + "?tab=logs&status=FAILED",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_tif:
+            try:
+                tif_summary = get_tif_ops_scorecard_summary()
+            except DatabaseError:
+                tif_summary = {
+                    "pending_app_count": 0,
+                    "missing_payment_count": 0,
+                    "overdue_hack_up_count": 0,
+                    "total_count": 0,
                 }
-            )
+            pending_app = int(tif_summary.get("pending_app_count", 0))
+            missing_pay = int(tif_summary.get("missing_payment_count", 0))
+            overdue_hu = int(tif_summary.get("overdue_hack_up_count", 0))
+            tif_total = pending_app + missing_pay + overdue_hu
+            if tif_total > 0:
+                tif_details: list[str] = []
+                if pending_app > 0:
+                    tif_details.append(
+                        f"{pending_app} WAV{'s' if pending_app != 1 else ''} pending TIF application"
+                    )
+                if missing_pay > 0:
+                    tif_details.append(
+                        f"{missing_pay} missing quarterly payment{'s' if missing_pay != 1 else ''} (>=750 trips)"
+                    )
+                if overdue_hu > 0:
+                    tif_details.append(
+                        f"{overdue_hu} overdue hack-up payout{'s' if overdue_hu != 1 else ''} (>45d)"
+                    )
+                cards.append(
+                    {
+                        "key": "tif_payments",
+                        "module_label": "TIF Payments",
+                        "title": "TIF Payments",
+                        "count": tif_total,
+                        "severity": "red" if (missing_pay > 0 or overdue_hu > 0) else "amber",
+                        "details": tif_details,
+                        "url": reverse("tif:dashboard") + "?tab=tracker",
+                        "cta_label": "Review",
+                    }
+                )
 
-    if can_access_driver_requests:
-        safe_reconcile_open_driver_requests()
-        try:
-            dr_kpis = get_driver_requests_kpis()
-        except DatabaseError:
-            dr_kpis = None
-        try:
-            recon_summary = get_curb_reconciliation_summary()
-            unaddressed_mismatches = int(recon_summary.get("unaddressed_mismatch_count", 0))
-        except DatabaseError:
-            unaddressed_mismatches = 0
+        if can_access_csuite:
+            csuite_summary = get_csuite_medallion_ops_scorecard_summary()
+            csuite_gaps = int(csuite_summary.get("total_gaps", 0))
+            if csuite_gaps > 0:
+                csuite_details: list[str] = []
+                dist_setup = int(csuite_summary.get("dist_needs_setup", 0))
+                miss_own = int(csuite_summary.get("missing_ownership", 0))
+                bad_shares = int(csuite_summary.get("bad_ownership_shares", 0))
+                tif_miss = int(csuite_summary.get("tif_missing_wav", 0))
+                dep_open = int(csuite_summary.get("departed_open_records", 0))
+                if dist_setup > 0:
+                    csuite_details.append(
+                        f"{dist_setup} medallion{'s' if dist_setup != 1 else ''} need distribution setup"
+                    )
+                if miss_own > 0:
+                    csuite_details.append(
+                        f"{miss_own} missing ownership split{'s' if miss_own != 1 else ''}"
+                    )
+                if bad_shares > 0:
+                    csuite_details.append(
+                        f"{bad_shares} ownership share mismatch{'es' if bad_shares != 1 else ''}"
+                    )
+                if tif_miss > 0:
+                    csuite_details.append(
+                        f"{tif_miss} active WAV{'s' if tif_miss != 1 else ''} missing TIF enrollment"
+                    )
+                if dep_open > 0:
+                    csuite_details.append(
+                        f"{dep_open} departed medallion{'s' if dep_open != 1 else ''} with open records"
+                    )
+                cards.append(
+                    {
+                        "key": "csuite_medallion_sync",
+                        "module_label": "C-Suite Financials",
+                        "title": "C-Suite Medallion Sync",
+                        "count": csuite_gaps,
+                        "severity": "red" if csuite_summary.get("is_critical") else "amber",
+                        "details": csuite_details,
+                        "url": reverse("csuite:dashboard") + "?tab=medallions&filter=gaps",
+                        "cta_label": "Review",
+                    }
+                )
 
-        open_count = int(dr_kpis["open_count"]) if dr_kpis is not None else 0
-        urgent_count = int(dr_kpis["urgent_open_count"]) if dr_kpis is not None else 0
+        if can_access_insurance_ops:
+            ins_ops_summary = get_insurance_ops_scorecard_summary()
+            declined_active = int(ins_ops_summary.get("declined_still_active_count", 0))
+            open_ddc = int(ins_ops_summary.get("open_ddc_count", 0))
+            watch_new = int(ins_ops_summary.get("watch_list_new_accidents_count", 0))
 
-        if open_count > 0 or unaddressed_mismatches > 0:
-            dr_details = []
-            if urgent_count > 0:
-                dr_details.append(
-                    f"{urgent_count} urgent add{'s' if urgent_count != 1 else ''} waiting"
+            if declined_active > 0:
+                cards.append(
+                    {
+                        "key": "insurance_declined_active",
+                        "module_label": "Insurance & Surcharges",
+                        "title": "Declined Drivers Active in Fleet",
+                        "count": declined_active,
+                        "severity": "red",
+                        "details": [
+                            f"{declined_active} carrier-declined driver{'s' if declined_active != 1 else ''} still driving in Bekman's"
+                        ],
+                        "url": reverse("insurance:ops_dashboard") + "?tab=not_approved&filter=still_active",
+                        "cta_label": "Review",
+                    }
                 )
-            if open_count > 0:
-                dr_details.append(
-                    f"{open_count} open request{'s' if open_count != 1 else ''} pending checkoff"
-                )
-            if unaddressed_mismatches > 0:
-                dr_details.append(
-                    f"{unaddressed_mismatches} Curb vs. Bekman's mismatch{'es' if unaddressed_mismatches != 1 else ''}"
-                )
-            target_tab = (
-                "reconciliation"
-                if (open_count == 0 and unaddressed_mismatches > 0)
-                else "open"
-            )
-            attention_cards.append(
-                {
-                    "key": "driver_requests",
-                    "module_label": "Add / Remove Drivers",
-                    "title": "Add / Remove Drivers",
-                    "count": open_count + unaddressed_mismatches,
-                    "severity": "red" if (urgent_count > 0 or unaddressed_mismatches > 0) else "amber",
-                    "details": dr_details,
-                    "url": reverse("driver_requests:dashboard") + f"?tab={target_tab}",
-                    "cta_label": "Review",
-                }
-            )
 
-    if can_access_sms:
-        try:
-            failed_today_count = int(get_sms_failed_today_count())
-        except DatabaseError:
-            failed_today_count = 0
-        if failed_today_count > 0:
-            attention_cards.append(
-                {
-                    "key": "justcall_sms",
-                    "module_label": "JustCall SMS",
-                    "title": "JustCall SMS",
-                    "count": failed_today_count,
-                    "severity": "red",
-                    "details": [
-                        f"{failed_today_count} failed SMS deliver{'y' if failed_today_count == 1 else 'ies'} today"
-                    ],
-                    "url": reverse("sms:dashboard") + "?tab=logs&status=FAILED",
-                    "cta_label": "Review",
-                }
-            )
+            if open_ddc > 0 or watch_new > 0:
+                ins_details: list[str] = []
+                if open_ddc > 0:
+                    ins_details.append(
+                        f"{open_ddc} open DDC follow-up{'s' if open_ddc != 1 else ''}"
+                    )
+                if watch_new > 0:
+                    ins_details.append(
+                        f"{watch_new} watch-list driver{'s' if watch_new != 1 else ''} with new accidents"
+                    )
+                target_url = (
+                    reverse("insurance:ops_dashboard") + "?tab=peters_list&filter=new_accidents"
+                    if watch_new > 0
+                    else reverse("insurance:ops_dashboard") + "?tab=ddc&filter=open"
+                )
+                cards.append(
+                    {
+                        "key": "insurance_ops_alerts",
+                        "module_label": "Insurance & Surcharges",
+                        "title": "Insurance Ops Alerts",
+                        "count": open_ddc + watch_new,
+                        "severity": "amber",
+                        "details": ins_details,
+                        "url": target_url,
+                        "cta_label": "Review",
+                    }
+                )
 
-    if can_access_tif:
-        safe_sync_tif_enrollments_from_bekmans()
-        try:
-            tif_summary = get_tif_ops_scorecard_summary()
-        except DatabaseError:
-            tif_summary = {
-                "pending_app_count": 0,
-                "missing_payment_count": 0,
-                "overdue_hack_up_count": 0,
-                "total_count": 0,
-            }
-        pending_app = int(tif_summary.get("pending_app_count", 0))
-        missing_pay = int(tif_summary.get("missing_payment_count", 0))
-        overdue_hu = int(tif_summary.get("overdue_hack_up_count", 0))
-        tif_total = pending_app + missing_pay + overdue_hu
-        if tif_total > 0:
-            tif_details: list[str] = []
-            if pending_app > 0:
-                tif_details.append(
-                    f"{pending_app} WAV{'s' if pending_app != 1 else ''} pending TIF application"
-                )
-            if missing_pay > 0:
-                tif_details.append(
-                    f"{missing_pay} missing quarterly payment{'s' if missing_pay != 1 else ''} (>=750 trips)"
-                )
-            if overdue_hu > 0:
-                tif_details.append(
-                    f"{overdue_hu} overdue hack-up payout{'s' if overdue_hu != 1 else ''} (>45d)"
-                )
-            attention_cards.append(
-                {
-                    "key": "tif_payments",
-                    "module_label": "TIF Payments",
-                    "title": "TIF Payments",
-                    "count": tif_total,
-                    "severity": "red" if (missing_pay > 0 or overdue_hu > 0) else "amber",
-                    "details": tif_details,
-                    "url": reverse("tif:dashboard") + "?tab=tracker",
-                    "cta_label": "Review",
-                }
-            )
+        return cards
 
-    if can_access_csuite:
-        csuite_summary = get_csuite_medallion_ops_scorecard_summary()
-        csuite_gaps = int(csuite_summary.get("total_gaps", 0))
-        if csuite_gaps > 0:
-            csuite_details: list[str] = []
-            dist_setup = int(csuite_summary.get("dist_needs_setup", 0))
-            miss_own = int(csuite_summary.get("missing_ownership", 0))
-            bad_shares = int(csuite_summary.get("bad_ownership_shares", 0))
-            tif_miss = int(csuite_summary.get("tif_missing_wav", 0))
-            dep_open = int(csuite_summary.get("departed_open_records", 0))
-            if dist_setup > 0:
-                csuite_details.append(
-                    f"{dist_setup} medallion{'s' if dist_setup != 1 else ''} need distribution setup"
-                )
-            if miss_own > 0:
-                csuite_details.append(
-                    f"{miss_own} missing ownership split{'s' if miss_own != 1 else ''}"
-                )
-            if bad_shares > 0:
-                csuite_details.append(
-                    f"{bad_shares} ownership share mismatch{'es' if bad_shares != 1 else ''}"
-                )
-            if tif_miss > 0:
-                csuite_details.append(
-                    f"{tif_miss} active WAV{'s' if tif_miss != 1 else ''} missing TIF enrollment"
-                )
-            if dep_open > 0:
-                csuite_details.append(
-                    f"{dep_open} departed medallion{'s' if dep_open != 1 else ''} with open records"
-                )
-            attention_cards.append(
-                {
-                    "key": "csuite_medallion_sync",
-                    "module_label": "C-Suite Financials",
-                    "title": "C-Suite Medallion Sync",
-                    "count": csuite_gaps,
-                    "severity": "red" if csuite_summary.get("is_critical") else "amber",
-                    "details": csuite_details,
-                    "url": reverse("csuite:dashboard") + "?tab=medallions&filter=gaps",
-                    "cta_label": "Review",
-                }
-            )
-
-    if can_access_insurance_ops:
-        ins_ops_summary = get_insurance_ops_scorecard_summary()
-        declined_active = int(ins_ops_summary.get("declined_still_active_count", 0))
-        open_ddc = int(ins_ops_summary.get("open_ddc_count", 0))
-        watch_new = int(ins_ops_summary.get("watch_list_new_accidents_count", 0))
-
-        if declined_active > 0:
-            attention_cards.append(
-                {
-                    "key": "insurance_declined_active",
-                    "module_label": "Insurance & Surcharges",
-                    "title": "Declined Drivers Active in Fleet",
-                    "count": declined_active,
-                    "severity": "red",
-                    "details": [
-                        f"{declined_active} carrier-declined driver{'s' if declined_active != 1 else ''} still driving in Bekman's"
-                    ],
-                    "url": reverse("insurance:ops_dashboard") + "?tab=not_approved&filter=still_active",
-                    "cta_label": "Review",
-                }
-            )
-
-        if open_ddc > 0 or watch_new > 0:
-            ins_details: list[str] = []
-            if open_ddc > 0:
-                ins_details.append(
-                    f"{open_ddc} open DDC follow-up{'s' if open_ddc != 1 else ''}"
-                )
-            if watch_new > 0:
-                ins_details.append(
-                    f"{watch_new} watch-list driver{'s' if watch_new != 1 else ''} with new accidents"
-                )
-            target_url = (
-                reverse("insurance:ops_dashboard") + "?tab=peters_list&filter=new_accidents"
-                if watch_new > 0
-                else reverse("insurance:ops_dashboard") + "?tab=ddc&filter=open"
-            )
-            attention_cards.append(
-                {
-                    "key": "insurance_ops_alerts",
-                    "module_label": "Insurance & Surcharges",
-                    "title": "Insurance Ops Alerts",
-                    "count": open_ddc + watch_new,
-                    "severity": "amber",
-                    "details": ins_details,
-                    "url": target_url,
-                    "cta_label": "Review",
-                }
-            )
+    attention_cards = cached_call(
+        CACHE_NS_OPS_DASHBOARD,
+        f"cards:{perm_sig}",
+        _build_attention_cards,
+        timeout=60,
+    )
 
     context = {
         "attention_cards": attention_cards,

@@ -14,7 +14,9 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.core.cache_utils import invalidate_insurance_cache
 from apps.core.models import AuditLog
+from apps.core.pagination import paginate_items
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.models import CsuiteSettings
 from apps.insurance.forms import (
@@ -661,7 +663,9 @@ def ops_dashboard(request):
 
     if tab == "surcharges":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
-        context["board"] = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+        board = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+        context["board"] = board
+        context["surcharges_pg"] = paginate_items(board["rows"], request, per_page=50)
     elif tab == "ddc":
         filter_mode = (request.GET.get("filter") or "open").strip().lower()
         context["ddc"] = build_ddc_board(filter_mode=filter_mode, q=query)
@@ -669,7 +673,6 @@ def ops_dashboard(request):
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         context["not_approved"] = build_not_approved_board(filter_mode=filter_mode, q=query)
     elif tab == "accidents":
-        sync_accidents_from_bekmans()
         acc_sub = (request.GET.get("sub") or "summary").strip().lower()
         if acc_sub not in ACCIDENT_SUBS:
             acc_sub = "summary"
@@ -705,7 +708,6 @@ def ops_dashboard(request):
             }
         )
     elif tab == "peters_list":
-        sync_accidents_from_bekmans()
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         context["peters"] = build_peters_watch_list(filter_mode=filter_mode, q=query)
 
@@ -1205,6 +1207,7 @@ def accident_create(request):
 def accidents_sync_from_bekmans(request):
     """Manual Sync from Bekman's button for Accidents & Analytics (Ops EDIT)."""
     res = sync_accidents_from_bekmans(actor=request.user, write_audit=True)
+    invalidate_insurance_cache()
     if res.get("skipped"):
         messages.info(
             request,

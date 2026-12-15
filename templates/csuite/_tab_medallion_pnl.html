@@ -68,7 +68,7 @@
 <!-- Per-Medallion P&L Table -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-slate-900">Per-Medallion Weekly P&amp;L ({{ mp.rows|length }} medallions shown)</h2>
+        <h2 class="text-sm font-semibold text-slate-900">Per-Medallion Weekly P&amp;L ({{ medallion_pnl_pg.total_count }} medallions matched)</h2>
         <span class="text-xs font-mono font-semibold {% if tot.grand_total >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
             Filtered Net: ${{ tot.grand_total|floatformat:"2g" }}
         </span>
@@ -92,7 +92,7 @@
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-                {% for r in mp.rows %}
+                {% for r in medallion_pnl_pg.items %}
                     <tr class="hover:bg-slate-50 {% if r.grand_total < 0 %}bg-red-50/30{% endif %}">
                         <td class="px-3 py-2 font-mono font-bold text-slate-900">{{ r.medallion_no }}</td>
                         <td class="px-3 py-2 text-slate-600">{{ r.lender|default:"—" }}</td>
@@ -137,5 +137,6 @@
             {% endif %}
         </table>
     </div>
+    {% include "includes/_pagination_bar.html" with pg=medallion_pnl_pg label="medallions" %}
 </section>
 {% endwith %}

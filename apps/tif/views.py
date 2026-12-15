@@ -16,8 +16,10 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.core.cache_utils import invalidate_tif_cache
 from apps.core.models import AuditLog
 from apps.core.modules import has_module_access
+from apps.core.pagination import paginate_items
 from apps.core.permissions import (
     require_module_access,
     require_tif_settings_access,
@@ -288,7 +290,6 @@ def _payments_tab_context(request) -> dict:
 @require_GET
 def dashboard(request):
     """Main TIF Payments dashboard with Tracker, 750-Trip Pace, Bank ACH Payments, and Forecast tabs."""
-    safe_sync_tif_enrollments_from_bekmans()
     tab = (request.GET.get("tab") or "tracker").strip().lower()
     if tab not in VALID_TIF_TABS:
         tab = "tracker"
@@ -372,9 +373,12 @@ def dashboard(request):
         if pill and pill != "all":
             export_params["pill"] = pill
 
+        tracker_pg = paginate_items(rows, request, per_page=50)
+
         context.update(
             {
-                "tracker_rows": rows,
+                "tracker_rows": tracker_pg["items"],
+                "tracker_pg": tracker_pg,
                 "q_search": q_search,
                 "status_filter": status_filter,
                 "active_pill": pill,

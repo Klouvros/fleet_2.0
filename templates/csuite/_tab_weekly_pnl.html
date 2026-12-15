@@ -87,7 +87,7 @@
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                    {% for r in ws.rows_desc %}
+                    {% for r in weekly_pnl_pg.items %}
                         <tr class="hover:bg-slate-50">
                             <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
                                 <a href="{% url 'csuite:dashboard' %}?tab=weekly_report&week_end={{ r.week_end|date:'Y-m-d' }}" class="hover:underline">
@@ -134,6 +134,7 @@
                 </tbody>
             </table>
         </div>
+        {% include "includes/_pagination_bar.html" with pg=weekly_pnl_pg label="weeks" %}
     </section>
 
 {% elif weekly_pnl_sub == 'settlements' %}
