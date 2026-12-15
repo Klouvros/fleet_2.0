@@ -711,3 +711,74 @@ def test_batched_upsert_pos_receipt_summaries_and_weekly_fares(sync_writer_conn)
             cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries WHERE receipt_id IN (991001, 991002);")
             cur.execute("DELETE FROM pos_mirror.pos_weekly_fares WHERE week_end IN ('2026-12-06', '2026-12-13');")
         sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+def test_auxiliary_weekly_fares_heartbeat_never_masks_stale_pos_full_sync(seeded_pos_mirror):
+    from django.test import RequestFactory
+    from django.utils import timezone
+
+    from apps.balances.services import check_bekmans_sync_freshness
+    from apps.core.context_processors import pos_sync_status
+    from apps.notifications.services import _heartbeat_is_fresh
+    from apps.pos_mirror.models import PosSyncHeartbeat
+    from sync_worker.sync_pos import WEEKLY_FARES_JOB_NAME
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            # Auxiliary pos_weekly_fares row is brand new (NOW()), while primary pos_full_sync is 25m stale
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_sync_heartbeat (
+                    job_name, last_success_at, rows_synced, status, error_message
+                )
+                VALUES (%s, NOW(), 5, 'OK', NULL)
+                ON CONFLICT (job_name) DO UPDATE SET
+                    last_success_at = NOW(),
+                    rows_synced = 5,
+                    status = 'OK',
+                    error_message = NULL;
+                """,
+                (WEEKLY_FARES_JOB_NAME,),
+            )
+            cur.execute(
+                """
+                UPDATE pos_mirror.pos_sync_heartbeat
+                SET last_success_at = NOW() - INTERVAL '25 minutes', status = 'OK'
+                WHERE job_name = %s;
+                """,
+                (HEARTBEAT_JOB_NAME,),
+            )
+        seeded_pos_mirror.commit()
+
+        primary = PosSyncHeartbeat.get_primary()
+        assert primary is not None
+        assert primary.job_name == HEARTBEAT_JOB_NAME
+
+        ctx = pos_sync_status(RequestFactory().get("/ops/"))["pos_sync"]
+        assert ctx["status"] == "stale"
+        assert ctx["is_fresh"] is False
+        assert ctx["age_minutes"] >= 24
+
+        bal_ok, bal_reason = check_bekmans_sync_freshness()
+        assert bal_ok is False
+        assert "stale" in bal_reason.lower()
+
+        notif_ok, notif_reason = _heartbeat_is_fresh(timezone.now())
+        assert notif_ok is False
+        assert "stale" in notif_reason.lower()
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE pos_mirror.pos_sync_heartbeat
+                SET last_success_at = NOW(), status = 'OK'
+                WHERE job_name = %s;
+                """,
+                (HEARTBEAT_JOB_NAME,),
+            )
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_sync_heartbeat WHERE job_name = %s;",
+                (WEEKLY_FARES_JOB_NAME,),
+            )
+        seeded_pos_mirror.commit()

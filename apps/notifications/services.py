@@ -138,7 +138,7 @@ def send_configured_email(
 
 
 def _heartbeat_is_fresh(now) -> tuple[bool, str]:
-    heartbeat = PosSyncHeartbeat.objects.order_by("-last_success_at").first()
+    heartbeat = PosSyncHeartbeat.get_primary()
     if not heartbeat or not heartbeat.last_success_at:
         return False, "Bekman's sync heartbeat is missing."
     if (heartbeat.status or "").strip().upper() != "OK":

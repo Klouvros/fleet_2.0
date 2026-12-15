@@ -386,6 +386,8 @@ class PosWeeklyFare(models.Model):
 
 
 class PosSyncHeartbeat(models.Model):
+    PRIMARY_JOB_NAME = "pos_full_sync"
+
     id = models.AutoField(primary_key=True)
     job_name = models.CharField(max_length=100, unique=True)
     last_success_at = models.DateTimeField(null=True, blank=True)
@@ -399,6 +401,11 @@ class PosSyncHeartbeat(models.Model):
         ordering = ["-last_success_at"]
         verbose_name = "POS Sync Heartbeat"
         verbose_name_plural = "POS Sync Heartbeats"
+
+    @classmethod
+    def get_primary(cls):
+        """Return the primary 5-minute Bekman's full-sync heartbeat row (never auxiliary throttles)."""
+        return cls.objects.filter(job_name=cls.PRIMARY_JOB_NAME).first()
 
     def __str__(self) -> str:
         return f"{self.job_name} ({self.status})"

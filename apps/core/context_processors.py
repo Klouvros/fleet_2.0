@@ -32,7 +32,7 @@ def pos_sync_status(request):
     }
 
     try:
-        heartbeat = PosSyncHeartbeat.objects.order_by("-last_success_at").first()
+        heartbeat = PosSyncHeartbeat.get_primary()
     except (OperationalError, ProgrammingError):
         return default_context
 

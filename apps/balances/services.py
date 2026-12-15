@@ -121,10 +121,10 @@ def get_row_highlight(payment_status: str, cc_is_covering: bool) -> tuple[str, s
 
 
 def check_bekmans_sync_freshness(now=None) -> tuple[bool, str]:
-    """Verify PosSyncHeartbeat is OK and within SYNC_FRESHNESS_THRESHOLD_MINUTES."""
+    """Verify PosSyncHeartbeat (pos_full_sync) is OK and within SYNC_FRESHNESS_THRESHOLD_MINUTES."""
     current = now or timezone.now()
     try:
-        hb = PosSyncHeartbeat.objects.order_by("-last_success_at").first()
+        hb = PosSyncHeartbeat.get_primary()
     except DatabaseError as exc:
         return False, f"Bekman's mirror unavailable: {exc}"
     if not hb or not hb.last_success_at:
