@@ -62,7 +62,9 @@ from apps.insurance.services import (
     build_surcharge_medallion_board,
     compute_liability_summary,
     compute_wc_summary,
+    get_bekmans_accidents_sync_status,
     get_medallion_drawer_context,
+    sync_accidents_from_bekmans,
 )
 
 FINANCE_TABS = ("summary", "liability", "wc", "settings")
@@ -667,6 +669,7 @@ def ops_dashboard(request):
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         context["not_approved"] = build_not_approved_board(filter_mode=filter_mode, q=query)
     elif tab == "accidents":
+        sync_accidents_from_bekmans()
         acc_sub = (request.GET.get("sub") or "summary").strip().lower()
         if acc_sub not in ACCIDENT_SUBS:
             acc_sub = "summary"
@@ -688,6 +691,7 @@ def ops_dashboard(request):
                 "role_filter": role_f,
                 "cause_filter": cause_f,
                 "accident_status_choices": AccidentRecord.AccidentStatus.choices,
+                "bekmans_sync_status": get_bekmans_accidents_sync_status(),
                 "accidents": build_accidents_analytics(
                     date_from=date_from,
                     date_to=date_to,
@@ -701,6 +705,7 @@ def ops_dashboard(request):
             }
         )
     elif tab == "peters_list":
+        sync_accidents_from_bekmans()
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         context["peters"] = build_peters_watch_list(filter_mode=filter_mode, q=query)
 
@@ -1193,6 +1198,34 @@ def accident_create(request):
         audit_action="INSURANCE_ACCIDENT_LOGGED",
         label_fn=lambda o: f"Accident {o.accident_date} ({o.medallion_no or o.driver_hack})",
     )
+
+
+@insurance_ops_edit_required
+@require_POST
+def accidents_sync_from_bekmans(request):
+    """Manual Sync from Bekman's button for Accidents & Analytics (Ops EDIT)."""
+    res = sync_accidents_from_bekmans(actor=request.user, write_audit=True)
+    if res.get("skipped"):
+        messages.info(
+            request,
+            "No Bekman's accident records found in the POS mirror yet. "
+            "Run sync_pos.py to pull dbo.ACCIDENTS first.",
+        )
+    else:
+        messages.success(
+            request,
+            f"Synced {res['pos_total']} Bekman's accident records: "
+            f"{res['created']} new, {res['upgraded']} upgraded from workbook, "
+            f"{res['updated']} updated, {res['unchanged']} unchanged.",
+        )
+    next_tab = (request.POST.get("next_tab") or "accidents").strip().lower()
+    if next_tab not in ("accidents", "peters_list"):
+        next_tab = "accidents"
+    next_sub = (request.POST.get("next_sub") or "").strip().lower()
+    url = reverse("insurance:ops_dashboard") + f"?tab={next_tab}"
+    if next_tab == "accidents" and next_sub in ACCIDENT_SUBS:
+        url += f"&sub={next_sub}"
+    return redirect(url)
 
 
 @insurance_ops_edit_required
