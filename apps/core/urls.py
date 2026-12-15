@@ -26,4 +26,5 @@ urlpatterns = [
     path("sms/", include("apps.sms.urls")),
     path("tif/", include("apps.tif.urls")),
     path("finance/csuite/", include("apps.csuite.urls")),
+    path("", include("apps.insurance.urls")),
 ]

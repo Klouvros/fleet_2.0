@@ -58,8 +58,10 @@ class CsuiteSettings(models.Model):
         max_digits=5, decimal_places=2, default=Decimal("30.00")
     )
 
-    # TIF & Weekly Trailing Baselines (Phase 1 editable; Phase 2 connects weekly inputs live)
+    # TIF, Insurance & Weekly Trailing Baselines (Phase 1 editable; Phase 2 connects weekly inputs live)
     link_live_tif_forecast = models.BooleanField(default=False)
+    link_live_liability_insurance = models.BooleanField(default=False)
+    link_live_workers_comp = models.BooleanField(default=False)
     use_live_weekly_baselines = models.BooleanField(default=True)
     average_lease_weekly = models.DecimalField(
         max_digits=14, decimal_places=8, default=Decimal("964.03067020")
@@ -360,6 +362,8 @@ class RecurringLineItem(models.Model):
         LINKED_BASE_LEASE = "LINKED_BASE_LEASE", "Live: Base Lease / 3rd Party"
         LINKED_CC_PROCESSING = "LINKED_CC_PROCESSING", "Live: CC Processing"
         LINKED_FUTURE_CARS = "LINKED_FUTURE_CARS", "Live: Future Cars Capex"
+        LINKED_LIABILITY_INSURANCE = "LINKED_LIABILITY_INSURANCE", "Live: Liability Insurance"
+        LINKED_WORKERS_COMP = "LINKED_WORKERS_COMP", "Live: Workers' Comp"
 
     CATEGORY_CHOICES = [
         ("Medallion Income", "Medallion Income"),

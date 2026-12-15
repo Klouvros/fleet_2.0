@@ -1,0 +1,105 @@
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <!-- Base Rates & Commission Settings -->
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <h2 class="text-base font-semibold text-slate-900">Liability Base Rates &amp; Broker Commission</h2>
+        <p class="mt-1 text-xs text-slate-500 mb-4">
+            Regular base rates dynamically compute carrier surcharges per lease type. Net Liability / Car / Mo applies <span class="font-mono">1 &minus; Commission %</span>.
+        </p>
+
+        <form method="post" action="{% url 'insurance:save_settings' %}" class="space-y-4">
+            {% csrf_token %}
+            <fieldset {% if not can_edit %}disabled{% endif %} class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">MOD Base Rate ($/yr)</label>
+                    {{ settings_form.base_rate_mod }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">DOV Base Rate ($/yr)</label>
+                    {{ settings_form.base_rate_dov }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">MANAGER Base Rate ($/yr)</label>
+                    {{ settings_form.base_rate_manager }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">WKLY Base Rate ($/yr)</label>
+                    {{ settings_form.base_rate_wkly }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Default Base Rate ($/yr)</label>
+                    {{ settings_form.base_rate_default }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Broker Commission (%)</label>
+                    {{ settings_form.broker_commission_pct }}
+                </div>
+            </fieldset>
+
+            {% if can_edit %}
+                <div class="pt-2">
+                    <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                        Save Rates &amp; Commission
+                    </button>
+                </div>
+            {% endif %}
+        </form>
+    </section>
+
+    <!-- 1-Click C-Suite Live Links -->
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div>
+            <h2 class="text-base font-semibold text-slate-900">Live C-Suite Run-Rate P&amp;L Toggles</h2>
+            <p class="mt-1 text-xs text-slate-500">
+                When enabled, C-Suite Financials automatically pulls live net Liability Insurance and Workers' Comp totals instead of static workbook figures.
+            </p>
+        </div>
+
+        <div class="space-y-3">
+            <div class="rounded-lg border border-slate-200 p-4 flex items-center justify-between gap-4">
+                <div>
+                    <div class="text-sm font-semibold text-slate-900">Link Live Liability Insurance &rarr; C-Suite</div>
+                    <div class="text-xs text-slate-500 mt-0.5">
+                        Current Live Value: <span class="font-mono font-semibold text-slate-800">-${{ liab.monthly_net_per_car|floatformat:4 }}/car/mo</span>
+                    </div>
+                </div>
+                {% if can_edit %}
+                    <form method="post" action="{% url 'insurance:toggle_csuite_link' %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="target" value="liability">
+                        <button type="submit"
+                                class="px-3.5 py-2 rounded-lg text-xs font-semibold transition {% if csuite_cfg.link_live_liability_insurance %}bg-emerald-600 text-white hover:bg-emerald-700{% else %}bg-slate-100 text-slate-800 hover:bg-slate-200{% endif %}">
+                            {% if csuite_cfg.link_live_liability_insurance %}Linked (Click to Unlink){% else %}Enable Live Link{% endif %}
+                        </button>
+                    </form>
+                {% else %}
+                    <span class="px-2.5 py-1 rounded-full text-xs font-semibold {% if csuite_cfg.link_live_liability_insurance %}bg-emerald-100 text-emerald-800{% else %}bg-slate-100 text-slate-600{% endif %}">
+                        {% if csuite_cfg.link_live_liability_insurance %}Linked{% else %}Static{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+
+            <div class="rounded-lg border border-slate-200 p-4 flex items-center justify-between gap-4">
+                <div>
+                    <div class="text-sm font-semibold text-slate-900">Link Live Workers' Comp &rarr; C-Suite</div>
+                    <div class="text-xs text-slate-500 mt-0.5">
+                        Current Live Value: <span class="font-mono font-semibold text-slate-800">-${{ wc.total_wc_annual|floatformat:"2g" }}/yr</span>
+                    </div>
+                </div>
+                {% if can_edit %}
+                    <form method="post" action="{% url 'insurance:toggle_csuite_link' %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="target" value="wc">
+                        <button type="submit"
+                                class="px-3.5 py-2 rounded-lg text-xs font-semibold transition {% if csuite_cfg.link_live_workers_comp %}bg-emerald-600 text-white hover:bg-emerald-700{% else %}bg-slate-100 text-slate-800 hover:bg-slate-200{% endif %}">
+                            {% if csuite_cfg.link_live_workers_comp %}Linked (Click to Unlink){% else %}Enable Live Link{% endif %}
+                        </button>
+                    </form>
+                {% else %}
+                    <span class="px-2.5 py-1 rounded-full text-xs font-semibold {% if csuite_cfg.link_live_workers_comp %}bg-emerald-100 text-emerald-800{% else %}bg-slate-100 text-slate-600{% endif %}">
+                        {% if csuite_cfg.link_live_workers_comp %}Linked{% else %}Static{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </div>
+    </section>
+</div>

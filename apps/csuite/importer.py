@@ -676,6 +676,12 @@ def _classify_recurring_line(
 
     if "tif" in acct_lower:
         mode = RecurringLineItem.CalcMode.LINKED_TIF
+    elif acct_lower == "insurance: liability" or ("insurance" in acct_lower and "liability" in acct_lower):
+        mode = RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
+    elif acct_lower in ("insurance: workers comp", "insurance: workers' comp", "workers comp") or (
+        "workers comp" in acct_lower and "insurance" in acct_lower
+    ):
+        mode = RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
     elif "lease income" in acct_lower or ("weekly" in f_per_car.lower() and "inventory" not in acct_lower and "cc" not in acct_lower and "credit" not in acct_lower):
         mode = RecurringLineItem.CalcMode.LINKED_LEASE_INCOME
     elif "inventory" in acct_lower or cat_lower == "inventory":

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+
+{% block title %}Edit Surcharge &middot; {{ surcharge.medallion_no }}{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-2xl space-y-5">
+    <div class="flex items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{{ back_url }}" class="hover:underline">Insurance &amp; Surcharges</a> / Edit Surcharge
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Edit Surcharge &middot; {{ surcharge.medallion_no }}</h1>
+        </div>
+        <a href="{{ back_url }}" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back
+        </a>
+    </div>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+        <form method="post" class="space-y-4">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Medallion</label>
+                    {{ form.medallion_no }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Weekly Amount ($)</label>
+                    {{ form.weekly_amount }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Driver Name</label>
+                    {{ form.driver_name }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Driver Hack #</label>
+                    {{ form.driver_hack }}
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1.5">Reason Codes</label>
+                    <div class="flex flex-wrap gap-2">
+                        {% for code, lbl in reason_choices %}
+                            <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-300 bg-slate-50 text-xs cursor-pointer">
+                                <input type="checkbox" name="reason_codes" value="{{ code }}"
+                                       {% if code in form.initial.reason_codes or code in surcharge.reason_codes %}checked{% endif %}
+                                       class="h-3.5 w-3.5 rounded border-slate-300 text-slate-900">
+                                <span>{{ lbl }}</span>
+                            </label>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Reason Detail</label>
+                    {{ form.reason_detail }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Effective Date</label>
+                    {{ form.effective_date }}
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Expiration / Review Date</label>
+                    {{ form.expiration_date }}
+                </div>
+                <div class="flex items-center pt-4">
+                    <label class="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                        {{ form.is_new_quote_pending }}
+                        <span>Pending Carrier Quote</span>
+                    </label>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">New Quote Annual ($)</label>
+                    {{ form.new_quote_annual }}
+                </div>
+            </div>
+
+            <div class="pt-3 border-t border-slate-100 flex items-center gap-2">
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold">
+                    Save Changes
+                </button>
+                <a href="{{ back_url }}" class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+                    Cancel
+                </a>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

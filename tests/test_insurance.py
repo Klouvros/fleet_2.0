@@ -1,0 +1,650 @@
+from datetime import date, timedelta
+from decimal import Decimal
+import io
+import zipfile
+
+import pytest
+from django.contrib.auth.models import Group
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.urls import reverse
+
+from apps.core.models import AuditLog, StaffModuleAccess, User
+from apps.core.modules import get_operations_module_keys
+from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
+from apps.core.time_utils import eastern_today
+from apps.csuite.models import (
+    CsuiteSettings,
+    MedallionDistribution,
+    RecurringLineItem,
+)
+from apps.csuite.services import (
+    build_medallion_reconciliation_matrix,
+    compute_csuite_snapshot,
+)
+from apps.insurance.importers import (
+    extract_surcharge_reasons_and_expiration,
+    import_hereford_statement,
+    preload_insurance_workbook,
+    preload_wc_workbook,
+)
+from apps.insurance.models import (
+    InsuranceSettings,
+    LiabilityPolicy,
+    MedallionInsuranceLink,
+    MedallionSurcharge,
+    WorkersCompDueItem,
+    WorkersCompPolicy,
+)
+from apps.insurance.services import (
+    build_surcharge_medallion_board,
+    compute_liability_summary,
+    compute_wc_summary,
+    parse_bekmans_surcharge_note,
+)
+
+
+def _make_user(
+    username: str,
+    role: str = "Operations",
+    *,
+    is_superuser: bool = False,
+    has_finance_access: bool = False,
+    module_levels: dict[str, str] | None = None,
+    grant_all_ops: bool = False,
+) -> User:
+    group, _ = Group.objects.get_or_create(name=role)
+    user = User.objects.create_user(
+        username=username,
+        password="StrongPass#2026!",
+        user_type=User.UserType.STAFF,
+        is_active=True,
+        is_staff=is_superuser,
+        is_superuser=is_superuser,
+        has_finance_access=has_finance_access,
+    )
+    user.groups.add(group)
+    if grant_all_ops and not is_superuser:
+        for key in sorted(get_operations_module_keys()):
+            StaffModuleAccess.objects.update_or_create(
+                user=user,
+                module_key=key,
+                defaults={"access_level": ACCESS_EDIT},
+            )
+    if module_levels and not is_superuser:
+        for key, lvl in module_levels.items():
+            StaffModuleAccess.objects.update_or_create(
+                user=user,
+                module_key=key,
+                defaults={"access_level": lvl},
+            )
+    return user
+
+
+def _build_minimal_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
+    """Build a valid OOXML .xlsx archive in memory for streaming importer tests."""
+
+    def _col_letter(idx: int) -> str:
+        res = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
+        wb_sheets = []
+        rels = []
+        for s_idx, (name, rows) in enumerate(sheets, start=1):
+            rid = f"rId{s_idx}"
+            target = f"worksheets/sheet{s_idx}.xml"
+            wb_sheets.append(f'<sheet name="{name}" sheetId="{s_idx}" r:id="{rid}"/>')
+            rels.append(
+                f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>'
+            )
+            row_xml = []
+            for r_idx, row in enumerate(rows, start=1):
+                cells = []
+                for c_idx, val in enumerate(row):
+                    if val is None:
+                        continue
+                    ref = f"{_col_letter(c_idx)}{r_idx}"
+                    if isinstance(val, str):
+                        esc = val.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>')
+                    else:
+                        cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                row_xml.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+            zf.writestr(
+                f"xl/{target}",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f"<sheetData>{''.join(row_xml)}</sheetData></worksheet>",
+            )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f"<sheets>{''.join(wb_sheets)}</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f"{''.join(rels)}</Relationships>",
+        )
+    return buf.getvalue()
+
+
+# ============================================================================
+# 1. Split RBAC & Finance Gate Isolation
+# ============================================================================
+
+@pytest.mark.django_db
+def test_split_rbac_finance_gate_isolation_and_zero_finance_leak_on_ops(client, seeded_pos_mirror):
+    superuser = _make_user("ins_super", "Admin", is_superuser=True)
+    admin_no_fin = _make_user("ins_admin_nofin", "Admin", grant_all_ops=True)
+    ops_edit = _make_user(
+        "ins_ops_edit",
+        "Operations",
+        module_levels={"insurance_ops": ACCESS_EDIT},
+    )
+    ops_ro = _make_user(
+        "ins_ops_ro",
+        "Operations",
+        module_levels={"insurance_ops": ACCESS_READ_ONLY},
+    )
+    fin_ro = _make_user(
+        "ins_fin_ro",
+        "Operations",
+        has_finance_access=True,
+        module_levels={"insurance_finance": ACCESS_READ_ONLY},
+    )
+    fin_edit = _make_user(
+        "ins_fin_edit",
+        "Operations",
+        has_finance_access=True,
+        module_levels={"insurance_finance": ACCESS_EDIT},
+    )
+
+    # Seed realistic liability + WC spend so we can verify ZERO leak on /ops/insurance/
+    LiabilityPolicy.objects.create(
+        policy_number="CA00546001-01",
+        medallion_no="1A32",
+        insured_name="Harbor Cab Holdings",
+        lease_type="DOV",
+        annual_premium=Decimal("5457168.08"),
+    )
+    WorkersCompPolicy.objects.create(
+        policy_number="203WC09583",
+        insured_name="QML Fleet WC",
+        pay_plan="10PAY",
+        annual_premium=Decimal("1043180.00"),
+    )
+
+    fin_url = reverse("insurance:finance_dashboard")
+    upload_url = reverse("insurance:upload_statements")
+    ops_url = reverse("insurance:ops_dashboard")
+    create_sc_url = reverse("insurance:surcharge_create")
+    export_sc_url = reverse("insurance:export_surcharges")
+
+    # 1. Operations staff with insurance_ops=EDIT: full Surcharges access, 403 on Finance, zero finance secrets
+    client.force_login(ops_edit)
+    resp_ops = client.get(ops_url)
+    assert resp_ops.status_code == 200
+    ops_html = resp_ops.content.decode("utf-8")
+    assert "5,457,168" not in ops_html
+    assert "1,043,180" not in ops_html
+    assert "Broker Commission" not in ops_html
+    assert "9.0%" not in ops_html
+
+    assert client.get(reverse("insurance:surcharge_drawer", args=["1A32"])).status_code == 200
+    assert client.get(export_sc_url).status_code == 200
+    assert client.get(fin_url).status_code == 403
+    assert client.get(upload_url).status_code == 403
+    assert client.post(reverse("insurance:save_settings"), {}).status_code == 403
+
+    resp_add = client.post(
+        create_sc_url,
+        {
+            "medallion_no": "1A32",
+            "driver_hack": "5410001",
+            "driver_name": "Marcus Alvarez",
+            "reason_codes": ["PROBATION"],
+            "reason_detail": "Probation test",
+            "weekly_amount": "50.00",
+        },
+    )
+    assert resp_add.status_code == 302
+    sc = MedallionSurcharge.objects.get(medallion_no="1A32")
+    assert sc.weekly_amount == Decimal("50.00")
+
+    # 2. Operations staff with insurance_ops=READ_ONLY: 200 view/drawer/CSV, 403 on mutations
+    client.force_login(ops_ro)
+    assert client.get(ops_url).status_code == 200
+    assert client.get(reverse("insurance:surcharge_drawer", args=["1A32"])).status_code == 200
+    assert client.get(export_sc_url).status_code == 200
+    assert client.post(create_sc_url, {"medallion_no": "2B14", "weekly_amount": "25.00"}).status_code == 403
+    assert client.post(reverse("insurance:surcharge_end", args=[sc.pk]), {}).status_code == 403
+    assert client.get(fin_url).status_code == 403
+
+    # 3. Non-superuser Admin WITHOUT Finance Gate -> 403 on /ops/finance/insurance/
+    client.force_login(admin_no_fin)
+    assert client.get(fin_url).status_code == 403
+    assert client.get(upload_url).status_code == 403
+
+    # 4. Finance READ_ONLY -> 200 on all finance tabs & CSVs, 403 on uploads & settings POST
+    client.force_login(fin_ro)
+    for tab in ("summary", "liability", "wc", "settings"):
+        assert client.get(fin_url, {"tab": tab}).status_code == 200
+    assert client.get(reverse("insurance:export_liability")).status_code == 200
+    assert client.get(reverse("insurance:export_wc")).status_code == 200
+    assert client.get(upload_url).status_code == 403
+    assert client.post(reverse("insurance:save_settings"), {}).status_code == 403
+
+    # 5. Finance EDIT -> 200 on upload & settings save, 403 on Superuser-only workbook preload
+    client.force_login(fin_edit)
+    assert client.get(upload_url).status_code == 200
+    assert (
+        client.post(
+            reverse("insurance:save_settings"),
+            {
+                "base_rate_mod": "5551.00",
+                "base_rate_dov": "9671.00",
+                "base_rate_manager": "9671.00",
+                "base_rate_wkly": "11102.00",
+                "base_rate_default": "12325.00",
+                "broker_commission_pct": "9.00",
+            },
+        ).status_code
+        == 302
+    )
+    assert client.post(upload_url, {"action": "workbook_preview", "workbook_kind": "insurance_xlsx"}).status_code == 403
+
+    # 6. Superuser -> full access to Finance & Ops including workbook preloader
+    client.force_login(superuser)
+    assert client.get(fin_url).status_code == 200
+    assert client.get(ops_url).status_code == 200
+    assert "Preload Insurance.xlsx" in client.get(upload_url).content.decode("utf-8")
+
+
+# ============================================================================
+# 2. Financial Math, WC Due Formula & Live C-Suite Links
+# ============================================================================
+
+@pytest.mark.django_db
+def test_liability_wc_math_due_dates_csuite_live_link_and_medallions_matrix(seeded_pos_mirror):
+    cfg = InsuranceSettings.get_solo()
+    assert cfg.broker_commission_pct == Decimal("9.00")
+
+    # Seed Liability policy matching exact $9,994.8133 gross average -> 9% comm removed = $757.94/car/mo
+    LiabilityPolicy.objects.create(
+        policy_number="CA10000001-2026",
+        medallion_no="1A32",
+        insured_name="Harbor Cab",
+        lease_type="DOV",
+        annual_premium=Decimal("9994.81"),
+    )
+    liab = compute_liability_summary(cfg)
+    assert liab["active_count"] == 1
+    assert liab["avg_annual_premium"] == Decimal("9994.81")
+    assert liab["monthly_net_per_car"] == Decimal("757.9398")
+    assert round(liab["monthly_net_per_car"], 2) == Decimal("757.94")
+
+    # Changing commission % & base_rate_dov recalculates immediately
+    cfg.broker_commission_pct = Decimal("10.00")
+    cfg.base_rate_dov = Decimal("9000.00")
+    cfg.save()
+    liab2 = compute_liability_summary(cfg)
+    assert round(liab2["monthly_net_per_car"], 2) == Decimal("749.61")
+    assert liab2["rows"][0]["carrier_surcharge_annual"] == Decimal("994.81")
+
+    # Reset commission back to 9% for C-Suite link test
+    cfg.broker_commission_pct = Decimal("9.00")
+    cfg.save()
+
+    # WC Policy covering 2 medallions ($4,000 / 2 = $2,000/medallion)
+    WorkersCompPolicy.objects.create(
+        policy_number="203WC09583",
+        insured_name="QML Fleet WC",
+        pay_plan="10PAY",
+        annual_premium=Decimal("4000.00"),
+    )
+    MedallionInsuranceLink.objects.create(medallion_no="1A32", wc_policy_no="203WC09583", liability_policy_no="CA10000001")
+    MedallionInsuranceLink.objects.create(medallion_no="2B14", wc_policy_no="203WC09583")
+
+    wc = compute_wc_summary()
+    assert wc["active_count"] == 1
+    assert wc["total_wc_annual"] == Decimal("4000.00")
+    assert wc["policy_rows"][0]["linked_medallion_count"] == 2
+    assert wc["policy_rows"][0]["price_per_medallion"] == Decimal("2000.00")
+    assert wc["missing_wc_count"] >= 1
+
+    # WC Due computed_due_date: future eff_date vs past eff_date
+    today = eastern_today()
+    future_item = WorkersCompDueItem.objects.create(
+        policy_number="203WC09583",
+        eff_date=today + timedelta(days=20),
+        pol_annual=Decimal("4000.00"),
+        paid_amt=Decimal("0.00"),
+    )
+    assert future_item.computed_due_date == today + timedelta(days=19)
+
+    past_eff = today - timedelta(days=60)
+    past_item = WorkersCompDueItem.objects.create(
+        policy_number="203WC09583",
+        eff_date=past_eff,
+        pol_annual=Decimal("3650.00"),
+        paid_amt=Decimal("-1000.00"),  # (-1000 / 3650) * -365 = +100 days - 15 = +85 days
+    )
+    assert past_item.computed_due_date == past_eff + timedelta(days=85)
+
+    # Live C-Suite link test (static vs linked)
+    for med in ("1A32", "2B14"):
+        MedallionDistribution.objects.create(medallion_no=med, monthly_distribution=Decimal("1000.00"))
+    RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Insurance: Liability",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE,
+        per_car_amount=Decimal("-700.0000"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20,
+        account="Insurance: Workers Comp",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_WORKERS_COMP,
+        annual_amount=Decimal("-999999.00"),
+    )
+
+    cs_cfg = CsuiteSettings.get_solo()
+    cs_cfg.link_live_liability_insurance = False
+    cs_cfg.link_live_workers_comp = False
+    cs_cfg.save()
+    snap_static = compute_csuite_snapshot()
+    by_acct_s = {r["account"]: r for r in snap_static["budget"]["rows"]}
+    assert by_acct_s["Insurance: Liability"]["per_car"] == Decimal("-700.00")
+    assert by_acct_s["Insurance: Workers Comp"]["annual"] == Decimal("-999999.00")
+
+    cs_cfg.link_live_liability_insurance = True
+    cs_cfg.link_live_workers_comp = True
+    cs_cfg.save()
+    snap_live = compute_csuite_snapshot()
+    by_acct_l = {r["account"]: r for r in snap_live["budget"]["rows"]}
+    assert by_acct_l["Insurance: Liability"]["per_car"] == Decimal("-757.94")
+    assert by_acct_l["Insurance: Workers Comp"]["annual"] == Decimal("-4000.00")
+
+    # C-Suite Fleet Medallions matrix surfaces Insurance coverage & missing policy flags
+    matrix = build_medallion_reconciliation_matrix(filter_mode="all")
+    by_med = {r["medallion_no"]: r for r in matrix["rows"]}
+    assert by_med["1A32"]["liability_policy"] is not None
+    assert by_med["1A32"]["wc_policy"] is not None
+    assert by_med["1A32"]["missing_liability_policy"] is False
+    assert by_med["3C47"]["missing_liability_policy"] is True
+    assert by_med["3C47"]["missing_wc_policy"] is True
+
+
+# ============================================================================
+# 3. Bekman's Note Parser & Medallion-First Surcharges Exception Board
+# ============================================================================
+
+def test_parse_bekmans_surcharge_note_patterns_and_stacked_amounts():
+    # Stacked manager + probation with typo SURCAHRGE
+    res1 = parse_bekmans_surcharge_note(
+        "WEEKLY LEASE $765; INCLUDES $35 MANAGER INSURANCE SURCHARGE + $50 PROBATION SURCAHRGE"
+    )
+    assert res1["detected"] is True
+    assert res1["amounts"] == [Decimal("35.00"), Decimal("50.00")]
+    assert res1["total_weekly"] == Decimal("85.00")
+
+    # EXTRA INSURANCE phrasing
+    res2 = parse_bekmans_surcharge_note("EXTRA INSURANCE FOR INEXP DRIVER $50")
+    assert res2["total_weekly"] == Decimal("50.00")
+
+    # 2 OR 3 DRIVER & PKD phrasing
+    res3 = parse_bekmans_surcharge_note("2 OR 3 DRIVER $50 AND PKD $40 SURCHARGE")
+    assert res3["total_weekly"] == Decimal("90.00")
+
+    # Regular non-surcharge lease / deposit text -> $0
+    res4 = parse_bekmans_surcharge_note("WEEKLY LEASE $765 DEPOSIT $1000")
+    assert res4["detected"] is False
+    assert res4["total_weekly"] == Decimal("0.00")
+
+
+@pytest.mark.django_db
+def test_surcharge_board_exception_filters_and_embedded_date_extraction(seeded_pos_mirror):
+    today = eastern_today()
+
+    # Embedded date & reason extraction
+    codes1, dt1 = extract_surcharge_reasons_and_expiration("inexp 0712/27 + PKD")
+    assert "INEXPERIENCED" in codes1 and "PKD" in codes1
+    assert dt1 == date(2027, 7, 12)
+    codes2, dt2 = extract_surcharge_reasons_and_expiration("probation 12/12/26")
+    assert "PROBATION" in codes2
+    assert dt2 == date(2026, 12, 12)
+
+    # 1A32: carrier surcharged ($13,000 vs $9,671 DOV -> +$3,329/yr), QML bills only $20/wk ($1,040/yr) -> under_charged
+    #       Also Bekman's note has $0 -> MISSING_IN_BEKMANS; expiration in 10 days -> expiring_soon
+    LiabilityPolicy.objects.create(
+        policy_number="CA1A320001-01",
+        medallion_no="1A32",
+        lease_type="DOV",
+        annual_premium=Decimal("13000.00"),
+    )
+    MedallionSurcharge.objects.create(
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        reason_codes=["INEXPERIENCED"],
+        weekly_amount=Decimal("20.00"),
+        expiration_date=today + timedelta(days=10),
+    )
+
+    # 2B14: carrier NOT surcharged ($9,671 base), QML bills $50/wk for AT_FAULT_ACCIDENT -> should_not_be_surcharged
+    #       Tag a driver hack who switched to 3C47 (5410003) -> driver_switched_or_left!
+    LiabilityPolicy.objects.create(
+        policy_number="CA2B140001-01",
+        medallion_no="2B14",
+        lease_type="DOV",
+        annual_premium=Decimal("9671.00"),
+    )
+    MedallionSurcharge.objects.create(
+        medallion_no="2B14",
+        driver_hack="5410003",
+        driver_name="David Mensah",
+        reason_codes=["AT_FAULT_ACCIDENT"],
+        weekly_amount=Decimal("50.00"),
+    )
+
+    # 3C47: Bekman's note has $50 surcharge, Fleet 2.0 has 0 -> UNLOGGED_IN_FLEET2
+    MedallionInsuranceLink.objects.create(
+        medallion_no="3C47",
+        bekmans_lease_note="INCLUDES $50 INSURANCE SURCHARGE",
+    )
+
+    board_all = build_surcharge_medallion_board(filter_mode="all", as_of=today)
+    by_med = {r["medallion_no"]: r for r in board_all["rows"]}
+
+    assert by_med["1A32"]["under_charged"] is True
+    assert by_med["1A32"]["expiring_soon"] is True
+    assert by_med["1A32"]["cross_check_status"] == "MISSING_IN_BEKMANS"
+
+    assert by_med["2B14"]["should_not_be_surcharged"] is True
+    assert by_med["2B14"]["driver_switched_or_left"] is True
+    assert any("3C47" in msg for msg in by_med["2B14"]["driver_switch_alerts"])
+
+    assert by_med["3C47"]["cross_check_status"] == "UNLOGGED_IN_FLEET2"
+    assert by_med["3C47"]["bekmans_mismatch"] is True
+
+    # Filter modes return exact subsets
+    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="under_charged", as_of=today)["rows"]] == ["1A32"]
+    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="driver_switched", as_of=today)["rows"]] == ["2B14"]
+    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="expiring", as_of=today)["rows"]] == ["1A32"]
+
+
+# ============================================================================
+# 4. 1-Click Hereford Statement Uploader & Multi-Sheet Workbook Preloaders
+# ============================================================================
+
+@pytest.mark.django_db
+def test_hereford_csv_statement_uploader_and_workbook_preloaders_are_idempotent(client, tmp_path):
+    superuser = _make_user("ins_imp_super", "Admin", is_superuser=True)
+
+    # 1. Hereford Liability CSV (Dry-Run -> Commit -> Deactivate Missing)
+    liab_csv = (
+        "Policy Number,Insured,TOTAL ANNUAL PREMIUM,Medallion,Lease Type\n"
+        "CA90000001-2026,Alpha Cab,10500.00,1A32,DOV\n"
+        "CA90000002-2026,Beta Cab,11500.00,2B14,WKLY\n"
+    ).encode("utf-8")
+    dry_l = import_hereford_statement(liab_csv, "hereford_liab.csv", dry_run=True)
+    assert dry_l["statement_type"] == "liability"
+    assert dry_l["parsed_count"] == 2
+    assert LiabilityPolicy.objects.count() == 0
+
+    res_l = import_hereford_statement(liab_csv, "hereford_liab.csv", dry_run=False, actor=superuser)
+    assert res_l["after_total_annual"] == Decimal("22000.00")
+    assert LiabilityPolicy.objects.filter(is_active=True).count() == 2
+
+    # 2. Hereford WC Policy CSV
+    wc_csv = (
+        "POLICY,INSURED_NAME,PAY_PLAN,POL_ANNUAL\n"
+        "203WC11111,QML WC 1,10PAY,50000.00\n"
+        "203WC22222,QML WC 2,FULL,25000.00\n"
+    ).encode("utf-8")
+    res_wc = import_hereford_statement(wc_csv, "hereford_wc.csv", dry_run=False, actor=superuser)
+    assert res_wc["statement_type"] == "wc_policy"
+    assert res_wc["after_total_annual"] == Decimal("75000.00")
+    assert WorkersCompPolicy.objects.count() == 2
+
+    # 3. Hereford WC Due CSV preserves resolved history on re-upload
+    resolved_old = WorkersCompDueItem.objects.create(
+        policy_number="203WC99999",
+        insured_name="Historical Paid Policy",
+        asof_due_amt=Decimal("500.00"),
+        is_resolved=True,
+    )
+    due_csv = (
+        "POLICY,INSURED_NAME,EFF_Date,PAY_PLAN,POL_ANNUAL,PAID_AMT,ASOF_DUE_AMT,PolTotalDue,CAN_DATE,CAN_PEND\n"
+        "203WC11111,QML WC 1,2026-01-01,10PAY,50000.00,-10000.00,5000.00,40000.00,2026-12-30,PENDING\n"
+    ).encode("utf-8")
+    res_due = import_hereford_statement(due_csv, "hereford_due.csv", dry_run=False, actor=superuser)
+    assert res_due["statement_type"] == "wc_due"
+    assert res_due["after_count"] == 1
+    assert res_due["pending_cancellations"] == 1
+    assert WorkersCompDueItem.objects.filter(pk=resolved_old.pk, is_resolved=True).exists()
+
+    # 4. Multi-sheet Insurance.xlsx & Workers Comp Policies.xlsx preloaders + CLI commands
+    ins_xlsx = _build_minimal_xlsx(
+        [
+            (
+                "Insurance Policies",
+                [
+                    ["Policy Number", "Insured", "TOTAL ANNUAL PREMIUM"],
+                    ["CA88888881-2026", "Gamma Cab", 12000.00],
+                ],
+            ),
+            (
+                "Fleet Medallion Insurance Polic",
+                [
+                    ["Medallion", "Ins Policy", "Lease Type"],
+                    ["3C47", "CA88888881-2026", "DOV"],
+                ],
+            ),
+            (
+                "All Current Drivers",
+                [
+                    ["Medallion", "Driver Name", "Hack", "Note"],
+                    ["3C47", "David Mensah", "5410003", "INCLUDES $50 PROBATION SURCHARGE"],
+                ],
+            ),
+            (
+                "SURCHARGES_QML",
+                [
+                    ["Medallion", "Driver", "Hack", "Weekly Amount", "Reason"],
+                    ["3C47", "David Mensah", "5410003", 50.00, "probation 12/12/26"],
+                ],
+            ),
+            (
+                "Sheet37",
+                [
+                    ["Total Annual", 12000.00],
+                    ["Net Monthly Per Car", 910.00],
+                ],
+            ),
+        ]
+    )
+    ins_path = tmp_path / "Insurance.xlsx"
+    ins_path.write_bytes(ins_xlsx)
+
+    dry_ins = preload_insurance_workbook(ins_path, dry_run=True)
+    assert dry_ins["counts"]["liability_policies"] == 1
+    assert dry_ins["counts"]["surcharges"] == 1
+    assert dry_ins["workbook_benchmark"]["monthly_net_per_car"] == Decimal("910.0000")
+
+    preload_insurance_workbook(ins_path, dry_run=False, actor=superuser)
+    preload_insurance_workbook(ins_path, dry_run=False, actor=superuser)  # Idempotent!
+    assert MedallionSurcharge.objects.filter(medallion_no="3C47").count() == 1
+    sc_3c47 = MedallionSurcharge.objects.get(medallion_no="3C47")
+    assert sc_3c47.expiration_date == date(2026, 12, 12)
+    assert "PROBATION" in sc_3c47.reason_codes
+
+    wc_xlsx = _build_minimal_xlsx(
+        [
+            (
+                "WC WORKSHEET",
+                [
+                    ["POLICY", "INSURED_NAME", "PAY_PLAN", "POL_ANNUAL", None, None, None, 60000.00],
+                    ["203WC33333", "Delta WC", "10PAY", 60000.00],
+                ],
+            ),
+            (
+                "FLEET INFO",
+                [
+                    ["Medallion", "WC Policy"],
+                    ["3C47", "203WC33333"],
+                ],
+            ),
+        ]
+    )
+    wc_path = tmp_path / "Workers_Comp_Policies.xlsx"
+    wc_path.write_bytes(wc_xlsx)
+
+    preload_wc_workbook(wc_path, dry_run=False, actor=superuser)
+    assert WorkersCompPolicy.objects.filter(policy_number="203WC33333").exists()
+    assert MedallionInsuranceLink.objects.get(medallion_no="3C47").wc_policy_no == "203WC33333"
+
+    # CLI dry-run commands run cleanly
+    call_command("import_insurance_workbook", str(ins_path), "--dry-run")
+    call_command("import_wc_workbook", str(wc_path), "--dry-run")
+
+    # Web 2-step upload preview -> commit via Django test client
+    client.force_login(superuser)
+    upload_url = reverse("insurance:upload_statements")
+    upload_file = SimpleUploadedFile("liab_web.csv", liab_csv, content_type="text/csv")
+    prev_resp = client.post(upload_url, {"action": "statement_preview", "statement_type": "auto", "statement_file": upload_file})
+    assert prev_resp.status_code == 200
+    token = client.session["ins_stmt_staged_token"]
+    commit_resp = client.post(
+        upload_url,
+        {"action": "statement_commit", "staged_token": token, "staged_ext": ".csv", "statement_type": "liability"},
+    )
+    assert commit_resp.status_code == 302
+    assert AuditLog.objects.filter(module="insurance_finance", action="INSURANCE_LIABILITY_STATEMENT_IMPORTED").exists()
