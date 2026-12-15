@@ -362,6 +362,40 @@ def toggle_live_tif(request):
     return redirect(reverse("csuite:dashboard") + f"?tab={next_tab}")
 
 
+@csuite_edit_required
+@require_POST
+def toggle_live_insurance(request):
+    """1-click toggle for live Liability Insurance or Workers' Comp links into C-Suite Run-Rate P&L."""
+    target = (request.POST.get("target") or "").strip().lower()
+    if target not in ("liability", "wc"):
+        messages.error(request, "Invalid insurance link target.")
+        return redirect(reverse("csuite:dashboard") + "?tab=growth")
+
+    cfg = CsuiteSettings.get_solo()
+    field_name = "link_live_liability_insurance" if target == "liability" else "link_live_workers_comp"
+    old_val = bool(getattr(cfg, field_name))
+    new_val = not old_val
+    setattr(cfg, field_name, new_val)
+    cfg.updated_by = request.user
+    with transaction.atomic():
+        cfg.save(update_fields=[field_name, "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="csuite",
+            record_id="csuite_settings",
+            action="CSUITE_INSURANCE_LINK_TOGGLED",
+            diff_json={field_name: {"old": old_val, "new": new_val}},
+        )
+
+    label = "Liability Insurance" if target == "liability" else "Workers' Comp"
+    state = "Linked to Live Insurance Financials" if new_val else "Using Static Workbook Budget"
+    messages.success(request, f"C-Suite {label} P&L line updated: {state}.")
+    next_url = (request.POST.get("next_url") or "").strip()
+    if next_url.startswith("/ops/"):
+        return redirect(next_url)
+    return redirect(reverse("csuite:dashboard") + "?tab=growth")
+
+
 # ============================================================================
 # Superuser-Only Streaming Workbook Importer
 # ============================================================================

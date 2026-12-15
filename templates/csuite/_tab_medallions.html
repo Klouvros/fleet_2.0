@@ -104,6 +104,7 @@
                     <th class="px-4 py-2.5">Distribution</th>
                     <th class="px-4 py-2.5">Ownership</th>
                     <th class="px-4 py-2.5">TIF (WAV)</th>
+                    <th class="px-4 py-2.5">Insurance (Liab / WC)</th>
                     <th class="px-4 py-2.5">Loans</th>
                     <th class="px-4 py-2.5">Contract</th>
                     <th class="px-4 py-2.5 text-right">Status &amp; Quick Fix</th>
@@ -177,6 +178,23 @@
                                 <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">WAV Missing TIF</span>
                             {% else %}
                                 <span class="text-slate-400">N/A</span>
+                            {% endif %}
+                        </td>
+
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% if row.liability_policy %}
+                                <div class="font-mono text-slate-800">L: {{ row.liability_policy.derived_policy }}</div>
+                            {% elif row.missing_liability_policy %}
+                                <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Missing Liab</span>
+                            {% else %}
+                                <div class="text-slate-400">L: —</div>
+                            {% endif %}
+                            {% if row.wc_policy %}
+                                <div class="font-mono text-slate-600">WC: {{ row.wc_policy.policy_number }}</div>
+                            {% elif row.missing_wc_policy %}
+                                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Missing WC</span>
+                            {% else %}
+                                <div class="text-slate-400">WC: —</div>
                             {% endif %}
                         </td>
 
@@ -270,7 +288,7 @@
                     </tr>
                 {% empty %}
                     <tr>
-                        <td colspan="8" class="px-5 py-10 text-center text-sm text-slate-500">
+                        <td colspan="9" class="px-5 py-10 text-center text-sm text-slate-500">
                             No medallions match this filter.
                         </td>
                     </tr>

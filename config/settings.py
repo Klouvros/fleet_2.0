@@ -77,6 +77,7 @@ INSTALLED_APPS = [
     "apps.sms.apps.SmsConfig",
     "apps.tif.apps.TifConfig",
     "apps.csuite.apps.CsuiteConfig",
+    "apps.insurance.apps.InsuranceConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+
+{% block title %}Upload Insurance Statements &middot; Fleet 2.0 Finance{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-5xl space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'insurance:finance_dashboard' %}" class="hover:underline">Insurance Financials</a> / Upload Statements
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">1-Click Hereford Statement Uploader</h1>
+            <p class="text-sm text-slate-500 mt-0.5">
+                Upload recurring Hereford CSV/XLSX statements with instant Dry-Run Preview before committing.
+            </p>
+        </div>
+        <a href="{% url 'insurance:finance_dashboard' %}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50">
+            Back to Insurance Financials
+        </a>
+    </div>
+
+    <!-- Statement Preview Banner (Step 2) -->
+    {% if statement_preview %}
+        <section class="bg-emerald-50/70 rounded-xl border border-emerald-200 p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">DRY-RUN PREVIEW</span>
+                    <h2 class="text-lg font-bold text-slate-900 mt-1">{{ statement_preview.statement_label }} &mdash; {{ staged_filename }}</h2>
+                </div>
+                <form method="post" class="flex items-center gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="statement_commit">
+                    <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                    <input type="hidden" name="staged_ext" value="{{ staged_ext }}">
+                    <input type="hidden" name="statement_type" value="{{ staged_stmt_type }}">
+                    <input type="hidden" name="deactivate_missing" value="{% if staged_deactivate %}1{% else %}0{% endif %}">
+                    <button type="submit" class="px-5 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold">
+                        Confirm &amp; Commit Statement
+                    </button>
+                    <a href="{% url 'insurance:upload_statements' %}" class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+                        Cancel
+                    </a>
+                </form>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+                <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                    <div class="text-xs text-slate-500">Rows Parsed</div>
+                    <div class="font-mono text-lg font-bold text-slate-900">{{ statement_preview.parsed_count }}</div>
+                </div>
+                <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                    <div class="text-xs text-slate-500">Before &rarr; After Count</div>
+                    <div class="font-mono text-lg font-bold text-slate-900">{{ statement_preview.before_count }} &rarr; {{ statement_preview.after_count }}</div>
+                </div>
+                {% if statement_preview.statement_type == 'wc_due' %}
+                    <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                        <div class="text-xs text-slate-500">Total ASOF Due</div>
+                        <div class="font-mono text-lg font-bold text-red-700">${{ statement_preview.total_asof_due|floatformat:"2g" }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                        <div class="text-xs text-slate-500">Pending Cancellations</div>
+                        <div class="font-mono text-lg font-bold text-amber-800">{{ statement_preview.pending_cancellations }}</div>
+                    </div>
+                {% else %}
+                    <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                        <div class="text-xs text-slate-500">Annual Total Delta</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">${{ statement_preview.delta_annual|floatformat:"2g" }}</div>
+                        <div class="text-[11px] text-slate-500">${{ statement_preview.before_total_annual|floatformat:"0g" }} &rarr; ${{ statement_preview.after_total_annual|floatformat:"0g" }}</div>
+                    </div>
+                    {% if statement_preview.statement_type == 'liability' %}
+                        <div class="bg-white rounded-lg border border-emerald-200 p-3">
+                            <div class="text-xs text-slate-500">Net / Car / Mo</div>
+                            <div class="font-mono text-lg font-bold text-emerald-800">
+                                ${{ statement_preview.before_monthly_net_per_car|floatformat:2 }} &rarr; ${{ statement_preview.after_monthly_net_per_car|floatformat:2 }}
+                            </div>
+                        </div>
+                    {% endif %}
+                {% endif %}
+            </div>
+        </section>
+    {% endif %}
+
+    <!-- Workbook Preview Banner (Superuser Step 2) -->
+    {% if workbook_preview %}
+        <section class="bg-indigo-50/70 rounded-xl border border-indigo-200 p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-800">SUPERUSER WORKBOOK PREVIEW</span>
+                    <h2 class="text-lg font-bold text-slate-900 mt-1">{{ staged_filename }}</h2>
+                    <div class="text-xs text-slate-500 mt-0.5">Loaded sheets: {{ workbook_preview.loaded_sheets|join:", " }}</div>
+                </div>
+                <form method="post" class="flex items-center gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="workbook_commit">
+                    <input type="hidden" name="workbook_kind" value="{{ staged_mode }}">
+                    <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                    <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold">
+                        Confirm &amp; Commit Workbook
+                    </button>
+                    <a href="{% url 'insurance:upload_statements' %}" class="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700">
+                        Cancel
+                    </a>
+                </form>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+                {% if staged_mode == 'insurance_xlsx' %}
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Liability Policies</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.liability_policies }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Medallion Links / WC Due / Surcharges</div>
+                        <div class="font-mono text-base font-bold text-slate-900">
+                            {{ workbook_preview.counts.medallion_links }} / {{ workbook_preview.counts.wc_due_items }} / {{ workbook_preview.counts.surcharges }}
+                        </div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Projected Gross Liability</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">${{ workbook_preview.projected.total_annual_premium|floatformat:"2g" }}</div>
+                        {% if workbook_preview.workbook_benchmark.total_annual_premium %}
+                            <div class="text-[11px] text-indigo-700">Sheet37: ${{ workbook_preview.workbook_benchmark.total_annual_premium|floatformat:"2g" }}</div>
+                        {% endif %}
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Projected Net / Car / Mo</div>
+                        <div class="font-mono text-lg font-bold text-emerald-800">${{ workbook_preview.projected.monthly_net_per_car|floatformat:4 }}</div>
+                        {% if workbook_preview.workbook_benchmark.monthly_net_per_car %}
+                            <div class="text-[11px] text-indigo-700">Sheet37: ${{ workbook_preview.workbook_benchmark.monthly_net_per_car|floatformat:4 }}</div>
+                        {% endif %}
+                    </div>
+                {% else %}
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">WC Policies</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.wc_policies }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3">
+                        <div class="text-xs text-slate-500">Fleet Medallion Links</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">{{ workbook_preview.counts.linked_medallions }} / {{ workbook_preview.counts.fleet_links }}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-indigo-200 p-3 sm:col-span-2">
+                        <div class="text-xs text-slate-500">Projected Total WC Annual</div>
+                        <div class="font-mono text-lg font-bold text-slate-900">${{ workbook_preview.projected.total_wc_annual|floatformat:"2g" }}</div>
+                        {% if workbook_preview.workbook_benchmark.total_wc_annual %}
+                            <div class="text-[11px] text-indigo-700">WC WORKSHEET!H1: ${{ workbook_preview.workbook_benchmark.total_wc_annual|floatformat:"2g" }}</div>
+                        {% endif %}
+                    </div>
+                {% endif %}
+            </div>
+        </section>
+    {% endif %}
+
+    <!-- Step 1: Hereford Statement Upload Form -->
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <h2 class="text-base font-semibold text-slate-900">Upload Hereford Statement (.csv or .xlsx)</h2>
+        <p class="text-xs text-slate-500 mt-1 mb-4">
+            Supports Hereford Liability Policy Statement, Workers' Comp Policy Statement, and Workers' Comp Due Statement (auto-detected from column headers).
+        </p>
+
+        <form method="post" enctype="multipart/form-data" class="space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="statement_preview">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Statement Type</label>
+                    <select name="statement_type" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                        <option value="auto">Auto-Detect from Headers</option>
+                        <option value="liability">Hereford Liability Policy Statement</option>
+                        <option value="wc_policy">Hereford Workers' Comp Policy Statement</option>
+                        <option value="wc_due">Hereford Workers' Comp Due Statement</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Statement File (.csv / .xlsx)</label>
+                    <input type="file" name="statement_file" accept=".csv,.xlsx" required
+                           class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+                </div>
+            </div>
+            <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input type="checkbox" name="deactivate_missing" value="1" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                <span>Mark omitted policies inactive (full snapshot replacement for Liability / WC Policy statements)</span>
+            </label>
+            <div>
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold">
+                    Preview Statement
+                </button>
+            </div>
+        </form>
+    </section>
+
+    <!-- Superuser-Only Initial Workbook Preloaders -->
+    {% if is_superuser %}
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div>
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-900 text-white">SUPERUSER ONLY</span>
+                <h2 class="text-base font-semibold text-slate-900 mt-1.5">Initial Full Workbook Preloaders</h2>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    Idempotently preload baseline multi-sheet workbooks with Sheet37 / WC WORKSHEET!H1 dry-run comparison before commit.
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <form method="post" enctype="multipart/form-data" class="rounded-lg border border-slate-200 p-4 space-y-3 bg-slate-50/50">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="workbook_preview">
+                    <input type="hidden" name="workbook_kind" value="insurance_xlsx">
+                    <div class="text-sm font-semibold text-slate-900">Preload Insurance.xlsx</div>
+                    <p class="text-xs text-slate-500">Imports Liability Policies, Medallion Links, WC Due, Current Drivers fallback notes, and structured Surcharges.</p>
+                    <input type="file" name="workbook_file" accept=".xlsx" required class="w-full text-xs">
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold">
+                        Dry-Run Preview Insurance.xlsx
+                    </button>
+                </form>
+
+                <form method="post" enctype="multipart/form-data" class="rounded-lg border border-slate-200 p-4 space-y-3 bg-slate-50/50">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="workbook_preview">
+                    <input type="hidden" name="workbook_kind" value="wc_xlsx">
+                    <div class="text-sm font-semibold text-slate-900">Preload Workers Comp Policies.xlsx</div>
+                    <p class="text-xs text-slate-500">Imports WC WORKSHEET policies (197) and FLEET INFO medallion &rarr; WC policy links (545).</p>
+                    <input type="file" name="workbook_file" accept=".xlsx" required class="w-full text-xs">
+                    <button type="submit" class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold">
+                        Dry-Run Preview WC Workbook
+                    </button>
+                </form>
+            </div>
+        </section>
+    {% endif %}
+</div>
+{% endblock %}

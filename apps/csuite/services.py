@@ -670,16 +670,79 @@ def compute_csuite_snapshot(
         else None
     )
 
+    live_liability_monthly_net: Decimal | None = None
+    live_wc_annual: Decimal | None = None
+    if cfg.link_live_liability_insurance or cfg.link_live_workers_comp:
+        try:
+            from apps.insurance.services import compute_liability_summary, compute_wc_summary
+
+            if cfg.link_live_liability_insurance:
+                with transaction.atomic():
+                    liab_sum = compute_liability_summary()
+                if liab_sum.get("active_count", 0) > 0:
+                    live_liability_monthly_net = Decimal(liab_sum["monthly_net_per_car"])
+            if cfg.link_live_workers_comp:
+                with transaction.atomic():
+                    wc_sum = compute_wc_summary()
+                if wc_sum.get("active_count", 0) > 0:
+                    live_wc_annual = Decimal(wc_sum["total_wc_annual"])
+        except Exception:  # noqa: BLE001
+            pass
+
     computed_by_account: dict[str, dict] = {}
     deferred_pct_lines: list[RecurringLineItem] = []
 
     def _eval_base_line(item: RecurringLineItem) -> dict:
         mode = item.calc_mode
+        acct_lower = (item.account or "").strip().lower()
         per_car = ZERO
         raw_monthly = ZERO
         raw_annual = ZERO
 
-        if mode == RecurringLineItem.CalcMode.FIXED_MONTHLY:
+        is_liab_line = (
+            mode == RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
+            or (
+                cfg.link_live_liability_insurance
+                and (
+                    acct_lower == "insurance: liability"
+                    or ("insurance" in acct_lower and "liability" in acct_lower)
+                )
+            )
+        )
+        is_wc_line = (
+            mode == RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
+            or (
+                cfg.link_live_workers_comp
+                and (
+                    acct_lower in ("insurance: workers comp", "insurance: workers' comp", "workers comp")
+                    or ("workers comp" in acct_lower and "insurance" in acct_lower)
+                )
+            )
+        )
+
+        if is_liab_line:
+            if cfg.link_live_liability_insurance and live_liability_monthly_net is not None:
+                per_car = -abs(live_liability_monthly_net)
+                raw_monthly = per_car * Decimal(current_cars)
+                raw_annual = raw_monthly * TWELVE
+            elif Decimal(item.per_car_amount or ZERO) != ZERO:
+                per_car = Decimal(item.per_car_amount)
+                raw_monthly = per_car * Decimal(current_cars)
+                raw_annual = raw_monthly * TWELVE
+            else:
+                raw_monthly = Decimal(item.monthly_amount)
+                raw_annual = raw_monthly * TWELVE
+        elif is_wc_line:
+            if cfg.link_live_workers_comp and live_wc_annual is not None:
+                raw_annual = -abs(live_wc_annual)
+                raw_monthly = raw_annual / TWELVE
+            elif Decimal(item.annual_amount or ZERO) != ZERO:
+                raw_annual = Decimal(item.annual_amount)
+                raw_monthly = raw_annual / TWELVE
+            else:
+                raw_monthly = Decimal(item.monthly_amount)
+                raw_annual = raw_monthly * TWELVE
+        elif mode == RecurringLineItem.CalcMode.FIXED_MONTHLY:
             raw_monthly = Decimal(item.monthly_amount)
             raw_annual = raw_monthly * TWELVE
         elif mode == RecurringLineItem.CalcMode.FIXED_ANNUAL:
@@ -1012,6 +1075,8 @@ def compute_csuite_snapshot(
             "excess_lease_annual": excess_lease_annual,
             "overhead_annual": overhead_annual,
             "live_tif_annual": live_tif_annual,
+            "live_liability_monthly_net": live_liability_monthly_net,
+            "live_wc_annual": live_wc_annual,
         },
         "summary": {
             "gross_income_yearly": gross_income_yearly,
@@ -1580,6 +1645,35 @@ def build_medallion_reconciliation_matrix(
             contract_by_owner[c.pos_owner_id] = c
     exempt_owner_ids = set(OwnerContractExemption.objects.values_list("pos_owner_id", flat=True))
 
+    # Insurance bulk lookup (Liability & Workers' Comp) when Insurance module policies are loaded
+    liab_by_med: dict[str, object] = {}
+    liab_by_derived: dict[str, object] = {}
+    wc_by_policy: dict[str, object] = {}
+    ins_link_by_med: dict[str, object] = {}
+    has_loaded_liab = False
+    has_loaded_wc = False
+    try:
+        from apps.insurance.models import (
+            LiabilityPolicy,
+            MedallionInsuranceLink,
+            WorkersCompPolicy,
+            normalize_derived_policy,
+        )
+
+        with transaction.atomic():
+            for lp in LiabilityPolicy.objects.filter(is_active=True):
+                has_loaded_liab = True
+                liab_by_derived[lp.derived_policy.upper()] = lp
+                if lp.medallion_no:
+                    liab_by_med[lp.medallion_no.upper()] = lp
+            for wp in WorkersCompPolicy.objects.filter(is_active=True):
+                has_loaded_wc = True
+                wc_by_policy[wp.policy_number.upper()] = wp
+            for lnk in MedallionInsuranceLink.objects.all():
+                ins_link_by_med[lnk.medallion_no.upper()] = lnk
+    except Exception:  # noqa: BLE001
+        normalize_derived_policy = lambda s: (s or "").strip().upper()[:10]  # noqa: E731
+
     # Anchor universe: active Bekman's medallions + departed medallions with open loans or open TIF
     departed_with_open: set[str] = set()
     for m_key in set(med_loans_by_med.keys()) | set(veh_loans_by_med.keys()) | set(tif_by_med.keys()):
@@ -1612,6 +1706,9 @@ def build_medallion_reconciliation_matrix(
         "tif_missing_wav": 0,
         "tif_needs_hack_up_date": 0,
         "departed_open_records": 0,
+        "missing_liability_policy": 0,
+        "missing_wc_policy": 0,
+        "has_loaded_insurance": bool(has_loaded_liab or has_loaded_wc),
         "unassigned_vehicle_loans": len(unassigned_vehicle_loans),
         "rows_with_gaps": 0,
     }
@@ -1645,6 +1742,22 @@ def build_medallion_reconciliation_matrix(
 
         contract = contract_by_owner.get(pm.owner_id) if (pm and pm.owner_id) else None
         is_contract_exempt = bool(pm and pm.owner_id in exempt_owner_ids)
+
+        # Resolve Insurance policies (prefer live Bekman's pos_medallions -> fallback to MedallionInsuranceLink)
+        ins_link = ins_link_by_med.get(med)
+        pm_liab_pol = normalize_derived_policy(pm.ins_policy) if (pm and pm.ins_policy) else ""
+        link_liab_pol = (ins_link.liability_policy_no or "").upper() if ins_link else ""
+        resolved_liab_pol = (
+            liab_by_derived.get(pm_liab_pol)
+            or liab_by_derived.get(link_liab_pol)
+            or liab_by_med.get(med)
+        )
+        pm_wc_pol = (pm.wcomp_policy or "").strip().upper() if (pm and pm.wcomp_policy) else ""
+        link_wc_pol = (ins_link.wc_policy_no or "").strip().upper() if ins_link else ""
+        resolved_wc_pol = wc_by_policy.get(pm_wc_pol) or wc_by_policy.get(link_wc_pol)
+
+        missing_liability_policy = bool(is_active_pos and has_loaded_liab and resolved_liab_pol is None)
+        missing_wc_policy = bool(is_active_pos and has_loaded_wc and resolved_wc_pol is None)
 
         # Gap flags
         dist_needs_setup = bool(is_active_pos and (dist is None or not dist.is_active or dist.needs_setup))
@@ -1695,6 +1808,10 @@ def build_medallion_reconciliation_matrix(
             gap_labels.append("TIF Needs Hack-Up Date")
         if departed_open_records:
             gap_labels.append("Departed w/ Open Records")
+        if missing_liability_policy:
+            gap_labels.append("Missing Liability Policy")
+        if missing_wc_policy:
+            gap_labels.append("Missing WC Policy")
 
         has_any_gap = bool(gap_labels)
 
@@ -1720,6 +1837,10 @@ def build_medallion_reconciliation_matrix(
             counts["tif_needs_hack_up_date"] += 1
         if departed_open_records:
             counts["departed_open_records"] += 1
+        if missing_liability_policy:
+            counts["missing_liability_policy"] += 1
+        if missing_wc_policy:
+            counts["missing_wc_policy"] += 1
         if has_any_gap:
             counts["rows_with_gaps"] += 1
 
@@ -1743,6 +1864,10 @@ def build_medallion_reconciliation_matrix(
                 "vehicle_loans": v_loans,
                 "contract": contract,
                 "is_contract_exempt": is_contract_exempt,
+                "liability_policy": resolved_liab_pol,
+                "wc_policy": resolved_wc_pol,
+                "missing_liability_policy": missing_liability_policy,
+                "missing_wc_policy": missing_wc_policy,
                 "dist_needs_setup": dist_needs_setup,
                 "missing_ownership": missing_ownership,
                 "bad_ownership_shares": bad_ownership_shares,
@@ -1760,6 +1885,8 @@ def build_medallion_reconciliation_matrix(
         + counts["bad_ownership_shares"]
         + counts["tif_missing_wav"]
         + counts["departed_open_records"]
+        + counts["missing_liability_policy"]
+        + counts["missing_wc_policy"]
     )
     counts["ownership_gaps"] = counts["missing_ownership"] + counts["bad_ownership_shares"]
     counts["tif_gaps"] = counts["tif_missing_wav"] + counts["tif_needs_hack_up_date"]

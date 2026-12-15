@@ -18,6 +18,7 @@ urlpatterns = [
     path("export/medallions/", views.export_medallions_csv, name="export_medallions"),
     path("settings/save/", views.save_settings, name="save_settings"),
     path("settings/toggle-tif/", views.toggle_live_tif, name="toggle_live_tif"),
+    path("settings/toggle-insurance/", views.toggle_live_insurance, name="toggle_live_insurance"),
     # Recurring Run-Rate P&L CRUD & Export
     path("budget/new/", views.budget_create, name="budget_create"),
     path("budget/<int:pk>/edit/", views.budget_edit, name="budget_edit"),

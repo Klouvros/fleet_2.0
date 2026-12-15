@@ -1,0 +1,287 @@
+{% extends "base.html" %}
+
+{% block title %}Insurance &amp; Surcharges &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Insurance &amp; Surcharges</h1>
+            <p class="mt-1 text-sm text-slate-500">
+                Medallion-first driver surcharge management with live Bekman's lease-note cross-checking and exception alerts.
+            </p>
+        </div>
+    </div>
+
+    <!-- Navigation Tabs (Phase 1 Live + Phase 2 Scaffolding) -->
+    <div class="border-b border-slate-200">
+        <nav class="-mb-px flex flex-wrap gap-1" aria-label="Insurance Operations Tabs">
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'surcharges' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Medallion Surcharges
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'ddc' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
+                DDC List <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=not_approved"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'not_approved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
+                Not Approved Drivers <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+            </a>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents"
+               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'accidents' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-400 hover:text-slate-700{% endif %}">
+                Accidents / Peter's List <span class="ml-1 text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Phase 2</span>
+            </a>
+        </nav>
+    </div>
+
+    {% if active_tab != 'surcharges' %}
+        <section class="bg-white rounded-xl border border-slate-200 p-10 text-center shadow-sm">
+            <div class="text-sm font-semibold text-slate-800">Coming in Insurance Phase 2</div>
+            <p class="mt-1 text-xs text-slate-500">
+                DDC List, Not Approved Drivers, and Accidents / Peter's List workflows will be enabled here in Phase 2.
+            </p>
+            <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges"
+               class="inline-block mt-4 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                Return to Medallion Surcharges
+            </a>
+        </section>
+    {% else %}
+        {% with k=board.kpis %}
+        <!-- Top KPI Strip -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+            <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active Fleet</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.active_fleet }}</div>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Carrier Surcharged</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.carrier_surcharged }}</div>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">QML Surcharged</div>
+                <div class="mt-1 text-2xl font-bold text-indigo-700">{{ k.qml_surcharged }}</div>
+            </div>
+            <div class="rounded-xl border p-3.5 shadow-sm {% if k.under_charged_count > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-800">Under-Charged Gap</div>
+                <div class="mt-1 text-xl font-bold font-mono text-amber-900">${{ k.under_charged_gap_annual|floatformat:"0g" }}/yr</div>
+                <div class="text-[11px] text-amber-700">{{ k.under_charged_count }} medallion{{ k.under_charged_count|pluralize }}</div>
+            </div>
+            <div class="rounded-xl border p-3.5 shadow-sm {% if k.bekmans_mismatch_count > 0 %}bg-red-50/70 border-red-200{% else %}bg-white border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-red-800">Bekman's Mismatches</div>
+                <div class="mt-1 text-2xl font-bold text-red-900">{{ k.bekmans_mismatch_count }}</div>
+            </div>
+            <div class="rounded-xl border p-3.5 shadow-sm {% if k.expiring_soon_count > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">Expiring &le; 30d</div>
+                <div class="mt-1 text-2xl font-bold text-amber-900">{{ k.expiring_soon_count }}</div>
+            </div>
+            <div class="rounded-xl border p-3.5 shadow-sm {% if k.driver_switched_count > 0 %}bg-red-50/70 border-red-200{% else %}bg-white border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">Driver Switches</div>
+                <div class="mt-1 text-2xl font-bold text-red-800">{{ k.driver_switched_count }}</div>
+            </div>
+        </div>
+
+        <!-- Filter Pills & Search -->
+        <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                        All Medallions ({{ k.active_fleet }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=active{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'active' %}bg-indigo-700 text-white{% else %}bg-indigo-50 text-indigo-800 hover:bg-indigo-100{% endif %}">
+                        Has Active Surcharge ({{ k.qml_surcharged }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=under_charged{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'under_charged' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+                        Under-Charged ({{ k.under_charged_count }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=should_not{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'should_not' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                        Should Not Be Surcharged ({{ k.should_not_count }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=bekmans_mismatch{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'bekmans_mismatch' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+                        Bekman's Mismatch ({{ k.bekmans_mismatch_count }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=driver_switched{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'driver_switched' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+                        Driver Switched / Left ({{ k.driver_switched_count }})
+                    </a>
+                    <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=expiring{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if board.filter_mode == 'expiring' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+                        Expiring &le; 30d ({{ k.expiring_soon_count }})
+                    </a>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
+                        <input type="hidden" name="tab" value="surcharges">
+                        <input type="hidden" name="filter" value="{{ board.filter_mode }}">
+                        <input type="search" name="q" value="{{ query }}" placeholder="Search med, driver, hack, reason..."
+                               class="w-52 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                            Search
+                        </button>
+                    </form>
+                    <a href="{% url 'insurance:export_surcharges' %}?filter={{ board.filter_mode }}&q={{ query|urlencode }}"
+                       class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                        Download CSV
+                    </a>
+                </div>
+            </div>
+
+            <!-- Medallion-First Table -->
+            <div class="overflow-x-auto">
+                <table class="w-full divide-y divide-slate-200 text-sm">
+                    <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-4 py-2.5">Medallion / Lease</th>
+                            <th class="px-4 py-2.5">Current Drivers (Bekman's)</th>
+                            <th class="px-4 py-2.5 text-right">Carrier Surcharge</th>
+                            <th class="px-4 py-2.5 text-right">QML Active Surcharge</th>
+                            <th class="px-4 py-2.5">Bekman's Note Cross-Check</th>
+                            <th class="px-4 py-2.5">Reasons &amp; Exceptions</th>
+                            <th class="px-4 py-2.5 text-right">Manage</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for row in board.rows %}
+                            <tr class="hover:bg-slate-50 {% if row.driver_switched_or_left or row.bekmans_mismatch %}bg-red-50/25{% elif row.under_charged %}bg-amber-50/30{% endif %}">
+                                <td class="px-4 py-2.5 align-top">
+                                    <div class="font-mono font-bold text-slate-900">{{ row.medallion_no }}</div>
+                                    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">
+                                        {{ row.lease_type|default:"—" }}
+                                    </span>
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-xs">
+                                    {% for d in row.drivers %}
+                                        <div class="text-slate-800">
+                                            <span class="font-medium">{{ d.name|default:d.hack }}</span>
+                                            {% if d.hack %}<span class="font-mono text-slate-400">({{ d.hack }})</span>{% endif %}
+                                        </div>
+                                    {% empty %}
+                                        <span class="text-slate-400">No active driver</span>
+                                    {% endfor %}
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-right font-mono text-xs">
+                                    {% if row.carrier_surcharge_annual > 0 %}
+                                        <div class="font-semibold text-amber-800">${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</div>
+                                        <div class="text-[11px] text-slate-400">${{ row.carrier_surcharge_annual|floatformat:"0g" }}/yr</div>
+                                    {% else %}
+                                        <span class="text-slate-400">$0.00</span>
+                                    {% endif %}
+                                    {% if row.has_pending_quote %}
+                                        <div class="text-[10px] font-sans font-semibold text-indigo-700 mt-0.5">Pending Quote</div>
+                                    {% endif %}
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-right font-mono text-xs">
+                                    {% if row.qml_weekly > 0 %}
+                                        <div class="font-bold text-slate-900">${{ row.qml_weekly|floatformat:2 }}/wk</div>
+                                        <div class="text-[11px] text-slate-400">${{ row.qml_annual|floatformat:"0g" }}/yr ({{ row.active_surcharges|length }})</div>
+                                    {% else %}
+                                        <span class="text-slate-400">$0.00</span>
+                                    {% endif %}
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-xs">
+                                    {% if row.cross_check_status == 'MATCHED' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            Matched (${{ row.bekmans_weekly|floatformat:0 }}/wk)
+                                        </span>
+                                    {% elif row.cross_check_status == 'MISSING_IN_BEKMANS' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800">
+                                            Missing in Bekman's
+                                        </span>
+                                    {% elif row.cross_check_status == 'AMOUNT_MISMATCH' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-900">
+                                            Bekman's ${{ row.bekmans_weekly|floatformat:0 }}/wk &ne; QML ${{ row.qml_weekly|floatformat:0 }}/wk
+                                        </span>
+                                    {% elif row.cross_check_status == 'UNLOGGED_IN_FLEET2' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800">
+                                            Bekman's ${{ row.bekmans_weekly|floatformat:0 }}/wk (Unlogged)
+                                        </span>
+                                    {% else %}
+                                        <span class="text-slate-400">—</span>
+                                    {% endif %}
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-xs space-y-1">
+                                    {% if row.reason_labels %}
+                                        <div class="flex flex-wrap gap-1">
+                                            {% for lbl in row.reason_labels %}
+                                                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">{{ lbl }}</span>
+                                            {% endfor %}
+                                        </div>
+                                    {% endif %}
+                                    <div class="flex flex-wrap gap-1">
+                                        {% if row.under_charged %}
+                                            <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">Under-Charged (-${{ row.under_charged_gap|floatformat:"0g" }}/yr)</span>
+                                        {% endif %}
+                                        {% if row.should_not_be_surcharged %}
+                                            <span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-semibold">Review Removal</span>
+                                        {% endif %}
+                                        {% if row.expiring_soon %}
+                                            <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">Exp {{ row.earliest_expiration|date:"M j, Y" }}</span>
+                                        {% endif %}
+                                        {% for alert in row.driver_switch_alerts %}
+                                            <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-800 text-[10px] font-semibold">{{ alert }}</span>
+                                        {% endfor %}
+                                    </div>
+                                </td>
+
+                                <td class="px-4 py-2.5 align-top text-right">
+                                    <button type="button"
+                                            hx-get="{% url 'insurance:surcharge_drawer' row.medallion_no %}"
+                                            hx-target="#surcharge-drawer-body"
+                                            hx-swap="innerHTML"
+                                            onclick="window.openSurchargeDrawer()"
+                                            class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if row.active_surcharges %}bg-slate-900 text-white hover:bg-slate-800{% else %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-50{% endif %}">
+                                        {% if can_edit %}{% if row.active_surcharges %}Manage{% else %}+ Surcharge{% endif %}{% else %}Inspect{% endif %}
+                                    </button>
+                                </td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="7" class="px-5 py-10 text-center text-sm text-slate-500">
+                                    No medallions match this filter.
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+        {% endwith %}
+    {% endif %}
+</div>
+
+<!-- Slide-Over Surcharge Management Drawer -->
+<div id="surcharge-drawer-overlay" class="fixed inset-0 z-50 hidden">
+    <div class="absolute inset-0 bg-slate-950/50" onclick="window.closeSurchargeDrawer()"></div>
+    <div class="absolute inset-y-0 right-0 w-full max-w-xl bg-white shadow-2xl flex flex-col">
+        <div id="surcharge-drawer-body" class="flex-1 overflow-y-auto p-6">
+            <div class="text-sm text-slate-500">Loading medallion surcharges...</div>
+        </div>
+    </div>
+</div>
+
+<script>
+window.openSurchargeDrawer = function () {
+    const el = document.getElementById("surcharge-drawer-overlay");
+    if (el) el.classList.remove("hidden");
+};
+window.closeSurchargeDrawer = function () {
+    const el = document.getElementById("surcharge-drawer-overlay");
+    if (el) el.classList.add("hidden");
+};
+document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") window.closeSurchargeDrawer();
+});
+</script>
+{% endblock %}

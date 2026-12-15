@@ -1,0 +1,102 @@
+<!-- Top KPI Strip -->
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Annual Liability (Gross)</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ liab.total_annual_premium|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-xs text-slate-500">{{ liab.active_count }} policies &middot; Avg ${{ liab.avg_annual_premium|floatformat:"2g" }}/yr</div>
+    </div>
+
+    <div class="bg-emerald-50/70 rounded-xl border border-emerald-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-emerald-800">Net Liability / Car / Mo</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-emerald-900">${{ liab.monthly_net_per_car|floatformat:2 }}</div>
+        <div class="mt-0.5 text-xs text-emerald-700">Ex-{{ cfg.broker_commission_pct|floatformat:1 }}% broker comm (${{ liab.avg_annual_net|floatformat:"2g" }}/yr)</div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Annual Workers' Comp</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ wc.total_wc_annual|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-xs text-slate-500">{{ wc.active_count }} policies &middot; ${{ wc.avg_per_medallion_annual|floatformat:"2g" }}/med/yr</div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Combined Insurance / Yr</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ combined_annual|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-xs text-slate-500">Net ex-comm: ${{ combined_net_annual|floatformat:"2g" }}</div>
+    </div>
+
+    <div class="rounded-xl border p-4 shadow-sm {% if wc.pending_cancellations_count > 0 %}bg-red-50/70 border-red-200{% elif wc.open_due_count > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-xs font-semibold uppercase tracking-wider {% if wc.pending_cancellations_count > 0 %}text-red-800{% else %}text-slate-500{% endif %}">WC Due Now</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">${{ wc.total_asof_due|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-xs {% if wc.pending_cancellations_count > 0 %}text-red-700 font-semibold{% else %}text-slate-500{% endif %}">
+            {{ wc.open_due_count }} open &middot; {{ wc.pending_cancellations_count }} pending cancel
+        </div>
+    </div>
+
+    <div class="rounded-xl border p-4 shadow-sm {% if liab.total_unrecovered_surcharge_annual > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-xs font-semibold uppercase tracking-wider text-amber-800">Unrecovered Surcharge Leak</div>
+        <div class="mt-1 text-2xl font-bold font-mono text-amber-900">${{ liab.total_unrecovered_surcharge_annual|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-xs text-amber-700">{{ liab.under_billed_count }} under-billed / {{ liab.surcharged_count }} carrier-surcharged</div>
+    </div>
+</div>
+
+<!-- C-Suite Live Link Status & Coverage Gaps -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <div class="flex items-center justify-between gap-2">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">C-Suite Financials Live P&amp;L Links</h2>
+                <p class="text-xs text-slate-500">Feeds live commission-adjusted Liability &amp; Workers' Comp directly into C-Suite Run-Rate P&amp;L.</p>
+            </div>
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=settings" class="text-xs font-semibold text-slate-700 hover:underline">Manage &rarr;</a>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="rounded-lg border p-3.5 {% if csuite_cfg.link_live_liability_insurance %}bg-emerald-50/60 border-emerald-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-700">Insurance: Liability</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold {% if csuite_cfg.link_live_liability_insurance %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+                        {% if csuite_cfg.link_live_liability_insurance %}LIVE LINKED{% else %}STATIC{% endif %}
+                    </span>
+                </div>
+                <div class="mt-1.5 font-mono text-lg font-bold text-slate-900">-${{ liab.monthly_net_per_car|floatformat:4 }}/car/mo</div>
+                <div class="text-[11px] text-slate-500">Gross avg ${{ liab.avg_monthly_gross|floatformat:2 }} &times; {{ liab.net_factor|floatformat:2 }}</div>
+            </div>
+
+            <div class="rounded-lg border p-3.5 {% if csuite_cfg.link_live_workers_comp %}bg-emerald-50/60 border-emerald-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-700">Insurance: Workers' Comp</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold {% if csuite_cfg.link_live_workers_comp %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+                        {% if csuite_cfg.link_live_workers_comp %}LIVE LINKED{% else %}STATIC{% endif %}
+                    </span>
+                </div>
+                <div class="mt-1.5 font-mono text-lg font-bold text-slate-900">-${{ wc.total_wc_annual|floatformat:"2g" }}/yr</div>
+                <div class="text-[11px] text-slate-500">{{ wc.active_count }} active policies &middot; {{ wc.linked_medallions_count }} medallions</div>
+            </div>
+        </div>
+    </section>
+
+    <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <h2 class="text-base font-semibold text-slate-900">Coverage Gaps &amp; Freshness</h2>
+        <div class="grid grid-cols-3 gap-3">
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter=missing_wc"
+               class="rounded-lg border p-3 hover:border-slate-400 transition {% if wc.missing_wc_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold text-slate-600">Missing WC Policies</div>
+                <div class="mt-1 text-xl font-bold {% if wc.missing_wc_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">{{ wc.missing_wc_count }}</div>
+            </a>
+            <div class="rounded-lg border p-3 {% if liab.missing_liability_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold text-slate-600">Missing Liability</div>
+                <div class="mt-1 text-xl font-bold {% if liab.missing_liability_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">{{ liab.missing_liability_count }}</div>
+            </div>
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=due"
+               class="rounded-lg border p-3 hover:border-slate-400 transition {% if wc.pending_cancellations_count > 0 %}bg-red-50 border-red-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold text-slate-600">Pending Cancels</div>
+                <div class="mt-1 text-xl font-bold {% if wc.pending_cancellations_count > 0 %}text-red-800{% else %}text-emerald-700{% endif %}">{{ wc.pending_cancellations_count }}</div>
+            </a>
+        </div>
+        <div class="text-xs text-slate-500 flex flex-wrap gap-x-4 gap-y-1 pt-1 border-t border-slate-100">
+            <span>Liability upload: {% if cfg.last_liability_upload_at %}{{ cfg.last_liability_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
+            <span>WC upload: {% if cfg.last_wc_upload_at %}{{ cfg.last_wc_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
+            <span>WC Due upload: {% if cfg.last_wc_due_upload_at %}{{ cfg.last_wc_due_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
+        </div>
+    </section>
+</div>

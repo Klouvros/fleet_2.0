@@ -1,0 +1,104 @@
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=liability"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if not flag_filter %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All Active ({{ liab.all_rows_count }})
+            </a>
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=liability&flag=surcharged{% if lease_type_filter %}&lease_type={{ lease_type_filter }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if flag_filter == 'surcharged' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+                Surcharged by Carrier ({{ liab.surcharged_count }})
+            </a>
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=liability&flag=under_billed{% if lease_type_filter %}&lease_type={{ lease_type_filter }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if flag_filter == 'under_billed' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+                Under-Billed ({{ liab.under_billed_count }})
+            </a>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <form method="get" action="{% url 'insurance:finance_dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="liability">
+                {% if flag_filter %}<input type="hidden" name="flag" value="{{ flag_filter }}">{% endif %}
+                <select name="lease_type" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                    <option value="">All Lease Types</option>
+                    <option value="DOV" {% if lease_type_filter == 'DOV' %}selected{% endif %}>DOV</option>
+                    <option value="WKLY" {% if lease_type_filter == 'WKLY' %}selected{% endif %}>WKLY</option>
+                    <option value="MANAGER" {% if lease_type_filter == 'MANAGER' %}selected{% endif %}>MANAGER</option>
+                    <option value="MOD" {% if lease_type_filter == 'MOD' %}selected{% endif %}>MOD</option>
+                </select>
+                <input type="search" name="q" value="{{ query }}" placeholder="Search medallion, policy, insured..."
+                       class="w-48 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Search
+                </button>
+            </form>
+            {% if can_edit %}
+                <a href="{% url 'insurance:liability_policy_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Policy</a>
+            {% endif %}
+            <a href="{% url 'insurance:export_liability' %}?lease_type={{ lease_type_filter|urlencode }}&flag={{ flag_filter|urlencode }}&q={{ query|urlencode }}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Download CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-4 py-2.5">Policy / Medallion</th>
+                    <th class="px-4 py-2.5">Insured</th>
+                    <th class="px-4 py-2.5">Lease Type</th>
+                    <th class="px-4 py-2.5 text-right">Annual Premium</th>
+                    <th class="px-4 py-2.5 text-right">Regular Base</th>
+                    <th class="px-4 py-2.5 text-right">Carrier Surcharge</th>
+                    <th class="px-4 py-2.5 text-right">QML Billed / Wk</th>
+                    <th class="px-4 py-2.5 text-right">Gap / Yr</th>
+                    {% if can_edit %}<th class="px-4 py-2.5 text-right">Action</th>{% endif %}
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in liab.rows %}
+                    <tr class="hover:bg-slate-50 {% if row.is_under_billed %}bg-amber-50/40{% endif %}">
+                        <td class="px-4 py-2.5">
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-mono font-bold text-slate-900">{{ row.medallion_no|default:"—" }}</span>
+                                <span class="text-xs font-mono text-slate-500">{{ row.derived_policy }}</span>
+                            </div>
+                            {% if row.policy_number != row.derived_policy %}
+                                <div class="text-[11px] font-mono text-slate-400">{{ row.policy_number }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.insured_name|default:"—" }}</td>
+                        <td class="px-4 py-2.5 text-xs">
+                            <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">{{ row.lease_type|default:"DEFAULT" }}</span>
+                        </td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.annual_premium|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-500">${{ row.regular_rate|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs {% if row.is_surcharged %}text-amber-800 font-semibold{% else %}text-slate-500{% endif %}">
+                            ${{ row.carrier_surcharge_annual|floatformat:"2g" }}/yr
+                            {% if row.carrier_surcharge_weekly > 0 %}
+                                <div class="text-[11px] text-slate-400">${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-800">${{ row.billed_weekly|floatformat:2 }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs {% if row.is_under_billed %}text-red-700 font-bold{% else %}text-emerald-700{% endif %}">
+                            ${{ row.gap_annual|floatformat:"2g" }}
+                        </td>
+                        {% if can_edit %}
+                            <td class="px-4 py-2.5 text-right text-xs">
+                                <a href="{% url 'insurance:liability_policy_edit' row.id %}" class="font-semibold text-slate-700 hover:text-slate-900 underline">Edit</a>
+                            </td>
+                        {% endif %}
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="9" class="px-5 py-10 text-center text-sm text-slate-500">
+                            No Liability policies loaded yet. Upload a Hereford statement or preload Insurance.xlsx.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>

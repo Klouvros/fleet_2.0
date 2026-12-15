@@ -1,0 +1,138 @@
+from decimal import Decimal
+
+from django import forms
+
+from apps.insurance.models import (
+    InsuranceSettings,
+    LiabilityPolicy,
+    MedallionSurcharge,
+    WorkersCompPolicy,
+)
+
+INPUT_CSS = (
+    "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm "
+    "text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+)
+CHECKBOX_CSS = "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+
+
+class _StyledModelForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            if isinstance(field.widget, forms.CheckboxInput):
+                field.widget.attrs.setdefault("class", CHECKBOX_CSS)
+            elif not isinstance(field.widget, forms.CheckboxSelectMultiple):
+                field.widget.attrs.setdefault("class", INPUT_CSS)
+
+
+class InsuranceSettingsForm(_StyledModelForm):
+    class Meta:
+        model = InsuranceSettings
+        fields = [
+            "base_rate_mod",
+            "base_rate_dov",
+            "base_rate_manager",
+            "base_rate_wkly",
+            "base_rate_default",
+            "broker_commission_pct",
+        ]
+
+    def clean_broker_commission_pct(self):
+        val = self.cleaned_data["broker_commission_pct"]
+        if val < Decimal("0.00") or val >= Decimal("100.00"):
+            raise forms.ValidationError("Broker commission % must be between 0 and 99.99.")
+        return val
+
+
+class LiabilityPolicyForm(_StyledModelForm):
+    LEASE_TYPE_CHOICES = [
+        ("", "— Default / Unassigned —"),
+        ("DOV", "DOV"),
+        ("WKLY", "WKLY"),
+        ("MANAGER", "MANAGER"),
+        ("MOD", "MOD"),
+    ]
+
+    lease_type = forms.ChoiceField(choices=LEASE_TYPE_CHOICES, required=False)
+
+    class Meta:
+        model = LiabilityPolicy
+        fields = [
+            "policy_number",
+            "derived_policy",
+            "medallion_no",
+            "insured_name",
+            "lease_type",
+            "effective_date",
+            "annual_premium",
+            "regular_rate_override",
+            "statement_as_of",
+            "is_active",
+            "notes",
+        ]
+        widgets = {
+            "effective_date": forms.DateInput(attrs={"type": "date"}),
+            "statement_as_of": forms.DateInput(attrs={"type": "date"}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["derived_policy"].required = False
+        self.fields["derived_policy"].help_text = "Auto-filled from first 10 chars of Policy Number if left blank."
+        self.fields["regular_rate_override"].help_text = "Optional override; leave blank to resolve dynamically from Lease Type base rate."
+
+
+class WorkersCompPolicyForm(_StyledModelForm):
+    class Meta:
+        model = WorkersCompPolicy
+        fields = [
+            "policy_number",
+            "insured_name",
+            "pay_plan",
+            "annual_premium",
+            "medallion_count_override",
+            "is_active",
+            "notes",
+        ]
+
+
+class MedallionSurchargeForm(_StyledModelForm):
+    reason_codes = forms.MultipleChoiceField(
+        choices=MedallionSurcharge.REASON_CHOICES,
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        label="Reason Codes",
+    )
+
+    class Meta:
+        model = MedallionSurcharge
+        fields = [
+            "medallion_no",
+            "driver_hack",
+            "driver_name",
+            "reason_codes",
+            "reason_detail",
+            "weekly_amount",
+            "is_new_quote_pending",
+            "new_quote_annual",
+            "effective_date",
+            "expiration_date",
+        ]
+        widgets = {
+            "effective_date": forms.DateInput(attrs={"type": "date"}),
+            "expiration_date": forms.DateInput(attrs={"type": "date"}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.is_bound and self.instance and self.instance.pk:
+            self.initial["reason_codes"] = list(self.instance.reason_codes or [])
+
+    def clean_weekly_amount(self):
+        val = self.cleaned_data.get("weekly_amount")
+        if val is None:
+            return Decimal("0.00")
+        if val < Decimal("0.00"):
+            raise forms.ValidationError("Weekly surcharge amount cannot be negative.")
+        return val
