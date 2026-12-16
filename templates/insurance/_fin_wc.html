@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2">
@@ -16,8 +17,18 @@
             {% if wc_sub == 'allocation' %}
                 <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'missing_wc' %}all{% else %}missing_wc{% endif %}"
                    class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'missing_wc' %}border-red-600 bg-red-600 text-white{% else %}border-red-200 bg-red-50 text-red-700 hover:bg-red-100{% endif %}">
-                    Missing WC Only ({{ wc.missing_wc_count }})
+                    Missing WC ({{ wc.missing_wc_count }})
                 </a>
+                <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'exempt' %}all{% else %}exempt{% endif %}"
+                   class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'exempt' %}border-indigo-700 bg-indigo-700 text-white{% else %}border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100{% endif %}">
+                    MOD Exemptions ({{ wc.exempt_approved_count }} Approved / {{ wc.exempt_eligible_count }} Eligible)
+                </a>
+                {% if wc.exemption_violation_count > 0 %}
+                    <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'violation' %}all{% else %}violation{% endif %}"
+                       class="px-3 py-1.5 rounded-lg text-xs font-bold border transition {% if wc_filter == 'violation' %}border-red-800 bg-red-800 text-white{% else %}border-red-300 bg-red-100 text-red-900 hover:bg-red-200{% endif %}">
+                        Exemption Violations ({{ wc.exemption_violation_count }})
+                    </a>
+                {% endif %}
             {% endif %}
         </div>
 
@@ -45,12 +56,12 @@
             <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Policy Number</th>
-                        <th class="px-4 py-2.5">Insured Name</th>
-                        <th class="px-4 py-2.5">Pay Plan</th>
-                        <th class="px-4 py-2.5 text-right">Annual Premium</th>
-                        <th class="px-4 py-2.5 text-right">Medallions</th>
-                        <th class="px-4 py-2.5 text-right">Price / Medallion</th>
+                        {% sort_th "Policy Number" "policy" th_class="px-4 py-2.5" %}
+                        {% sort_th "Insured Name" "insured" th_class="px-4 py-2.5" %}
+                        {% sort_th "Pay Plan" "pay_plan" th_class="px-4 py-2.5" %}
+                        {% sort_th "Annual Premium" "annual" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Medallions" "medallions" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Price / Medallion" "price" align="right" th_class="px-4 py-2.5 text-right" %}
                         {% if can_edit %}<th class="px-4 py-2.5 text-right">Action</th>{% endif %}
                     </tr>
                 </thead>
@@ -77,38 +88,79 @@
                 </tbody>
             </table>
         {% elif wc_sub == 'allocation' %}
+            {% if wc.exemption_violation_count > 0 %}
+                <div class="mx-4 mt-4 mb-2 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900">
+                    <div class="font-bold">MOD Workers' Comp Exemption Violation ({{ wc.exemption_violation_count }}):</div>
+                    <div class="mt-0.5 text-red-800">
+                        {% for vr in wc.exemption_violation_rows|slice:":6" %}
+                            <span class="font-mono font-semibold">{{ vr.medallion_no }}</span> ({{ vr.wc_compliance_reason }}){% if not forloop.last %} &middot; {% endif %}
+                        {% endfor %}
+                    </div>
+                </div>
+            {% endif %}
             <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Medallion</th>
-                        <th class="px-4 py-2.5">Owner</th>
-                        <th class="px-4 py-2.5">Lease Type</th>
-                        <th class="px-4 py-2.5">WC Policy</th>
-                        <th class="px-4 py-2.5">Insured</th>
-                        <th class="px-4 py-2.5 text-right">Allocated Cost / Yr</th>
-                        <th class="px-4 py-2.5 text-right">Status</th>
+                        {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5" %}
+                        {% sort_th "Owner" "owner" th_class="px-4 py-2.5" %}
+                        {% sort_th "Lease Type" "lease_type" th_class="px-4 py-2.5" %}
+                        {% sort_th "Active Drivers" "drivers" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "WC Policy" "policy" th_class="px-4 py-2.5" %}
+                        {% sort_th "Insured" "insured" th_class="px-4 py-2.5" %}
+                        {% sort_th "Allocated Cost / Yr" "price" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Status & Action" "status" align="right" th_class="px-4 py-2.5 text-right" %}
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
                     {% for row in wc.allocation_rows %}
-                        <tr class="hover:bg-slate-50 {% if row.is_missing %}bg-red-50/40{% endif %}">
+                        <tr class="hover:bg-slate-50 {% if row.is_exemption_violation %}bg-red-50/70{% elif row.is_missing %}bg-red-50/35{% elif row.is_exempt_approved %}bg-indigo-50/30{% endif %}">
                             <td class="px-4 py-2.5 font-mono font-bold text-slate-900">{{ row.medallion_no }}</td>
                             <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.owner_name|default:"—" }}</td>
                             <td class="px-4 py-2.5 text-xs text-slate-600">{{ row.lease_type|default:"—" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs {% if row.is_exemption_violation %}font-bold text-red-700{% else %}text-slate-700{% endif %}">
+                                {{ row.active_driver_count }}
+                            </td>
                             <td class="px-4 py-2.5 font-mono text-xs text-slate-800">{{ row.wc_policy_no|default:"—" }}</td>
                             <td class="px-4 py-2.5 text-xs text-slate-600">{{ row.insured_name|default:"—" }}</td>
                             <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-900">${{ row.price_per_medallion|floatformat:"2g" }}</td>
                             <td class="px-4 py-2.5 text-right text-xs">
-                                {% if row.is_missing %}
-                                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800">Missing WC Policy</span>
-                                {% else %}
-                                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700">Covered</span>
-                                {% endif %}
+                                <div class="flex flex-col items-end gap-1">
+                                    {% if row.wc_compliance_status == 'EXEMPTION_VIOLATION' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white">Exemption Violated</span>
+                                        <span class="text-[11px] text-red-700 font-semibold">{{ row.wc_compliance_reason }}</span>
+                                    {% elif row.wc_compliance_status == 'EXEMPT_APPROVED' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-800">MOD 1-Driver Exempt</span>
+                                    {% elif row.wc_compliance_status == 'EXEMPT_ELIGIBLE' %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">MOD 1-Driver Eligible (Needs Approval)</span>
+                                    {% elif row.is_missing %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800">Missing WC Policy</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700">Covered</span>
+                                    {% endif %}
+
+                                    {% if can_approve_wc_exemption %}
+                                        {% if row.wc_compliance_status == 'EXEMPT_ELIGIBLE' %}
+                                            <form method="post" action="{% url 'insurance:wc_exemption_approve' row.medallion_no %}" class="inline">
+                                                {% csrf_token %}
+                                                <button type="submit" class="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">
+                                                    Approve 1-Driver Exemption
+                                                </button>
+                                            </form>
+                                        {% elif row.wc_exempt_approved %}
+                                            <form method="post" action="{% url 'insurance:wc_exemption_revoke' row.medallion_no %}" class="inline">
+                                                {% csrf_token %}
+                                                <button type="submit" class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-semibold">
+                                                    Revoke Exemption
+                                                </button>
+                                            </form>
+                                        {% endif %}
+                                    {% endif %}
+                                </div>
                             </td>
                         </tr>
                     {% empty %}
                         <tr>
-                            <td colspan="7" class="px-5 py-10 text-center text-sm text-slate-500">No fleet medallions match this filter.</td>
+                            <td colspan="8" class="px-5 py-10 text-center text-sm text-slate-500">No fleet medallions match this filter.</td>
                         </tr>
                     {% endfor %}
                 </tbody>
@@ -117,12 +169,12 @@
             <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Policy / Medallion</th>
-                        <th class="px-4 py-2.5">Insured</th>
-                        <th class="px-4 py-2.5 text-right">ASOF Due</th>
-                        <th class="px-4 py-2.5 text-right">Pol Total Due</th>
-                        <th class="px-4 py-2.5">Computed Due Date</th>
-                        <th class="px-4 py-2.5">Cancellation / Pending</th>
+                        {% sort_th "Policy / Medallion" "policy" th_class="px-4 py-2.5" %}
+                        {% sort_th "Insured" "insured" th_class="px-4 py-2.5" %}
+                        {% sort_th "ASOF Due" "asof_due" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Pol Total Due" "total_due" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Computed Due Date" "due_date" th_class="px-4 py-2.5" %}
+                        {% sort_th "Cancellation / Pending" "cancel" th_class="px-4 py-2.5" %}
                         {% if can_edit %}<th class="px-4 py-2.5 text-right">Action</th>{% endif %}
                     </tr>
                 </thead>

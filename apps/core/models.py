@@ -104,3 +104,116 @@ class StaffModuleAccess(models.Model):
 
     def __str__(self) -> str:
         return f"{self.user_id}:{self.module_key} ({self.access_level})"
+
+
+DASHBOARD_SETTINGS_CACHE_KEY = "fleet2:dashboard_settings:v1"
+
+
+class DashboardSettings(models.Model):
+    """Singleton (pk=1) storing Bekman's stale threshold, scorecard visibility, and staff banner."""
+
+    bekmans_stale_minutes = models.PositiveSmallIntegerField(default=15)
+    show_finance_scorecards = models.BooleanField(default=True)
+    show_operations_scorecards = models.BooleanField(default=True)
+    announcement_banner = models.CharField(max_length=255, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "Dashboard Settings"
+        verbose_name_plural = "Dashboard Settings"
+
+    @classmethod
+    def get_solo(cls) -> "DashboardSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    @classmethod
+    def get_cached_values(cls) -> dict:
+        from django.core.cache import cache
+
+        cached = cache.get(DASHBOARD_SETTINGS_CACHE_KEY)
+        if cached is not None:
+            return cached
+        try:
+            row = (
+                cls.objects.filter(pk=1)
+                .values(
+                    "bekmans_stale_minutes",
+                    "show_finance_scorecards",
+                    "show_operations_scorecards",
+                    "announcement_banner",
+                )
+                .first()
+            )
+            if row is not None:
+                payload = {
+                    "bekmans_stale_minutes": int(row["bekmans_stale_minutes"] or 15),
+                    "show_finance_scorecards": bool(row["show_finance_scorecards"]),
+                    "show_operations_scorecards": bool(row["show_operations_scorecards"]),
+                    "announcement_banner": row["announcement_banner"] or "",
+                }
+            else:
+                payload = {
+                    "bekmans_stale_minutes": 15,
+                    "show_finance_scorecards": True,
+                    "show_operations_scorecards": True,
+                    "announcement_banner": "",
+                }
+        except Exception:
+            payload = {
+                "bekmans_stale_minutes": 15,
+                "show_finance_scorecards": True,
+                "show_operations_scorecards": True,
+                "announcement_banner": "",
+            }
+        cache.set(DASHBOARD_SETTINGS_CACHE_KEY, payload, timeout=300)
+        return payload
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+        from django.core.cache import cache
+
+        cache.delete(DASHBOARD_SETTINGS_CACHE_KEY)
+
+    def __str__(self) -> str:
+        return "Dashboard Settings"
+
+
+class OpsModuleSettings(models.Model):
+    """Singleton (pk=1) for fleet-wide Operations defaults (pagination, downstream sync, override notes)."""
+
+    default_page_size = models.PositiveSmallIntegerField(default=50)
+    auto_sync_downstream_on_bekmans = models.BooleanField(default=True)
+    require_audit_notes_on_override = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "Operations Settings"
+        verbose_name_plural = "Operations Settings"
+
+    @classmethod
+    def get_solo(cls) -> "OpsModuleSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return "Operations Settings"

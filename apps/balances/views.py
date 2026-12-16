@@ -11,6 +11,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
+from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime, to_eastern
 from apps.balances.permissions import (
     balances_admin_required,
@@ -118,6 +119,7 @@ def balances_dashboard(request):
     total_sheet_rows = 0
     kpis = None
     export_query_string = ""
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
 
     if selected_sheet is not None:
         sheet_data = get_enriched_sheet_data(
@@ -131,6 +133,21 @@ def balances_dashboard(request):
             query=filters["query"],
             status_filter=filters["status"],
             lease_type=filters["lease_type"],
+        )
+        filtered_rows, sort_state = apply_table_sort(
+            filtered_rows,
+            request,
+            {
+                "medallion": "entry.medallion_no",
+                "driver": "entry.driver_name",
+                "hack": "hack_license",
+                "lease_type": "lease_type_code",
+                "monday_balance": "entry.monday_balance",
+                "status": ("entry.payment_status", "entry.amount_paid"),
+                "open_cc": "open_cc",
+                "installments": "installments_remaining",
+                "savings": "savings_balance",
+            },
         )
         export_query_string = _build_query_string(selected_sheet, filters)
 
@@ -160,6 +177,7 @@ def balances_dashboard(request):
         "can_write": can_write,
         "is_admin": is_admin,
         "can_access_savings": can_access_savings,
+        "sort_state": sort_state,
         "export_query_string": export_query_string,
     }
     return render(request, "balances/dashboard.html", context)

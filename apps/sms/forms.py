@@ -1,7 +1,7 @@
 from django import forms
 
 from apps.sms.models import MAX_SMS_LENGTH, SmsAutomationRule
-from apps.sms.services import clean_phone
+from apps.sms.services import clean_email, clean_phone
 
 
 def _hour_choices() -> list[tuple[int, str]]:
@@ -97,3 +97,62 @@ class DirectSmsForm(forms.Form):
         if not msg:
             raise forms.ValidationError("Message text is required.")
         return msg
+
+
+class DriverEmailSettingsForm(forms.Form):
+    """Admin-only configuration form for Driver Emailing (Google Workspace SMTP)."""
+
+    is_enabled = forms.BooleanField(required=False)
+    from_display_name = forms.CharField(max_length=120, required=True)
+    reply_to = forms.EmailField(required=False)
+    daily_send_cap = forms.IntegerField(min_value=1, max_value=2000, initial=1500)
+    batch_size = forms.IntegerField(min_value=1, max_value=200, initial=25)
+    pacing_ms = forms.IntegerField(min_value=0, max_value=5000, initial=350)
+
+    def clean_from_display_name(self) -> str:
+        val = (self.cleaned_data.get("from_display_name") or "").strip()
+        if not val:
+            raise forms.ValidationError("Sender display name is required.")
+        return val
+
+    def clean_reply_to(self) -> str:
+        return clean_email(self.cleaned_data.get("reply_to"))
+
+
+class DriverTestEmailForm(forms.Form):
+    to_email = forms.EmailField(required=True)
+
+    def clean_to_email(self) -> str:
+        cleaned = clean_email(self.cleaned_data.get("to_email"))
+        if not cleaned:
+            raise forms.ValidationError("Enter a valid destination email address.")
+        return cleaned
+
+
+class EmailTemplateForm(forms.Form):
+    name = forms.CharField(max_length=120, required=True)
+    subject = forms.CharField(max_length=255, required=True)
+    body = forms.CharField(required=True)
+    category = forms.CharField(max_length=60, required=False, initial="General")
+    is_active = forms.BooleanField(required=False)
+
+    def clean_name(self) -> str:
+        val = (self.cleaned_data.get("name") or "").strip()
+        if not val:
+            raise forms.ValidationError("Template name is required.")
+        return val
+
+    def clean_subject(self) -> str:
+        val = (self.cleaned_data.get("subject") or "").strip()
+        if not val:
+            raise forms.ValidationError("Email subject is required.")
+        return val
+
+    def clean_body(self) -> str:
+        val = (self.cleaned_data.get("body") or "").strip()
+        if not val:
+            raise forms.ValidationError("Email body is required.")
+        return val
+
+    def clean_category(self) -> str:
+        return (self.cleaned_data.get("category") or "").strip()[:60] or "General"

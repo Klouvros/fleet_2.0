@@ -1,0 +1,19 @@
+<div class="rounded-lg border px-3 py-2 text-xs {% if parsed.detected %}border-emerald-200 bg-emerald-50 text-emerald-900{% else %}border-slate-200 bg-slate-50 text-slate-600{% endif %}">
+    {% if parsed.detected %}
+        <div class="font-semibold">
+            Detected Weekly Surcharge: <span class="font-mono">${{ parsed.total_weekly|floatformat:2 }}/wk</span>
+        </div>
+        {% if parsed.matched_snippets %}
+            <div class="mt-1 text-[11px] text-emerald-800">
+                Matched: <span class="font-mono">{{ parsed.matched_snippets|join:" | " }}</span>
+            </div>
+        {% endif %}
+        {% if parsed.matched_keywords %}
+            <div class="mt-0.5 text-[11px] text-emerald-700">
+                Keywords hit: <span class="font-mono">{{ parsed.matched_keywords|join:", " }}</span>
+            </div>
+        {% endif %}
+    {% else %}
+        <div>No surcharge detected in this note.</div>
+    {% endif %}
+</div>

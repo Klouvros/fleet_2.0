@@ -680,9 +680,9 @@ def test_ops_dashboard_tif_card_visibility_and_severity(client, seeded_pos_mirro
     assert "1 WAV pending TIF application" in html_p
     assert "/ops/tif/?tab=tracker" in html_p
 
-    # 3. Overdue Hack-Up (>45d) & Missing Quarterly Payment -> shows both lines
+    # 3. Overdue Hack-Up (>60d default) & Missing Quarterly Payment -> shows both lines
     enr.status = TifEnrollment.Status.APP_SENT
-    enr.application_sent_date = today_ny - timedelta(days=50)
+    enr.application_sent_date = today_ny - timedelta(days=65)
     enr.save()
     q1 = enr.quarters.first()
     q1.status = TifQuarterRecord.Status.MISSING_PAYMENT
@@ -691,7 +691,7 @@ def test_ops_dashboard_tif_card_visibility_and_severity(client, seeded_pos_mirro
     resp_red = client.get(reverse("ops_dashboard"))
     html_r = resp_red.content.decode("utf-8")
     assert "1 missing quarterly payment (&gt;=750 trips)" in html_r or "1 missing quarterly payment (>=750 trips)" in html_r
-    assert "1 overdue hack-up payout (&gt;45d)" in html_r or "1 overdue hack-up payout (>45d)" in html_r
+    assert "1 overdue hack-up payout (&gt;60d)" in html_r or "1 overdue hack-up payout (>60d)" in html_r
 
 
 # ============================================================================
@@ -1234,6 +1234,87 @@ def test_csuite_growth_and_retirement_override_in_tif_forecast_and_zero_recursio
     assert tif_cfg.forecast_fleet_scope == "WAV_ONLY"
     assert cs_cfg.target_growth_rate_pct == Decimal("12.000")
     assert cs_cfg.retirement_years == Decimal("8.00")
+
+
+@pytest.mark.django_db
+def test_wav_hack_up_triggers_tif_without_lease_and_custom_overdue_days(
+    client, seeded_pos_mirror
+):
+    from apps.hack_ups.models import HackUpSettings, HackUpVehicle
+    from apps.tif.services import handle_hack_up_completed
+
+    admin = _make_user("tif_hu_admin", "Admin", modules=["tif", "hack_ups"])
+    admin.is_superuser = True
+    admin.save(update_fields=["is_superuser"])
+    client.force_login(admin)
+
+    tif_cfg = TifSettings.get_solo()
+    tif_cfg.app_email_enabled = True
+    tif_cfg.app_notification_recipients = "tif-team@test.local"
+    tif_cfg.hack_up_payment_overdue_days = 30
+    tif_cfg.save()
+
+    hu = HackUpVehicle.objects.create(
+        medallion_no="7H77",
+        hack_type=HackUpVehicle.HackType.NEW_CAR,
+        vehicle_type=HackUpVehicle.VehicleType.WAV,
+        vin="5TDYRKEC7NS000777",
+        vehicle_year=2025,
+        vehicle_model="SIENNA",
+        hack_up=False,
+        leased=False,
+    )
+
+    # Checking hack_up milestone (WITHOUT leased=True) creates TIF enrollment + 16 quarters + sends email once
+    with patch("apps.tif.services.send_tif_application_email") as mock_email:
+        resp = client.post(
+            reverse("hack_ups:toggle_milestone", kwargs={"pk": hu.pk, "milestone": "hack_up"}),
+            {},
+        )
+        assert resp.status_code == 302
+        hu.refresh_from_db()
+        assert hu.hack_up is True
+        assert hu.leased is False
+
+        enr = TifEnrollment.objects.get(hack_up=hu)
+        assert enr.medallion_no == "7H77"
+        assert enr.status == TifEnrollment.Status.PENDING_APP
+        assert enr.quarters.count() == 16
+        assert mock_email.call_count == 1
+
+        # Idempotent: re-running never creates duplicate enrollment or duplicate email
+        handle_hack_up_completed(hu, actor=admin)
+        assert TifEnrollment.objects.filter(hack_up=hu).count() == 1
+        assert mock_email.call_count == 1
+
+    # Respects HackUpSettings.auto_notify_tif_on_wav_complete = False
+    hu_cfg = HackUpSettings.get_solo()
+    hu_cfg.auto_notify_tif_on_wav_complete = False
+    hu_cfg.save()
+    hu2 = HackUpVehicle.objects.create(
+        medallion_no="8H88",
+        hack_type=HackUpVehicle.HackType.NEW_CAR,
+        vehicle_type=HackUpVehicle.VehicleType.WAV,
+        vin="5TDYRKEC7NS000888",
+        vehicle_year=2025,
+        vehicle_model="SIENNA",
+        hack_up=True,
+        leased=False,
+    )
+    assert handle_hack_up_completed(hu2, actor=admin) is None
+    assert not TifEnrollment.objects.filter(hack_up=hu2).exists()
+
+    # Editable overdue threshold (30d) drives /ops/ scorecard wording & matching
+    today_ny = eastern_today()
+    enr.status = TifEnrollment.Status.APP_SENT
+    enr.application_sent_date = today_ny - timedelta(days=35)
+    enr.hack_up_paid_amount = Decimal("0.00")
+    enr.save()
+
+    resp_ops = client.get(reverse("ops_dashboard"))
+    ops_html = resp_ops.content.decode("utf-8")
+    assert "1 overdue hack-up payout (&gt;30d)" in ops_html or "1 overdue hack-up payout (>30d)" in ops_html
+
 
 
 

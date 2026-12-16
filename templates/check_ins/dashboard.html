@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Check-In · Fleet 2.0{% endblock %}
 
@@ -154,14 +155,14 @@
                     <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
                         <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-3 py-2.5">Checked In</th>
-                                <th class="px-3 py-2.5">Completed</th>
+                                {% sort_th "Checked In" "checked_in" th_class="px-3 py-2.5" %}
+                                {% sort_th "Completed" "completed" th_class="px-3 py-2.5" %}
                                 <th class="px-3 py-2.5">Wait</th>
-                                <th class="px-3 py-2.5">Relationship</th>
-                                <th class="px-3 py-2.5">Visitor / Hack / Med</th>
-                                <th class="px-3 py-2.5">Reason for Visit</th>
-                                <th class="px-3 py-2.5">Assigned Rep</th>
-                                <th class="px-3 py-2.5">Serviced By</th>
+                                {% sort_th "Relationship" "relationship" th_class="px-3 py-2.5" %}
+                                {% sort_th "Visitor / Hack / Med" "visitor" th_class="px-3 py-2.5" %}
+                                {% sort_th "Reason for Visit" "reason" th_class="px-3 py-2.5" %}
+                                {% sort_th "Assigned Rep" "assigned_to" th_class="px-3 py-2.5" %}
+                                {% sort_th "Serviced By" "serviced_by" th_class="px-3 py-2.5" %}
                                 {% if is_check_ins_admin %}
                                     <th class="px-3 py-2.5 text-right">Actions</th>
                                 {% endif %}

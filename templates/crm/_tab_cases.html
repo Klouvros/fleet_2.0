@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <!-- Returns & Inventory KPIs -->
 <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
     <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -82,13 +83,13 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-3 py-3">Date / Medallion</th>
-                    <th class="px-3 py-3">Vehicle</th>
-                    <th class="px-3 py-3">Returning Driver</th>
-                    <th class="px-3 py-3">Reason / Status</th>
-                    <th class="px-3 py-3">Return / Lease Dates</th>
-                    <th class="px-3 py-3">Inventory Days</th>
-                    <th class="px-3 py-3">Validation</th>
+                    {% sort_th "Date / Medallion" "medallion" th_class="px-3 py-3" %}
+                    {% sort_th "Vehicle" "vehicle" th_class="px-3 py-3" %}
+                    {% sort_th "Returning Driver" "driver" th_class="px-3 py-3" %}
+                    {% sort_th "Reason / Status" "status" th_class="px-3 py-3" %}
+                    {% sort_th "Return / Lease Dates" "return_date" th_class="px-3 py-3" %}
+                    {% sort_th "Inventory Days" "inventory_days" th_class="px-3 py-3" %}
+                    {% sort_th "Validation" "validation" th_class="px-3 py-3" %}
                     <th class="px-3 py-3 text-right">Actions</th>
                 </tr>
             </thead>

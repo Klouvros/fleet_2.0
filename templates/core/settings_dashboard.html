@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard &amp; Alerts Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Dashboard &amp; Alerts Settings</h1>
+        <p class="mt-1 text-sm text-slate-600">
+            Control Bekman's sync freshness banner threshold, /ops/ scorecard visibility, and the global staff notice banner.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" action="{% url 'dashboard_settings' %}" class="space-y-5">
+            {% csrf_token %}
+
+            <div>
+                <label for="id_bekmans_stale_minutes" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Bekman's Sync Stale Threshold (Minutes)
+                </label>
+                {{ form.bekmans_stale_minutes }}
+                {% if form.bekmans_stale_minutes.errors %}
+                    <p class="mt-1 text-xs text-red-600">{{ form.bekmans_stale_minutes.errors.0 }}</p>
+                {% endif %}
+                <p class="mt-1 text-xs text-slate-500">
+                    The red stale warning banner triggers if Bekman's full sync exceeds this age (default: 15 minutes).
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.show_operations_scorecards }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Show Operations Scorecards</span>
+                        <span class="block text-xs text-slate-500">Display open Ops alert cards on /ops/.</span>
+                    </span>
+                </label>
+                <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.show_finance_scorecards }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Show Finance Scorecards</span>
+                        <span class="block text-xs text-slate-500">Display Finance-gated alert cards on /ops/ (for authorized users only).</span>
+                    </span>
+                </label>
+            </div>
+
+            <div>
+                <label for="id_announcement_banner" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Global Staff Announcement Banner (Optional)
+                </label>
+                {{ form.announcement_banner }}
+                <p class="mt-1 text-xs text-slate-500">Leave blank to hide. When set, displays a slim announcement bar at the top of every /ops/ page.</p>
+            </div>
+
+            <div class="pt-2 flex items-center justify-between">
+                <span class="text-xs text-slate-500">
+                    Last updated: {{ config.updated_at|date:"M j, Y g:i A T" }}
+                    {% if config.updated_by %}by {{ config.updated_by.username }}{% endif %}
+                </span>
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Save Dashboard Settings
+                </button>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

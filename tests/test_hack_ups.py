@@ -493,3 +493,39 @@ def test_admin_vehicle_models_settings_crud_inactive_preservation_and_rbac(
         assert client.get(reverse("hack_ups_settings:edit", kwargs={"pk": highlander.pk})).status_code == 403
         assert client.post(reverse("hack_ups_settings:toggle", kwargs={"pk": highlander.pk})).status_code == 403
         assert client.post(reverse("hack_ups_settings:delete", kwargs={"pk": highlander.pk})).status_code == 403
+
+
+@pytest.mark.django_db
+def test_hack_up_admin_settings_and_rbac(client):
+    from apps.hack_ups.models import HackUpSettings
+
+    admin = _make_user("hu_settings_admin", "Admin")
+    ops = _make_user("hu_settings_ops", "Operations", modules=["hack_ups"])
+
+    client.force_login(ops)
+    assert client.get(reverse("hack_up_admin_settings")).status_code == 403
+    assert client.post(reverse("hack_up_admin_settings"), {}).status_code == 403
+
+    client.force_login(admin)
+    resp_get = client.get(reverse("hack_up_admin_settings"))
+    assert resp_get.status_code == 200
+    assert "Hack Ups Settings" in resp_get.content.decode("utf-8")
+
+    resp_post = client.post(
+        reverse("hack_up_admin_settings"),
+        {
+            "default_hack_type": "Re-Hack",
+            "default_vehicle_type": "HYB",
+            "notes": "Updated workflow defaults",
+        },
+        follow=True,
+    )
+    assert resp_post.status_code == 200
+    cfg = HackUpSettings.get_solo()
+    assert cfg.auto_notify_tif_on_wav_complete is False
+    assert cfg.default_hack_type == "Re-Hack"
+    assert cfg.default_vehicle_type == "HYB"
+    assert AuditLog.objects.filter(
+        module="hack_ups", action="HACK_UP_SETTINGS_UPDATED", actor=admin
+    ).exists()
+

@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-1.5">
@@ -50,13 +51,13 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Account</th>
-                    <th class="px-4 py-2.5">Category</th>
-                    <th class="px-4 py-2.5">Calc Mode</th>
-                    <th class="px-4 py-2.5 text-right">Per Car</th>
-                    <th class="px-4 py-2.5 text-right">Monthly</th>
-                    <th class="px-4 py-2.5 text-right">Annual</th>
-                    <th class="px-4 py-2.5 text-right">% of Gross</th>
+                    {% sort_th "Account" "account" th_class="px-4 py-2.5" %}
+                    {% sort_th "Category" "category" th_class="px-4 py-2.5" %}
+                    {% sort_th "Calc Mode" "calc_mode" th_class="px-4 py-2.5" %}
+                    {% sort_th "Per Car" "per_car" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Monthly" "monthly" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Annual" "annual" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "% of Gross" "pct_gross" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
                 </tr>
             </thead>

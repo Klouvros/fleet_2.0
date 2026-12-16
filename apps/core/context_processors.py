@@ -1,6 +1,7 @@
 from django.db import OperationalError, ProgrammingError
 from django.utils import timezone
 
+from apps.core.models import DashboardSettings
 from apps.core.modules import (
     ACCESS_READ_ONLY,
     can_manage_tif_settings,
@@ -39,11 +40,14 @@ def pos_sync_status(request):
     if not heartbeat or not heartbeat.last_success_at:
         return default_context
 
+    threshold_minutes = DashboardSettings.get_cached_values().get(
+        "bekmans_stale_minutes", SYNC_FRESHNESS_THRESHOLD_MINUTES
+    )
     age_seconds = max(0, (timezone.now() - heartbeat.last_success_at).total_seconds())
     age_minutes = int(age_seconds // 60)
     is_fresh = (
         heartbeat.status.upper() == "OK"
-        and age_seconds <= SYNC_FRESHNESS_THRESHOLD_MINUTES * 60
+        and age_seconds <= threshold_minutes * 60
     )
 
     if is_fresh:
@@ -69,7 +73,17 @@ def staff_access_context(request):
     """Expose centralized RBAC, Finance Gate, and per-module access flags to all templates."""
     user = getattr(request, "user", None)
     module_level = getattr(request, "module_access_level", None)
+    try:
+        dash_settings = DashboardSettings.get_cached_values()
+    except (OperationalError, ProgrammingError):
+        dash_settings = {
+            "bekmans_stale_minutes": SYNC_FRESHNESS_THRESHOLD_MINUTES,
+            "show_finance_scorecards": True,
+            "show_operations_scorecards": True,
+            "announcement_banner": "",
+        }
     base_ctx = {
+        "dashboard_settings": dash_settings,
         "allowed_modules": set(),
         "editable_modules": set(),
         "allowed_operations_modules": set(),

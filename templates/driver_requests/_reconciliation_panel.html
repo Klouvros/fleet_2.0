@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <div id="recon-panel" class="space-y-4">
     <!-- Freshness & Action Header -->
     <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
@@ -107,11 +108,11 @@
                 <table class="min-w-full divide-y divide-slate-200 text-left">
                     <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
-                            <th class="px-3 py-2.5">Medallion</th>
+                            {% sort_th "Medallion" "medallion" th_class="px-3 py-2.5" %}
                             <th class="px-3 py-2.5">Bekman's Rate Card (Now)</th>
                             <th class="px-3 py-2.5">Curb (Now)</th>
-                            <th class="px-3 py-2.5">Needs Action</th>
-                            <th class="px-3 py-2.5">Last Checked</th>
+                            {% sort_th "Needs Action" "status" th_class="px-3 py-2.5" %}
+                            {% sort_th "Last Checked" "last_checked" th_class="px-3 py-2.5" %}
                             <th class="px-3 py-2.5 text-right">Actions</th>
                         </tr>
                     </thead>

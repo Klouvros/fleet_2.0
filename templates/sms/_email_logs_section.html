@@ -1,0 +1,132 @@
+{% load fleet_tables %}
+<div class="space-y-4">
+    <form method="get" action="{% url 'sms:dashboard' %}"
+          class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-end gap-3">
+        <input type="hidden" name="tab" value="logs">
+        <input type="hidden" name="channel" value="email">
+        <div>
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Campaign</label>
+            <select name="campaign_id" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                <option value="">All Campaigns</option>
+                {% for camp in email_campaigns_choices %}
+                    <option value="{{ camp.pk }}" {% if email_log_filters.campaign_id == camp.pk|stringformat:"d" %}selected{% endif %}>
+                        #{{ camp.pk }} {{ camp.label }}
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Status</label>
+            <select name="status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                <option value="">All Statuses</option>
+                {% for val, label in email_log_status_choices %}
+                    <option value="{{ val }}" {% if email_log_filters.status == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">From Date (ET)</label>
+            <input type="date" name="date_from" value="{{ email_log_filters.date_from }}"
+                   class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900">
+        </div>
+        <div>
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">To Date (ET)</label>
+            <input type="date" name="date_to" value="{{ email_log_filters.date_to }}"
+                   class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900">
+        </div>
+        <div class="flex-1 min-w-[180px]">
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
+            <input type="text" name="q" value="{{ email_log_filters.q }}"
+                   placeholder="Medallion, driver, email, subject..."
+                   class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
+        </div>
+        <div class="flex items-center gap-2">
+            <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+            <a href="{% url 'sms:dashboard' %}?tab=logs&channel=email" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
+            <a href="{{ email_logs_export_url }}" class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50">Download CSV</a>
+        </div>
+    </form>
+
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        {% if email_page_obj.object_list %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                        <tr>
+                            {% sort_th "Time (ET)" "time" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Campaign" "campaign" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Medallion / Driver" "medallion" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Email Address" "email" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Status" "status" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            <th class="px-4 py-2.5 text-left font-semibold">Subject / Error</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for log in email_page_obj %}
+                            <tr class="hover:bg-slate-50 align-top">
+                                <td class="px-4 py-2.5 text-slate-500 whitespace-nowrap">
+                                    {% if log.sent_at %}
+                                        {{ log.sent_at|date:"M j, Y g:i A T" }}
+                                    {% else %}
+                                        {{ log.created_at|date:"M j, Y g:i A T" }}
+                                    {% endif %}
+                                    {% if log.campaign.created_by %}
+                                        <div class="text-[10px] text-slate-400">{{ log.campaign.created_by.username }}</div>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-2.5 whitespace-nowrap">
+                                    <span class="font-semibold text-slate-900">#{{ log.campaign_id }} {{ log.campaign.label }}</span>
+                                </td>
+                                <td class="px-4 py-2.5 whitespace-nowrap">
+                                    <span class="font-mono font-bold text-slate-900">{{ log.medallion_no|default:"—" }}</span>
+                                    {% if log.driver_name %}
+                                        <div class="text-[11px] text-slate-600">{{ log.driver_name }}</div>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ log.email_address|default:"—" }}</td>
+                                <td class="px-4 py-2.5 whitespace-nowrap">
+                                    {% if log.status == "SENT" %}
+                                        <span class="px-2 py-0.5 rounded-full font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Sent</span>
+                                    {% elif log.status == "FAILED" %}
+                                        <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Failed</span>
+                                    {% elif log.status == "PENDING" %}
+                                        <span class="px-2 py-0.5 rounded-full font-semibold bg-blue-50 text-blue-700 border border-blue-200">Pending</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">{{ log.get_status_display }}</span>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-2.5 max-w-md">
+                                    <details>
+                                        <summary class="cursor-pointer font-semibold text-slate-800 list-none">{{ log.rendered_subject|default:"—" }}</summary>
+                                        <div class="mt-1.5 p-2 rounded bg-slate-50 border border-slate-200 text-slate-800 whitespace-pre-wrap">{{ log.rendered_body }}</div>
+                                    </details>
+                                    {% if log.error_message %}
+                                        <div class="mt-1 text-[11px] text-red-600 font-medium">{{ log.error_message }}</div>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% if email_page_obj.paginator.num_pages > 1 %}
+                <div class="px-5 py-3 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between text-xs text-slate-600">
+                    <span>Page {{ email_page_obj.number }} of {{ email_page_obj.paginator.num_pages }} ({{ email_page_obj.paginator.count }} total logs)</span>
+                    <div class="flex items-center gap-2">
+                        {% if email_page_obj.has_previous %}
+                            <a href="{% url 'sms:dashboard' %}?tab=logs&channel=email&page={{ email_page_obj.previous_page_number }}{% if email_log_filter_qs %}&{{ email_log_filter_qs }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Previous</a>
+                        {% endif %}
+                        {% if email_page_obj.has_next %}
+                            <a href="{% url 'sms:dashboard' %}?tab=logs&channel=email&page={{ email_page_obj.next_page_number }}{% if email_log_filter_qs %}&{{ email_log_filter_qs }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Next</a>
+                        {% endif %}
+                    </div>
+                </div>
+            {% endif %}
+        {% else %}
+            <div class="px-5 py-10 text-center text-sm text-slate-500">No email delivery log entries match these filters.</div>
+        {% endif %}
+    </div>
+</div>

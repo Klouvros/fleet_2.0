@@ -29,7 +29,7 @@ from apps.notifications.services import (
 @admin_required
 @require_GET
 def settings_index(request):
-    return redirect("notifications:email_settings")
+    return redirect("settings_hub")
 
 
 @admin_required

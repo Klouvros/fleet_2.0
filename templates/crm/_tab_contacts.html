@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <!-- Contacts KPIs -->
 <div class="grid grid-cols-2 lg:grid-cols-3 gap-4">
     <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -54,11 +55,11 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-3 py-3">Hack License</th>
-                    <th class="px-3 py-3">Name</th>
+                    {% sort_th "Hack License" "hack" th_class="px-3 py-3" %}
+                    {% sort_th "Name" "name" th_class="px-3 py-3" %}
                     <th class="px-3 py-3">Phone / Email</th>
-                    <th class="px-3 py-3">Fleet / Source</th>
-                    <th class="px-3 py-3">TLC Expiration</th>
+                    {% sort_th "Fleet / Source" "source" th_class="px-3 py-3" %}
+                    {% sort_th "TLC Expiration" "tlc_exp" th_class="px-3 py-3" %}
                     <th class="px-3 py-3 text-right">Actions</th>
                 </tr>
             </thead>

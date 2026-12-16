@@ -12,10 +12,12 @@ from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
-from apps.hack_ups.forms import HackUpVehicleForm, VehicleModelForm
+from apps.core.sorting import apply_table_sort
+from apps.hack_ups.forms import HackUpSettingsForm, HackUpVehicleForm, VehicleModelForm
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
     MILESTONE_MAP,
+    HackUpSettings,
     HackUpVehicle,
     VehicleModel,
 )
@@ -83,6 +85,14 @@ def hack_ups_dashboard(request):
     leased_page_obj = None
     filtered_count = 0
 
+    hack_up_sorts = {
+        "stage": "stage_sort",
+        "medallion": "vehicle.medallion_no",
+        "vehicle": ("vehicle.vehicle_year", "vehicle.vehicle_model"),
+        "tlc_appt": "vehicle.tlc_appt_date",
+        "days": "days_to_hack_up",
+    }
+
     if tab == "active":
         active_vehicles = list(HackUpVehicle.objects.filter(leased=False))
         dup_reasons = compute_active_duplicate_reasons(active_vehicles)
@@ -102,6 +112,7 @@ def hack_ups_dashboard(request):
             stage=filters["stage"],
         )
         active_rows = sort_active_rows(filtered)
+        active_rows, sort_state = apply_table_sort(active_rows, request, hack_up_sorts)
         filtered_count = len(active_rows)
     else:
         leased_vehicles = list(
@@ -118,6 +129,7 @@ def hack_ups_dashboard(request):
             hack_type=filters["hack_type"],
             vehicle_type=filters["vehicle_type"],
         )
+        filtered, sort_state = apply_table_sort(filtered, request, hack_up_sorts)
         filtered_count = len(filtered)
         paginator = Paginator(filtered, LEASED_PAGE_SIZE)
         leased_page_obj = paginator.get_page(request.GET.get("page"))
@@ -142,6 +154,7 @@ def hack_ups_dashboard(request):
         "stage_choices": STAGE_FILTER_CHOICES,
         "can_write": can_write,
         "is_admin": is_admin,
+        "sort_state": sort_state,
         "export_query_string": export_query_string,
     }
     return render(request, "hack_ups/dashboard.html", context)
@@ -584,3 +597,41 @@ def vehicle_model_delete(request, pk: int):
 
     messages.success(request, f"Deleted vehicle model '{name}'.")
     return redirect("hack_ups_settings:list")
+
+
+@admin_required
+def hack_up_settings_view(request):
+    """Admin-only configuration page for Hack Ups -> TIF notification & vehicle defaults."""
+    cfg = HackUpSettings.get_solo()
+    if request.method == "POST":
+        form = HackUpSettingsForm(request.POST, instance=cfg)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                obj.updated_by = request.user
+                obj.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="hack_ups",
+                    record_id="hack_up_settings",
+                    action="HACK_UP_SETTINGS_UPDATED",
+                    diff_json={
+                        "auto_notify_tif_on_wav_complete": obj.auto_notify_tif_on_wav_complete,
+                        "default_hack_type": obj.default_hack_type,
+                        "default_vehicle_type": obj.default_vehicle_type,
+                        "notes": obj.notes,
+                    },
+                )
+            messages.success(request, "Saved Hack Ups settings.")
+            return redirect("hack_up_admin_settings")
+    else:
+        form = HackUpSettingsForm(instance=cfg)
+
+    return render(
+        request,
+        "hack_ups/hack_up_settings.html",
+        {
+            "config": cfg,
+            "form": form,
+        },
+    )

@@ -16,12 +16,18 @@ from apps.balances.services import get_latest_sheet_ops_summary
 from apps.check_ins.services import get_live_queue_kpis
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.services import get_bekmans_roster_audit
-from apps.core.cache_utils import CACHE_NS_OPS_DASHBOARD, cached_call
+from apps.core.cache_utils import (
+    CACHE_NS_OPS_DASHBOARD,
+    cached_call,
+    invalidate_ops_dashboard_cache,
+)
 from apps.core.forms import (
     ALL_STAFF_ROLE_GROUPS,
     STAFF_ROLE_ADMIN,
     STAFF_ROLE_OPERATIONS,
     STAFF_ROLE_READ_ONLY,
+    DashboardSettingsForm,
+    OpsModuleSettingsForm,
     StaffCreateForm,
     StaffEditForm,
     StaffPasswordResetForm,
@@ -30,11 +36,18 @@ from apps.core.forms import (
     parse_module_matrix_from_post,
     user_is_active_admin,
 )
-from apps.core.models import AuditLog, StaffModuleAccess, User
+from apps.core.models import (
+    AuditLog,
+    DashboardSettings,
+    OpsModuleSettings,
+    StaffModuleAccess,
+    User,
+)
 from apps.core.modules import (
     ACCESS_EDIT,
     ACCESS_NONE,
     ACCESS_READ_ONLY,
+    can_manage_tif_settings,
     clear_user_permission_cache,
     get_finance_module_keys,
     get_finance_modules,
@@ -56,7 +69,10 @@ from apps.driver_requests.services import (
     safe_reconcile_open_driver_requests,
 )
 from apps.hack_ups.services import get_hack_ups_kpis
-from apps.insurance.services import get_insurance_ops_scorecard_summary
+from apps.insurance.services import (
+    get_insurance_ops_scorecard_summary,
+    get_wc_exemption_violation_summary,
+)
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
@@ -91,20 +107,26 @@ def ops_dashboard(request):
     can_access_sms = "sms" in allowed_set
     can_access_tif = "tif" in allowed_set
     can_access_csuite = "csuite" in allowed_set
+    can_access_insurance_finance = "insurance_finance" in allowed_set
     can_access_insurance_ops = "insurance_ops" in allowed_set
     can_access_crm = "crm" in allowed_set
     has_any_module = bool(allowed_set)
 
+    dash_cfg = DashboardSettings.get_cached_values()
+    show_ops_cards = bool(dash_cfg.get("show_operations_scorecards", True))
+    show_fin_cards = bool(dash_cfg.get("show_finance_scorecards", True))
+
     perm_sig = (
         f"su={int(bool(request.user.is_superuser))}"
         f"|fin={int(user_has_finance_access(request.user))}"
+        f"|so={int(show_ops_cards)}|sf={int(show_fin_cards)}"
         f"|mods={','.join(allowed_keys_sorted)}"
     )
 
     def _build_attention_cards() -> list[dict]:
         cards: list[dict] = []
 
-        if can_access_contracts:
+        if can_access_contracts and show_ops_cards:
             today = timezone.localdate()
             window_60 = today + timedelta(days=60)
 
@@ -204,7 +226,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_driver_audit:
+        if can_access_driver_audit and show_ops_cards:
             driver_audit = get_driver_lease_audit()
             missing_count = driver_audit["missing_count"]
             paused_presets_count = driver_audit["paused_presets_count"]
@@ -232,7 +254,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_savings:
+        if can_access_savings and show_ops_cards:
             savings_summary = get_driver_savings_summary()
             neg_count = savings_summary["negative_count"]
             if neg_count > 0:
@@ -253,7 +275,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_hack_ups:
+        if can_access_hack_ups and show_ops_cards:
             hack_kpis = get_hack_ups_kpis()
             overdue_appts = hack_kpis["overdue_appt_count"]
             onsite_unreserved = hack_kpis["onsite_unreserved_count"]
@@ -281,7 +303,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_balances:
+        if can_access_balances and show_ops_cards:
             try:
                 bal_summary = get_latest_sheet_ops_summary()
             except DatabaseError:
@@ -311,7 +333,7 @@ def ops_dashboard(request):
                         }
                     )
 
-        if can_access_check_ins:
+        if can_access_check_ins and show_ops_cards:
             try:
                 ci_kpis = get_live_queue_kpis()
             except DatabaseError:
@@ -338,7 +360,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_driver_requests:
+        if can_access_driver_requests and show_ops_cards:
             safe_reconcile_open_driver_requests()
             try:
                 dr_kpis = get_driver_requests_kpis()
@@ -385,7 +407,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_sms:
+        if can_access_sms and show_ops_cards:
             try:
                 failed_today_count = int(get_sms_failed_today_count())
             except DatabaseError:
@@ -406,7 +428,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_tif:
+        if can_access_tif and show_fin_cards:
             try:
                 tif_summary = get_tif_ops_scorecard_summary()
             except DatabaseError:
@@ -414,11 +436,13 @@ def ops_dashboard(request):
                     "pending_app_count": 0,
                     "missing_payment_count": 0,
                     "overdue_hack_up_count": 0,
+                    "overdue_hack_up_days": 60,
                     "total_count": 0,
                 }
             pending_app = int(tif_summary.get("pending_app_count", 0))
             missing_pay = int(tif_summary.get("missing_payment_count", 0))
             overdue_hu = int(tif_summary.get("overdue_hack_up_count", 0))
+            overdue_days = int(tif_summary.get("overdue_hack_up_days", 60))
             tif_total = pending_app + missing_pay + overdue_hu
             if tif_total > 0:
                 tif_details: list[str] = []
@@ -432,7 +456,7 @@ def ops_dashboard(request):
                     )
                 if overdue_hu > 0:
                     tif_details.append(
-                        f"{overdue_hu} overdue hack-up payout{'s' if overdue_hu != 1 else ''} (>45d)"
+                        f"{overdue_hu} overdue hack-up payout{'s' if overdue_hu != 1 else ''} (>{overdue_days}d)"
                     )
                 cards.append(
                     {
@@ -447,7 +471,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_csuite:
+        if can_access_csuite and show_fin_cards:
             csuite_summary = get_csuite_medallion_ops_scorecard_summary()
             csuite_gaps = int(csuite_summary.get("total_gaps", 0))
             if csuite_gaps > 0:
@@ -490,7 +514,37 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_insurance_ops:
+        if (can_access_insurance_finance and show_fin_cards) or (
+            can_access_insurance_ops and show_ops_cards
+        ):
+            wc_viol = get_wc_exemption_violation_summary()
+            viol_count = int(wc_viol.get("violation_count", 0))
+            if viol_count > 0:
+                sample_meds = ", ".join(
+                    v["medallion_no"] for v in wc_viol.get("violated_medallions", [])[:4]
+                )
+                target_url = (
+                    reverse("insurance:finance_dashboard") + "?tab=wc&sub=allocation&filter=violation"
+                    if can_access_insurance_finance
+                    else reverse("insurance:ops_dashboard")
+                )
+                cards.append(
+                    {
+                        "key": "insurance_wc_exemption_violation",
+                        "module_label": "Insurance Compliance",
+                        "title": "MOD WC Exemption Violations",
+                        "count": viol_count,
+                        "severity": "red",
+                        "details": [
+                            f"{viol_count} MOD-exempt medallion{'s' if viol_count != 1 else ''} now violate 1-driver limit"
+                            + (f" ({sample_meds})" if sample_meds else "")
+                        ],
+                        "url": target_url,
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_insurance_ops and show_ops_cards:
             ins_ops_summary = get_insurance_ops_scorecard_summary()
             declined_active = int(ins_ops_summary.get("declined_still_active_count", 0))
             open_ddc = int(ins_ops_summary.get("open_ddc_count", 0))
@@ -540,7 +594,7 @@ def ops_dashboard(request):
                     }
                 )
 
-        if can_access_crm:
+        if can_access_crm and show_ops_cards:
             crm_summary = get_crm_ops_scorecard_summary()
             inv_cnt = int(crm_summary.get("in_inventory_count", 0))
             stale_cnt = int(crm_summary.get("stale_inventory_count", 0))
@@ -1197,3 +1251,216 @@ def account_password_change(request):
         form = PasswordChangeForm(user=request.user)
 
     return render(request, "core/password_change.html", {"form": form})
+
+
+@admin_required
+@require_GET
+def settings_hub(request):
+    """Unified Admin Settings Hub (/ops/settings/) organizing System, Modules, and Integrations."""
+    from apps.driver_requests.models import CurbApiSettings
+    from apps.hack_ups.models import HackUpSettings, VehicleModel
+    from apps.insurance.models import InsuranceSettings
+    from apps.notifications.models import SmtpSettings
+    from apps.sms.models import DriverEmailSettings, JustCallSettings
+    from apps.tif.models import TifSettings
+
+    dash_cfg = DashboardSettings.get_solo()
+    ops_cfg = OpsModuleSettings.get_solo()
+    hu_cfg = HackUpSettings.get_solo()
+    ins_cfg = InsuranceSettings.get_solo()
+    curb_cfg = CurbApiSettings.get_solo()
+    jc_cfg = JustCallSettings.get_solo()
+    drv_email_cfg = DriverEmailSettings.get_solo()
+    smtp_cfg = SmtpSettings.get_solo()
+    can_tif = can_manage_tif_settings(request.user)
+    tif_cfg = TifSettings.get_solo() if can_tif else None
+
+    system_cards = [
+        {
+            "title": "Users & Permissions",
+            "description": "Manage staff accounts, roles, per-module None / Read-Only / Edit access, and Finance Gate grants.",
+            "url": reverse("staff_directory"),
+            "badge": f"{User.objects.filter(user_type=User.UserType.STAFF, is_active=True).count()} active",
+            "badge_tone": "slate",
+        },
+        {
+            "title": "Dashboard & Alerts",
+            "description": "Configure Bekman's sync stale banner threshold, Operations & Finance scorecard visibility, and announcement banner.",
+            "url": reverse("dashboard_settings"),
+            "badge": f"{dash_cfg.bekmans_stale_minutes}m stale cutoff",
+            "badge_tone": "emerald",
+        },
+        {
+            "title": "Operations Defaults",
+            "description": "Set fleet-wide pagination page size, downstream Bekman's auto-sync toggle, and override audit rules.",
+            "url": reverse("operations_settings"),
+            "badge": f"{ops_cfg.default_page_size} rows / page",
+            "badge_tone": "slate",
+        },
+        {
+            "title": "Email (SMTP)",
+            "description": "Configure Gmail REST API sender credentials and send test verification emails.",
+            "url": reverse("notifications:email_settings"),
+            "badge": "Configured" if smtp_cfg.has_service_account_json else "Not configured",
+            "badge_tone": "emerald" if smtp_cfg.has_service_account_json else "amber",
+        },
+        {
+            "title": "Notifications & Roster Watch",
+            "description": "Configure automated email alerts when medallions are added or removed in Bekman's.",
+            "url": reverse("notifications:notifications_settings"),
+            "badge": "Active",
+            "badge_tone": "slate",
+        },
+    ]
+
+    module_cards = [
+        {
+            "title": "Insurance",
+            "description": "Edit Bekman's lease-note surcharge keywords, test sample notes live, and (Finance Gate) configure liability base rates & commission.",
+            "url": reverse("insurance_admin_settings"),
+            "badge": f"{len(ins_cfg.get_bekmans_surcharge_keywords())} surcharge keywords",
+            "badge_tone": "emerald",
+        },
+        {
+            "title": "Hack Ups",
+            "description": "Configure automatic WAV hack-up TIF notification trigger and default Hack Type / Vehicle Type.",
+            "url": reverse("hack_up_admin_settings"),
+            "badge": "Auto-notify TIF ON" if hu_cfg.auto_notify_tif_on_wav_complete else "Auto-notify TIF OFF",
+            "badge_tone": "emerald" if hu_cfg.auto_notify_tif_on_wav_complete else "amber",
+        },
+        {
+            "title": "Vehicle Models",
+            "description": "Manage active vehicle model catalog and display order for Hack Ups dropdowns.",
+            "url": reverse("hack_ups_settings:list"),
+            "badge": f"{VehicleModel.objects.filter(is_active=True).count()} active models",
+            "badge_tone": "slate",
+        },
+        {
+            "title": "CRM",
+            "description": "Manage CRM dropdown options, inventory aging threshold, and NYC TLC License Check settings.",
+            "url": reverse("crm_settings:crm_settings"),
+            "badge": "Active",
+            "badge_tone": "slate",
+        },
+    ]
+    if can_tif and tif_cfg is not None:
+        module_cards.append(
+            {
+                "title": "TIF Payments",
+                "description": f"WAV keywords, TLC hack-up alert recipients, overdue threshold ({tif_cfg.hack_up_payment_overdue_days}d), and forecast defaults.",
+                "url": reverse("tif_settings:tif_settings"),
+                "badge": f"{tif_cfg.hack_up_payment_overdue_days}d overdue alert",
+                "badge_tone": "indigo",
+            }
+        )
+
+    integration_cards = [
+        {
+            "title": "Curb API",
+            "description": "Encrypted Curb SOAP credentials and Read_CabDrivers / trip polling integration.",
+            "url": reverse("driver_requests_settings:curb_settings"),
+            "badge": "Configured" if curb_cfg.is_configured else "Not configured",
+            "badge_tone": "emerald" if curb_cfg.is_configured else "amber",
+        },
+        {
+            "title": "JustCall SMS",
+            "description": "JustCall SMS / MMS credentials, sender number, and daily automation trigger schedule.",
+            "url": reverse("sms_settings:justcall_settings"),
+            "badge": "Configured" if jc_cfg.is_configured else "Not configured",
+            "badge_tone": "emerald" if jc_cfg.is_configured else "amber",
+        },
+        {
+            "title": "Driver Email (SMTP)",
+            "description": "Google Workspace SMTP driver communications (drive@qmltaxi.com), daily send cap, and batch pacing.",
+            "url": reverse("driver_email_settings:settings"),
+            "badge": "Configured" if drv_email_cfg.is_smtp_configured else "Missing App Password",
+            "badge_tone": "emerald" if drv_email_cfg.is_smtp_configured else "amber",
+        },
+        {
+            "title": "Check-In & Slack",
+            "description": "Encrypted Slack webhook alerts and Lobby Check-In representative / group assignments.",
+            "url": reverse("check_ins_settings:slack_settings"),
+            "badge": "Configured",
+            "badge_tone": "slate",
+        },
+    ]
+
+    return render(
+        request,
+        "core/settings_hub.html",
+        {
+            "system_cards": system_cards,
+            "module_cards": module_cards,
+            "integration_cards": integration_cards,
+        },
+    )
+
+
+@admin_required
+def dashboard_settings_view(request):
+    """Admin-only configuration page for Dashboard & Alerts (/ops/settings/dashboard/)."""
+    cfg = DashboardSettings.get_solo()
+    if request.method == "POST":
+        form = DashboardSettingsForm(request.POST, instance=cfg)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                obj.updated_by = request.user
+                obj.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id="dashboard_settings",
+                    action="DASHBOARD_SETTINGS_UPDATED",
+                    diff_json={
+                        "bekmans_stale_minutes": obj.bekmans_stale_minutes,
+                        "show_finance_scorecards": obj.show_finance_scorecards,
+                        "show_operations_scorecards": obj.show_operations_scorecards,
+                        "announcement_banner": obj.announcement_banner,
+                    },
+                )
+            invalidate_ops_dashboard_cache()
+            messages.success(request, "Saved Dashboard & Alerts settings.")
+            return redirect("dashboard_settings")
+    else:
+        form = DashboardSettingsForm(instance=cfg)
+
+    return render(
+        request,
+        "core/settings_dashboard.html",
+        {"config": cfg, "form": form},
+    )
+
+
+@admin_required
+def operations_settings_view(request):
+    """Admin-only configuration page for fleet-wide Operations defaults (/ops/settings/operations/)."""
+    cfg = OpsModuleSettings.get_solo()
+    if request.method == "POST":
+        form = OpsModuleSettingsForm(request.POST, instance=cfg)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                obj.updated_by = request.user
+                obj.save()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id="ops_module_settings",
+                    action="OPS_MODULE_SETTINGS_UPDATED",
+                    diff_json={
+                        "default_page_size": obj.default_page_size,
+                        "auto_sync_downstream_on_bekmans": obj.auto_sync_downstream_on_bekmans,
+                        "require_audit_notes_on_override": obj.require_audit_notes_on_override,
+                    },
+                )
+            messages.success(request, "Saved Operations default settings.")
+            return redirect("operations_settings")
+    else:
+        form = OpsModuleSettingsForm(instance=cfg)
+
+    return render(
+        request,
+        "core/settings_operations.html",
+        {"config": cfg, "form": form},
+    )

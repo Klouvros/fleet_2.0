@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block title %}Hack Ups Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Hack Ups Settings</h1>
+        <p class="mt-1 text-sm text-slate-600">
+            Configure WAV Hack-Up completion alerts into TIF Payments and default values for new Hack Up records.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" action="{% url 'hack_up_admin_settings' %}" class="space-y-5">
+            {% csrf_token %}
+
+            <label class="flex items-start gap-3 p-4 rounded-lg border border-emerald-200 bg-emerald-50/50 cursor-pointer">
+                {{ form.auto_notify_tif_on_wav_complete }}
+                <span>
+                    <span class="block text-sm font-semibold text-slate-900">
+                        Auto-Create TIF Enrollment &amp; Send TLC Alert When WAV Hack-Up Completes
+                    </span>
+                    <span class="block text-xs text-slate-600 mt-0.5">
+                        Triggers immediately when a WAV vehicle's Hack Up milestone is checked complete (no lease required). Idempotent per vehicle.
+                    </span>
+                </span>
+            </label>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_default_hack_type" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Default Hack Type
+                    </label>
+                    {{ form.default_hack_type }}
+                </div>
+                <div>
+                    <label for="id_default_vehicle_type" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Default Vehicle Type
+                    </label>
+                    {{ form.default_vehicle_type }}
+                </div>
+            </div>
+
+            <div>
+                <label for="id_notes" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Workflow Note
+                </label>
+                {{ form.notes }}
+            </div>
+
+            <div class="pt-2 flex items-center justify-between">
+                <span class="text-xs text-slate-500">
+                    Last updated: {{ config.updated_at|date:"M j, Y g:i A T" }}
+                    {% if config.updated_by %}by {{ config.updated_by.username }}{% endif %}
+                </span>
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Save Hack Ups Settings
+                </button>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

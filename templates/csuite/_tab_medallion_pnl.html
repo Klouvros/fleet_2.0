@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with mp=medallion_pnl sc=medallion_pnl.summary_counts tot=medallion_pnl.totals %}
 <!-- Filter & Week Picker Bar -->
 <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
@@ -77,18 +78,18 @@
         <table class="w-full divide-y divide-slate-200 text-xs">
             <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-3 py-2.5">Medallion</th>
-                    <th class="px-3 py-2.5">Lender</th>
-                    <th class="px-3 py-2.5">Owner(s)</th>
-                    <th class="px-3 py-2.5 text-right">Credit Cards</th>
-                    <th class="px-3 py-2.5 text-right">Driver Payout</th>
-                    <th class="px-3 py-2.5 text-right">EZ-Pass</th>
-                    <th class="px-3 py-2.5 text-right">Tickets</th>
-                    <th class="px-3 py-2.5 text-right">Savings</th>
-                    <th class="px-3 py-2.5 text-right">CC Proc</th>
-                    <th class="px-3 py-2.5 text-right">Car Loan</th>
-                    <th class="px-3 py-2.5 text-right">Med Lease</th>
-                    <th class="px-3 py-2.5 text-right">Grand Total</th>
+                    {% sort_th "Medallion" "medallion" th_class="px-3 py-2.5" %}
+                    {% sort_th "Lender" "lender" th_class="px-3 py-2.5" %}
+                    {% sort_th "Owner(s)" "owners" th_class="px-3 py-2.5" %}
+                    {% sort_th "Credit Cards" "cc_card" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Driver Payout" "payout" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "EZ-Pass" "ezpass" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Tickets" "tickets" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Savings" "savings" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "CC Proc" "cc_proc" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Car Loan" "car_loan" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Med Lease" "med_lease" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Grand Total" "grand_total" align="right" th_class="px-3 py-2.5 text-right" %}
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">

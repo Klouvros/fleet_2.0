@@ -69,8 +69,8 @@ MODULE_REGISTRY = (
     },
     {
         "key": "sms",
-        "label": "JustCall SMS",
-        "description": "Fleet batch SMS dispatch, direct texts, templates, upcoming inspection radar, and automated daily reminders.",
+        "label": "SMS & Email",
+        "description": "JustCall SMS/MMS, Driver Emailing (drive@qmltaxi.com), scheduled fleet sends, templates, and inspection automations.",
         "url_name": "sms:dashboard",
         "category": OPERATIONS_CATEGORY,
         "is_live": True,

@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with k=ddc.kpis %}
 <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
     <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
@@ -73,10 +74,10 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Driver / Hack</th>
-                    <th class="px-4 py-2.5">Medallion &amp; Phone</th>
-                    <th class="px-4 py-2.5">Status</th>
-                    <th class="px-4 py-2.5">Outreach History</th>
+                    {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
+                    {% sort_th "Medallion & Phone" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Status" "status" th_class="px-4 py-2.5" %}
+                    {% sort_th "Outreach History" "last_contact" th_class="px-4 py-2.5" %}
                     <th class="px-4 py-2.5">Notes / Surcharge</th>
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
                 </tr>

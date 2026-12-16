@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with k=not_approved.kpis %}
 <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
     <div class="rounded-xl border p-3.5 shadow-sm {% if k.still_active_count > 0 %}bg-red-50 border-red-300{% else %}bg-white border-slate-200{% endif %}">
@@ -69,10 +70,10 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Driver / Hack</th>
-                    <th class="px-4 py-2.5">Medallion &amp; Live Fleet Check</th>
-                    <th class="px-4 py-2.5">Declined Date &amp; Reason</th>
-                    <th class="px-4 py-2.5">Disposition</th>
+                    {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
+                    {% sort_th "Medallion & Live Fleet Check" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Declined Date & Reason" "declined_date" th_class="px-4 py-2.5" %}
+                    {% sort_th "Disposition" "disposition" th_class="px-4 py-2.5" %}
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
                 </tr>
             </thead>

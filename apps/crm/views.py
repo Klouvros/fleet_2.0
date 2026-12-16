@@ -16,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 from apps.core.cache_utils import invalidate_crm_cache
 from apps.core.models import AuditLog
 from apps.core.pagination import paginate_items
+from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.crm.forms import CrmCaseForm, CrmContactForm, CrmOpportunityForm, CrmSettingsForm
 from apps.crm.importers import import_crm_workbook
@@ -92,45 +93,94 @@ def dashboard(request):
     if tab == "cases":
         filter_mode = (request.GET.get("filter") or "inventory").strip().lower()
         board = build_cases_board(filter_mode=filter_mode, query=query)
-        pg = paginate_items(board["rows"], request, per_page=50)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "medallion": "medallion_no",
+                "vehicle": ("vehicle_year", "vehicle_model"),
+                "driver": "contact_name",
+                "status": ("marked", "upcoming_status"),
+                "return_date": "return_date",
+                "inventory_days": "days_in_inventory",
+                "validation": ("validated", "insurance_validated"),
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
             {
                 "filter_mode": board["filter_mode"],
                 "cases_board": board,
                 "cases_pg": pg,
+                "sort_state": sort_state,
             }
         )
     elif tab == "opportunities":
         filter_mode = (request.GET.get("filter") or "open").strip().lower()
         board = build_opportunities_board(filter_mode=filter_mode, query=query)
-        pg = paginate_items(board["rows"], request, per_page=50)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "driver": ("driver_name", "created_datetime"),
+                "source": "source",
+                "deal": ("medallion_no", "model_looking_for"),
+                "stage": ("stage", "follow_up_date"),
+                "validation": ("validated", "insurance_validated"),
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
             {
                 "filter_mode": board["filter_mode"],
                 "opps_board": board,
                 "opps_pg": pg,
+                "sort_state": sort_state,
             }
         )
     elif tab == "insurance_handoff":
         filter_mode = (request.GET.get("filter") or "pending").strip().lower()
         board = build_insurance_handoff_board(filter_mode=filter_mode, query=query)
-        pg = paginate_items(board["rows"], request, per_page=50)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "date": ("event_date", "action_label"),
+                "medallion": ("medallion_no", "vehicle_label"),
+                "driver": "driver_name",
+                "lease": "lease_or_reason",
+                "status": ("insurance_validated", "status_detail"),
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
             {
                 "filter_mode": board["filter_mode"],
                 "ins_board": board,
                 "ins_pg": pg,
+                "sort_state": sort_state,
             }
         )
     else:
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         board = build_contacts_board(filter_mode=filter_mode, query=query)
-        pg = paginate_items(board["rows"], request, per_page=50)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "hack": "hack_license",
+                "name": "name",
+                "source": "source_badge",
+                "tlc_exp": "tlc_expiration_date",
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
             {
                 "filter_mode": board["filter_mode"],
                 "contacts_board": board,
                 "contacts_pg": pg,
+                "sort_state": sort_state,
             }
         )
 

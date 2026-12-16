@@ -14,15 +14,23 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from apps.core.cache_utils import invalidate_insurance_cache
+from apps.core.cache_utils import (
+    invalidate_csuite_cache,
+    invalidate_insurance_cache,
+    invalidate_ops_dashboard_cache,
+)
 from apps.core.models import AuditLog
+from apps.core.modules import user_has_finance_access
 from apps.core.pagination import paginate_items
+from apps.core.permissions import admin_required, staff_required, user_is_ops_admin
+from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.models import CsuiteSettings
 from apps.insurance.forms import (
     AccidentRecordForm,
     DdcComplianceItemForm,
     DriverWatchListEntryForm,
+    InsuranceBekmansKeywordsForm,
     InsuranceSettingsForm,
     LiabilityPolicyForm,
     MedallionSurchargeForm,
@@ -41,6 +49,7 @@ from apps.insurance.models import (
     DriverWatchListEntry,
     InsuranceSettings,
     LiabilityPolicy,
+    MedallionInsuranceLink,
     MedallionSurcharge,
     NotApprovedDriver,
     WorkersCompDueItem,
@@ -57,6 +66,7 @@ from apps.insurance.permissions import (
 )
 from apps.insurance.services import (
     _load_bekmans_insurance_maps,
+    _split_surcharge_keywords,
     build_accidents_analytics,
     build_ddc_board,
     build_not_approved_board,
@@ -64,8 +74,10 @@ from apps.insurance.services import (
     build_surcharge_medallion_board,
     compute_liability_summary,
     compute_wc_summary,
+    evaluate_wc_compliance,
     get_bekmans_accidents_sync_status,
     get_medallion_drawer_context,
+    parse_bekmans_surcharge_note,
     sync_accidents_from_bekmans,
 )
 
@@ -139,6 +151,65 @@ def finance_dashboard(request):
         Decimal(liab_summary["total_annual_net"]) + Decimal(wc_summary["total_wc_annual"])
     ).quantize(Decimal("0.01"))
 
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
+    if tab == "liability":
+        liab_summary["rows"], sort_state = apply_table_sort(
+            liab_summary["rows"],
+            request,
+            {
+                "medallion": ("medallion_no", "derived_policy"),
+                "insured": "insured_name",
+                "lease_type": "lease_type",
+                "annual": "annual_premium",
+                "regular": "regular_rate",
+                "surcharge": "carrier_surcharge_annual",
+                "billed": "billed_weekly",
+                "gap": "gap_annual",
+            },
+        )
+    elif tab == "wc":
+        if wc_sub == "allocation":
+            wc_summary["allocation_rows"], sort_state = apply_table_sort(
+                wc_summary["allocation_rows"],
+                request,
+                {
+                    "medallion": "medallion_no",
+                    "owner": "owner_name",
+                    "lease_type": "lease_type",
+                    "drivers": "active_driver_count",
+                    "policy": "wc_policy_no",
+                    "insured": "insured_name",
+                    "price": "price_per_medallion",
+                    "status": "wc_compliance_label",
+                },
+            )
+        elif wc_sub == "due":
+            wc_summary["due_rows"], sort_state = apply_table_sort(
+                wc_summary["due_rows"],
+                request,
+                {
+                    "policy": ("policy_number", "medallion_no"),
+                    "insured": "insured_name",
+                    "asof_due": "asof_due_amt",
+                    "total_due": "pol_total_due",
+                    "due_date": "computed_due_date",
+                    "cancel": "can_date",
+                },
+            )
+        else:
+            wc_summary["policy_rows"], sort_state = apply_table_sort(
+                wc_summary["policy_rows"],
+                request,
+                {
+                    "policy": "policy_number",
+                    "insured": "insured_name",
+                    "pay_plan": "pay_plan",
+                    "annual": "annual_premium",
+                    "medallions": "linked_medallion_count",
+                    "price": "price_per_medallion",
+                },
+            )
+
     context = {
         "active_tab": tab,
         "cfg": cfg,
@@ -150,9 +221,14 @@ def finance_dashboard(request):
         "lease_type_filter": lease_type_filter,
         "flag_filter": flag_filter,
         "query": query,
+        "sort_state": sort_state,
         "combined_annual": combined_annual,
         "combined_net_annual": combined_net_annual,
         "can_edit": user_can_edit_insurance_finance(request.user),
+        "can_approve_wc_exemption": bool(
+            user_can_edit_insurance_finance(request.user)
+            and user_is_ops_admin(request.user)
+        ),
         "is_superuser": bool(request.user.is_superuser),
         "can_view_ops_surcharges": user_can_view_insurance_ops(request.user),
     }
@@ -366,9 +442,12 @@ def save_insurance_settings(request):
                     "base_rate_wkly": str(obj.base_rate_wkly),
                     "base_rate_default": str(obj.base_rate_default),
                     "broker_commission_pct": str(obj.broker_commission_pct),
+                    "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
                 },
             )
-        messages.success(request, "Saved Insurance base rates & broker commission settings.")
+        invalidate_insurance_cache()
+        invalidate_csuite_cache()
+        messages.success(request, "Saved Insurance settings & Bekman's keywords.")
     else:
         first_err = next(iter(form.errors.values()))[0]
         messages.error(request, f"Could not save settings: {first_err}")
@@ -510,6 +589,103 @@ def wc_due_resolve(request, pk: int):
     return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
 
 
+@insurance_finance_edit_required
+@require_POST
+def wc_exemption_approve(request, medallion_no: str):
+    """Admin + Finance Gate action approving MOD 1-driver Workers' Comp exemption."""
+    if not user_is_ops_admin(request.user):
+        return HttpResponseForbidden("Admin access is required to approve WC exemptions.")
+    med = (medallion_no or "").strip().upper()
+    notes = (request.POST.get("wc_exempt_notes") or "").strip()[:255]
+    maps = _load_bekmans_insurance_maps()
+    lease_type = maps.get("lease_type_by_med", {}).get(med, "")
+    drivers = maps.get("drivers_by_med", {}).get(med, [])
+    driver_count = len(drivers)
+
+    comp = evaluate_wc_compliance(
+        has_wc_policy=False,
+        lease_type=lease_type,
+        active_driver_count=driver_count,
+        wc_exempt_approved=True,
+    )
+    if comp["is_violation"]:
+        messages.error(
+            request,
+            f"Cannot approve MOD WC exemption for {med}: {comp['reason']}.",
+        )
+        return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=allocation")
+
+    with transaction.atomic():
+        lnk, _ = MedallionInsuranceLink.objects.get_or_create(
+            medallion_no=med,
+            defaults={
+                "lease_type": lease_type,
+                "source": MedallionInsuranceLink.Source.BEKMANS,
+            },
+        )
+        lnk.wc_exempt_approved = True
+        lnk.wc_exempt_approved_by = request.user
+        lnk.wc_exempt_approved_at = timezone.now()
+        if notes:
+            lnk.wc_exempt_notes = notes
+        if lease_type and not lnk.lease_type:
+            lnk.lease_type = lease_type
+        lnk.save()
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_finance",
+            record_id=med,
+            action="INSURANCE_WC_EXEMPTION_APPROVED",
+            diff_json={
+                "medallion_no": med,
+                "lease_type": lease_type,
+                "active_driver_count": driver_count,
+                "notes": lnk.wc_exempt_notes,
+            },
+        )
+    invalidate_insurance_cache()
+    invalidate_csuite_cache()
+    invalidate_ops_dashboard_cache()
+    messages.success(request, f"Approved MOD 1-driver Workers' Comp exemption for {med}.")
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=allocation")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_exemption_revoke(request, medallion_no: str):
+    """Admin + Finance Gate action revoking MOD 1-driver Workers' Comp exemption."""
+    if not user_is_ops_admin(request.user):
+        return HttpResponseForbidden("Admin access is required to revoke WC exemptions.")
+    med = (medallion_no or "").strip().upper()
+    with transaction.atomic():
+        lnk = MedallionInsuranceLink.objects.filter(medallion_no=med).first()
+        if lnk is not None:
+            old_approved = lnk.wc_exempt_approved
+            lnk.wc_exempt_approved = False
+            lnk.wc_exempt_approved_by = None
+            lnk.wc_exempt_approved_at = None
+            lnk.save(
+                update_fields=[
+                    "wc_exempt_approved",
+                    "wc_exempt_approved_by",
+                    "wc_exempt_approved_at",
+                    "updated_at",
+                ]
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="insurance_finance",
+                record_id=med,
+                action="INSURANCE_WC_EXEMPTION_REVOKED",
+                diff_json={"medallion_no": med, "was_approved": old_approved},
+            )
+    invalidate_insurance_cache()
+    invalidate_csuite_cache()
+    invalidate_ops_dashboard_cache()
+    messages.success(request, f"Revoked MOD Workers' Comp exemption for {med}.")
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=allocation")
+
+
 @insurance_finance_access
 @require_GET
 def export_liability_csv(request):
@@ -572,17 +748,19 @@ def export_wc_csv(request):
     response["Content-Disposition"] = f'attachment; filename="insurance_wc_{sub}_{today_str}.csv"'
     writer = csv.writer(response)
     if sub == "allocation":
-        writer.writerow(["Medallion", "Owner", "Lease Type", "WC Policy", "Insured Name", "Price / Medallion / Yr", "Status"])
+        writer.writerow(["Medallion", "Owner", "Lease Type", "Active Drivers", "WC Policy", "Insured Name", "Price / Medallion / Yr", "Status", "Notes"])
         for r in wc["allocation_rows"]:
             writer.writerow(
                 [
                     _sanitize_csv(r["medallion_no"]),
                     _sanitize_csv(r["owner_name"]),
                     _sanitize_csv(r["lease_type"]),
+                    str(r.get("active_driver_count", 0)),
                     _sanitize_csv(r["wc_policy_no"]),
                     _sanitize_csv(r["insured_name"]),
                     f"{r['price_per_medallion']:.2f}",
-                    "Missing WC" if r["is_missing"] else "Covered",
+                    _sanitize_csv(r.get("wc_compliance_label", "Missing WC" if r["is_missing"] else "Covered")),
+                    _sanitize_csv(r.get("wc_compliance_reason", "")),
                 ]
             )
     elif sub == "due":
@@ -657,17 +835,51 @@ def ops_dashboard(request):
         "reason_choices": MedallionSurcharge.REASON_CHOICES,
     }
 
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
     if tab == "surcharges":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         board = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+        board["rows"], sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "medallion": "medallion_no",
+                "carrier": "carrier_surcharge_weekly",
+                "qml": "qml_weekly",
+                "bekmans": "bekmans_weekly",
+                "cross_check": "cross_check_status",
+            },
+        )
         context["board"] = board
         context["surcharges_pg"] = paginate_items(board["rows"], request, per_page=50)
     elif tab == "ddc":
         filter_mode = (request.GET.get("filter") or "open").strip().lower()
-        context["ddc"] = build_ddc_board(filter_mode=filter_mode, q=query)
+        ddc_board = build_ddc_board(filter_mode=filter_mode, q=query)
+        ddc_board["rows"], sort_state = apply_table_sort(
+            ddc_board["rows"],
+            request,
+            {
+                "driver": "driver_name",
+                "medallion": "medallion_no",
+                "status": "status_label",
+                "last_contact": "last_contacted_date",
+            },
+        )
+        context["ddc"] = ddc_board
     elif tab == "not_approved":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
-        context["not_approved"] = build_not_approved_board(filter_mode=filter_mode, q=query)
+        na_board = build_not_approved_board(filter_mode=filter_mode, q=query)
+        na_board["rows"], sort_state = apply_table_sort(
+            na_board["rows"],
+            request,
+            {
+                "driver": "driver_name",
+                "medallion": ("live_medallion", "medallion_no"),
+                "declined_date": "declined_date",
+                "disposition": "disposition_label",
+            },
+        )
+        context["not_approved"] = na_board
     elif tab == "accidents":
         acc_sub = (request.GET.get("sub") or "summary").strip().lower()
         if acc_sub not in ACCIDENT_SUBS:
@@ -679,6 +891,43 @@ def ops_dashboard(request):
         cause_f = (request.GET.get("cause") or "").strip()
         raw_page = (request.GET.get("page") or "1").strip()
         page_num = int(raw_page) if raw_page.isdigit() else 1
+        acc_log_sorts = {
+            "date": "accident_datetime",
+            "medallion": "medallion_no",
+            "driver": "driver_name",
+            "status": "accident_status",
+            "incident": "incident_type",
+            "lease": ("lease_type", "driver_role"),
+        }
+        accidents_data = build_accidents_analytics(
+            date_from=date_from,
+            date_to=date_to,
+            status_filter=status_f,
+            lease_filter=lease_f,
+            role_filter=role_f,
+            cause_filter=cause_f,
+            q=query,
+            page_number=page_num,
+            log_sort_fn=(
+                (lambda qs: apply_table_sort(qs, request, acc_log_sorts))
+                if acc_sub == "log"
+                else None
+            ),
+        )
+        if acc_sub == "worst_drivers":
+            accidents_data["worst_drivers"], sort_state = apply_table_sort(
+                accidents_data["worst_drivers"],
+                request,
+                {
+                    "driver": "driver_name",
+                    "medallion": "current_medallion",
+                    "total": "total_accidents",
+                    "claims": "claims",
+                    "last_accident": "last_accident_date",
+                },
+            )
+        elif acc_sub == "log":
+            sort_state = accidents_data.get("log_sort_state", sort_state)
         context.update(
             {
                 "acc_sub": acc_sub,
@@ -691,21 +940,25 @@ def ops_dashboard(request):
                 "cause_filter": cause_f,
                 "accident_status_choices": AccidentRecord.AccidentStatus.choices,
                 "bekmans_sync_status": get_bekmans_accidents_sync_status(),
-                "accidents": build_accidents_analytics(
-                    date_from=date_from,
-                    date_to=date_to,
-                    status_filter=status_f,
-                    lease_filter=lease_f,
-                    role_filter=role_f,
-                    cause_filter=cause_f,
-                    q=query,
-                    page_number=page_num,
-                ),
+                "accidents": accidents_data,
             }
         )
     elif tab == "peters_list":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
-        context["peters"] = build_peters_watch_list(filter_mode=filter_mode, q=query)
+        peters_board = build_peters_watch_list(filter_mode=filter_mode, q=query)
+        peters_board["rows"], sort_state = apply_table_sort(
+            peters_board["rows"],
+            request,
+            {
+                "driver": "driver_name",
+                "medallion": "current_medallion",
+                "total": "total_accidents",
+                "new_accidents": "new_accidents",
+                "status": "is_active_in_fleet",
+            },
+        )
+        context["peters"] = peters_board
+    context["sort_state"] = sort_state
 
     return render(request, "insurance/ops_dashboard.html", context)
 
@@ -1473,3 +1726,127 @@ def export_watch_list_csv(request):
             ]
         )
     return response
+
+
+# ============================================================================
+# Admin Settings Hub -> Insurance Settings & Live Note Tester
+# ============================================================================
+
+@admin_required
+def insurance_admin_settings_view(request):
+    """
+    Admin configuration page under /ops/settings/insurance/.
+    - All Staff Admins can manage Bekman's lease-note surcharge keywords & run the live note tester.
+    - Liability Base Rates, Broker Commission %, and C-Suite Links require Finance Gate + Superuser/Finance Edit.
+    """
+    cfg = InsuranceSettings.get_solo()
+    csuite_cfg = CsuiteSettings.get_solo()
+    has_fin = user_has_finance_access(request.user)
+    can_edit_finance = bool(has_fin and user_can_edit_insurance_finance(request.user))
+
+    keywords_form = InsuranceBekmansKeywordsForm(instance=cfg)
+    finance_form = InsuranceSettingsForm(instance=cfg) if has_fin else None
+
+    if request.method == "POST":
+        section = (request.POST.get("section") or "keywords").strip().lower()
+        if section == "finance":
+            if not can_edit_finance:
+                return HttpResponseForbidden(
+                    "Finance Gate access with Insurance Financials Edit permission is required to modify rates."
+                )
+            finance_form = InsuranceSettingsForm(request.POST, instance=cfg)
+            if finance_form.is_valid():
+                with transaction.atomic():
+                    obj = finance_form.save(commit=False)
+                    obj.updated_by = request.user
+                    obj.save()
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="insurance_finance",
+                        record_id="insurance_settings",
+                        action="INSURANCE_SETTINGS_UPDATED",
+                        diff_json={
+                            "base_rate_mod": str(obj.base_rate_mod),
+                            "base_rate_dov": str(obj.base_rate_dov),
+                            "base_rate_manager": str(obj.base_rate_manager),
+                            "base_rate_wkly": str(obj.base_rate_wkly),
+                            "base_rate_default": str(obj.base_rate_default),
+                            "broker_commission_pct": str(obj.broker_commission_pct),
+                            "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
+                        },
+                    )
+                invalidate_insurance_cache()
+                invalidate_csuite_cache()
+                messages.success(request, "Saved Finance base rates, commission, and surcharge keywords.")
+                return redirect("insurance_admin_settings")
+        else:
+            keywords_form = InsuranceBekmansKeywordsForm(request.POST, instance=cfg)
+            if keywords_form.is_valid():
+                with transaction.atomic():
+                    obj = keywords_form.save(commit=False)
+                    obj.updated_by = request.user
+                    obj.save(update_fields=["bekmans_surcharge_keywords", "updated_by", "updated_at"])
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="insurance_ops",
+                        record_id="insurance_settings",
+                        action="INSURANCE_BEKMANS_KEYWORDS_UPDATED",
+                        diff_json={
+                            "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
+                        },
+                    )
+                invalidate_insurance_cache()
+                messages.success(request, "Saved Bekman's lease-note surcharge keywords.")
+                return redirect("insurance_admin_settings")
+
+    return render(
+        request,
+        "insurance/admin_settings.html",
+        {
+            "config": cfg,
+            "csuite_cfg": csuite_cfg,
+            "keywords_form": keywords_form,
+            "finance_form": finance_form,
+            "has_finance_section": has_fin,
+            "can_edit_finance": can_edit_finance,
+            "active_keywords": cfg.get_bekmans_surcharge_keywords(),
+        },
+    )
+
+
+@staff_required
+@require_POST
+def test_bekmans_surcharge_note_view(request):
+    """Test a sample Bekman's lease note against saved or draft surcharge keywords."""
+    if not (user_is_ops_admin(request.user) or user_can_edit_insurance_finance(request.user)):
+        return HttpResponseForbidden("Admin or Insurance Finance access required.")
+
+    sample_note = (request.POST.get("sample_note") or "").strip()
+    raw_keywords = request.POST.get("keywords")
+    if raw_keywords is not None and raw_keywords.strip():
+        kw_list = _split_surcharge_keywords(raw_keywords)
+    else:
+        kw_list = InsuranceSettings.get_solo().get_bekmans_surcharge_keywords()
+
+    parsed = parse_bekmans_surcharge_note(sample_note, keywords=kw_list)
+    if request.headers.get("Accept", "").startswith("application/json") or request.POST.get("format") == "json":
+        from django.http import JsonResponse
+
+        return JsonResponse(
+            {
+                "detected": parsed["detected"],
+                "total_weekly": f"{parsed['total_weekly']:.2f}",
+                "amounts": [f"{a:.2f}" for a in parsed["amounts"]],
+                "matched_snippets": parsed["matched_snippets"],
+                "matched_keywords": parsed.get("matched_keywords", []),
+            }
+        )
+
+    return render(
+        request,
+        "insurance/_note_test_result.html",
+        {
+            "sample_note": sample_note,
+            "parsed": parsed,
+        },
+    )

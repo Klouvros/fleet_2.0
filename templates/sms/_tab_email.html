@@ -1,0 +1,592 @@
+<div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+    <!-- Left: Driver Email Audience Lookup & Checklist -->
+    <div class="xl:col-span-6 space-y-5">
+        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">1. Select Email Audience</h2>
+                <p class="text-xs text-slate-500">
+                    Resolves driver emails from Bekman's <span class="font-mono">pos_drivers</span> with <span class="font-mono">CrmContact</span> fallback. Drivers missing email addresses are logged cleanly.
+                </p>
+            </div>
+
+            <!-- Quick Presets -->
+            <div class="flex flex-wrap gap-1.5">
+                <button type="button" data-email-preset="entire_fleet"
+                        class="email-preset-btn px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    Entire Active Fleet
+                </button>
+                <button type="button" data-email-preset="wav_only"
+                        class="email-preset-btn px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    WAV Only
+                </button>
+                <button type="button" data-email-preset="lease_dov"
+                        class="email-preset-btn px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    DOV Lease
+                </button>
+                <button type="button" data-email-preset="lease_wkly"
+                        class="email-preset-btn px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    WKLY Lease
+                </button>
+            </div>
+
+            <div>
+                <label for="email-tokens-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Medallion Numbers or Hack Licenses
+                </label>
+                <textarea id="email-tokens-input"
+                          name="medallions"
+                          rows="3"
+                          placeholder="e.g. 8B71, 4N22, 5318178"
+                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ preload_medallions }}</textarea>
+            </div>
+
+            <!-- Smart Segment Filters -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                    <label for="email-filter-role" class="block text-[11px] font-semibold text-slate-600 mb-1">Driver Role</label>
+                    <select id="email-filter-role" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="ALL">All Drivers (Primary + Secondary)</option>
+                        <option value="PRIMARY">Primary Drivers Only</option>
+                        <option value="SECONDARY">Secondary Drivers Only</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="email-filter-lease" class="block text-[11px] font-semibold text-slate-600 mb-1">Lease Type</label>
+                    <select id="email-filter-lease" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="">All Lease Types</option>
+                        {% for lt in lease_type_choices %}
+                            <option value="{{ lt }}">{{ lt }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="email-filter-due" class="block text-[11px] font-semibold text-slate-600 mb-1">Due Soon Filter</label>
+                    <select id="email-filter-due" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                        <option value="">Any Due Date</option>
+                        <option value="TLC_7D">TLC Inspection (Next 7d)</option>
+                        <option value="MILE_14D">Mile Run (Next 14d)</option>
+                        <option value="STATE_30D">State Inspection (Next 30d)</option>
+                        <option value="OVERDUE">Any Overdue Inspection</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div class="flex flex-wrap items-center gap-4">
+                    <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input type="checkbox" id="email-filter-wav" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>WAV Medallions Only</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input type="checkbox" id="email-filter-unpaid" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Unpaid Balance Only</span>
+                    </label>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" id="btn-email-find-recipients"
+                            class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        Find Email Recipients
+                    </button>
+                    <button type="button" id="btn-email-entire-fleet"
+                            class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                        Email Entire Fleet
+                    </button>
+                </div>
+            </div>
+
+            <div id="email-lookup-validation" class="hidden rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900"></div>
+        </div>
+
+        <!-- Warnings: Unmatched / Missing Email -->
+        <div id="email-warnings-container" class="hidden space-y-3">
+            <div id="email-unmatched-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
+                <h3 class="text-xs font-bold text-amber-900">
+                    Unmatched Tokens (<span id="email-unmatched-count">0</span>)
+                </h3>
+                <p id="email-unmatched-list" class="text-xs font-mono text-amber-900 break-words"></p>
+            </div>
+
+            <div id="email-missing-box" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
+                <h3 class="text-xs font-bold text-amber-900">
+                    Missing / Invalid Email (<span id="email-missing-count">0</span> — will log as Skipped)
+                </h3>
+                <ul id="email-missing-list" class="text-xs text-amber-900 space-y-0.5 max-h-32 overflow-y-auto"></ul>
+            </div>
+        </div>
+
+        <!-- Matched Drivers Checklist -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                    <input type="checkbox" id="email-select-all" checked
+                           class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                    <span class="text-xs font-semibold text-slate-800">
+                        Matched Drivers (<span id="email-selected-count">0</span> / <span id="email-matched-count">0</span> selected)
+                    </span>
+                </div>
+                <span id="email-lookup-status" class="text-xs text-slate-500">Click Find Email Recipients or Email Entire Fleet</span>
+            </div>
+            <div id="email-matched-list" class="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                <div class="px-5 py-8 text-center text-xs text-slate-400">
+                    No email recipients loaded yet.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Right: Compose Email, Live Preview & Schedule -->
+    <div class="xl:col-span-6 space-y-5">
+        <form method="post" action="{% url 'sms:email_campaign_create' %}" id="email-campaign-form"
+              class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="recipients_json" id="email-recipients-json" value="[]">
+            <input type="hidden" name="missing_recipients_json" id="email-missing-json" value="[]">
+            <input type="hidden" name="audience_spec_json" id="email-audience-spec-json" value="{}">
+
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-base font-semibold text-slate-900">2. Compose &amp; Send / Schedule Email</h2>
+                <span class="text-xs text-slate-500">
+                    From: <span class="font-mono">{{ driver_email_config.from_header }}</span> · Cap: {{ sent_last_24h }}/{{ driver_email_config.daily_send_cap }}
+                </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label for="email-template-select" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Load Email Template
+                    </label>
+                    <select id="email-template-select" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
+                        <option value="">— Custom Email —</option>
+                        {% for tpl in email_templates_list %}
+                            <option value="{{ tpl.pk }}">{{ tpl.name }} ({{ tpl.category }})</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="email-campaign-label" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Campaign Label (Audit Log)
+                    </label>
+                    <input type="text" name="label" id="email-campaign-label" maxlength="150"
+                           value="Driver Email Campaign"
+                           placeholder="e.g. Monthly TLC Notice"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900">
+                </div>
+            </div>
+
+            <div>
+                <label for="email-subject-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Subject Line
+                </label>
+                <input type="text" name="subject" id="email-subject-input" required maxlength="255"
+                       placeholder="Important Notice for Medallion {MEDALLION}"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+
+            <!-- Merge Tag Pills -->
+            <div>
+                <span class="block text-[11px] font-semibold text-slate-600 mb-1.5">Insert Merge Tag (Body)</span>
+                <div class="flex flex-wrap gap-1.5">
+                    {% for tag in merge_tags %}
+                        <button type="button"
+                                data-insert-tag="{{ tag }}"
+                                data-target-textarea="email-body-input"
+                                class="sms-tag-btn px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-mono font-semibold text-slate-700 hover:bg-slate-200 transition">
+                            {{ tag }}
+                        </button>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div>
+                <label for="email-body-input" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Message Body (Plain Text + Auto-Formatted HTML)
+                </label>
+                <textarea name="body"
+                          id="email-body-input"
+                          rows="7"
+                          required
+                          placeholder="Dear {driver_name}, ..."
+                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+            </div>
+
+            <!-- Live Preview -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-700">Live Preview (First Selected Driver)</span>
+                    <span id="email-preview-driver" class="text-[11px] text-slate-500">No driver selected</span>
+                </div>
+                <div id="email-preview-subject" class="text-xs font-semibold text-slate-900"></div>
+                <p id="email-preview-body" class="text-xs text-slate-800 whitespace-pre-wrap min-h-[2.5rem] italic text-slate-400">
+                    Select a recipient and enter subject/body to preview merge tags...
+                </p>
+            </div>
+
+            <!-- Optional Scheduling Box -->
+            <div class="rounded-xl border border-slate-200 bg-indigo-50/40 p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <label for="email-scheduled-for" class="text-xs font-semibold text-slate-800">
+                        Optional: Schedule for Future Date &amp; Time (Eastern Time)
+                    </label>
+                    <span class="text-[11px] text-slate-500">Leave blank to send immediately</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <input type="datetime-local"
+                           name="scheduled_for"
+                           id="email-scheduled-for"
+                           min="{{ scheduled_default_min_et }}"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900">
+                    <label class="flex items-start gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                        <input type="checkbox"
+                               name="refresh_recipients_at_send"
+                               id="email-refresh-at-send"
+                               checked
+                               class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Refresh audience from live Bekman's fleet at send time</span>
+                    </label>
+                </div>
+            </div>
+
+            {% if can_write %}
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <span id="email-eta-label" class="text-xs text-slate-500"></span>
+                    <button type="submit" id="btn-submit-email-campaign"
+                            class="px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                        Queue &amp; Send Email Campaign
+                    </button>
+                </div>
+            {% else %}
+                <p class="text-xs text-slate-500 italic">Read-Only access: you can preview recipients and email drafts, but cannot send or schedule campaigns.</p>
+            {% endif %}
+        </form>
+    </div>
+</div>
+
+{% include "sms/_email_campaigns_panel.html" %}
+
+{{ email_templates_data|json_script:"email-templates-data" }}
+<script>
+(function() {
+    const RESOLVE_URL = "{% url 'sms:resolve_recipients' %}";
+    const PACING_MS = {{ driver_email_config.pacing_ms|default:350 }};
+    const templates = JSON.parse(document.getElementById("email-templates-data").textContent || "[]");
+    const templateById = {};
+    templates.forEach(t => { templateById[String(t.id)] = t; });
+
+    let currentMatched = [];
+    let currentMissing = [];
+    let selectedIndices = new Set();
+    let currentAudienceSpec = {};
+
+    const tokensInput = document.getElementById("email-tokens-input");
+    const roleSel = document.getElementById("email-filter-role");
+    const leaseSel = document.getElementById("email-filter-lease");
+    const dueSel = document.getElementById("email-filter-due");
+    const wavChk = document.getElementById("email-filter-wav");
+    const unpaidChk = document.getElementById("email-filter-unpaid");
+    const validationBox = document.getElementById("email-lookup-validation");
+    const matchedListEl = document.getElementById("email-matched-list");
+    const selectAllChk = document.getElementById("email-select-all");
+    const selectedCountEl = document.getElementById("email-selected-count");
+    const matchedCountEl = document.getElementById("email-matched-count");
+    const lookupStatusEl = document.getElementById("email-lookup-status");
+    const warningsWrap = document.getElementById("email-warnings-container");
+    const unmatchedBox = document.getElementById("email-unmatched-box");
+    const unmatchedCountEl = document.getElementById("email-unmatched-count");
+    const unmatchedListEl = document.getElementById("email-unmatched-list");
+    const missingBox = document.getElementById("email-missing-box");
+    const missingCountEl = document.getElementById("email-missing-count");
+    const missingListEl = document.getElementById("email-missing-list");
+    const templateSel = document.getElementById("email-template-select");
+    const labelInput = document.getElementById("email-campaign-label");
+    const subjectInput = document.getElementById("email-subject-input");
+    const bodyInput = document.getElementById("email-body-input");
+    const previewDriverEl = document.getElementById("email-preview-driver");
+    const previewSubjectEl = document.getElementById("email-preview-subject");
+    const previewBodyEl = document.getElementById("email-preview-body");
+    const etaLabelEl = document.getElementById("email-eta-label");
+    const recipientsJsonEl = document.getElementById("email-recipients-json");
+    const missingJsonEl = document.getElementById("email-missing-json");
+    const audienceSpecEl = document.getElementById("email-audience-spec-json");
+    const schedInput = document.getElementById("email-scheduled-for");
+    const refreshChk = document.getElementById("email-refresh-at-send");
+    const submitBtn = document.getElementById("btn-submit-email-campaign");
+    const emailForm = document.getElementById("email-campaign-form");
+
+    function escapeHtml(s) {
+        return String(s || "").replace(/[&<>"']/g, c => ({
+            "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        }[c]));
+    }
+
+    function renderMerge(tmpl, drv) {
+        if (!tmpl) return "";
+        const map = {
+            "{NAME}": (drv && drv.name) ? drv.name : "Driver",
+            "{DRIVER_NAME}": (drv && drv.full_name) ? drv.full_name : "Driver",
+            "{FULL_NAME}": (drv && drv.full_name) ? drv.full_name : "Driver",
+            "{MEDALLION}": (drv && drv.medallion) ? drv.medallion : "",
+            "{HACK}": (drv && drv.hack_license) ? drv.hack_license : "",
+            "{LEASE_TYPE}": (drv && drv.lease_type) ? drv.lease_type : "",
+            "{INSPECTION}": (drv && drv.inspection) ? drv.inspection : "[No Date]",
+            "{MILERUN}": (drv && drv.milerun) ? drv.milerun : "[No Date]",
+            "{STATE_INSPECTION}": (drv && drv.state_inspection) ? drv.state_inspection : "[No Date]"
+        };
+        return tmpl.replace(/\{(NAME|DRIVER_NAME|FULL_NAME|MEDALLION|HACK|LEASE_TYPE|INSPECTION|MILERUN|STATE_INSPECTION)\}/gi, m => map[m.toUpperCase()] ?? m);
+    }
+
+    function getSelectedDrivers() {
+        const out = [];
+        currentMatched.forEach((d, idx) => {
+            if (selectedIndices.has(idx)) out.push(d);
+        });
+        return out;
+    }
+
+    function updatePreview() {
+        const subj = subjectInput.value || "";
+        const body = bodyInput.value || "";
+        const selected = getSelectedDrivers();
+        if (!selected.length || (!subj.trim() && !body.trim())) {
+            previewDriverEl.textContent = selected.length ? (selected[0].full_name + " (" + selected[0].email + ")") : "No driver selected";
+            previewSubjectEl.textContent = "";
+            previewBodyEl.textContent = "Select a recipient and enter subject/body to preview merge tags...";
+            previewBodyEl.classList.add("italic", "text-slate-400");
+            return;
+        }
+        const first = selected[0];
+        previewDriverEl.textContent = first.full_name + " · Med " + first.medallion + " <" + first.email + ">";
+        previewSubjectEl.textContent = subj ? ("Subject: " + renderMerge(subj, first)) : "";
+        previewBodyEl.textContent = renderMerge(body, first);
+        previewBodyEl.classList.remove("italic", "text-slate-400");
+    }
+
+    function updateSelectionUI() {
+        const selected = getSelectedDrivers();
+        selectedCountEl.textContent = String(selected.length);
+        matchedCountEl.textContent = String(currentMatched.length);
+        if (currentMatched.length === 0) {
+            selectAllChk.checked = false;
+            selectAllChk.indeterminate = false;
+        } else if (selected.length === currentMatched.length) {
+            selectAllChk.checked = true;
+            selectAllChk.indeterminate = false;
+        } else if (selected.length === 0) {
+            selectAllChk.checked = false;
+            selectAllChk.indeterminate = false;
+        } else {
+            selectAllChk.indeterminate = true;
+        }
+        if (etaLabelEl) {
+            if (selected.length > 0) {
+                const secs = Math.max(1, Math.round((selected.length * PACING_MS) / 1000));
+                etaLabelEl.textContent = selected.length + " selected · Est. ~" + secs + "s SMTP send";
+            } else {
+                etaLabelEl.textContent = "";
+            }
+        }
+        updatePreview();
+    }
+
+    function renderMatchedList() {
+        if (!currentMatched.length) {
+            matchedListEl.innerHTML = '<div class="px-5 py-8 text-center text-xs text-slate-400">No drivers with valid emails matched this selection.</div>';
+            updateSelectionUI();
+            return;
+        }
+        matchedListEl.innerHTML = currentMatched.map((d, idx) => {
+            const checked = selectedIndices.has(idx) ? "checked" : "";
+            const meta = [d.role_label, d.lease_type, d.is_wav ? "WAV" : ""].filter(Boolean).join(" · ");
+            const srcBadge = d.email_source === "crm"
+                ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">CRM</span>'
+                : "";
+            return (
+                '<label class="flex items-start gap-3 px-4 py-2.5 hover:bg-slate-50 cursor-pointer text-xs">' +
+                    '<input type="checkbox" class="email-driver-chk mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900" data-idx="' + idx + '" ' + checked + '>' +
+                    '<div class="min-w-0 flex-1">' +
+                        '<div class="flex flex-wrap items-center justify-between gap-2">' +
+                            '<span class="font-semibold text-slate-900">' + escapeHtml(d.full_name) + ' <span class="font-mono text-slate-500">(' + escapeHtml(d.medallion) + ')</span></span>' +
+                            '<span class="font-mono text-slate-600 flex items-center gap-1">' + srcBadge + escapeHtml(d.email) + '</span>' +
+                        '</div>' +
+                        '<div class="text-[11px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">' +
+                            '<span>' + escapeHtml(meta) + '</span>' +
+                            '<span>Hack: ' + escapeHtml(d.hack_license) + '</span>' +
+                        '</div>' +
+                    '</div>' +
+                '</label>'
+            );
+        }).join("");
+        matchedListEl.querySelectorAll(".email-driver-chk").forEach(cb => {
+            cb.addEventListener("change", function() {
+                const i = Number(this.dataset.idx);
+                if (this.checked) selectedIndices.add(i);
+                else selectedIndices.delete(i);
+                updateSelectionUI();
+            });
+        });
+        updateSelectionUI();
+    }
+
+    async function runEmailLookup(mode) {
+        const params = new URLSearchParams();
+        params.set("channel", "email");
+        if (mode === "all_fleet") {
+            tokensInput.value = "";
+            roleSel.value = "ALL";
+            leaseSel.value = "";
+            dueSel.value = "";
+            wavChk.checked = false;
+            unpaidChk.checked = false;
+            params.set("mode", "all_fleet");
+        } else {
+            params.set("mode", "lookup");
+            params.set("medallions", tokensInput.value || "");
+            params.set("role", roleSel.value || "ALL");
+            params.set("lease_type", leaseSel.value || "");
+            params.set("due_filter", dueSel.value || "");
+            if (wavChk.checked) params.set("wav_only", "1");
+            if (unpaidChk.checked) params.set("unpaid_only", "1");
+        }
+
+        validationBox.classList.add("hidden");
+        lookupStatusEl.textContent = "Resolving email recipients...";
+        try {
+            const resp = await fetch(RESOLVE_URL + "?" + params.toString(), {
+                headers: { "Accept": "application/json" }
+            });
+            if (!resp.ok) throw new Error("Lookup failed");
+            const data = await resp.json();
+
+            if (data.validation_error) {
+                validationBox.textContent = data.validation_error;
+                validationBox.classList.remove("hidden");
+                currentMatched = [];
+                currentMissing = [];
+                selectedIndices = new Set();
+                currentAudienceSpec = {};
+                warningsWrap.classList.add("hidden");
+                lookupStatusEl.textContent = "Enter medallions or choose a filter";
+                renderMatchedList();
+                return;
+            }
+
+            currentMatched = data.matched || [];
+            currentMissing = data.missing_email || [];
+            selectedIndices = new Set(currentMatched.map((_, i) => i));
+            currentAudienceSpec = data.audience_spec || {};
+            audienceSpecEl.value = JSON.stringify(currentAudienceSpec);
+            const unmatched = data.unmatched || [];
+
+            let anyWarn = false;
+            if (unmatched.length) {
+                anyWarn = true;
+                unmatchedCountEl.textContent = String(unmatched.length);
+                unmatchedListEl.textContent = unmatched.join(", ");
+                unmatchedBox.classList.remove("hidden");
+            } else {
+                unmatchedBox.classList.add("hidden");
+            }
+
+            if (currentMissing.length) {
+                anyWarn = true;
+                missingCountEl.textContent = String(currentMissing.length);
+                missingListEl.innerHTML = currentMissing.map(d =>
+                    '<li><span class="font-mono font-semibold">' + escapeHtml(d.medallion) + '</span> — ' + escapeHtml(d.full_name) + '</li>'
+                ).join("");
+                missingBox.classList.remove("hidden");
+            } else {
+                missingBox.classList.add("hidden");
+            }
+
+            if (anyWarn) warningsWrap.classList.remove("hidden");
+            else warningsWrap.classList.add("hidden");
+
+            lookupStatusEl.textContent = mode === "all_fleet" ? "Entire Active Fleet Loaded" : "Email Recipients Resolved";
+            renderMatchedList();
+        } catch (err) {
+            lookupStatusEl.textContent = "Error resolving email recipients";
+        }
+    }
+
+    document.getElementById("btn-email-find-recipients").addEventListener("click", () => runEmailLookup("lookup"));
+    document.getElementById("btn-email-entire-fleet").addEventListener("click", () => runEmailLookup("all_fleet"));
+
+    document.querySelectorAll(".email-preset-btn").forEach(btn => {
+        btn.addEventListener("click", function() {
+            const p = this.dataset.emailPreset;
+            tokensInput.value = "";
+            roleSel.value = "ALL";
+            dueSel.value = "";
+            unpaidChk.checked = false;
+            if (p === "entire_fleet") {
+                runEmailLookup("all_fleet");
+            } else if (p === "wav_only") {
+                leaseSel.value = "";
+                wavChk.checked = true;
+                runEmailLookup("lookup");
+            } else if (p === "lease_dov") {
+                wavChk.checked = false;
+                leaseSel.value = "DOV";
+                runEmailLookup("lookup");
+            } else if (p === "lease_wkly") {
+                wavChk.checked = false;
+                leaseSel.value = "WKLY";
+                runEmailLookup("lookup");
+            }
+        });
+    });
+
+    selectAllChk.addEventListener("change", function() {
+        if (this.checked) {
+            selectedIndices = new Set(currentMatched.map((_, i) => i));
+        } else {
+            selectedIndices.clear();
+        }
+        renderMatchedList();
+    });
+
+    templateSel.addEventListener("change", function() {
+        const tpl = templateById[this.value];
+        if (tpl) {
+            subjectInput.value = tpl.subject;
+            bodyInput.value = tpl.body;
+            labelInput.value = tpl.name;
+            updatePreview();
+        }
+    });
+
+    subjectInput.addEventListener("input", updatePreview);
+    bodyInput.addEventListener("input", updatePreview);
+
+    if (schedInput && submitBtn) {
+        const syncScheduleBtn = () => {
+            if (schedInput.value) {
+                submitBtn.textContent = "Schedule Email Campaign";
+            } else {
+                submitBtn.textContent = "Queue & Send Email Campaign";
+            }
+        };
+        schedInput.addEventListener("change", syncScheduleBtn);
+        schedInput.addEventListener("input", syncScheduleBtn);
+    }
+
+    if (emailForm) {
+        emailForm.addEventListener("submit", function(e) {
+            const selected = getSelectedDrivers();
+            const isScheduledRefresh = Boolean(schedInput && schedInput.value && refreshChk && refreshChk.checked && Object.keys(currentAudienceSpec).length);
+            if (!selected.length && !isScheduledRefresh) {
+                e.preventDefault();
+                alert("Please resolve and select at least one matched driver with an email address.");
+                return;
+            }
+            recipientsJsonEl.value = JSON.stringify(selected);
+            missingJsonEl.value = JSON.stringify(currentMissing);
+            audienceSpecEl.value = JSON.stringify(currentAudienceSpec);
+        });
+    }
+
+    if ((tokensInput.value || "").trim().length > 0) {
+        runEmailLookup("lookup");
+    }
+})();
+</script>

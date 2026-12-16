@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 
 from apps.core.permissions import require_module_access
+from apps.core.sorting import apply_table_sort
 from apps.savings.services import (
     BALANCE_FILTER_CHOICES,
     filter_balance_rows,
@@ -56,6 +57,32 @@ def savings_dashboard(request):
         query=query,
     )
 
+    balance_sorts = {
+        "driver": "driver_name",
+        "hack": "hack_license",
+        "medallion": "medallion_no",
+        "status": "status_label",
+        "balance": "balance",
+        "preset": "active_preset_amount",
+        "tx_count": "tx_count",
+        "last_tx": "last_tx_date",
+    }
+    preset_sorts = {
+        "driver": "driver_name",
+        "hack": "hack_license",
+        "medallion": "medallion_no",
+        "status": "status_label",
+        "amount": "weekly_amount",
+    }
+
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
+    if tab == "negative":
+        filtered_negative, sort_state = apply_table_sort(filtered_negative, request, balance_sorts)
+    elif tab == "presets":
+        filtered_presets, sort_state = apply_table_sort(filtered_presets, request, preset_sorts)
+    else:
+        filtered_summary, sort_state = apply_table_sort(filtered_summary, request, balance_sorts)
+
     summary_paginator = Paginator(filtered_summary, SUMMARY_PAGE_SIZE)
     summary_page_obj = summary_paginator.get_page(request.GET.get("page"))
 
@@ -75,6 +102,7 @@ def savings_dashboard(request):
         "summary_page_obj": summary_page_obj,
         "filtered_summary_count": len(filtered_summary),
         "preset_rows": filtered_presets,
+        "sort_state": sort_state,
         "export_query_string": export_query_string,
     }
     return render(request, "savings/dashboard.html", context)

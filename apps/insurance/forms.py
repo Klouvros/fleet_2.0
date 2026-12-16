@@ -42,13 +42,48 @@ class InsuranceSettingsForm(_StyledModelForm):
             "base_rate_wkly",
             "base_rate_default",
             "broker_commission_pct",
+            "bekmans_surcharge_keywords",
         ]
+        widgets = {
+            "bekmans_surcharge_keywords": forms.Textarea(
+                attrs={
+                    "rows": 3,
+                    "placeholder": "Comma or newline-separated keywords (e.g. SURCHARGE, EXTRA INS, PROBATION, SAFETY FEE)",
+                }
+            ),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["bekmans_surcharge_keywords"].required = False
+
+    def clean_bekmans_surcharge_keywords(self):
+        val = (self.cleaned_data.get("bekmans_surcharge_keywords") or "").strip()
+        if not val and "bekmans_surcharge_keywords" not in self.data:
+            return self.instance.bekmans_surcharge_keywords
+        return val
 
     def clean_broker_commission_pct(self):
         val = self.cleaned_data["broker_commission_pct"]
         if val < Decimal("0.00") or val >= Decimal("100.00"):
             raise forms.ValidationError("Broker commission % must be between 0 and 99.99.")
         return val
+
+
+class InsuranceBekmansKeywordsForm(_StyledModelForm):
+    """Non-finance Admin form for editing Bekman's lease-note surcharge keywords only."""
+
+    class Meta:
+        model = InsuranceSettings
+        fields = ["bekmans_surcharge_keywords"]
+        widgets = {
+            "bekmans_surcharge_keywords": forms.Textarea(
+                attrs={
+                    "rows": 3,
+                    "placeholder": "Comma or newline-separated keywords (e.g. SURCHARGE, EXTRA INS, PROBATION, SAFETY FEE)",
+                }
+            ),
+        }
 
 
 class LiabilityPolicyForm(_StyledModelForm):

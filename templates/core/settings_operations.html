@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block title %}Operations Default Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Operations Default Settings</h1>
+        <p class="mt-1 text-sm text-slate-600">
+            Configure fleet-wide table pagination defaults, automatic downstream sync behavior, and override guardrails.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" action="{% url 'operations_settings' %}" class="space-y-5">
+            {% csrf_token %}
+
+            <div>
+                <label for="id_default_page_size" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                    Default Table Page Size
+                </label>
+                {{ form.default_page_size }}
+                <p class="mt-1 text-xs text-slate-500">Default number of rows per page across paginated Operations boards.</p>
+            </div>
+
+            <div class="space-y-3 pt-1">
+                <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.auto_sync_downstream_on_bekmans }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Auto-Sync Downstream Modules After Bekman's Refresh</span>
+                        <span class="block text-xs text-slate-500">Keep C-Suite Medallions, TIF enrollments, and Insurance Accidents aligned whenever Bekman's sync runs.</span>
+                    </span>
+                </label>
+
+                <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.require_audit_notes_on_override }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Require Audit Notes on Manual Overrides</span>
+                        <span class="block text-xs text-slate-500">Enforce explanatory notes when staff override automated reconciliation flags.</span>
+                    </span>
+                </label>
+            </div>
+
+            <div class="pt-2 flex items-center justify-between">
+                <span class="text-xs text-slate-500">
+                    Last updated: {{ config.updated_at|date:"M j, Y g:i A T" }}
+                    {% if config.updated_by %}by {{ config.updated_by.username }}{% endif %}
+                </span>
+                <button type="submit" class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Save Operations Settings
+                </button>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

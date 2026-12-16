@@ -17,9 +17,22 @@ class TifSettingsForm(forms.ModelForm):
             "default_quarterly_rate",
             "trip_threshold",
             "missing_payment_grace_days",
+            "hack_up_payment_overdue_days",
             "operational_miss_rate_pct",
             "forecast_fleet_scope",
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["hack_up_payment_overdue_days"].required = False
+
+    def clean_hack_up_payment_overdue_days(self):
+        val = self.cleaned_data.get("hack_up_payment_overdue_days")
+        if val in (None, ""):
+            return self.instance.hack_up_payment_overdue_days or 60
+        if int(val) < 1:
+            raise forms.ValidationError("Must be at least 1 day.")
+        return int(val)
 
     def clean_wav_model_keywords(self) -> str:
         val = (self.cleaned_data.get("wav_model_keywords") or "").strip()

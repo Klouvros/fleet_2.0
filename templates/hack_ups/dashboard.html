@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Hack Ups &middot; Fleet 2.0 Ops{% endblock %}
 
@@ -120,14 +121,14 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-3 py-3">Stage</th>
-                                <th class="px-3 py-3">Medallion</th>
-                                <th class="px-3 py-3">Vehicle</th>
-                                <th class="px-3 py-3">TLC Appt</th>
+                                {% sort_th "Stage" "stage" th_class="px-3 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-3 py-3" %}
+                                {% sort_th "Vehicle" "vehicle" th_class="px-3 py-3" %}
+                                {% sort_th "TLC Appt" "tlc_appt" th_class="px-3 py-3" %}
                                 {% for _, _, short_label, full_label in milestones %}
                                     <th class="px-1.5 py-3 text-center" title="{{ full_label }}">{{ short_label }}</th>
                                 {% endfor %}
-                                <th class="px-2.5 py-3 text-right" title="Days to Hack Up">Days</th>
+                                {% sort_th "Days" "days" align="right" th_class="px-2.5 py-3 text-right" %}
                                 <th class="px-3 py-3">Notes</th>
                                 <th class="px-3 py-3 text-right">Actions</th>
                             </tr>
@@ -150,14 +151,14 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-3 py-3">Stage</th>
-                                <th class="px-3 py-3">Medallion</th>
-                                <th class="px-3 py-3">Vehicle</th>
-                                <th class="px-3 py-3">TLC Appt</th>
+                                {% sort_th "Stage" "stage" th_class="px-3 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-3 py-3" %}
+                                {% sort_th "Vehicle" "vehicle" th_class="px-3 py-3" %}
+                                {% sort_th "TLC Appt" "tlc_appt" th_class="px-3 py-3" %}
                                 {% for _, _, short_label, full_label in milestones %}
                                     <th class="px-1.5 py-3 text-center" title="{{ full_label }}">{{ short_label }}</th>
                                 {% endfor %}
-                                <th class="px-2.5 py-3 text-right" title="Days to Hack Up">Days</th>
+                                {% sort_th "Days" "days" align="right" th_class="px-2.5 py-3 text-right" %}
                                 <th class="px-3 py-3">Notes</th>
                                 <th class="px-3 py-3 text-right">Actions</th>
                             </tr>
@@ -178,13 +179,13 @@
                         </div>
                         <div class="flex items-center gap-2">
                             {% if leased_page_obj.has_previous %}
-                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.previous_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
+                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.previous_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     &larr; Previous
                                 </a>
                             {% endif %}
                             {% if leased_page_obj.has_next %}
-                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.next_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}"
+                                <a href="{% url 'hack_ups:dashboard' %}?tab=leased&page={{ leased_page_obj.next_page_number }}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.hack_type %}&hack_type={{ filters.hack_type|urlencode }}{% endif %}{% if filters.vehicle_type %}&vehicle_type={{ filters.vehicle_type }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     Next &rarr;
                                 </a>

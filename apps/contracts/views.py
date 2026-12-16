@@ -34,6 +34,7 @@ from apps.contracts.services import (
     toggle_contract_auto_email,
 )
 from apps.core.permissions import require_module_access
+from apps.core.sorting import apply_table_sort
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
 
@@ -315,6 +316,46 @@ def contracts_dashboard(request):
             if item["archive_readiness"] == "SAFE_TO_ARCHIVE"
         ]
 
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
+    if tab == "missing":
+        missing_owner_rows, sort_state = apply_table_sort(
+            missing_owner_rows,
+            request,
+            {
+                "owner": "owner.owner_name",
+                "officer": "owner.officer_name",
+                "medallions": "medallion_count",
+                "contact": "owner.corp_email",
+            },
+        )
+    elif tab == "exempt":
+        exempt_owner_rows, sort_state = apply_table_sort(
+            exempt_owner_rows,
+            request,
+            {
+                "owner": "owner.owner_name",
+                "officer": "owner.officer_name",
+                "medallions": "medallion_count",
+                "reason": "exemption.reason",
+                "exempted": "exemption.exempted_at",
+            },
+        )
+    elif tab == "tracked":
+        contract_rows, sort_state = apply_table_sort(
+            contract_rows,
+            request,
+            {
+                "owner": "contract.counterparty_name",
+                "officer": "contract.officer_name",
+                "medallions": "medallion_count",
+                "status": "contract.status",
+                "cutoff": "contract.notice_cutoff_date",
+                "expiration": "contract.expiration_date",
+                "auto_renew": "contract.auto_renew",
+                "auto_email": "contract.auto_email_enabled",
+            },
+        )
+
     context = {
         "tab": tab,
         "query": query,
@@ -329,6 +370,7 @@ def contracts_dashboard(request):
         "cleanup_inactive_rows": cleanup_inactive_rows,
         "cleanup_orphan_medallions": cleanup_orphan_medallions,
         "cleanup_archive_rows": cleanup_archive_rows,
+        "sort_state": sort_state,
         "can_write": user_can_write_contracts(request.user),
         "is_contract_admin": user_is_contract_admin(request.user),
     }
