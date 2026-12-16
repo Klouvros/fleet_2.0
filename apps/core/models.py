@@ -113,6 +113,9 @@ class DashboardSettings(models.Model):
     """Singleton (pk=1) storing Bekman's stale threshold, scorecard visibility, and staff banner."""
 
     bekmans_stale_minutes = models.PositiveSmallIntegerField(default=15)
+    tlc_inspection_warn_days = models.PositiveSmallIntegerField(default=14)
+    mile_run_warn_days = models.PositiveSmallIntegerField(default=14)
+    state_inspection_warn_days = models.PositiveSmallIntegerField(default=30)
     show_finance_scorecards = models.BooleanField(default=True)
     show_operations_scorecards = models.BooleanField(default=True)
     announcement_banner = models.CharField(max_length=255, blank=True, default="")
@@ -146,6 +149,9 @@ class DashboardSettings(models.Model):
                 cls.objects.filter(pk=1)
                 .values(
                     "bekmans_stale_minutes",
+                    "tlc_inspection_warn_days",
+                    "mile_run_warn_days",
+                    "state_inspection_warn_days",
                     "show_finance_scorecards",
                     "show_operations_scorecards",
                     "announcement_banner",
@@ -155,6 +161,9 @@ class DashboardSettings(models.Model):
             if row is not None:
                 payload = {
                     "bekmans_stale_minutes": int(row["bekmans_stale_minutes"] or 15),
+                    "tlc_inspection_warn_days": int(row["tlc_inspection_warn_days"] or 14),
+                    "mile_run_warn_days": int(row["mile_run_warn_days"] or 14),
+                    "state_inspection_warn_days": int(row["state_inspection_warn_days"] or 30),
                     "show_finance_scorecards": bool(row["show_finance_scorecards"]),
                     "show_operations_scorecards": bool(row["show_operations_scorecards"]),
                     "announcement_banner": row["announcement_banner"] or "",
@@ -162,6 +171,9 @@ class DashboardSettings(models.Model):
             else:
                 payload = {
                     "bekmans_stale_minutes": 15,
+                    "tlc_inspection_warn_days": 14,
+                    "mile_run_warn_days": 14,
+                    "state_inspection_warn_days": 30,
                     "show_finance_scorecards": True,
                     "show_operations_scorecards": True,
                     "announcement_banner": "",
@@ -169,6 +181,9 @@ class DashboardSettings(models.Model):
         except Exception:
             payload = {
                 "bekmans_stale_minutes": 15,
+                "tlc_inspection_warn_days": 14,
+                "mile_run_warn_days": 14,
+                "state_inspection_warn_days": 30,
                 "show_finance_scorecards": True,
                 "show_operations_scorecards": True,
                 "announcement_banner": "",
@@ -181,7 +196,10 @@ class DashboardSettings(models.Model):
         super().save(*args, **kwargs)
         from django.core.cache import cache
 
+        from apps.core.cache_utils import invalidate_ops_dashboard_cache
+
         cache.delete(DASHBOARD_SETTINGS_CACHE_KEY)
+        invalidate_ops_dashboard_cache()
 
     def __str__(self) -> str:
         return "Dashboard Settings"

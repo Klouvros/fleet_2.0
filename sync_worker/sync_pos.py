@@ -475,7 +475,10 @@ DDL_ENSURE_MEDALLION_INSPECTION_COLUMNS = """
 ALTER TABLE pos_mirror.pos_medallions
     ADD COLUMN IF NOT EXISTS tlc_inspection TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS mile_run DATE,
-    ADD COLUMN IF NOT EXISTS state_inspection DATE;
+    ADD COLUMN IF NOT EXISTS state_inspection DATE,
+    ADD COLUMN IF NOT EXISTS tlc_inspection_date DATE,
+    ADD COLUMN IF NOT EXISTS mile_run_date DATE,
+    ADD COLUMN IF NOT EXISTS state_inspection_date DATE;
 """
 
 DDL_ENSURE_DRIVER_LEASE_CARDS = """
@@ -654,19 +657,54 @@ def _clean_date(value: Any) -> date | None:
     return None
 
 
+def _clean_valid_date(value: Any) -> date | None:
+    """Coerce datetime/date/ISO string to a valid calendar date (drops sentinel years <2000 or >2099)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        d = value.astimezone(EASTERN_TZ).date() if value.tzinfo else value.date()
+    elif isinstance(value, date):
+        d = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        d = None
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
+            try:
+                d = datetime.strptime(text.split(" ")[0], fmt).date()
+                break
+            except ValueError:
+                continue
+        if d is None:
+            return None
+    else:
+        return None
+    if d.year < 2000 or d.year > 2099:
+        return None
+    return d
+
+
 def ensure_pos_medallions_inspection_columns(cur) -> None:
-    """Idempotently add tlc_inspection, mile_run, and state_inspection columns to pos_medallions."""
+    """Idempotently add inspection & date columns to pos_medallions."""
     cur.execute(
         """
         SELECT column_name
         FROM information_schema.columns
         WHERE table_schema = 'pos_mirror'
           AND table_name = 'pos_medallions'
-          AND column_name IN ('tlc_inspection', 'mile_run', 'state_inspection');
+          AND column_name IN (
+              'tlc_inspection',
+              'mile_run',
+              'state_inspection',
+              'tlc_inspection_date',
+              'mile_run_date',
+              'state_inspection_date'
+          );
         """
     )
     existing = {row[0] for row in cur.fetchall()}
-    if len(existing) == 3:
+    if len(existing) == 6:
         return
     cur.execute(DDL_ENSURE_MEDALLION_INSPECTION_COLUMNS)
 
@@ -676,6 +714,10 @@ def normalize_medallion_row(row: Iterable[Any]) -> tuple:
     raw_tlc_insp = vals[39] if len(vals) > 39 else vals[28]
     raw_mile_run = vals[40] if len(vals) > 40 else vals[29]
     raw_state_insp = vals[41] if len(vals) > 41 else vals[30]
+    tlc_insp_tz = _attach_eastern_tz(raw_tlc_insp)
+    tlc_insp_date = _clean_valid_date(tlc_insp_tz if tlc_insp_tz is not None else raw_tlc_insp)
+    mile_run_valid = _clean_valid_date(raw_mile_run)
+    state_insp_valid = _clean_valid_date(raw_state_insp)
     return (
         _clean_int(vals[0]),                                   # taxi_id
         _clean_str(vals[1], 20, default="") or "",             # medallion_no
@@ -716,9 +758,12 @@ def normalize_medallion_row(row: Iterable[Any]) -> tuple:
         _clean_str(vals[36], 30),                              # wcomp_policy
         vals[37],                                              # wcomp_policy_to
         _clean_str(vals[38], 2000),                            # pos_note
-        _attach_eastern_tz(raw_tlc_insp),                      # tlc_inspection (TIMESTAMPTZ)
+        tlc_insp_tz,                                           # tlc_inspection (TIMESTAMPTZ)
         _clean_date(raw_mile_run),                             # mile_run (DATE)
         _clean_date(raw_state_insp),                           # state_inspection (DATE)
+        tlc_insp_date,                                         # tlc_inspection_date (DATE)
+        mile_run_valid,                                        # mile_run_date (DATE)
+        state_insp_valid,                                      # state_inspection_date (DATE)
     )
 
 
@@ -1568,7 +1613,8 @@ def upsert_pos_mirror(
                     tlc_inspection_due, milerun_due, state_insp_due, registr_exp,
                     ins_company, ins_policy, ins_policy_to, wcomp_company,
                     wcomp_policy, wcomp_policy_to, pos_note,
-                    tlc_inspection, mile_run, state_inspection, synced_at
+                    tlc_inspection, mile_run, state_inspection,
+                    tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s,
@@ -1578,6 +1624,7 @@ def upsert_pos_mirror(
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
+                    %s, %s, %s,
                     %s, %s, %s,
                     %s, %s, %s, NOW()
                 )
@@ -1623,6 +1670,9 @@ def upsert_pos_mirror(
                     tlc_inspection = EXCLUDED.tlc_inspection,
                     mile_run = EXCLUDED.mile_run,
                     state_inspection = EXCLUDED.state_inspection,
+                    tlc_inspection_date = EXCLUDED.tlc_inspection_date,
+                    mile_run_date = EXCLUDED.mile_run_date,
+                    state_inspection_date = EXCLUDED.state_inspection_date,
                     synced_at = NOW()
                 WHERE (
                     pos_medallions.medallion_no,
@@ -1665,7 +1715,10 @@ def upsert_pos_mirror(
                     pos_medallions.pos_note,
                     pos_medallions.tlc_inspection,
                     pos_medallions.mile_run,
-                    pos_medallions.state_inspection
+                    pos_medallions.state_inspection,
+                    pos_medallions.tlc_inspection_date,
+                    pos_medallions.mile_run_date,
+                    pos_medallions.state_inspection_date
                 ) IS DISTINCT FROM (
                     EXCLUDED.medallion_no,
                     EXCLUDED.plate,
@@ -1707,7 +1760,10 @@ def upsert_pos_mirror(
                     EXCLUDED.pos_note,
                     EXCLUDED.tlc_inspection,
                     EXCLUDED.mile_run,
-                    EXCLUDED.state_inspection
+                    EXCLUDED.state_inspection,
+                    EXCLUDED.tlc_inspection_date,
+                    EXCLUDED.mile_run_date,
+                    EXCLUDED.state_inspection_date
                 );
                 """,
                 medallions,

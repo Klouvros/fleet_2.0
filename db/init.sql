@@ -102,6 +102,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     tlc_inspection TIMESTAMPTZ,
     mile_run DATE,
     state_inspection DATE,
+    tlc_inspection_date DATE,
+    mile_run_date DATE,
+    state_inspection_date DATE,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -320,6 +323,9 @@ CREATE TABLE pos_mirror.pos_medallions (
     tlc_inspection TIMESTAMPTZ,
     mile_run DATE,
     state_inspection DATE,
+    tlc_inspection_date DATE,
+    mile_run_date DATE,
+    state_inspection_date DATE,
     synced_at TIMESTAMPTZ DEFAULT NOW()
 );
 
