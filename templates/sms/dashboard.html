@@ -10,7 +10,7 @@
         <div>
             <h1 class="text-2xl font-bold text-slate-900">SMS &amp; Email</h1>
             <p class="mt-0.5 text-sm text-slate-500">
-                JustCall SMS/MMS, Driver Emailing (<span class="font-mono">{{ driver_email_config.smtp_user|default:"drive@qmltaxi.com" }}</span>), scheduled fleet sends with live refresh, templates, and inspection automations.
+                JustCall SMS/MMS, Driver Emailing (<span class="font-mono">{{ driver_email_config.effective_from_email }}</span>), scheduled fleet sends with live refresh, templates, and inspection automations.
             </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -31,10 +31,10 @@
                 </span>
             {% endif %}
 
-            {% if driver_email_config.is_smtp_configured and driver_email_config.is_enabled %}
+            {% if driver_email_config.is_delivery_ready and driver_email_config.is_enabled %}
                 <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                     <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
-                    Email Ready · {{ sent_last_24h }}/{{ driver_email_config.daily_send_cap }}
+                    Gmail API Ready &middot; {{ sent_last_24h }}/{{ driver_email_config.daily_send_cap }}
                 </span>
             {% elif not driver_email_config.is_enabled %}
                 <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
@@ -44,7 +44,7 @@
             {% else %}
                 <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                     <span class="h-2 w-2 rounded-full bg-amber-500"></span>
-                    Email Missing App Password
+                    Gmail API Key Missing
                 </span>
             {% endif %}
 

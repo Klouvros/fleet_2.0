@@ -1,6 +1,7 @@
 import base64
 import html
 import logging
+import time
 from email.utils import formataddr
 
 from django.core.mail import EmailMultiAlternatives
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 OPS_DASHBOARD_LINK = "https://ops.qmlfleet2.com/ops/"
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+GMAIL_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503})
+GMAIL_RETRY_BACKOFF_SECONDS = (1.5, 3.0)
 
 
 def _format_vehicle_summary(medallion: PosMedallion) -> str:
@@ -60,6 +63,90 @@ def _extract_google_api_error(resp) -> str:
     if "BEGIN PRIVATE KEY" in detail:
         detail = "Invalid Service Account private key."
     return detail[:400]
+
+
+def create_gmail_api_session(
+    service_account_info: dict | None,
+    delegated_user: str,
+) -> AuthorizedSession:
+    """Create a reusable AuthorizedSession scoped to gmail.send for the delegated user."""
+    sender = (delegated_user or "").strip()
+    if not sender:
+        raise ValueError("Delegated sender email (From Email) is not configured.")
+    if not service_account_info or not isinstance(service_account_info, dict):
+        raise ValueError("Google Service Account JSON is not configured.")
+    if not service_account_info.get("client_email") or not service_account_info.get("private_key"):
+        raise ValueError("Google Service Account JSON is missing required credentials.")
+
+    creds = service_account.Credentials.from_service_account_info(
+        service_account_info,
+        scopes=[GMAIL_SEND_SCOPE],
+        subject=sender,
+    )
+    return AuthorizedSession(creds)
+
+
+def send_mime_message_via_gmail_api(
+    message,
+    *,
+    service_account_info: dict | None = None,
+    delegated_user: str = "",
+    session: AuthorizedSession | None = None,
+    timeout: int = 15,
+    max_retries: int = 2,
+    sleep_fn=None,
+) -> int:
+    """
+    Send a full Django EmailMessage / EmailMultiAlternatives (including multipart/related
+    MIMEImage Content-ID inline attachments, From, To, Reply-To, Subject, and HTML) over
+    HTTPS (port 443) via the Google Workspace Gmail REST API.
+    """
+    raw_mime = base64.urlsafe_b64encode(message.message().as_bytes()).decode("ascii")
+    owns_session = session is None
+    active_session = (
+        session
+        if session is not None
+        else create_gmail_api_session(service_account_info, delegated_user)
+    )
+    sleep_impl = time.sleep if sleep_fn is None else sleep_fn
+    retry_limit = max(0, min(int(max_retries), len(GMAIL_RETRY_BACKOFF_SECONDS)))
+    last_exc: Exception | None = None
+
+    try:
+        for attempt in range(1 + retry_limit):
+            resp = active_session.post(
+                GMAIL_SEND_URL,
+                json={"raw": raw_mime},
+                timeout=timeout,
+            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if 200 <= status_code < 300:
+                return 1
+
+            detail = _extract_google_api_error(resp)
+            last_exc = RuntimeError(f"Gmail API error (HTTP {status_code}): {detail}")
+            if status_code in GMAIL_TRANSIENT_HTTP_STATUSES and attempt < retry_limit:
+                logger.warning(
+                    "Transient Gmail API HTTP %s on attempt %s/%s; retrying in %ss.",
+                    status_code,
+                    attempt + 1,
+                    1 + retry_limit,
+                    GMAIL_RETRY_BACKOFF_SECONDS[attempt],
+                )
+                sleep_impl(GMAIL_RETRY_BACKOFF_SECONDS[attempt])
+                continue
+            raise last_exc
+        if last_exc is not None:
+            raise last_exc
+        return 0
+    finally:
+        if owns_session:
+            close_fn = getattr(active_session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def send_via_gmail_api(
@@ -100,21 +187,13 @@ def send_via_gmail_api(
     if html_body:
         message.attach_alternative(html_body, "text/html")
 
-    raw_mime = base64.urlsafe_b64encode(message.message().as_bytes()).decode("ascii")
-
-    creds = service_account.Credentials.from_service_account_info(
-        info,
-        scopes=[GMAIL_SEND_SCOPE],
-        subject=sender_email,
+    return send_mime_message_via_gmail_api(
+        message,
+        service_account_info=info,
+        delegated_user=sender_email,
+        timeout=15,
+        max_retries=0,
     )
-    session = AuthorizedSession(creds)
-    resp = session.post(GMAIL_SEND_URL, json={"raw": raw_mime}, timeout=15)
-
-    if not (200 <= resp.status_code < 300):
-        detail = _extract_google_api_error(resp)
-        raise RuntimeError(f"Gmail API error (HTTP {resp.status_code}): {detail}")
-
-    return 1
 
 
 def send_configured_email(

@@ -100,14 +100,29 @@ class DirectSmsForm(forms.Form):
 
 
 class DriverEmailSettingsForm(forms.Form):
-    """Admin-only configuration form for Driver Emailing (Google Workspace SMTP)."""
+    """Admin-only configuration form for Driver Emailing (Google Workspace Gmail API)."""
+
+    MAX_SA_FILE_BYTES = 256 * 1024  # 256 KB
 
     is_enabled = forms.BooleanField(required=False)
+    from_email = forms.EmailField(required=True, initial="drive@qmltaxi.com")
     from_display_name = forms.CharField(max_length=120, required=True)
     reply_to = forms.EmailField(required=False)
     daily_send_cap = forms.IntegerField(min_value=1, max_value=2000, initial=1500)
     batch_size = forms.IntegerField(min_value=1, max_value=200, initial=25)
     pacing_ms = forms.IntegerField(min_value=0, max_value=5000, initial=350)
+    service_account_json = forms.CharField(
+        required=False,
+        widget=forms.Textarea(attrs={"rows": 4}),
+    )
+    service_account_file = forms.FileField(required=False)
+    clear_service_account_override = forms.BooleanField(required=False)
+
+    def clean_from_email(self) -> str:
+        val = clean_email(self.cleaned_data.get("from_email"))
+        if not val:
+            raise forms.ValidationError("Enter a valid delegated sender email address.")
+        return val
 
     def clean_from_display_name(self) -> str:
         val = (self.cleaned_data.get("from_display_name") or "").strip()
@@ -117,6 +132,47 @@ class DriverEmailSettingsForm(forms.Form):
 
     def clean_reply_to(self) -> str:
         return clean_email(self.cleaned_data.get("reply_to"))
+
+    def clean_service_account_json(self) -> str:
+        from apps.notifications.models import validate_service_account_json
+
+        raw = (self.cleaned_data.get("service_account_json") or "").strip()
+        if not raw:
+            return ""
+        try:
+            validate_service_account_json(raw)
+        except ValueError as exc:
+            raise forms.ValidationError(str(exc)) from exc
+        return raw
+
+    def clean(self):
+        from apps.notifications.models import validate_service_account_json
+
+        cleaned = super().clean()
+        raw_json = cleaned.get("service_account_json") or ""
+        uploaded_file = cleaned.get("service_account_file")
+        if not raw_json and uploaded_file is not None:
+            if uploaded_file.size > self.MAX_SA_FILE_BYTES:
+                self.add_error(
+                    "service_account_json",
+                    "Service Account JSON file is too large (max 256 KB).",
+                )
+            else:
+                try:
+                    file_text = uploaded_file.read().decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    self.add_error(
+                        "service_account_json",
+                        "Uploaded file must be a valid UTF-8 JSON file.",
+                    )
+                else:
+                    try:
+                        validate_service_account_json(file_text)
+                    except ValueError as exc:
+                        self.add_error("service_account_json", str(exc))
+                    else:
+                        cleaned["service_account_json"] = file_text
+        return cleaned
 
 
 class DriverTestEmailForm(forms.Form):

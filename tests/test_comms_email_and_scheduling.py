@@ -1,3 +1,6 @@
+import base64
+from contextlib import contextmanager
+from email import message_from_bytes
 import io
 import json
 from datetime import datetime, timedelta
@@ -6,7 +9,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 from django.contrib.auth.models import Group
-from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
@@ -15,6 +17,12 @@ from django.utils import timezone
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
 from apps.crm.models import CrmContact
+from apps.notifications.models import SmtpSettings
+from apps.notifications.services import (
+    GMAIL_SEND_SCOPE,
+    GMAIL_SEND_URL,
+    send_configured_email,
+)
 from apps.sms.email_services import (
     process_email_queue,
     process_inline_email_image,
@@ -307,14 +315,119 @@ def test_scheduled_sms_snapshot_mode_preserves_original_recipients(sync_writer_c
 # 3. Driver Email Resolution, Sending, CRM Fallback, Scheduling & Cap
 # ============================================================================
 
+def _sample_sa_json(
+    client_email: str = "fleet2-mailer@qml-project.iam.gserviceaccount.com",
+    private_key_tag: str = "SHARED_SECRET_KEY",
+) -> str:
+    return json.dumps(
+        {
+            "type": "service_account",
+            "project_id": "qml-project",
+            "private_key_id": "key123",
+            "private_key": f"-----BEGIN PRIVATE KEY-----\n{private_key_tag}\n-----END PRIVATE KEY-----\n",
+            "client_email": client_email,
+            "client_id": "1234567890",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    )
+
+
+def _seed_notifications_gmail_sa(
+    *,
+    from_email: str = "kosta@qmltaxi.com",
+    client_email: str = "fleet2-mailer@qml-project.iam.gserviceaccount.com",
+    private_key_tag: str = "SHARED_SECRET_KEY",
+) -> SmtpSettings:
+    smtp = SmtpSettings.get_solo()
+    smtp.from_email = from_email
+    smtp.from_name = "Fleet 2.0 Alerts"
+    smtp.set_service_account_json(
+        _sample_sa_json(client_email=client_email, private_key_tag=private_key_tag)
+    )
+    smtp.save()
+    return smtp
+
+
+@contextmanager
+def _capture_gmail_api_sends():
+    records: list[dict] = []
+    cred_calls: list[dict] = []
+    sessions_created: list[MagicMock] = []
+
+    def _from_info(info, scopes=None, subject=None):
+        cred_calls.append({"info": info, "scopes": scopes, "subject": subject})
+        creds = MagicMock(name="mock_sa_creds")
+        creds.subject = subject
+        return creds
+
+    def _make_session(creds):
+        sess = MagicMock(name="mock_authorized_session")
+
+        def _post(url, json=None, timeout=None):
+            raw_b64 = (json or {}).get("raw", "")
+            raw_bytes = base64.urlsafe_b64decode(raw_b64.encode("ascii"))
+            parsed = message_from_bytes(raw_bytes)
+            text_parts = [
+                p.get_payload(decode=True).decode("utf-8", errors="replace")
+                for p in parsed.walk()
+                if p.get_content_type() == "text/plain"
+            ]
+            html_parts = [
+                p.get_payload(decode=True).decode("utf-8", errors="replace")
+                for p in parsed.walk()
+                if p.get_content_type() == "text/html"
+            ]
+            img_parts = [
+                p for p in parsed.walk() if p.get_content_maintype() == "image"
+            ]
+            records.append(
+                {
+                    "url": url,
+                    "timeout": timeout,
+                    "delegated_subject": getattr(creds, "subject", ""),
+                    "raw_bytes": raw_bytes,
+                    "msg": parsed,
+                    "subject": parsed["Subject"] or "",
+                    "from_email": parsed["From"] or "",
+                    "to": [a.strip() for a in (parsed["To"] or "").split(",") if a.strip()],
+                    "reply_to": [a.strip() for a in (parsed["Reply-To"] or "").split(",") if a.strip()],
+                    "text_body": text_parts[0] if text_parts else "",
+                    "html_body": html_parts[0] if html_parts else "",
+                    "inline_parts": img_parts,
+                }
+            )
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"id": f"gmail-{len(records)}"}
+            return resp
+
+        sess.post.side_effect = _post
+        sessions_created.append(sess)
+        return sess
+
+    with (
+        patch(
+            "apps.notifications.services.service_account.Credentials.from_service_account_info",
+            side_effect=_from_info,
+        ),
+        patch(
+            "apps.notifications.services.AuthorizedSession",
+            side_effect=_make_session,
+        ),
+    ):
+        yield {"sends": records, "cred_calls": cred_calls, "sessions": sessions_created}
+
+
 @pytest.mark.django_db
 def test_driver_email_campaign_create_crm_fallback_and_send(sync_writer_conn, client):
     _seed_comms_mirror(sync_writer_conn)
+    _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com")
     try:
         ops = _make_user("comms_email_ops", "Operations")
         client.force_login(ops)
 
         cfg = DriverEmailSettings.get_solo()
+        cfg.from_email = "drive@qmltaxi.com"
         cfg.from_display_name = "Queens Medallion Leasing"
         cfg.reply_to = "dispatch@qmltaxi.com"
         cfg.pacing_ms = 0
@@ -352,7 +465,6 @@ def test_driver_email_campaign_create_crm_fallback_and_send(sync_writer_conn, cl
         assert "8C02" not in wav_meds
 
         # Queue email campaign immediately
-        mail.outbox.clear()
         post_resp = client.post(
             reverse("sms:email_campaign_create"),
             {
@@ -370,8 +482,9 @@ def test_driver_email_campaign_create_crm_fallback_and_send(sync_writer_conn, cl
         assert camp.total_recipients == 3
         assert camp.skipped_count == 1
 
-        # Run worker command (--no-pacing)
-        call_command("process_email_queue", "--campaign-id", str(camp.pk), "--no-pacing")
+        # Run worker command (--no-pacing) over mocked Gmail API HTTPS 443 transport
+        with _capture_gmail_api_sends() as gmail:
+            call_command("process_email_queue", "--campaign-id", str(camp.pk), "--no-pacing")
 
         camp.refresh_from_db()
         assert camp.status == EmailCampaign.Status.COMPLETED
@@ -379,17 +492,23 @@ def test_driver_email_campaign_create_crm_fallback_and_send(sync_writer_conn, cl
         assert camp.skipped_count == 1
         assert camp.failed_count == 0
 
-        assert len(mail.outbox) == 2
-        out_by_to = {m.to[0]: m for m in mail.outbox}
+        # Batch reused ONE AuthorizedSession delegated to drive@qmltaxi.com
+        assert len(gmail["sessions"]) == 1
+        assert gmail["cred_calls"][0]["subject"] == "drive@qmltaxi.com"
+        assert gmail["cred_calls"][0]["scopes"] == [GMAIL_SEND_SCOPE]
+        assert len(gmail["sends"]) == 2
+        out_by_to = {s["to"][0]: s for s in gmail["sends"]}
         assert "drv9901@qmltest.com" in out_by_to
         assert "maria.crm@qmltest.com" in out_by_to
         msg1 = out_by_to["drv9901@qmltest.com"]
-        assert "Queens Medallion Leasing" in msg1.from_email
-        assert msg1.reply_to == ["dispatch@qmltaxi.com"]
-        assert msg1.subject == "Notice for Medallion 8C01"
-        assert "Hello Samir Patel" in msg1.body
-        assert "Hack 8901001 (DOV)" in msg1.body
-        assert any(alt[1] == "text/html" for alt in msg1.alternatives)
+        assert msg1["url"] == GMAIL_SEND_URL
+        assert "Queens Medallion Leasing" in msg1["from_email"]
+        assert "drive@qmltaxi.com" in msg1["from_email"]
+        assert msg1["reply_to"] == ["dispatch@qmltaxi.com"]
+        assert msg1["subject"] == "Notice for Medallion 8C01"
+        assert "Hello Samir Patel" in msg1["text_body"]
+        assert "Hack 8901001 (DOV)" in msg1["text_body"]
+        assert msg1["html_body"]
 
         assert camp.recipients.filter(status=EmailRecipientLog.Status.SKIPPED, driver_hack="8901003").exists()
     finally:
@@ -399,8 +518,10 @@ def test_driver_email_campaign_create_crm_fallback_and_send(sync_writer_conn, cl
 @pytest.mark.django_db
 def test_scheduled_email_refresh_and_daily_send_cap(sync_writer_conn):
     _seed_comms_mirror(sync_writer_conn)
+    _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com")
     try:
         cfg = DriverEmailSettings.get_solo()
+        cfg.from_email = "drive@qmltaxi.com"
         cfg.daily_send_cap = 1
         cfg.batch_size = 25
         cfg.pacing_ms = 0
@@ -418,33 +539,33 @@ def test_scheduled_email_refresh_and_daily_send_cap(sync_writer_conn):
             total_recipients=0,
         )
 
-        mail.outbox.clear()
-        early = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
-        assert early["campaigns_processed"] == 0
-        assert len(mail.outbox) == 0
+        with _capture_gmail_api_sends() as gmail:
+            early = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
+            assert early["campaigns_processed"] == 0
+            assert len(gmail["sends"]) == 0
 
-        # Expand audience to include BOTH drivers on 8C01 (DOV + WKLY) when due
-        EmailCampaign.objects.filter(pk=future_camp.pk).update(
-            scheduled_for=timezone.now() - timedelta(minutes=1),
-            audience_spec={"mode": "medallions", "medallions": ["8C01"]},
-        )
-        res = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
-        # Daily cap is 1: sends 1 email, pauses cleanly leaving 1 PENDING
-        assert res["cap_reached"] is True
-        assert res["sent"] == 1
-        assert len(mail.outbox) == 1
+            # Expand audience to include BOTH drivers on 8C01 (DOV + WKLY) when due
+            EmailCampaign.objects.filter(pk=future_camp.pk).update(
+                scheduled_for=timezone.now() - timedelta(minutes=1),
+                audience_spec={"mode": "medallions", "medallions": ["8C01"]},
+            )
+            res = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
+            # Daily cap is 1: sends 1 email, pauses cleanly leaving 1 PENDING
+            assert res["cap_reached"] is True
+            assert res["sent"] == 1
+            assert len(gmail["sends"]) == 1
 
-        future_camp.refresh_from_db()
-        assert future_camp.recipients_refreshed_at is not None
-        assert future_camp.status == EmailCampaign.Status.SENDING
-        assert future_camp.recipients.filter(status=EmailRecipientLog.Status.PENDING).count() == 1
+            future_camp.refresh_from_db()
+            assert future_camp.recipients_refreshed_at is not None
+            assert future_camp.status == EmailCampaign.Status.SENDING
+            assert future_camp.recipients.filter(status=EmailRecipientLog.Status.PENDING).count() == 1
 
-        # Raise cap and drain the paused PENDING email cleanly
-        cfg.daily_send_cap = 50
-        cfg.save()
-        res2 = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
-        assert res2["sent"] == 1
-        assert len(mail.outbox) == 2
+            # Raise cap and drain the paused PENDING email cleanly
+            cfg.daily_send_cap = 50
+            cfg.save()
+            res2 = process_email_queue(campaign_id=future_camp.pk, sleep_fn=lambda _s: None)
+            assert res2["sent"] == 1
+            assert len(gmail["sends"]) == 2
         future_camp.refresh_from_db()
         assert future_camp.status == EmailCampaign.Status.COMPLETED
     finally:
@@ -584,17 +705,18 @@ def test_cancel_reschedule_email_templates_logs_and_rbac(sync_writer_conn, clien
         assert client.post(reverse("sms:email_template_delete", args=[tpl.pk])).status_code == 302
         assert not EmailTemplate.objects.filter(pk=tpl.pk).exists()
 
-        # Admin: update Driver Email Settings & send test email (no EMAIL_HOST_PASSWORD leaked)
+        # Admin: update Driver Email Settings & send test email (no secret leaked)
+        _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com", private_key_tag="SUPER_SECRET_SA_KEY")
         client.force_login(admin)
-        with patch("config.settings.EMAIL_HOST_PASSWORD", "SUPER_SECRET_APP_PW", create=True):
-            get_resp = client.get(reverse("driver_email_settings:settings"))
-            assert get_resp.status_code == 200
-            assert "SUPER_SECRET_APP_PW" not in get_resp.content.decode("utf-8")
+        get_resp = client.get(reverse("driver_email_settings:settings"))
+        assert get_resp.status_code == 200
+        assert "SUPER_SECRET_SA_KEY" not in get_resp.content.decode("utf-8")
 
         post_cfg = client.post(
             reverse("driver_email_settings:settings"),
             {
                 "is_enabled": "on",
+                "from_email": "drive@qmltaxi.com",
                 "from_display_name": "QML Fleet Dispatch",
                 "reply_to": "support@qmltaxi.com",
                 "daily_send_cap": "1200",
@@ -604,19 +726,21 @@ def test_cancel_reschedule_email_templates_logs_and_rbac(sync_writer_conn, clien
         )
         assert post_cfg.status_code == 302
         cfg = DriverEmailSettings.get_solo()
+        assert cfg.effective_from_email == "drive@qmltaxi.com"
         assert cfg.from_display_name == "QML Fleet Dispatch"
         assert cfg.daily_send_cap == 1200
         assert cfg.batch_size == 30
 
-        mail.outbox.clear()
-        test_resp = client.post(
-            reverse("driver_email_settings:test"),
-            {"to_email": "verify@qmltaxi.com"},
-        )
+        with _capture_gmail_api_sends() as gmail:
+            test_resp = client.post(
+                reverse("driver_email_settings:test"),
+                {"to_email": "verify@qmltaxi.com"},
+            )
         assert test_resp.status_code == 302
-        assert len(mail.outbox) == 1
-        assert mail.outbox[0].to == ["verify@qmltaxi.com"]
-        assert "QML Fleet Dispatch" in mail.outbox[0].from_email
+        assert len(gmail["sends"]) == 1
+        assert gmail["sends"][0]["to"] == ["verify@qmltaxi.com"]
+        assert "QML Fleet Dispatch" in gmail["sends"][0]["from_email"]
+        assert "drive@qmltaxi.com" in gmail["sends"][0]["from_email"]
     finally:
         _cleanup_comms_mirror(sync_writer_conn)
 
@@ -680,6 +804,7 @@ def test_process_inline_email_image_optimization_and_validation():
 def test_inline_image_email_delivery_positions_and_template_clone(client, settings, tmp_path, sync_writer_conn):
     settings.MEDIA_ROOT = str(tmp_path / "email_media")
     _seed_comms_mirror(sync_writer_conn)
+    _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com")
     try:
         ops_user = _make_user("comms_img_editor", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.EDIT})
         client.force_login(ops_user)
@@ -739,64 +864,63 @@ def test_inline_image_email_delivery_positions_and_template_clone(client, settin
         assert camp.has_inline_image is True
         assert camp.inline_image.storage.exists(camp.inline_image.name)
 
-        # Make due & process queue
+        # Make due & process queue over Gmail API HTTPS 443
         EmailCampaign.objects.filter(pk=camp.pk).update(scheduled_for=timezone.now() - timedelta(minutes=1))
-        mail.outbox.clear()
-        res = process_email_queue(campaign_id=camp.pk, sleep_fn=lambda _s: None)
-        assert res["sent"] == 2
-        assert len(mail.outbox) == 2
+        with _capture_gmail_api_sends() as gmail:
+            res = process_email_queue(campaign_id=camp.pk, sleep_fn=lambda _s: None)
+            assert res["sent"] == 2
+            assert len(gmail["sends"]) == 2
 
-        msg = mail.outbox[0]
-        assert "{image}" not in msg.body
-        assert "Top greeting for" in msg.body
-        assert "Bottom footer." in msg.body
+            sent0 = gmail["sends"][0]
+            assert sent0["delegated_subject"] == "drive@qmltaxi.com"
+            assert "{image}" not in sent0["text_body"]
+            assert "Top greeting for" in sent0["text_body"]
+            assert "Bottom footer." in sent0["text_body"]
 
-        html_body = next(body for body, mime in msg.alternatives if mime == "text/html")
-        assert 'src="cid:' in html_body
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
-        assert "<script>" not in html_body
-        # Verify PLACEHOLDER puts image BETWEEN Top greeting and Bottom footer
-        assert html_body.index("Top greeting for") < html_body.index('src="cid:') < html_body.index("Bottom footer.")
+            html_body = sent0["html_body"]
+            assert 'src="cid:' in html_body
+            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
+            assert "<script>" not in html_body
+            # Verify PLACEHOLDER puts image BETWEEN Top greeting and Bottom footer
+            assert html_body.index("Top greeting for") < html_body.index('src="cid:') < html_body.index("Bottom footer.")
 
-        raw_mime = msg.message()
-        assert raw_mime.get_content_type() == "multipart/related"
-        inline_parts = [p for p in raw_mime.walk() if p.get_content_maintype() == "image"]
-        assert len(inline_parts) == 1
-        cid_header = (inline_parts[0].get("Content-ID") or "").strip("<>")
-        assert cid_header
-        assert f"cid:{cid_header}" in html_body
-        assert "inline" in (inline_parts[0].get("Content-Disposition") or "").lower()
+            raw_mime = sent0["msg"]
+            assert raw_mime.get_content_type() == "multipart/related"
+            inline_parts = sent0["inline_parts"]
+            assert len(inline_parts) == 1
+            cid_header = (inline_parts[0].get("Content-ID") or "").strip("<>")
+            assert cid_header
+            assert f"cid:{cid_header}" in html_body
+            assert "inline" in (inline_parts[0].get("Content-Disposition") or "").lower()
 
-        # Verify TOP and BOTTOM placement directly via send_single_driver_email
-        payload = {
-            "bytes": _make_test_image_bytes("PNG", size=(50, 50)),
-            "subtype": "png",
-            "cid": "unit-test-cid",
-            "filename": "unit-test.png",
-        }
-        mail.outbox.clear()
-        send_single_driver_email(
-            to_email="top@qmltest.com",
-            subject="Top Test",
-            body_text="Body text here",
-            inline_image_payload=payload,
-            inline_image_position="TOP",
-            inline_image_alt="Banner",
-        )
-        top_html = next(b for b, m in mail.outbox[0].alternatives if m == "text/html")
-        assert top_html.index('src="cid:unit-test-cid"') < top_html.index("Body text here")
+            # Verify TOP and BOTTOM placement directly via send_single_driver_email
+            payload = {
+                "bytes": _make_test_image_bytes("PNG", size=(50, 50)),
+                "subtype": "png",
+                "cid": "unit-test-cid",
+                "filename": "unit-test.png",
+            }
+            send_single_driver_email(
+                to_email="top@qmltest.com",
+                subject="Top Test",
+                body_text="Body text here",
+                inline_image_payload=payload,
+                inline_image_position="TOP",
+                inline_image_alt="Banner",
+            )
+            top_html = gmail["sends"][-1]["html_body"]
+            assert top_html.index('src="cid:unit-test-cid"') < top_html.index("Body text here")
 
-        mail.outbox.clear()
-        send_single_driver_email(
-            to_email="bottom@qmltest.com",
-            subject="Bottom Test",
-            body_text="Body text first",
-            inline_image_payload=payload,
-            inline_image_position="BOTTOM",
-            inline_image_alt="FooterBanner",
-        )
-        bottom_html = next(b for b, m in mail.outbox[0].alternatives if m == "text/html")
-        assert bottom_html.index("Body text first") < bottom_html.index('src="cid:unit-test-cid"')
+            send_single_driver_email(
+                to_email="bottom@qmltest.com",
+                subject="Bottom Test",
+                body_text="Body text first",
+                inline_image_payload=payload,
+                inline_image_position="BOTTOM",
+                inline_image_alt="FooterBanner",
+            )
+            bottom_html = gmail["sends"][-1]["html_body"]
+            assert bottom_html.index("Body text first") < bottom_html.index('src="cid:unit-test-cid"')
     finally:
         _cleanup_comms_mirror(sync_writer_conn)
 
@@ -804,6 +928,7 @@ def test_inline_image_email_delivery_positions_and_template_clone(client, settin
 @pytest.mark.django_db
 def test_inline_image_preview_send_and_rbac(client, settings, tmp_path):
     settings.MEDIA_ROOT = str(tmp_path / "email_media")
+    _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com")
     editor = _make_user("comms_img_edit2", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.EDIT})
     reader = _make_user("comms_img_ro", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.READ_ONLY})
     outsider = _make_user("comms_img_none", "OPERATIONS", modules={"contracts": StaffModuleAccess.AccessLevel.EDIT})
@@ -839,30 +964,30 @@ def test_inline_image_preview_send_and_rbac(client, settings, tmp_path):
     assert r_edit["X-Content-Type-Options"] == "nosniff"
     b"".join(r_edit.streaming_content) if getattr(r_edit, "streaming", False) else r_edit.content
 
-    # Preview-send works for Editor
-    mail.outbox.clear()
+    # Preview-send works for Editor over Gmail API HTTPS 443
     preview_upload = SimpleUploadedFile(
         "preview.png",
         _make_test_image_bytes("PNG", size=(150, 90)),
         content_type="image/png",
     )
-    prev_resp = client.post(
-        reverse("sms:email_preview_send"),
-        {
-            "preview_to_email": "ops-me@qmltaxi.com",
-            "subject": "Preview {MEDALLION}",
-            "body": "Hi {driver_name},\n{image}",
-            "inline_image": preview_upload,
-            "inline_image_position": "PLACEHOLDER",
-            "inline_image_alt": "Preview Graphic",
-            "sample_driver_json": json.dumps({"medallion": "8C01", "full_name": "Samir Patel", "name": "Samir"}),
-        },
-    )
+    with _capture_gmail_api_sends() as gmail:
+        prev_resp = client.post(
+            reverse("sms:email_preview_send"),
+            {
+                "preview_to_email": "ops-me@qmltaxi.com",
+                "subject": "Preview {MEDALLION}",
+                "body": "Hi {driver_name},\n{image}",
+                "inline_image": preview_upload,
+                "inline_image_position": "PLACEHOLDER",
+                "inline_image_alt": "Preview Graphic",
+                "sample_driver_json": json.dumps({"medallion": "8C01", "full_name": "Samir Patel", "name": "Samir"}),
+            },
+        )
     assert prev_resp.status_code == 200
     assert prev_resp.json()["success"] is True
-    assert len(mail.outbox) == 1
-    assert mail.outbox[0].subject == "Preview 8C01"
-    assert mail.outbox[0].message().get_content_type() == "multipart/related"
+    assert len(gmail["sends"]) == 1
+    assert gmail["sends"][0]["subject"] == "Preview 8C01"
+    assert gmail["sends"][0]["msg"].get_content_type() == "multipart/related"
 
     # Read-Only user can view the image, but gets 403 on mutations
     client.force_login(reader)
@@ -891,14 +1016,199 @@ def test_inline_image_preview_send_and_rbac(client, settings, tmp_path):
     client.force_login(outsider)
     assert client.get(img_url).status_code == 403
 
-    # Admin test email with optional inline image sends multipart/related
+    # Admin test email with optional inline image sends multipart/related over Gmail API HTTPS 443
     client.force_login(admin)
-    mail.outbox.clear()
     test_upload = SimpleUploadedFile("admin-test.png", _make_test_image_bytes("PNG"), content_type="image/png")
-    admin_resp = client.post(
-        reverse("driver_email_settings:test"),
-        {"to_email": "admin-verify@qmltaxi.com", "inline_image": test_upload},
-    )
+    with _capture_gmail_api_sends() as gmail:
+        admin_resp = client.post(
+            reverse("driver_email_settings:test"),
+            {"to_email": "admin-verify@qmltaxi.com", "inline_image": test_upload},
+        )
     assert admin_resp.status_code == 302
-    assert len(mail.outbox) == 1
-    assert mail.outbox[0].message().get_content_type() == "multipart/related"
+    assert len(gmail["sends"]) == 1
+    assert gmail["sends"][0]["msg"].get_content_type() == "multipart/related"
+    assert "drive@qmltaxi.com" in gmail["sends"][0]["from_email"]
+
+
+@pytest.mark.django_db
+def test_independent_notifications_vs_driver_email_override_and_inheritance(client):
+    smtp = _seed_notifications_gmail_sa(
+        from_email="kosta@qmltaxi.com",
+        client_email="shared-sa@qml-project.iam.gserviceaccount.com",
+        private_key_tag="SHARED_SA_KEY",
+    )
+    driver_cfg = DriverEmailSettings.get_solo()
+    driver_cfg.from_email = "drive@qmltaxi.com"
+    driver_cfg.from_display_name = "Queens Medallion Leasing"
+    driver_cfg.save()
+
+    # 1. Both Notifications (kosta@qmltaxi.com) and Driver Email (drive@qmltaxi.com) inherit shared SA
+    with _capture_gmail_api_sends() as gmail:
+        send_configured_email(
+            subject="Notification Alert",
+            text_body="Roster change",
+            html_body="<p>Roster change</p>",
+            recipients=["kosta@qmltaxi.com"],
+            smtp_config=smtp,
+        )
+        send_single_driver_email(
+            to_email="driver@qmltest.com",
+            subject="Driver Notice",
+            body_text="Check inspection",
+        )
+
+    assert len(gmail["cred_calls"]) == 2
+    assert gmail["cred_calls"][0]["subject"] == "kosta@qmltaxi.com"
+    assert gmail["cred_calls"][0]["info"]["client_email"] == "shared-sa@qml-project.iam.gserviceaccount.com"
+    assert "kosta@qmltaxi.com" in gmail["sends"][0]["from_email"]
+
+    assert gmail["cred_calls"][1]["subject"] == "drive@qmltaxi.com"
+    assert gmail["cred_calls"][1]["info"]["client_email"] == "shared-sa@qml-project.iam.gserviceaccount.com"
+    assert "drive@qmltaxi.com" in gmail["sends"][1]["from_email"]
+
+    # 2. Admin saves dedicated override Service Account JSON + custom sender for Driver Email without touching Notifications
+    admin = _make_user("driver_sa_admin", "Admin", modules={"sms": StaffModuleAccess.AccessLevel.EDIT}, is_superuser=True)
+    ops = _make_user("driver_sa_ops", "Operations", modules={"sms": StaffModuleAccess.AccessLevel.EDIT})
+
+    client.force_login(ops)
+    assert client.post(reverse("driver_email_settings:settings"), {"from_email": "ops@qmltaxi.com"}).status_code == 403
+
+    client.force_login(admin)
+    override_json = _sample_sa_json(
+        client_email="driver-override@qml-driver.iam.gserviceaccount.com",
+        private_key_tag="OVERRIDE_PRIVATE_SECRET_KEY",
+    )
+    save_resp = client.post(
+        reverse("driver_email_settings:settings"),
+        {
+            "is_enabled": "on",
+            "from_email": "drive@qmltaxi.com",
+            "from_display_name": "QML Driver Desk",
+            "reply_to": "dispatch@qmltaxi.com",
+            "daily_send_cap": "1500",
+            "batch_size": "25",
+            "pacing_ms": "350",
+            "service_account_json": override_json,
+        },
+    )
+    assert save_resp.status_code == 302
+    driver_cfg.refresh_from_db()
+    smtp.refresh_from_db()
+    assert driver_cfg.has_service_account_override is True
+    assert driver_cfg.service_account_client_email == "driver-override@qml-driver.iam.gserviceaccount.com"
+    assert smtp.from_email == "kosta@qmltaxi.com"
+    assert smtp.service_account_client_email == "shared-sa@qml-project.iam.gserviceaccount.com"
+
+    # Rendered Admin page shows side-by-side senders & client email, never private key
+    page_html = client.get(reverse("driver_email_settings:settings")).content.decode("utf-8")
+    assert "kosta@qmltaxi.com" in page_html
+    assert "drive@qmltaxi.com" in page_html
+    assert "driver-override@qml-driver.iam.gserviceaccount.com" in page_html
+    assert "OVERRIDE_PRIVATE_SECRET_KEY" not in page_html
+
+    # Driver Email now uses override credentials while Notifications continues using shared SA
+    with _capture_gmail_api_sends() as gmail2:
+        send_single_driver_email(to_email="drv@qmltest.com", subject="Override Test", body_text="Hello")
+    assert gmail2["cred_calls"][0]["info"]["client_email"] == "driver-override@qml-driver.iam.gserviceaccount.com"
+    assert gmail2["cred_calls"][0]["subject"] == "drive@qmltaxi.com"
+
+    # Clearing override reverts cleanly back to inheriting SmtpSettings SA
+    client.post(
+        reverse("driver_email_settings:settings"),
+        {
+            "is_enabled": "on",
+            "from_email": "drive@qmltaxi.com",
+            "from_display_name": "QML Driver Desk",
+            "reply_to": "",
+            "daily_send_cap": "1500",
+            "batch_size": "25",
+            "pacing_ms": "350",
+            "clear_service_account_override": "1",
+        },
+    )
+    driver_cfg.refresh_from_db()
+    assert driver_cfg.has_service_account_override is False
+    assert driver_cfg.delivery_status["credential_source"] == "inherited"
+
+
+@pytest.mark.django_db
+def test_driver_email_gmail_api_retries_429_and_worker_isolates_403_errors():
+    _seed_notifications_gmail_sa(from_email="kosta@qmltaxi.com")
+    cfg = DriverEmailSettings.get_solo()
+    cfg.from_email = "drive@qmltaxi.com"
+    cfg.save()
+
+    # 1. HTTP 429 retries with 1.5s backoff and succeeds
+    resp_429 = MagicMock(status_code=429, text="Rate Limit Exceeded")
+    resp_429.json.return_value = {"error": {"message": "Rate Limit Exceeded"}}
+    resp_200 = MagicMock(status_code=200)
+    resp_200.json.return_value = {"id": "ok"}
+
+    mock_session = MagicMock()
+    mock_session.post.side_effect = [resp_429, resp_200]
+    sleeps = []
+    with (
+        patch("apps.notifications.services.service_account.Credentials.from_service_account_info", return_value=MagicMock()),
+        patch("apps.notifications.services.AuthorizedSession", return_value=mock_session),
+    ):
+        send_single_driver_email(
+            to_email="d@qmltest.com",
+            subject="Retry Test",
+            body_text="Hi",
+            sleep_fn=sleeps.append,
+        )
+    assert sleeps == [1.5]
+    assert mock_session.post.call_count == 2
+
+    # 2. Persistent 403 fails recipient 1 cleanly onto EmailRecipientLog while recipient 2 in same batch succeeds
+    camp = EmailCampaign.objects.create(
+        label="Gmail API Batch Error Isolation",
+        subject="Notice",
+        body="Body",
+        status=EmailCampaign.Status.QUEUED,
+        total_recipients=2,
+    )
+    r1 = EmailRecipientLog.objects.create(
+        campaign=camp,
+        medallion_no="8C01",
+        driver_hack="8901001",
+        driver_name="First Driver",
+        email_address="bad@qmltest.com",
+        rendered_subject="Notice",
+        rendered_body="Body",
+        status=EmailRecipientLog.Status.PENDING,
+    )
+    r2 = EmailRecipientLog.objects.create(
+        campaign=camp,
+        medallion_no="8C02",
+        driver_hack="8901002",
+        driver_name="Second Driver",
+        email_address="good@qmltest.com",
+        rendered_subject="Notice",
+        rendered_body="Body",
+        status=EmailRecipientLog.Status.PENDING,
+    )
+
+    resp_403 = MagicMock(status_code=403, text="Forbidden")
+    resp_403.json.return_value = {"error": {"message": "Delegation denied"}}
+    batch_session = MagicMock()
+    batch_session.post.side_effect = [resp_403, resp_200]
+
+    worker_sleeps = []
+    with (
+        patch("apps.notifications.services.service_account.Credentials.from_service_account_info", return_value=MagicMock()),
+        patch("apps.notifications.services.AuthorizedSession", return_value=batch_session) as mock_sess_cls,
+        patch("apps.sms.email_services.time.sleep", side_effect=worker_sleeps.append),
+    ):
+        call_command("process_email_queue", "--campaign-id", str(camp.pk))
+
+    r1.refresh_from_db()
+    r2.refresh_from_db()
+    camp.refresh_from_db()
+    assert mock_sess_cls.call_count == 1
+    assert r1.status == EmailRecipientLog.Status.FAILED
+    assert "Gmail API error (HTTP 403): Delegation denied" in r1.error_message
+    assert r2.status == EmailRecipientLog.Status.SENT
+    assert camp.sent_count == 1
+    assert camp.failed_count == 1
+    assert worker_sleeps == [0.5]

@@ -14,17 +14,29 @@ class Command(BaseCommand):
             help="Optional specific EmailCampaign ID to process.",
         )
         parser.add_argument(
+            "--pacing",
+            type=float,
+            default=0.5,
+            help="Minimum delay in seconds between emails (default: 0.5s for Gmail API safety).",
+        )
+        parser.add_argument(
             "--no-pacing",
             action="store_true",
             help="Skip inter-email sleep delay (intended for testing/backfill).",
         )
 
     def handle(self, *args, **options):
-        sleep_fn = (lambda _s: None) if options["no_pacing"] else None
-        kwargs = {"campaign_id": options["campaign_id"]}
-        if sleep_fn is not None:
-            kwargs["sleep_fn"] = sleep_fn
-        res = process_email_queue(**kwargs)
+        if options["no_pacing"]:
+            res = process_email_queue(
+                campaign_id=options["campaign_id"],
+                sleep_fn=lambda _s: None,
+                min_pacing_seconds=0.0,
+            )
+        else:
+            res = process_email_queue(
+                campaign_id=options["campaign_id"],
+                min_pacing_seconds=max(0.0, float(options["pacing"])),
+            )
         if res.get("skipped"):
             self.stdout.write(f"[SKIPPED] {res['reason']}")
             return
