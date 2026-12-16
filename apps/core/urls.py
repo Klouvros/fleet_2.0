@@ -1,4 +1,5 @@
 from django.urls import include, path
+from django.views.generic import RedirectView
 
 from apps.core import views
 
@@ -15,6 +16,7 @@ urlpatterns = [
     path("settings/curb/", include("apps.driver_requests.settings_urls")),
     path("settings/justcall/", include("apps.sms.settings_urls")),
     path("settings/tif/", include("apps.tif.settings_urls")),
+    path("settings/crm/", include("apps.crm.settings_urls")),
     path("settings/", include("apps.notifications.urls")),
     path("contracts/", include("apps.contracts.urls")),
     path("driver-audit/", include("apps.driver_audit.urls")),
@@ -23,6 +25,8 @@ urlpatterns = [
     path("balances/", include("apps.balances.urls")),
     path("check-ins/", include("apps.check_ins.urls")),
     path("add-remove-drivers/", include("apps.driver_requests.urls")),
+    path("driver-requests/", RedirectView.as_view(url="/ops/add-remove-drivers/", query_string=True)),
+    path("crm/", include("apps.crm.urls")),
     path("sms/", include("apps.sms.urls")),
     path("tif/", include("apps.tif.urls")),
     path("finance/csuite/", include("apps.csuite.urls")),

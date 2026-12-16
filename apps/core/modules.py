@@ -84,6 +84,14 @@ MODULE_REGISTRY = (
         "is_live": True,
     },
     {
+        "key": "crm",
+        "label": "CRM",
+        "description": "Leasing pipeline, vehicle returns & inventory turnover, insurance handoff validation, and driver contacts.",
+        "url_name": "crm:dashboard",
+        "category": OPERATIONS_CATEGORY,
+        "is_live": True,
+    },
+    {
         "key": "tif",
         "label": "TIF Payments",
         "description": "TLC TIF WAV hack-up grants, 16-quarter operational payments, live 750-trip pace tracker, Bank ACH posting, and annual revenue forecast.",

@@ -1,0 +1,276 @@
+{% extends "base.html" %}
+
+{% block title %}{% if is_edit %}Edit Return Case &middot; {{ case_obj.medallion_no }}{% else %}New Return Case{% endif %} &middot; CRM &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'crm:dashboard' %}?tab=cases" class="hover:underline">CRM / Returns &amp; Inventory</a>
+                <span>/ {% if is_edit %}{{ case_obj.medallion_no }}{% else %}New Return Case{% endif %}</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">
+                {% if is_edit %}Edit Return Case &mdash; {{ case_obj.medallion_no }}{% else %}New Vehicle Return / Inventory Case{% endif %}
+            </h1>
+        </div>
+        <a href="{% url 'crm:dashboard' %}?tab=cases"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">
+            &larr; Back to CRM
+        </a>
+    </div>
+
+    {% if form.errors %}
+        <div class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+            <div class="font-semibold mb-1">Please fix the following errors:</div>
+            {{ form.errors }}
+        </div>
+    {% endif %}
+
+    <!-- Live Driver TLC / Not-Approved Banner -->
+    <div id="crm-driver-lookup-banner" class="hidden rounded-xl border p-4 text-sm"></div>
+
+    <form method="post" class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-6">
+        {% csrf_token %}
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+                <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Medallion #
+                </label>
+                <div class="flex gap-2">
+                    {{ form.medallion_no }}
+                    <button type="button"
+                            id="btn-lookup-medallion"
+                            class="px-3 py-2 rounded-lg border border-slate-300 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap">
+                        Lookup
+                    </button>
+                </div>
+            </div>
+            <div>
+                <label for="id_date_added" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Date Added
+                </label>
+                {{ form.date_added }}
+            </div>
+            <div>
+                <label for="id_owner" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Case Owner
+                </label>
+                {{ form.owner }}
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+                <label for="id_driver_hack" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Returning Driver Hack
+                </label>
+                <div class="flex gap-2">
+                    {{ form.driver_hack }}
+                    <button type="button"
+                            onclick="crmLookupDriverField('id_driver_hack', 'id_contact_name')"
+                            class="px-3 py-2 rounded-lg border border-blue-300 bg-blue-50 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap">
+                        Check TLC
+                    </button>
+                </div>
+            </div>
+            <div>
+                <label for="id_contact_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Returning Driver Name
+                </label>
+                {{ form.contact_name }}
+            </div>
+            <div>
+                <label for="id_return_reason" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Return Reason
+                </label>
+                {{ form.return_reason }}
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+                <label for="id_vehicle_year" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Vehicle Year
+                </label>
+                {{ form.vehicle_year }}
+            </div>
+            <div>
+                <label for="id_vehicle_model" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Vehicle Model
+                </label>
+                {{ form.vehicle_model }}
+            </div>
+            <div>
+                <label for="id_marked" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Marked Status
+                </label>
+                {{ form.marked }}
+            </div>
+            <div>
+                <label for="id_upcoming_status" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Upcoming Status
+                </label>
+                {{ form.upcoming_status }}
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+                <label for="id_scheduled_return_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Scheduled Return
+                </label>
+                {{ form.scheduled_return_date }}
+            </div>
+            <div>
+                <label for="id_return_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Actual Return Date
+                </label>
+                {{ form.return_date }}
+            </div>
+            <div>
+                <label for="id_lease_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Re-Leased Date
+                </label>
+                {{ form.lease_date }}
+            </div>
+            <div>
+                <label for="id_upcoming_hack" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Upcoming Driver Hack
+                </label>
+                <div class="flex gap-2">
+                    {{ form.upcoming_hack }}
+                    <button type="button"
+                            onclick="crmLookupDriverField('id_upcoming_hack', null)"
+                            class="px-2.5 py-2 rounded-lg border border-blue-300 bg-blue-50 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap">
+                        Check
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div>
+            <label for="id_note" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                Notes
+            </label>
+            {{ form.note }}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+            <div class="flex gap-2">
+                {% if is_edit and case_obj.driver_hack %}
+                    <a href="{% url 'driver_requests:new' %}?prefill_action=REMOVE&medallion={{ case_obj.medallion_no|urlencode }}&hack={{ case_obj.driver_hack|urlencode }}&driver_name={{ case_obj.contact_name|urlencode }}&source=crm"
+                       class="px-3 py-2 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100">
+                        Remove Returning Driver &rarr;
+                    </a>
+                {% endif %}
+                {% if is_edit and case_obj.upcoming_hack %}
+                    <a href="{% url 'driver_requests:new' %}?prefill_action=ADD&medallion={{ case_obj.medallion_no|urlencode }}&hack={{ case_obj.upcoming_hack|urlencode }}&source=crm"
+                       class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100">
+                        Add Upcoming Driver &rarr;
+                    </a>
+                {% endif %}
+            </div>
+            <div class="flex items-center gap-2">
+                <a href="{% url 'crm:dashboard' %}?tab=cases"
+                   class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">
+                    Cancel
+                </a>
+                <button type="submit"
+                        class="px-5 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
+                    {% if is_edit %}Save Changes{% else %}Create Return Case{% endif %}
+                </button>
+            </div>
+        </div>
+    </form>
+
+    {% if is_edit and is_admin %}
+        <div class="bg-white rounded-xl border border-red-200 p-4 flex items-center justify-between">
+            <div class="text-xs text-red-700">Admin Danger Zone: permanently delete this CRM case.</div>
+            <form method="post" action="{% url 'crm:case_delete' case_obj.pk %}" onsubmit="return confirm('Delete this CRM case?');">
+                {% csrf_token %}
+                <button type="submit" class="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700">
+                    Delete Case
+                </button>
+            </form>
+        </div>
+    {% endif %}
+</div>
+
+<script>
+    function crmRenderDriverBanner(data) {
+        const banner = document.getElementById("crm-driver-lookup-banner");
+        if (!banner) return;
+        const tlc = data.tlc || {};
+        const na = data.not_approved;
+        const bek = data.bekmans || {};
+        let msgs = [];
+        if (na) {
+            banner.className = "rounded-xl border border-red-300 bg-red-50 text-red-900 p-4 text-sm";
+            msgs.push("<strong>CARRIER NOT APPROVED WARNING (" + data.hack + "):</strong> " + (na.reason || "Declined") + (na.declined_date ? " on " + na.declined_date : ""));
+        } else if (tlc.found && tlc.active) {
+            banner.className = "rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 p-4 text-sm";
+        } else {
+            banner.className = "rounded-xl border border-amber-200 bg-amber-50 text-amber-900 p-4 text-sm";
+        }
+        if (tlc.error) {
+            msgs.push("TLC Lookup: " + tlc.error);
+        } else if (tlc.found) {
+            msgs.push("NYC TLC (" + data.hack + "): <strong>" + (tlc.active ? "ACTIVE" : "EXPIRED") + "</strong>" + (tlc.expiration_date ? " (Exp: " + tlc.expiration_date + ")" : "") + (tlc.tlc_name ? " &mdash; " + tlc.tlc_name : ""));
+        } else {
+            msgs.push("NYC TLC (" + data.hack + "): Not found in active dataset.");
+        }
+        if (bek.found) {
+            msgs.push("Bekman's: " + (bek.name || data.hack) + (bek.medallion_no ? " &middot; Med " + bek.medallion_no : ""));
+        }
+        banner.innerHTML = msgs.join("<br>");
+        banner.classList.remove("hidden");
+    }
+
+    function crmLookupDriverField(hackFieldId, nameFieldId) {
+        const hackEl = document.getElementById(hackFieldId);
+        if (!hackEl || !hackEl.value.trim()) return;
+        fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hackEl.value.trim()))
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                crmRenderDriverBanner(data);
+                if (nameFieldId && data.resolved && data.resolved.driver_name) {
+                    const nameEl = document.getElementById(nameFieldId);
+                    if (nameEl && !nameEl.value.trim()) nameEl.value = data.resolved.driver_name;
+                }
+            });
+    }
+
+    (function () {
+        const medBtn = document.getElementById("btn-lookup-medallion");
+        const medEl = document.getElementById("id_medallion_no");
+        function doMedLookup() {
+            if (!medEl || !medEl.value.trim()) return;
+            fetch("{% url 'crm:api_lookup_medallion' %}?medallion=" + encodeURIComponent(medEl.value.trim()))
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (!data.found) return;
+                    const yr = document.getElementById("id_vehicle_year");
+                    const hack = document.getElementById("id_driver_hack");
+                    const name = document.getElementById("id_contact_name");
+                    if (yr && data.vehicle_year && !yr.value) yr.value = data.vehicle_year;
+                    if (hack && data.current_driver_hack && !hack.value) hack.value = data.current_driver_hack;
+                    if (name && data.current_driver_name && !name.value) name.value = data.current_driver_name;
+                    const modSel = document.getElementById("id_vehicle_model");
+                    if (modSel && data.vehicle_model && !modSel.value) {
+                        const target = data.vehicle_model.toLowerCase();
+                        for (let i = 0; i < modSel.options.length; i++) {
+                            const txt = modSel.options[i].value.toLowerCase();
+                            if (txt && (target.indexOf(txt) !== -1 || txt.indexOf(target) !== -1)) {
+                                modSel.value = modSel.options[i].value;
+                                break;
+                            }
+                        }
+                    }
+                });
+        }
+        if (medBtn) medBtn.addEventListener("click", doMedLookup);
+    })();
+</script>
+{% endblock %}

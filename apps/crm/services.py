@@ -1,0 +1,1119 @@
+"""
+CRM Services:
+  1. Live NYC Open Data TLC License lookup (jb3k-j3gp) with 24h caching & graceful fallback
+  2. Combined Driver lookup (Bekman's PosDriver + CrmContact + NYC TLC + Insurance Not-Approved)
+  3. Live Medallion lookup (PosMedallion + PosDriverLeaseCard)
+  4. Version-cached paginated board builders (Returns & Inventory, Opportunities,
+     Insurance Handoff, Contacts) under CACHE_NS_CRM (600s TTL)
+  5. Lightweight /ops/ dashboard scorecard summary
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from urllib.parse import urlencode
+
+import requests
+from django.core.cache import cache
+from django.db import DatabaseError, connection, transaction
+from django.db.models import Count, Q
+from django.urls import reverse
+
+from apps.core.cache_utils import CACHE_NS_CRM, cached_call
+from apps.core.time_utils import EASTERN_TZ, eastern_today
+from apps.crm.models import (
+    CrmCase,
+    CrmContact,
+    CrmDropdownOption,
+    CrmOpportunity,
+    CrmSettings,
+    normalize_crm_hack,
+    normalize_crm_medallion,
+)
+from apps.insurance.services import get_not_approved_driver_alert
+from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosMedallion
+
+NYC_TLC_API_URL = "https://data.cityofnewyork.us/resource/jb3k-j3gp.json"
+TLC_CACHE_TTL = 86400  # 24 hours
+CRM_BOARD_CACHE_TTL = 600  # 10 minutes
+
+
+def _parse_iso_date_prefix(raw: str | None) -> date | None:
+    text = str(raw or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def build_driver_request_handoff_url(
+    action: str,
+    *,
+    medallion: str = "",
+    hack: str = "",
+    driver_name: str = "",
+) -> str:
+    """Build a pre-filled link to Add / Remove Drivers without auto-submitting."""
+    params: dict[str, str] = {
+        "prefill_action": (action or "ADD").strip().upper(),
+        "source": "crm",
+    }
+    med_clean = normalize_crm_medallion(medallion)
+    hack_clean = normalize_crm_hack(hack)
+    name_clean = (driver_name or "").strip()
+    if med_clean:
+        params["medallion"] = med_clean
+    if hack_clean:
+        params["hack"] = hack_clean
+    if name_clean:
+        params["driver_name"] = name_clean
+    return f"{reverse('driver_requests:new')}?{urlencode(params)}"
+
+
+# ============================================================================
+# 1. Live NYC Open Data TLC License Check (jb3k-j3gp)
+# ============================================================================
+
+def lookup_tlc_license(hack_license: str, *, force_refresh: bool = False) -> dict:
+    """
+    Query NYC Open Data TLC Active Drivers dataset (`jb3k-j3gp`) for `hack_license`.
+    Caches valid results for 24 hours per hack number and fails gracefully without blocking forms.
+    """
+    hk = normalize_crm_hack(hack_license)
+    if not hk:
+        return {
+            "found": False,
+            "active": False,
+            "tlc_name": "",
+            "expiration_date": None,
+            "last_updated": None,
+            "error": "Enter a TLC hack license number.",
+        }
+
+    cfg = CrmSettings.get_solo()
+    if not cfg.tlc_api_enabled:
+        return {
+            "found": False,
+            "active": False,
+            "tlc_name": "",
+            "expiration_date": None,
+            "last_updated": None,
+            "error": "TLC API lookup is disabled in CRM Settings.",
+        }
+
+    cache_key = f"fleet2:crm:tlc:{hk}"
+    if not force_refresh:
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+
+    headers = {"Accept": "application/json"}
+    if cfg.tlc_api_app_token:
+        headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
+
+    try:
+        resp = requests.get(
+            NYC_TLC_API_URL,
+            params={"license_number": hk, "$limit": 1},
+            headers=headers,
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            return {
+                "found": False,
+                "active": False,
+                "tlc_name": "",
+                "expiration_date": None,
+                "last_updated": None,
+                "error": "API unavailable",
+            }
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return {
+                "found": False,
+                "active": False,
+                "tlc_name": "",
+                "expiration_date": None,
+                "last_updated": None,
+                "error": "API unavailable",
+            }
+    except Exception:  # noqa: BLE001
+        return {
+            "found": False,
+            "active": False,
+            "tlc_name": "",
+            "expiration_date": None,
+            "last_updated": None,
+            "error": "API unavailable",
+        }
+
+    if not payload:
+        result = {
+            "found": False,
+            "active": False,
+            "tlc_name": "",
+            "expiration_date": None,
+            "last_updated": None,
+            "error": None,
+        }
+        try:
+            cache.set(cache_key, result, timeout=TLC_CACHE_TTL)
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    row = payload[0] if isinstance(payload[0], dict) else {}
+    raw_name = str(row.get("name") or "").strip()
+    if "," in raw_name:
+        parts = [p.strip() for p in raw_name.split(",") if p.strip()]
+        if len(parts) >= 2:
+            tlc_name = f"{parts[1]} {parts[0]}".strip()
+        else:
+            tlc_name = raw_name
+    else:
+        tlc_name = raw_name
+
+    exp_raw = str(row.get("expiration_date") or "").strip()
+    exp_date = _parse_iso_date_prefix(exp_raw)
+    exp_iso = exp_date.isoformat() if exp_date else None
+
+    upd_raw = str(row.get("last_date_updated") or row.get("last_updated_date") or "").strip()
+    upd_date = _parse_iso_date_prefix(upd_raw)
+    upd_iso = upd_date.isoformat() if upd_date else (upd_raw[:10] if upd_raw else None)
+
+    is_active = bool(exp_date >= eastern_today()) if exp_date else True
+
+    result = {
+        "found": True,
+        "active": is_active,
+        "tlc_name": tlc_name,
+        "expiration_date": exp_iso,
+        "last_updated": upd_iso,
+        "error": None,
+    }
+    try:
+        cache.set(cache_key, result, timeout=TLC_CACHE_TTL)
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+# ============================================================================
+# 2. Combined Driver Lookup & Medallion Lookup APIs
+# ============================================================================
+
+def _safe_mirror_fetch(fn, default):
+    """Execute a read-only pos_mirror query with safe savepoint handling in atomic blocks."""
+    try:
+        if connection.in_atomic_block:
+            with transaction.atomic():
+                return fn()
+        return fn()
+    except DatabaseError:
+        return default
+
+
+def lookup_driver_combined(
+    hack_license: str,
+    *,
+    include_tlc: bool = True,
+    force_tlc: bool = False,
+) -> dict:
+    """
+    Combine Bekman's PosDriver/LeaseCard + CrmContact + NYC TLC API + Insurance Not-Approved
+    alert into a single JSON-serializable payload for CRM forms and Contacts tab.
+    """
+    hk = normalize_crm_hack(hack_license)
+    if not hk:
+        return {
+            "hack": "",
+            "bekmans": {"found": False},
+            "crm_contact": {"found": False},
+            "tlc": {
+                "found": False,
+                "active": False,
+                "tlc_name": "",
+                "expiration_date": None,
+                "last_updated": None,
+                "error": "Enter a hack license.",
+            },
+            "not_approved": None,
+            "resolved": {"driver_name": "", "phone": "", "email": "", "medallion_no": ""},
+        }
+
+    # 1. Bekman's PosDriver + PosDriverLeaseCard
+    def _fetch_bekmans():
+        drv = (
+            PosDriver.objects.filter(hack_license__iexact=hk)
+            .order_by("status_id", "-driver_id")
+            .first()
+        )
+        lc = (
+            PosDriverLeaseCard.objects.filter(hack_license__iexact=hk)
+            .order_by("status_id", "-card_dated")
+            .first()
+        )
+        return drv, lc
+
+    drv, lc = _safe_mirror_fetch(_fetch_bekmans, (None, None))
+    bekmans: dict = {"found": False}
+    if drv is not None or lc is not None:
+        drv_name = (drv.full_name or drv.nickname or "").strip() if drv else ""
+        if not drv_name and lc and lc.driver_name:
+            drv_name = lc.driver_name.strip()
+        med_no = normalize_crm_medallion(
+            (lc.medallion_no if lc and lc.medallion_no else "")
+            or (drv.medallion_no if drv and drv.medallion_no else "")
+        )
+        bekmans = {
+            "found": True,
+            "name": drv_name,
+            "first_name": (drv.first_name or "").strip() if drv else "",
+            "last_name": (drv.last_name or "").strip() if drv else "",
+            "phone": ((drv.cell_phone or drv.home_phone or "").strip()) if drv else "",
+            "email": (drv.email or "").strip() if drv else "",
+            "medallion_no": med_no,
+            "lease_type": (drv.lease_type_txt or "").strip() if drv else "",
+            "status_id": drv.status_id if drv else (lc.status_id if lc else None),
+            "is_active": bool(lc is not None or (drv is not None and drv.status_id in (0, 1))),
+        }
+
+    # 2. CrmContact fallback
+    contact = CrmContact.objects.filter(hack_license=hk).first()
+    crm_contact: dict = {"found": False}
+    if contact is not None:
+        crm_contact = {
+            "found": True,
+            "id": contact.pk,
+            "name": contact.full_name,
+            "first_name": contact.first_name,
+            "last_name": contact.last_name,
+            "phone": contact.phone,
+            "email": contact.email,
+            "lead_source": contact.lead_source,
+            "contact_owner": contact.contact_owner,
+            "tlc_expiration_date": (
+                contact.tlc_expiration_date.isoformat() if contact.tlc_expiration_date else None
+            ),
+            "notes": contact.notes,
+        }
+
+    # 3. NYC Open Data TLC Check
+    tlc = (
+        lookup_tlc_license(hk, force_refresh=force_tlc)
+        if include_tlc
+        else {
+            "found": False,
+            "active": False,
+            "tlc_name": "",
+            "expiration_date": None,
+            "last_updated": None,
+            "error": None,
+        }
+    )
+
+    # 4. Insurance Not Approved red-flag check
+    raw_alert = get_not_approved_driver_alert(hk)
+    not_approved = None
+    if raw_alert:
+        not_approved = {
+            **raw_alert,
+            "declined_date": (
+                raw_alert["declined_date"].isoformat()
+                if raw_alert.get("declined_date")
+                else None
+            ),
+        }
+
+    resolved_name = (
+        bekmans.get("name")
+        or crm_contact.get("name")
+        or tlc.get("tlc_name")
+        or ""
+    )
+    resolved_phone = bekmans.get("phone") or crm_contact.get("phone") or ""
+    resolved_email = bekmans.get("email") or crm_contact.get("email") or ""
+    resolved_med = bekmans.get("medallion_no") or ""
+
+    return {
+        "hack": hk,
+        "bekmans": bekmans,
+        "crm_contact": crm_contact,
+        "tlc": tlc,
+        "not_approved": not_approved,
+        "resolved": {
+            "driver_name": resolved_name,
+            "phone": resolved_phone,
+            "email": resolved_email,
+            "medallion_no": resolved_med,
+        },
+    }
+
+
+def lookup_medallion_details(medallion_no: str) -> dict:
+    """
+    Lookup live Bekman's vehicle & currently driving driver metadata for `medallion_no`.
+    """
+    med = normalize_crm_medallion(medallion_no)
+    if not med:
+        return {"found": False, "medallion_no": ""}
+
+    def _fetch_med():
+        pm = (
+            PosMedallion.objects.filter(medallion_no__iexact=med)
+            .order_by("status_id", "-taxi_id")
+            .first()
+        )
+        lc = (
+            PosDriverLeaseCard.objects.filter(medallion_no__iexact=med)
+            .order_by("status_id", "-card_dated")
+            .first()
+        )
+        drv = (
+            PosDriver.objects.filter(medallion_no__iexact=med, status_id__in=[0, 1])
+            .order_by("status_id", "-driver_id")
+            .first()
+        )
+        return pm, lc, drv
+
+    pm, lc, drv = _safe_mirror_fetch(_fetch_med, (None, None, None))
+    if pm is None and lc is None and drv is None:
+        return {"found": False, "medallion_no": med}
+
+    raw_year = (pm.make_year or "").strip() if pm else ""
+    veh_year = int(raw_year) if raw_year.isdigit() else None
+    maker = (pm.maker or "").strip() if pm else ""
+    model = (pm.model or "").strip() if pm else ""
+    full_model = " ".join(p for p in (maker, model) if p).strip()
+
+    cur_hack = normalize_crm_hack(
+        (lc.hack_license if lc and lc.hack_license else "")
+        or (drv.hack_license if drv and drv.hack_license else "")
+    )
+    cur_name = (
+        (lc.driver_name or "").strip()
+        if (lc and lc.driver_name)
+        else ((drv.full_name or drv.nickname or "").strip() if drv else "")
+    )
+
+    return {
+        "found": True,
+        "medallion_no": med,
+        "vehicle_year": veh_year,
+        "vehicle_model": full_model,
+        "make": maker,
+        "model": model,
+        "plate": (pm.plate or "").strip() if pm else "",
+        "lease_type": (drv.lease_type_txt or "").strip() if drv else "",
+        "current_driver_hack": cur_hack,
+        "current_driver_name": cur_name,
+        "ins_policy": (pm.ins_policy or "").strip() if pm else "",
+        "status": (pm.status or "").strip() if pm else "",
+    }
+
+
+# ============================================================================
+# 3. Version-Cached CRM Boards (Cases, Opportunities, Insurance Handoff, Contacts)
+# ============================================================================
+
+def get_dropdown_choices(category: str, *, include_current: str = "") -> list[tuple[str, str]]:
+    """Return active CrmDropdownOption choices for forms, preserving any legacy current value."""
+    labels = CrmDropdownOption.get_active_labels(category)
+    cur = (include_current or "").strip()
+    if cur and cur not in labels:
+        labels = [cur, *labels]
+    return [(lbl, lbl) for lbl in labels]
+
+
+def _build_cases_board_base(today: date) -> dict:
+    cfg = CrmSettings.get_solo()
+    alert_days = int(cfg.inventory_alert_days or 14)
+    cases = list(CrmCase.objects.all().order_by("-date_added", "-id"))
+
+    kpis = {
+        "total_count": len(cases),
+        "in_inventory_count": 0,
+        "stale_inventory_count": 0,
+        "scheduled_returns_count": 0,
+        "available_count": 0,
+        "reserved_count": 0,
+        "unvalidated_count": 0,
+        "avg_days_in_inventory": 0,
+        "inventory_alert_days": alert_days,
+    }
+    inv_days_list: list[int] = []
+    rows: list[dict] = []
+
+    for c in cases:
+        marked_low = (c.marked or "").strip().lower()
+        up_low = (c.upcoming_status or "").strip().lower()
+        in_inv = c.is_in_inventory
+        days_inv = (
+            max(0, ((c.lease_date or today) - c.return_date).days)
+            if c.return_date is not None
+            else None
+        )
+        is_stale = bool(in_inv and days_inv is not None and days_inv >= alert_days)
+        is_sched = bool(marked_low == "scheduled" and c.return_date is None and c.lease_date is None)
+        is_avail = bool(up_low == "available" and c.lease_date is None)
+        is_res = bool(up_low == "reserved" and c.lease_date is None)
+
+        if in_inv:
+            kpis["in_inventory_count"] += 1
+            if days_inv is not None:
+                inv_days_list.append(days_inv)
+        if is_stale:
+            kpis["stale_inventory_count"] += 1
+        if is_sched:
+            kpis["scheduled_returns_count"] += 1
+        if is_avail:
+            kpis["available_count"] += 1
+        if is_res:
+            kpis["reserved_count"] += 1
+        if not c.validated:
+            kpis["unvalidated_count"] += 1
+
+        rows.append(
+            {
+                "id": c.pk,
+                "date_added": c.date_added,
+                "medallion_no": c.medallion_no,
+                "driver_hack": c.driver_hack,
+                "contact_name": c.contact_name,
+                "scheduled_return_date": c.scheduled_return_date,
+                "return_reason": c.return_reason,
+                "note": c.note,
+                "vehicle_year": c.vehicle_year,
+                "vehicle_model": c.vehicle_model,
+                "marked": c.marked,
+                "return_date": c.return_date,
+                "return_datetime": c.return_datetime,
+                "validated": c.validated,
+                "insurance_validated": c.insurance_validated,
+                "upcoming_status": c.upcoming_status,
+                "lease_date": c.lease_date,
+                "upcoming_hack": c.upcoming_hack,
+                "owner": c.owner,
+                "days_in_inventory": days_inv,
+                "is_in_inventory": in_inv,
+                "is_stale_inventory": is_stale,
+                "is_scheduled": is_sched,
+                "is_available": is_avail,
+                "is_reserved": is_res,
+                "remove_driver_url": (
+                    build_driver_request_handoff_url(
+                        "REMOVE",
+                        medallion=c.medallion_no,
+                        hack=c.driver_hack,
+                        driver_name=c.contact_name,
+                    )
+                    if c.driver_hack
+                    else ""
+                ),
+                "add_upcoming_url": (
+                    build_driver_request_handoff_url(
+                        "ADD",
+                        medallion=c.medallion_no,
+                        hack=c.upcoming_hack,
+                    )
+                    if c.upcoming_hack
+                    else ""
+                ),
+            }
+        )
+
+    if inv_days_list:
+        kpis["avg_days_in_inventory"] = round(sum(inv_days_list) / len(inv_days_list))
+
+    return {"rows": rows, "kpis": kpis, "inventory_alert_days": alert_days}
+
+
+def build_cases_board(*, filter_mode: str = "inventory", query: str = "", as_of: date | None = None) -> dict:
+    today = as_of or eastern_today()
+    base = cached_call(
+        CACHE_NS_CRM,
+        f"cases_board:{today.isoformat()}",
+        lambda: _build_cases_board_base(today),
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "inventory").strip().lower()
+    if mode == "inventory":
+        filtered = [r for r in rows if r["is_in_inventory"]]
+    elif mode == "scheduled":
+        filtered = [r for r in rows if r["is_scheduled"]]
+    elif mode == "available":
+        filtered = [r for r in rows if r["is_available"]]
+    elif mode == "reserved":
+        filtered = [r for r in rows if r["is_reserved"]]
+    elif mode == "unvalidated":
+        filtered = [r for r in rows if not r["validated"]]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["medallion_no"].lower()
+            or q_low in r["driver_hack"].lower()
+            or q_low in r["contact_name"].lower()
+            or q_low in r["upcoming_hack"].lower()
+            or q_low in r["vehicle_model"].lower()
+            or q_low in r["return_reason"].lower()
+            or q_low in r["note"].lower()
+            or q_low in r["owner"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+        "inventory_alert_days": base["inventory_alert_days"],
+    }
+
+
+def _build_opportunities_board_base(today: date) -> dict:
+    opps = list(CrmOpportunity.objects.all().order_by("-created_datetime", "-id"))
+    kpis = {
+        "total_count": len(opps),
+        "open_count": 0,
+        "follow_up_due_count": 0,
+        "closed_won_count": 0,
+        "closed_lost_count": 0,
+        "unvalidated_count": 0,
+    }
+    rows: list[dict] = []
+    for o in opps:
+        is_open = o.is_open_pipeline
+        is_won = o.is_closed_won
+        is_lost = o.is_closed_lost
+        is_fu_due = bool(is_open and o.follow_up_date is not None and o.follow_up_date <= today)
+
+        if is_open:
+            kpis["open_count"] += 1
+        if is_fu_due:
+            kpis["follow_up_due_count"] += 1
+        if is_won:
+            kpis["closed_won_count"] += 1
+        if is_lost:
+            kpis["closed_lost_count"] += 1
+        if not o.validated:
+            kpis["unvalidated_count"] += 1
+
+        rows.append(
+            {
+                "id": o.pk,
+                "created_datetime": o.created_datetime,
+                "driver_hack": o.driver_hack,
+                "driver_name": o.driver_name,
+                "email": o.email,
+                "phone": o.phone,
+                "source": o.source,
+                "model_looking_for": o.model_looking_for,
+                "lease_looking_for": o.lease_looking_for,
+                "quoted_amount": o.quoted_amount,
+                "stage": o.stage,
+                "lost_reason": o.lost_reason,
+                "note": o.note,
+                "follow_up_date": o.follow_up_date,
+                "follow_up_notes": o.follow_up_notes,
+                "owner": o.owner,
+                "validated": o.validated,
+                "insurance_validated": o.insurance_validated,
+                "close_date": o.close_date,
+                "medallion_no": o.medallion_no,
+                "lease_type": o.lease_type,
+                "vehicle_model": o.vehicle_model,
+                "vehicle_year": o.vehicle_year,
+                "lease_amount": o.lease_amount,
+                "is_open": is_open,
+                "is_closed_won": is_won,
+                "is_closed_lost": is_lost,
+                "is_follow_up_due": is_fu_due,
+                "add_driver_url": (
+                    build_driver_request_handoff_url(
+                        "ADD",
+                        medallion=o.medallion_no,
+                        hack=o.driver_hack,
+                        driver_name=o.driver_name,
+                    )
+                    if is_won
+                    else ""
+                ),
+            }
+        )
+    return {"rows": rows, "kpis": kpis}
+
+
+def build_opportunities_board(
+    *, filter_mode: str = "open", query: str = "", as_of: date | None = None
+) -> dict:
+    today = as_of or eastern_today()
+    base = cached_call(
+        CACHE_NS_CRM,
+        f"opportunities_board:{today.isoformat()}",
+        lambda: _build_opportunities_board_base(today),
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "open").strip().lower()
+    if mode == "open":
+        filtered = [r for r in rows if r["is_open"]]
+    elif mode == "follow_up_due":
+        filtered = [r for r in rows if r["is_follow_up_due"]]
+    elif mode == "closed_won":
+        filtered = [r for r in rows if r["is_closed_won"]]
+    elif mode == "closed_lost":
+        filtered = [r for r in rows if r["is_closed_lost"]]
+    elif mode == "unvalidated":
+        filtered = [r for r in rows if not r["validated"]]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["driver_name"].lower()
+            or q_low in r["driver_hack"].lower()
+            or q_low in r["medallion_no"].lower()
+            or q_low in r["phone"].lower()
+            or q_low in r["email"].lower()
+            or q_low in r["source"].lower()
+            or q_low in r["model_looking_for"].lower()
+            or q_low in r["note"].lower()
+            or q_low in r["owner"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+    }
+
+
+def _build_insurance_handoff_base() -> dict:
+    won_opps = list(
+        CrmOpportunity.objects.filter(stage__iexact="Closed Won").select_related(
+            "insurance_validated_by"
+        )
+    )
+    handoff_cases = list(
+        CrmCase.objects.filter(
+            Q(return_date__isnull=False)
+            | Q(marked__iexact="Inventory")
+            | Q(marked__iexact="Unavailable")
+            | Q(marked__iexact="Medallion Returned")
+            | Q(marked__iexact="Medallion Returned to Owner")
+        ).select_related("insurance_validated_by")
+    )
+
+    items: list[dict] = []
+    pending_opps = 0
+    pending_cases = 0
+    validated_count = 0
+
+    for o in won_opps:
+        ev_date = o.close_date or (
+            o.created_datetime.astimezone(EASTERN_TZ).date() if o.created_datetime else date(2000, 1, 1)
+        )
+        if o.insurance_validated:
+            validated_count += 1
+        else:
+            pending_opps += 1
+        items.append(
+            {
+                "kind": "opportunity",
+                "id": o.pk,
+                "action_label": "Add / Closed Won",
+                "event_date": ev_date,
+                "medallion_no": o.medallion_no,
+                "driver_hack": o.driver_hack,
+                "driver_name": o.driver_name,
+                "vehicle_label": " ".join(
+                    p for p in (str(o.vehicle_year or "").strip(), o.vehicle_model) if p
+                ).strip(),
+                "lease_or_reason": o.lease_type or o.lease_looking_for or "",
+                "status_detail": o.stage,
+                "owner": o.owner,
+                "insurance_validated": o.insurance_validated,
+                "insurance_validated_at": o.insurance_validated_at,
+                "insurance_validated_by": (
+                    o.insurance_validated_by.username if o.insurance_validated_by else ""
+                ),
+                "handoff_url": build_driver_request_handoff_url(
+                    "ADD",
+                    medallion=o.medallion_no,
+                    hack=o.driver_hack,
+                    driver_name=o.driver_name,
+                ),
+                "edit_url": reverse("crm:opportunity_edit", kwargs={"pk": o.pk}),
+            }
+        )
+
+    for c in handoff_cases:
+        ev_date = c.return_date or c.date_added or date(2000, 1, 1)
+        if c.insurance_validated:
+            validated_count += 1
+        else:
+            pending_cases += 1
+        items.append(
+            {
+                "kind": "case",
+                "id": c.pk,
+                "action_label": f"Return ({c.marked})",
+                "event_date": ev_date,
+                "medallion_no": c.medallion_no,
+                "driver_hack": c.driver_hack,
+                "driver_name": c.contact_name,
+                "vehicle_label": " ".join(
+                    p for p in (str(c.vehicle_year or "").strip(), c.vehicle_model) if p
+                ).strip(),
+                "lease_or_reason": c.return_reason,
+                "status_detail": f"{c.marked} · {c.upcoming_status}",
+                "owner": c.owner,
+                "insurance_validated": c.insurance_validated,
+                "insurance_validated_at": c.insurance_validated_at,
+                "insurance_validated_by": (
+                    c.insurance_validated_by.username if c.insurance_validated_by else ""
+                ),
+                "handoff_url": (
+                    build_driver_request_handoff_url(
+                        "REMOVE",
+                        medallion=c.medallion_no,
+                        hack=c.driver_hack,
+                        driver_name=c.contact_name,
+                    )
+                    if c.driver_hack
+                    else ""
+                ),
+                "edit_url": reverse("crm:case_edit", kwargs={"pk": c.pk}),
+            }
+        )
+
+    items.sort(key=lambda r: (r["event_date"] or date(1970, 1, 1), r["id"]), reverse=True)
+    pending_total = pending_opps + pending_cases
+    return {
+        "rows": items,
+        "kpis": {
+            "total_count": len(items),
+            "pending_count": pending_total,
+            "validated_count": validated_count,
+            "pending_opps_count": pending_opps,
+            "pending_cases_count": pending_cases,
+        },
+    }
+
+
+def build_insurance_handoff_board(*, filter_mode: str = "pending", query: str = "") -> dict:
+    base = cached_call(
+        CACHE_NS_CRM,
+        "insurance_handoff_board",
+        _build_insurance_handoff_base,
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "pending").strip().lower()
+    if mode == "pending":
+        filtered = [r for r in rows if not r["insurance_validated"]]
+    elif mode == "validated":
+        filtered = [r for r in rows if r["insurance_validated"]]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["medallion_no"].lower()
+            or q_low in r["driver_hack"].lower()
+            or q_low in r["driver_name"].lower()
+            or q_low in r["action_label"].lower()
+            or q_low in r["owner"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+    }
+
+
+def _build_contacts_board_base() -> dict:
+    """
+    Build unified deduplicated contacts directory combining CrmContact + PosDriver
+    using lightweight values_list() queries (zero N+1, cached 600s under CACHE_NS_CRM).
+    """
+    by_hack: dict[str, dict] = {}
+
+    for (
+        cid,
+        hk_raw,
+        fn,
+        ln,
+        email,
+        phone,
+        lead_src,
+        owner,
+        tlc_exp,
+        notes,
+    ) in CrmContact.objects.all().values_list(
+        "id",
+        "hack_license",
+        "first_name",
+        "last_name",
+        "email",
+        "phone",
+        "lead_source",
+        "contact_owner",
+        "tlc_expiration_date",
+        "notes",
+    ):
+        hk = normalize_crm_hack(hk_raw)
+        if not hk:
+            continue
+        full_name = " ".join(p for p in ((fn or "").strip(), (ln or "").strip()) if p).strip()
+        by_hack[hk] = {
+            "crm_contact_id": cid,
+            "hack_license": hk,
+            "name": full_name,
+            "phone": (phone or "").strip(),
+            "email": (email or "").strip(),
+            "lead_source": (lead_src or "").strip(),
+            "contact_owner": (owner or "").strip(),
+            "tlc_expiration_date": tlc_exp,
+            "notes": (notes or "").strip(),
+            "medallion_no": "",
+            "lease_type": "",
+            "is_active_fleet": False,
+            "source_badge": "CRM Contact",
+        }
+
+    def _fetch_pos_drivers():
+        return list(
+            PosDriver.objects.exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .order_by("status_id", "-driver_id")
+            .values_list(
+                "hack_license",
+                "first_name",
+                "last_name",
+                "nickname",
+                "cell_phone",
+                "home_phone",
+                "email",
+                "medallion_no",
+                "lease_type_txt",
+                "status_id",
+                "tlc_exp",
+            )
+        )
+
+    pos_rows = _safe_mirror_fetch(_fetch_pos_drivers, [])
+    seen_pos: set[str] = set()
+    for (
+        hk_raw,
+        fn,
+        ln,
+        nick,
+        cell,
+        home,
+        email,
+        med_raw,
+        lt_txt,
+        status_id,
+        tlc_exp_dt,
+    ) in pos_rows:
+        hk = normalize_crm_hack(hk_raw)
+        if not hk or hk in seen_pos:
+            continue
+        seen_pos.add(hk)
+        pos_name = " ".join(p for p in ((fn or "").strip(), (ln or "").strip()) if p).strip() or (
+            nick or ""
+        ).strip()
+        pos_phone = (cell or home or "").strip()
+        pos_email = (email or "").strip()
+        med = normalize_crm_medallion(med_raw)
+        is_act = bool(status_id in (0, 1))
+        pos_tlc_date = tlc_exp_dt.date() if isinstance(tlc_exp_dt, datetime) else tlc_exp_dt
+
+        existing = by_hack.get(hk)
+        if existing is None:
+            by_hack[hk] = {
+                "crm_contact_id": None,
+                "hack_license": hk,
+                "name": pos_name,
+                "phone": pos_phone,
+                "email": pos_email,
+                "lead_source": "",
+                "contact_owner": "QML Fleet",
+                "tlc_expiration_date": pos_tlc_date,
+                "notes": "",
+                "medallion_no": med,
+                "lease_type": (lt_txt or "").strip(),
+                "is_active_fleet": is_act,
+                "source_badge": "Bekman's Active" if is_act else "Bekman's",
+            }
+        else:
+            if not existing["name"]:
+                existing["name"] = pos_name
+            if not existing["phone"]:
+                existing["phone"] = pos_phone
+            if not existing["email"]:
+                existing["email"] = pos_email
+            if not existing["tlc_expiration_date"] and pos_tlc_date:
+                existing["tlc_expiration_date"] = pos_tlc_date
+            existing["medallion_no"] = med
+            existing["lease_type"] = (lt_txt or "").strip()
+            existing["is_active_fleet"] = is_act
+            existing["source_badge"] = "Bekman's Active + CRM" if is_act else "Bekman's + CRM"
+
+    rows = sorted(
+        by_hack.values(),
+        key=lambda r: (
+            0 if r["is_active_fleet"] else 1,
+            0 if r["crm_contact_id"] else 1,
+            (r["name"] or r["hack_license"]).lower(),
+        ),
+    )
+
+    kpis = {
+        "total_count": len(rows),
+        "active_fleet_count": sum(1 for r in rows if r["is_active_fleet"]),
+        "crm_prospects_count": sum(1 for r in rows if r["crm_contact_id"] is not None),
+    }
+    return {"rows": rows, "kpis": kpis}
+
+
+def build_contacts_board(*, filter_mode: str = "all", query: str = "") -> dict:
+    base = cached_call(
+        CACHE_NS_CRM,
+        "contacts_board",
+        _build_contacts_board_base,
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "all").strip().lower()
+    if mode == "active_fleet":
+        filtered = [r for r in rows if r["is_active_fleet"]]
+    elif mode == "prospects":
+        filtered = [r for r in rows if r["crm_contact_id"] is not None]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["hack_license"].lower()
+            or q_low in r["name"].lower()
+            or q_low in r["phone"].lower()
+            or q_low in r["email"].lower()
+            or q_low in r["medallion_no"].lower()
+            or q_low in r["lead_source"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+    }
+
+
+# ============================================================================
+# 4. Lightweight /ops/ Scorecard Summary (Read-Only Aggregates)
+# ============================================================================
+
+def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
+    """
+    Lightweight read-only counts for /ops/ scorecard (gated behind has_module_access('crm')).
+    Uses at most 3 lightweight queries (Settings threshold, Cases values_list, single Opps aggregate).
+    """
+    today = as_of or eastern_today()
+    try:
+        raw_alert = CrmSettings.objects.values_list("inventory_alert_days", flat=True).first()
+        alert_days = int(raw_alert or 14)
+
+        in_inventory = 0
+        stale_inventory = 0
+        scheduled_returns = 0
+        pending_case_ins = 0
+        for marked, up_status, ret_dt, lease_dt, ins_val in CrmCase.objects.values_list(
+            "marked", "upcoming_status", "return_date", "lease_date", "insurance_validated"
+        ):
+            m_low = (marked or "").strip().lower()
+            u_low = (up_status or "").strip().lower()
+            is_inv = (
+                u_low != "leased"
+                and lease_dt is None
+                and (
+                    m_low == "inventory"
+                    or (
+                        ret_dt is not None
+                        and m_low
+                        not in ("medallion returned", "medallion returned to owner", "unavailable")
+                    )
+                )
+            )
+            if is_inv:
+                in_inventory += 1
+                if ret_dt is not None and (today - ret_dt).days >= alert_days:
+                    stale_inventory += 1
+            if m_low == "scheduled" and ret_dt is None and lease_dt is None:
+                scheduled_returns += 1
+            is_handoff = bool(
+                ret_dt is not None
+                or m_low
+                in ("inventory", "unavailable", "medallion returned", "medallion returned to owner")
+            )
+            if is_handoff and not ins_val:
+                pending_case_ins += 1
+
+        opp_agg = CrmOpportunity.objects.aggregate(
+            overdue_fu=Count(
+                "id",
+                filter=(
+                    ~Q(stage__iexact="Closed Won")
+                    & ~Q(stage__iexact="Closed Lost")
+                    & Q(follow_up_date__isnull=False, follow_up_date__lte=today)
+                ),
+            ),
+            pending_ins=Count(
+                "id",
+                filter=Q(stage__iexact="Closed Won", insurance_validated=False),
+            ),
+        )
+        overdue_follow_ups = int(opp_agg.get("overdue_fu") or 0)
+        pending_opp_ins = int(opp_agg.get("pending_ins") or 0)
+        pending_ins_total = pending_opp_ins + pending_case_ins
+
+        return {
+            "in_inventory_count": in_inventory,
+            "stale_inventory_count": stale_inventory,
+            "scheduled_returns_count": scheduled_returns,
+            "overdue_follow_ups_count": overdue_follow_ups,
+            "pending_insurance_handoff_count": pending_ins_total,
+            "total_attention_count": (
+                in_inventory + scheduled_returns + overdue_follow_ups + pending_ins_total
+            ),
+        }
+    except DatabaseError:
+        return {
+            "in_inventory_count": 0,
+            "stale_inventory_count": 0,
+            "scheduled_returns_count": 0,
+            "overdue_follow_ups_count": 0,
+            "pending_insurance_handoff_count": 0,
+            "total_attention_count": 0,
+        }

@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+
+{% block title %}Import QML CRM Workbook &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'crm:dashboard' %}" class="hover:underline">CRM</a>
+                <span>/ Import Workbook</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Streaming QML CRM.xlsx Preloader</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Superuser-only idempotent preloader. Automatically skips legacy <code>TLC_License_Check</code> (180k rows) &amp; duplicate mirror tabs.
+            </p>
+        </div>
+        <a href="{% url 'crm:dashboard' %}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">
+            &larr; Back to CRM
+        </a>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+        <form method="post" enctype="multipart/form-data" class="space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="preview">
+            <div>
+                <label for="id_workbook" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Select <code>QML CRM.xlsx</code>
+                </label>
+                <input type="file"
+                       id="id_workbook"
+                       name="workbook"
+                       accept=".xlsx"
+                       required
+                       class="block w-full text-sm text-slate-700 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800">
+            </div>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
+                Run Dry-Run Preview
+            </button>
+        </form>
+    </div>
+
+    {% if preview %}
+        <div class="bg-white rounded-xl border border-indigo-200 shadow-sm p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-lg font-bold text-slate-900">
+                    Dry-Run Preview &mdash; {{ staged_filename }}
+                </h2>
+                <span class="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-semibold">
+                    Zero rows written yet
+                </span>
+            </div>
+
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Opportunities</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        +{{ preview.opportunities_created }} / ~{{ preview.opportunities_updated }}
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Return Cases</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        +{{ preview.cases_created }} / ~{{ preview.cases_updated }}
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Insurance Backfill</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        {{ preview.insurance_opps_backfilled }} Opps / {{ preview.insurance_cases_backfilled }} Cases
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">CRM Contacts</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        +{{ preview.contacts_imported }} <span class="text-xs font-normal text-slate-500">(skipped {{ preview.contacts_skipped_redundant }})</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="text-xs text-slate-600">
+                <strong>Processed sheets:</strong> {{ preview.sheets_processed|join:", "|default:"None" }}<br>
+                <strong>Skipped heavy/redundant sheets:</strong> {{ preview.sheets_skipped|join:", "|default:"None" }}
+            </div>
+
+            <form method="post" class="pt-3 border-t border-slate-200 flex items-center gap-3">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="commit">
+                <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                <button type="submit"
+                        class="px-5 py-2 rounded-lg bg-emerald-700 text-white text-sm font-semibold hover:bg-emerald-800">
+                    Commit CRM Import
+                </button>
+            </form>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

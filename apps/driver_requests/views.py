@@ -363,6 +363,12 @@ def _apply_admin_overrides(
 @require_GET
 def dashboard(request):
     """Main Add / Remove Drivers board with Live Queue, Curb vs. Bekman's, Completed, and Cancelled tabs."""
+    prefill_action = (request.GET.get("prefill_action") or "").strip().upper()
+    if prefill_action in ("ADD", "REMOVE"):
+        qs_encoded = request.GET.urlencode()
+        target = reverse("driver_requests:new")
+        return redirect(f"{target}?{qs_encoded}" if qs_encoded else target)
+
     safe_reconcile_open_driver_requests()
 
     filters = _parse_board_filters(request)
@@ -477,14 +483,26 @@ def new_request(request):
     is_admin = user_is_driver_requests_admin(request.user)
     if request.method == "GET":
         initial_med = (request.GET.get("medallion") or "").strip().upper()
+        prefill_action = (request.GET.get("prefill_action") or "").strip().upper()
+        initial_hack = (request.GET.get("hack") or "").strip().upper()
+        initial_name = (request.GET.get("driver_name") or "").strip()
+        source = (request.GET.get("source") or "").strip().lower()
+
+        adds_init = [("", "")]
+        removes_init = [("", "")]
+        if prefill_action == "ADD" and (initial_hack or initial_name):
+            adds_init = [(initial_hack, initial_name)]
+        elif prefill_action == "REMOVE" and (initial_hack or initial_name):
+            removes_init = [(initial_hack, initial_name)]
+
         form_values = {
             "medallion_no": initial_med,
-            "adds": [("", "")],
-            "removes": [("", "")],
+            "adds": adds_init,
+            "removes": removes_init,
             "add_timing": "",
             "remove_timing": "",
             "mvr_payment_status": "",
-            "notes": "",
+            "notes": "Handoff from CRM" if source == "crm" else "",
         }
         return render(
             request,

@@ -11,6 +11,7 @@ from __future__ import annotations
 from django.db.models.signals import post_delete, post_save
 
 from apps.core.cache_utils import (
+    invalidate_crm_cache,
     invalidate_csuite_cache,
     invalidate_insurance_cache,
     invalidate_ops_dashboard_cache,
@@ -42,6 +43,8 @@ def _invalidate_on_model_change(sender, **kwargs) -> None:
         invalidate_insurance_cache()
     elif app_label == "tif":
         invalidate_tif_cache()
+    elif app_label == "crm":
+        invalidate_crm_cache()
     elif app_label == "contracts":
         invalidate_csuite_cache()
     elif app_label in _OPS_SCORECARD_APPS:

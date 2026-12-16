@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import re
+
+from django.conf import settings
+from django.db import models
+from django.utils import timezone
+
+from apps.core.time_utils import eastern_today
+
+
+def normalize_crm_hack(raw: str | None) -> str:
+    """Normalize TLC hack license (strip whitespace/trailing .0 from Excel, uppercase)."""
+    text = str(raw or "").strip().upper()
+    if not text or text in ("NONE", "NAN", "NULL", "-"):
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    cleaned = re.sub(r"[^A-Z0-9]", "", text)
+    return cleaned[:40]
+
+
+def normalize_crm_medallion(raw: str | None) -> str:
+    """Normalize NYC medallion number cleanly (handling Excel scientific notation like 1.0E60 -> 1E60)."""
+    text = str(raw or "").strip().upper()
+    if not text or text in ("NONE", "NAN", "NULL", "-"):
+        return ""
+    sci_match = re.fullmatch(r"(\d+)\.0+E\+?(\d+)", text)
+    if sci_match:
+        text = f"{sci_match.group(1)}E{sci_match.group(2)}"
+    elif re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    return text.replace(" ", "")[:20]
+
+
+SEED_DROPDOWN_OPTIONS: dict[str, list[str]] = {
+    "OPPORTUNITY_STAGE": [
+        "Wait List",
+        "Open / Quoted",
+        "Closed Won",
+        "Closed Lost",
+    ],
+    "OPPORTUNITY_SOURCE": [
+        "Worked at QML",
+        "Referral",
+        "Drove By Building",
+        "Clubhouse",
+        "Facebook",
+        "Google",
+        "Text Blast",
+        "Flyer",
+        "Other",
+    ],
+    "LOST_REASON": [
+        "Price",
+        "Chose Uber / Lyft",
+        "No Vehicle Available",
+        "Not Approved by Insurance",
+        "No Response",
+        "Other",
+    ],
+    "LEASE_TYPE": [
+        "DOV",
+        "Weekly",
+        "MOD",
+        "Manager",
+        "Weekly-DOV",
+    ],
+    "VEHICLE_MODEL": [
+        "Toyota Sienna",
+        "Toyota RAV4",
+        "Nissan NV200",
+        "Ford Transit Connect",
+        "Ford Escape",
+        "Hybrid",
+        "Any",
+    ],
+    "RETURN_REASON": [
+        "Switch",
+        "Vacation",
+        "New",
+        "Repossession",
+        "Emergency",
+        "We Pick Up",
+        "Price",
+        "Other",
+    ],
+    "CASE_MARKED": [
+        "Scheduled",
+        "Inventory",
+        "Unavailable",
+        "Medallion Returned",
+        "Medallion Returned to Owner",
+        "New",
+    ],
+    "CASE_UPCOMING": [
+        "Available",
+        "Reserved",
+        "Leased",
+    ],
+}
+
+
+class CrmSettings(models.Model):
+    """Singleton (pk=1) CRM operational & TLC API settings."""
+
+    tlc_api_enabled = models.BooleanField(default=True)
+    tlc_api_app_token = models.CharField(max_length=120, blank=True, default="")
+    inventory_alert_days = models.PositiveSmallIntegerField(default=14)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "CRM Settings"
+        verbose_name_plural = "CRM Settings"
+
+    @classmethod
+    def get_solo(cls) -> "CrmSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self) -> str:
+        return f"CRM Settings (TLC API={'On' if self.tlc_api_enabled else 'Off'}, Alert>={self.inventory_alert_days}d)"
+
+
+class CrmDropdownOption(models.Model):
+    """Admin-customizable dropdown options across all CRM forms and workflows."""
+
+    class Category(models.TextChoices):
+        OPPORTUNITY_STAGE = "OPPORTUNITY_STAGE", "Opportunity Stage"
+        OPPORTUNITY_SOURCE = "OPPORTUNITY_SOURCE", "Opportunity / Lead Source"
+        LOST_REASON = "LOST_REASON", "Lost Reason"
+        LEASE_TYPE = "LEASE_TYPE", "Lease Type"
+        VEHICLE_MODEL = "VEHICLE_MODEL", "Vehicle Model"
+        RETURN_REASON = "RETURN_REASON", "Return Reason"
+        CASE_MARKED = "CASE_MARKED", "Case Marked Status"
+        CASE_UPCOMING = "CASE_UPCOMING", "Case Upcoming Status"
+
+    category = models.CharField(max_length=32, choices=Category.choices, db_index=True)
+    label = models.CharField(max_length=80)
+    sort_order = models.PositiveSmallIntegerField(default=10)
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        unique_together = [("category", "label")]
+        ordering = ["category", "sort_order", "label"]
+        verbose_name = "CRM Dropdown Option"
+        verbose_name_plural = "CRM Dropdown Options"
+
+    def save(self, *args, **kwargs):
+        self.label = (self.label or "").strip()[:80]
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_active_labels(cls, category: str) -> list[str]:
+        labels = list(
+            cls.objects.filter(category=category, is_active=True)
+            .order_by("sort_order", "label")
+            .values_list("label", flat=True)
+        )
+        return labels or list(SEED_DROPDOWN_OPTIONS.get(category, []))
+
+    def __str__(self) -> str:
+        return f"{self.get_category_display()}: {self.label}"
+
+
+class CrmContact(models.Model):
+    """Prospects and CRM lead metadata supplementing pos_mirror.pos_drivers."""
+
+    hack_license = models.CharField(max_length=40, unique=True)
+    first_name = models.CharField(max_length=80, blank=True, default="")
+    last_name = models.CharField(max_length=80, blank=True, default="")
+    email = models.CharField(max_length=150, blank=True, default="")
+    phone = models.CharField(max_length=40, blank=True, default="")
+    lead_source = models.CharField(max_length=80, blank=True, default="")
+    contact_owner = models.CharField(max_length=120, blank=True, default="")
+    tlc_expiration_date = models.DateField(null=True, blank=True)
+    tlc_last_checked_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "hack_license"]
+        verbose_name = "CRM Contact"
+        verbose_name_plural = "CRM Contacts"
+
+    def save(self, *args, **kwargs):
+        self.hack_license = normalize_crm_hack(self.hack_license)
+        self.first_name = (self.first_name or "").strip()[:80]
+        self.last_name = (self.last_name or "").strip()[:80]
+        self.email = (self.email or "").strip()[:150]
+        self.phone = (self.phone or "").strip()[:40]
+        self.lead_source = (self.lead_source or "").strip()[:80]
+        self.contact_owner = (self.contact_owner or "").strip()[:120]
+        super().save(*args, **kwargs)
+
+    @property
+    def full_name(self) -> str:
+        return " ".join(p for p in (self.first_name, self.last_name) if p).strip()
+
+    def __str__(self) -> str:
+        name = self.full_name or self.hack_license
+        return f"{name} ({self.hack_license})"
+
+
+class CrmOpportunity(models.Model):
+    """Driver leasing pipeline & Closed Won deal terms."""
+
+    external_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    email = models.CharField(max_length=150, blank=True, default="")
+    phone = models.CharField(max_length=40, blank=True, default="")
+    created_datetime = models.DateTimeField(default=timezone.now, db_index=True)
+    source = models.CharField(max_length=80, blank=True, default="", db_index=True)
+    model_looking_for = models.CharField(max_length=80, blank=True, default="")
+    lease_looking_for = models.CharField(max_length=80, blank=True, default="")
+    quoted_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    stage = models.CharField(max_length=60, default="Open / Quoted", db_index=True)
+    lost_reason = models.CharField(max_length=160, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    follow_up_date = models.DateField(null=True, blank=True, db_index=True)
+    follow_up_notes = models.TextField(blank=True, default="")
+    owner = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    validated = models.BooleanField(default=False, db_index=True)
+    insurance_validated = models.BooleanField(default=False, db_index=True)
+    insurance_validated_at = models.DateTimeField(null=True, blank=True)
+    insurance_validated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    # Closed Won Deal Terms
+    close_date = models.DateField(null=True, blank=True, db_index=True)
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    lease_type = models.CharField(max_length=60, blank=True, default="")
+    vehicle_model = models.CharField(max_length=80, blank=True, default="")
+    vehicle_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    lease_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    deposit = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    deposit_weekly = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    deposit_weeks = models.PositiveSmallIntegerField(null=True, blank=True)
+    deposit_notes = models.CharField(max_length=255, blank=True, default="")
+    discount_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    discount_term = models.CharField(max_length=80, blank=True, default="")
+    discount_notes = models.CharField(max_length=255, blank=True, default="")
+    starting_days_free = models.PositiveSmallIntegerField(null=True, blank=True)
+    starting_discount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-created_datetime", "-id"]
+        verbose_name = "CRM Opportunity"
+        verbose_name_plural = "CRM Opportunities"
+
+    def save(self, *args, **kwargs):
+        self.driver_hack = normalize_crm_hack(self.driver_hack)
+        self.medallion_no = normalize_crm_medallion(self.medallion_no)
+        self.driver_name = (self.driver_name or "").strip()[:150]
+        self.email = (self.email or "").strip()[:150]
+        self.phone = (self.phone or "").strip()[:40]
+        self.stage = (self.stage or "Open / Quoted").strip()[:60]
+        super().save(*args, **kwargs)
+
+    @property
+    def is_closed_won(self) -> bool:
+        return (self.stage or "").strip().lower() == "closed won"
+
+    @property
+    def is_closed_lost(self) -> bool:
+        return (self.stage or "").strip().lower() == "closed lost"
+
+    @property
+    def is_open_pipeline(self) -> bool:
+        return not self.is_closed_won and not self.is_closed_lost
+
+    def __str__(self) -> str:
+        who = self.driver_name or self.driver_hack or f"Opp #{self.pk}"
+        return f"{who} [{self.stage}]"
+
+
+class CrmCase(models.Model):
+    """Vehicle returns, inventory turnover, and upcoming driver re-leasing cases."""
+
+    external_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    date_added = models.DateField(default=eastern_today, db_index=True)
+    medallion_no = models.CharField(max_length=20, db_index=True)
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    contact_name = models.CharField(max_length=150, blank=True, default="")
+    scheduled_return_date = models.DateField(null=True, blank=True, db_index=True)
+    return_reason = models.CharField(max_length=80, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    vehicle_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    vehicle_model = models.CharField(max_length=80, blank=True, default="")
+    marked = models.CharField(max_length=60, default="Scheduled", db_index=True)
+    return_datetime = models.DateTimeField(null=True, blank=True)
+    return_date = models.DateField(null=True, blank=True, db_index=True)
+    validated = models.BooleanField(default=False, db_index=True)
+    insurance_validated = models.BooleanField(default=False, db_index=True)
+    insurance_validated_at = models.DateTimeField(null=True, blank=True)
+    insurance_validated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    upcoming_status = models.CharField(max_length=40, default="Available", db_index=True)
+    lease_date = models.DateField(null=True, blank=True, db_index=True)
+    upcoming_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    owner = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-date_added", "-id"]
+        verbose_name = "CRM Case"
+        verbose_name_plural = "CRM Cases"
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = normalize_crm_medallion(self.medallion_no)
+        self.driver_hack = normalize_crm_hack(self.driver_hack)
+        self.upcoming_hack = normalize_crm_hack(self.upcoming_hack)
+        self.contact_name = (self.contact_name or "").strip()[:150]
+        self.marked = (self.marked or "Scheduled").strip()[:60]
+        self.upcoming_status = (self.upcoming_status or "Available").strip()[:40]
+        super().save(*args, **kwargs)
+
+    @property
+    def days_in_inventory(self) -> int | None:
+        if self.return_date is None:
+            return None
+        end_date = self.lease_date or eastern_today()
+        return max(0, (end_date - self.return_date).days)
+
+    @property
+    def is_in_inventory(self) -> bool:
+        marked_low = (self.marked or "").strip().lower()
+        up_low = (self.upcoming_status or "").strip().lower()
+        return (
+            up_low != "leased"
+            and self.lease_date is None
+            and (marked_low == "inventory" or (self.return_date is not None and marked_low not in ("medallion returned", "medallion returned to owner", "unavailable")))
+        )
+
+    @property
+    def is_insurance_handoff_candidate(self) -> bool:
+        marked_low = (self.marked or "").strip().lower()
+        return bool(
+            self.return_date is not None
+            or marked_low in ("inventory", "unavailable", "medallion returned", "medallion returned to owner")
+        )
+
+    def __str__(self) -> str:
+        return f"{self.medallion_no} ({self.marked} / {self.upcoming_status})"

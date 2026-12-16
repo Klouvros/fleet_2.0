@@ -1,0 +1,208 @@
+<!-- Opportunities KPIs -->
+<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Open / Wait List</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ opps_board.kpis.open_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Active leasing leads</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Follow-Up Due</div>
+        <div class="mt-1.5 text-2xl font-bold {% if opps_board.kpis.follow_up_due_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+            {{ opps_board.kpis.follow_up_due_count }}
+        </div>
+        <div class="mt-1 text-xs text-slate-500">Due on or before today</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Closed Won</div>
+        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ opps_board.kpis.closed_won_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Leases signed</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Closed Lost</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-600">{{ opps_board.kpis.closed_lost_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Did not lease</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Unvalidated</div>
+        <div class="mt-1.5 text-2xl font-bold text-amber-700">{{ opps_board.kpis.unvalidated_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Pending CRM validation</div>
+    </div>
+</div>
+
+<!-- Filter Pills + Table -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'open' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Open / Wait List ({{ opps_board.kpis.open_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=follow_up_due{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'follow_up_due' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Follow-Up Due ({{ opps_board.kpis.follow_up_due_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_won{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'closed_won' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Closed Won ({{ opps_board.kpis.closed_won_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_lost{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'closed_lost' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Closed Lost ({{ opps_board.kpis.closed_lost_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=unvalidated{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'unvalidated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Unvalidated ({{ opps_board.kpis.unvalidated_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ opps_board.kpis.total_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+            <input type="hidden" name="tab" value="opportunities">
+            <input type="hidden" name="filter" value="{{ filter_mode }}">
+            <input type="search"
+                   name="q"
+                   value="{{ query }}"
+                   placeholder="Search driver, hack, med, phone..."
+                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="w-full overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-3 py-3">Created / Driver</th>
+                    <th class="px-3 py-3">Contact / Source</th>
+                    <th class="px-3 py-3">Looking For / Deal</th>
+                    <th class="px-3 py-3">Stage / Follow-Up</th>
+                    <th class="px-3 py-3">Validation</th>
+                    <th class="px-3 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in opps_pg.items %}
+                    <tr class="hover:bg-slate-50 {% if row.is_follow_up_due %}bg-red-50/40{% endif %}">
+                        <td class="px-3 py-2.5 align-top">
+                            <div class="font-semibold text-slate-900">{{ row.driver_name|default:"Unnamed Lead" }}</div>
+                            {% if row.driver_hack %}
+                                <div class="text-xs font-mono text-slate-500">Hack: {{ row.driver_hack }}</div>
+                            {% endif %}
+                            <div class="text-xs text-slate-400">{{ row.created_datetime|date:"M j, Y g:i A T" }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-600">
+                            {% if row.phone %}<div>{{ row.phone }}</div>{% endif %}
+                            {% if row.email %}<div class="truncate max-w-[180px]">{{ row.email }}</div>{% endif %}
+                            {% if row.source %}
+                                <span class="inline-flex mt-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                                    {{ row.source }}
+                                </span>
+                            {% endif %}
+                            {% if row.owner %}
+                                <div class="text-[11px] text-slate-400 mt-0.5">{{ row.owner }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-700">
+                            {% if row.is_closed_won and row.medallion_no %}
+                                <div class="font-bold text-emerald-800">
+                                    Med {{ row.medallion_no }}
+                                    {% if row.lease_type %}&middot; {{ row.lease_type }}{% endif %}
+                                </div>
+                                <div class="text-slate-600">
+                                    {% if row.vehicle_year %}{{ row.vehicle_year }} {% endif %}{{ row.vehicle_model }}
+                                    {% if row.lease_amount != None %}&middot; ${{ row.lease_amount }}{% endif %}
+                                </div>
+                            {% else %}
+                                <div>{{ row.model_looking_for|default:"Any Model" }}{% if row.lease_looking_for %} &middot; {{ row.lease_looking_for }}{% endif %}</div>
+                                {% if row.quoted_amount != None %}
+                                    <div class="text-slate-500">Quoted: ${{ row.quoted_amount }}</div>
+                                {% endif %}
+                            {% endif %}
+                            {% if row.note %}
+                                <div class="text-slate-500 truncate max-w-xs" title="{{ row.note }}">{{ row.note }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border
+                                {% if row.is_closed_won %}bg-emerald-50 text-emerald-800 border-emerald-200
+                                {% elif row.is_closed_lost %}bg-slate-100 text-slate-600 border-slate-200
+                                {% elif row.stage == 'Wait List' %}bg-amber-50 text-amber-800 border-amber-200
+                                {% else %}bg-blue-50 text-blue-800 border-blue-200{% endif %}">
+                                {{ row.stage }}
+                            </span>
+                            {% if row.close_date %}
+                                <div class="text-[11px] text-emerald-700 mt-0.5">Closed {{ row.close_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                            {% if row.follow_up_date %}
+                                <div class="text-[11px] mt-0.5 {% if row.is_follow_up_due %}font-bold text-red-700{% else %}text-slate-500{% endif %}">
+                                    Follow-Up: {{ row.follow_up_date|date:"m/d/Y" }}
+                                </div>
+                            {% endif %}
+                            {% if row.lost_reason %}
+                                <div class="text-[11px] text-slate-500">{{ row.lost_reason }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
+                            <div>
+                                {% if can_edit %}
+                                    <form method="post" action="{% url 'crm:opportunity_toggle_validated' row.id %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2 py-0.5 rounded text-[11px] font-semibold border transition {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100{% else %}bg-slate-100 text-slate-600 border-slate-300 hover:bg-slate-200{% endif %}">
+                                            {% if row.validated %}Validated{% else %}Validate{% endif %}
+                                        </button>
+                                    </form>
+                                {% else %}
+                                    <span class="px-2 py-0.5 rounded text-[11px] font-semibold border {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-500 border-slate-200{% endif %}">
+                                        {% if row.validated %}Validated{% else %}Unvalidated{% endif %}
+                                    </span>
+                                {% endif %}
+                            </div>
+                            {% if row.is_closed_won %}
+                                <div class="text-[11px]">
+                                    <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.insurance_validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
+                                        Ins: {% if row.insurance_validated %}OK{% else %}Pending{% endif %}
+                                    </span>
+                                </div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-right whitespace-nowrap space-y-1">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if can_edit %}
+                                    <a href="{% url 'crm:opportunity_edit' row.id %}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        Edit
+                                    </a>
+                                {% endif %}
+                            </div>
+                            {% if row.add_driver_url %}
+                                <div>
+                                    <a href="{{ row.add_driver_url }}"
+                                       class="inline-flex px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium hover:bg-emerald-100">
+                                        + Add Driver Request
+                                    </a>
+                                </div>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-4 py-8 text-center text-sm text-slate-500">
+                            No CRM opportunities match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% include "includes/_pagination_bar.html" with pg=opps_pg label="opportunities" %}
+</section>

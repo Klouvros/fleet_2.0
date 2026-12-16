@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+
+{% block title %}CRM Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-6xl mx-auto space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">CRM Settings &amp; Custom Dropdowns</h1>
+        <p class="text-sm text-slate-500 mt-1">
+            Configure live NYC Open Data TLC license verification, inventory aging alerts, and all CRM dropdown lists.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- General CRM Operational Settings -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+        <h2 class="text-base font-bold text-slate-900 mb-4">Operational &amp; TLC API Settings</h2>
+        <form method="post" action="{% url 'crm_settings:crm_settings_save' %}" class="space-y-4">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                <div class="flex items-center gap-2.5 pb-2">
+                    {{ settings_form.tlc_api_enabled }}
+                    <label for="id_tlc_api_enabled" class="text-sm font-medium text-slate-800">
+                        Enable NYC Open Data TLC Check (<code>jb3k-j3gp</code>)
+                    </label>
+                </div>
+                <div>
+                    <label for="id_inventory_alert_days" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Inventory Alert Threshold (Days)
+                    </label>
+                    {{ settings_form.inventory_alert_days }}
+                </div>
+                <div>
+                    <label for="id_tlc_api_app_token" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Socrata App Token (Optional)
+                    </label>
+                    {{ settings_form.tlc_api_app_token }}
+                </div>
+            </div>
+            <div>
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
+                    Save CRM Settings
+                </button>
+            </div>
+        </form>
+    </section>
+
+    <!-- Admin-Customizable Dropdown Categories -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {% for cat in grouped_categories %}
+            <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+                <div class="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <h3 class="text-sm font-bold text-slate-900">{{ cat.label }}</h3>
+                    <span class="text-xs text-slate-500">{{ cat.options|length }} option{{ cat.options|length|pluralize }}</span>
+                </div>
+
+                <div class="divide-y divide-slate-100 flex-1">
+                    {% for opt in cat.options %}
+                        <div class="px-4 py-2.5 flex items-center justify-between gap-2 text-sm {% if not opt.is_active %}bg-slate-50/70 opacity-60{% endif %}">
+                            <form method="post" action="{% url 'crm_settings:dropdown_update' opt.pk %}" class="flex items-center gap-2 flex-1 min-w-0">
+                                {% csrf_token %}
+                                <input type="number"
+                                       name="sort_order"
+                                       value="{{ opt.sort_order }}"
+                                       min="0"
+                                       max="999"
+                                       aria-label="Sort order"
+                                       class="w-16 rounded border border-slate-300 px-2 py-1 text-xs font-mono">
+                                <input type="text"
+                                       name="label"
+                                       value="{{ opt.label }}"
+                                       aria-label="Option label"
+                                       class="flex-1 min-w-0 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-900">
+                                <button type="submit"
+                                        class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                    Save
+                                </button>
+                            </form>
+                            <form method="post" action="{% url 'crm_settings:dropdown_toggle' opt.pk %}">
+                                {% csrf_token %}
+                                <button type="submit"
+                                        class="px-2.5 py-1 rounded text-xs font-semibold border transition {% if opt.is_active %}bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100{% else %}bg-slate-200 text-slate-700 border-slate-300 hover:bg-slate-300{% endif %}">
+                                    {% if opt.is_active %}Active{% else %}Inactive{% endif %}
+                                </button>
+                            </form>
+                        </div>
+                    {% empty %}
+                        <div class="px-4 py-4 text-xs text-slate-500">No options configured.</div>
+                    {% endfor %}
+                </div>
+
+                <form method="post" action="{% url 'crm_settings:dropdown_create' %}" class="px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="category" value="{{ cat.value }}">
+                    <input type="number"
+                           name="sort_order"
+                           value="99"
+                           min="0"
+                           max="999"
+                           aria-label="New option order"
+                           class="w-16 rounded border border-slate-300 px-2 py-1 text-xs font-mono bg-white">
+                    <input type="text"
+                           name="label"
+                           required
+                           placeholder="Add new {{ cat.label|lower }}..."
+                           class="flex-1 rounded border border-slate-300 px-2.5 py-1 text-xs bg-white">
+                    <button type="submit"
+                            class="px-3 py-1 rounded bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 whitespace-nowrap">
+                        + Add
+                    </button>
+                </form>
+            </section>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,155 @@
+<!-- Insurance Handoff KPIs -->
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Needs Validation</div>
+        <div class="mt-1.5 text-2xl font-bold {% if ins_board.kpis.pending_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+            {{ ins_board.kpis.pending_count }}
+        </div>
+        <div class="mt-1 text-xs text-slate-500">
+            {{ ins_board.kpis.pending_opps_count }} Adds &middot; {{ ins_board.kpis.pending_cases_count }} Returns
+        </div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Insurance Validated</div>
+        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ ins_board.kpis.validated_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Verified in Insurance</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Handoffs</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ ins_board.kpis.total_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Closed Won + Returned/Unavailable</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Workflow</div>
+        <div class="mt-1.5 text-sm font-semibold text-slate-800">1-Click Validation</div>
+        <div class="mt-1 text-xs text-slate-500">Audit-logged with user &amp; time</div>
+    </div>
+</div>
+
+<!-- Filter Pills + Table -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}?tab=insurance_handoff&filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'pending' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Needs Validation ({{ ins_board.kpis.pending_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=insurance_handoff&filter=validated{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'validated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Validated ({{ ins_board.kpis.validated_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=insurance_handoff&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ ins_board.kpis.total_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+            <input type="hidden" name="tab" value="insurance_handoff">
+            <input type="hidden" name="filter" value="{{ filter_mode }}">
+            <input type="search"
+                   name="q"
+                   value="{{ query }}"
+                   placeholder="Search medallion, hack, driver..."
+                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="w-full overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-3 py-3">Date / Type</th>
+                    <th class="px-3 py-3">Medallion &amp; Vehicle</th>
+                    <th class="px-3 py-3">Driver</th>
+                    <th class="px-3 py-3">Lease / Reason</th>
+                    <th class="px-3 py-3">Insurance Status</th>
+                    <th class="px-3 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in ins_pg.items %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border
+                                {% if row.kind == 'opportunity' %}bg-emerald-50 text-emerald-800 border-emerald-200{% else %}bg-amber-50 text-amber-800 border-amber-200{% endif %}">
+                                {{ row.action_label }}
+                            </span>
+                            <div class="text-xs text-slate-500 mt-1">{{ row.event_date|date:"M j, Y" }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <div class="font-bold text-slate-900">{{ row.medallion_no|default:"-" }}</div>
+                            <div class="text-xs text-slate-500">{{ row.vehicle_label|default:"-" }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <div class="font-medium text-slate-900">{{ row.driver_name|default:"-" }}</div>
+                            {% if row.driver_hack %}
+                                <div class="text-xs font-mono text-slate-500">Hack: {{ row.driver_hack }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-600">
+                            <div>{{ row.lease_or_reason|default:"-" }}</div>
+                            {% if row.owner %}
+                                <div class="text-[11px] text-slate-400">Owner: {{ row.owner }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            {% if row.insurance_validated %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Validated
+                                </span>
+                                {% if row.insurance_validated_by %}
+                                    <div class="text-[11px] text-slate-500 mt-0.5">
+                                        by {{ row.insurance_validated_by }}
+                                    </div>
+                                {% endif %}
+                            {% else %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                    Needs Validation
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-right whitespace-nowrap">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if can_edit %}
+                                    {% if row.kind == 'opportunity' %}
+                                        <form method="post" action="{% url 'crm:opportunity_toggle_insurance_validated' row.id %}" class="inline">
+                                    {% else %}
+                                        <form method="post" action="{% url 'crm:case_toggle_insurance_validated' row.id %}" class="inline">
+                                    {% endif %}
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_tab" value="insurance_handoff">
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded text-xs font-medium transition {% if row.insurance_validated %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% else %}bg-emerald-700 text-white hover:bg-emerald-800{% endif %}">
+                                            {% if row.insurance_validated %}Undo Validate{% else %}Validate Insurance{% endif %}
+                                        </button>
+                                    </form>
+                                {% endif %}
+                                {% if row.handoff_url %}
+                                    <a href="{{ row.handoff_url }}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        {% if row.kind == 'opportunity' %}+ Add Driver{% else %}Remove Driver{% endif %}
+                                    </a>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="px-4 py-8 text-center text-sm text-slate-500">
+                            No insurance handoff items match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% include "includes/_pagination_bar.html" with pg=ins_pg label="handoff items" %}
+</section>

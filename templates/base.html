@@ -246,6 +246,22 @@
             </a>
             {% endif %}
 
+            {% if 'crm' in allowed_modules %}
+            <a href="{% url 'crm:dashboard' %}"
+               title="CRM"
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/crm/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                <span class="flex items-center gap-3 min-w-0">
+                    <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z" />
+                    </svg>
+                    <span class="sidebar-label leading-snug">CRM</span>
+                </span>
+                {% if '/ops/crm/' in path %}
+                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                {% endif %}
+            </a>
+            {% endif %}
+
             {% if has_finance_access and finance_nav_modules %}
             <div data-finance-nav="true" class="pt-3 mt-2 border-t border-slate-800/80 space-y-1">
                 <div class="sidebar-hide-collapsed pb-1 px-3 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
@@ -301,10 +317,6 @@
             </span>
             <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
                 <span>Comms</span>
-                <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
-            </span>
-            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
-                <span>CRM</span>
                 <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
             </span>
             <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">

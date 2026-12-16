@@ -1,0 +1,237 @@
+<!-- Returns & Inventory KPIs -->
+<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">In Inventory</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ cases_board.kpis.in_inventory_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">
+            {% if cases_board.kpis.stale_inventory_count > 0 %}
+                <span class="font-semibold text-red-700">{{ cases_board.kpis.stale_inventory_count }} &ge; {{ cases_board.inventory_alert_days }}d</span>
+            {% else %}
+                Returned, awaiting lease
+            {% endif %}
+        </div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Scheduled Returns</div>
+        <div class="mt-1.5 text-2xl font-bold text-amber-700">{{ cases_board.kpis.scheduled_returns_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Pending vehicle return</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Available</div>
+        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ cases_board.kpis.available_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Ready to assign</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Reserved</div>
+        <div class="mt-1.5 text-2xl font-bold text-blue-700">{{ cases_board.kpis.reserved_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Upcoming driver held</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avg Days in Inventory</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ cases_board.kpis.avg_days_in_inventory }}d</div>
+        <div class="mt-1 text-xs text-slate-500">{{ cases_board.kpis.unvalidated_count }} unvalidated total</div>
+    </div>
+</div>
+
+<!-- Filter Pills + Table -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=inventory{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'inventory' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                In Inventory ({{ cases_board.kpis.in_inventory_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=scheduled{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'scheduled' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Scheduled Returns ({{ cases_board.kpis.scheduled_returns_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=available{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'available' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Available ({{ cases_board.kpis.available_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=reserved{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'reserved' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Reserved ({{ cases_board.kpis.reserved_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=unvalidated{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'unvalidated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Unvalidated ({{ cases_board.kpis.unvalidated_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ cases_board.kpis.total_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+            <input type="hidden" name="tab" value="cases">
+            <input type="hidden" name="filter" value="{{ filter_mode }}">
+            <input type="search"
+                   name="q"
+                   value="{{ query }}"
+                   placeholder="Search medallion, hack, name, note..."
+                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="w-full overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-3 py-3">Date / Medallion</th>
+                    <th class="px-3 py-3">Vehicle</th>
+                    <th class="px-3 py-3">Returning Driver</th>
+                    <th class="px-3 py-3">Reason / Status</th>
+                    <th class="px-3 py-3">Return / Lease Dates</th>
+                    <th class="px-3 py-3">Inventory Days</th>
+                    <th class="px-3 py-3">Validation</th>
+                    <th class="px-3 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in cases_pg.items %}
+                    <tr class="hover:bg-slate-50 {% if row.is_stale_inventory %}bg-red-50/40{% endif %}">
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <div class="font-bold text-slate-900">{{ row.medallion_no }}</div>
+                            <div class="text-xs text-slate-500">Added {{ row.date_added|date:"M j, Y" }}</div>
+                            {% if row.owner %}
+                                <div class="text-[11px] text-slate-400 truncate max-w-[140px]">{{ row.owner }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top">
+                            <div class="text-xs font-medium text-slate-800">
+                                {% if row.vehicle_year %}{{ row.vehicle_year }} {% endif %}{{ row.vehicle_model|default:"-" }}
+                            </div>
+                            {% if row.note %}
+                                <div class="text-xs text-slate-500 max-w-xs truncate" title="{{ row.note }}">{{ row.note }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <div class="font-medium text-slate-900">{{ row.contact_name|default:"-" }}</div>
+                            {% if row.driver_hack %}
+                                <div class="text-xs font-mono text-slate-500">Hack: {{ row.driver_hack }}</div>
+                            {% endif %}
+                            {% if row.upcoming_hack %}
+                                <div class="text-[11px] text-indigo-700 font-mono">Next: {{ row.upcoming_hack }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border
+                                {% if row.marked == 'Inventory' %}bg-amber-50 text-amber-800 border-amber-200
+                                {% elif row.marked == 'Scheduled' %}bg-blue-50 text-blue-800 border-blue-200
+                                {% elif row.marked == 'Unavailable' %}bg-red-50 text-red-700 border-red-200
+                                {% else %}bg-slate-100 text-slate-700 border-slate-200{% endif %}">
+                                {{ row.marked }}
+                            </span>
+                            <div class="mt-1">
+                                <span class="inline-flex px-2 py-0.5 rounded text-[10px] font-semibold border
+                                    {% if row.upcoming_status == 'Available' %}bg-emerald-50 text-emerald-700 border-emerald-200
+                                    {% elif row.upcoming_status == 'Reserved' %}bg-indigo-50 text-indigo-700 border-indigo-200
+                                    {% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    {{ row.upcoming_status }}
+                                </span>
+                            </div>
+                            {% if row.return_reason %}
+                                <div class="text-[11px] text-slate-500 mt-0.5">{{ row.return_reason }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs text-slate-600">
+                            {% if row.scheduled_return_date %}
+                                <div>Sched: {{ row.scheduled_return_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                            {% if row.return_date %}
+                                <div class="font-medium text-slate-900">Ret: {{ row.return_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                            {% if row.lease_date %}
+                                <div class="text-emerald-700">Leased: {{ row.lease_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                            {% if row.days_in_inventory != None %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-bold border
+                                    {% if row.is_stale_inventory %}bg-red-100 text-red-800 border-red-300
+                                    {% elif row.days_in_inventory >= 7 %}bg-amber-50 text-amber-800 border-amber-200
+                                    {% else %}bg-emerald-50 text-emerald-700 border-emerald-200{% endif %}">
+                                    {{ row.days_in_inventory }}d
+                                </span>
+                            {% else %}
+                                <span class="text-xs text-slate-400">-</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
+                            <div>
+                                {% if can_edit %}
+                                    <form method="post" action="{% url 'crm:case_toggle_validated' row.id %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2 py-0.5 rounded text-[11px] font-semibold border transition {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100{% else %}bg-slate-100 text-slate-600 border-slate-300 hover:bg-slate-200{% endif %}">
+                                            {% if row.validated %}Validated{% else %}Validate{% endif %}
+                                        </button>
+                                    </form>
+                                {% else %}
+                                    <span class="px-2 py-0.5 rounded text-[11px] font-semibold border {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-500 border-slate-200{% endif %}">
+                                        {% if row.validated %}Validated{% else %}Unvalidated{% endif %}
+                                    </span>
+                                {% endif %}
+                            </div>
+                            <div class="text-[11px]">
+                                <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.insurance_validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
+                                    Ins: {% if row.insurance_validated %}OK{% else %}Pending{% endif %}
+                                </span>
+                            </div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-right whitespace-nowrap space-y-1">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if can_edit and not row.return_date %}
+                                    <form method="post" action="{% url 'crm:case_mark_returned' row.id %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded bg-amber-600 text-white text-xs font-medium hover:bg-amber-700">
+                                            Mark Returned
+                                        </button>
+                                    </form>
+                                {% endif %}
+                                {% if can_edit %}
+                                    <a href="{% url 'crm:case_edit' row.id %}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        Edit
+                                    </a>
+                                {% endif %}
+                            </div>
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if row.remove_driver_url %}
+                                    <a href="{{ row.remove_driver_url }}"
+                                       class="px-2 py-0.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px] font-medium hover:bg-red-100">
+                                        Remove Driver
+                                    </a>
+                                {% endif %}
+                                {% if row.add_upcoming_url %}
+                                    <a href="{{ row.add_upcoming_url }}"
+                                       class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium hover:bg-emerald-100">
+                                        Add Upcoming Driver
+                                    </a>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="px-4 py-8 text-center text-sm text-slate-500">
+                            No CRM return cases match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% include "includes/_pagination_bar.html" with pg=cases_pg label="cases" %}
+</section>

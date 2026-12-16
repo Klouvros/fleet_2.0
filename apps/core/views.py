@@ -47,6 +47,7 @@ from apps.core.modules import (
     user_has_finance_access,
 )
 from apps.core.permissions import admin_required, staff_required
+from apps.crm.services import get_crm_ops_scorecard_summary
 from apps.csuite.services import get_csuite_medallion_ops_scorecard_summary
 from apps.driver_audit.services import get_driver_lease_audit
 from apps.driver_requests.services import (
@@ -91,6 +92,7 @@ def ops_dashboard(request):
     can_access_tif = "tif" in allowed_set
     can_access_csuite = "csuite" in allowed_set
     can_access_insurance_ops = "insurance_ops" in allowed_set
+    can_access_crm = "crm" in allowed_set
     has_any_module = bool(allowed_set)
 
     perm_sig = (
@@ -538,6 +540,55 @@ def ops_dashboard(request):
                     }
                 )
 
+        if can_access_crm:
+            crm_summary = get_crm_ops_scorecard_summary()
+            inv_cnt = int(crm_summary.get("in_inventory_count", 0))
+            stale_cnt = int(crm_summary.get("stale_inventory_count", 0))
+            sched_cnt = int(crm_summary.get("scheduled_returns_count", 0))
+            fu_cnt = int(crm_summary.get("overdue_follow_ups_count", 0))
+            ins_handoff_cnt = int(crm_summary.get("pending_insurance_handoff_count", 0))
+            crm_total = inv_cnt + sched_cnt + fu_cnt + ins_handoff_cnt
+            if crm_total > 0:
+                crm_details: list[str] = []
+                if inv_cnt > 0:
+                    inv_txt = f"{inv_cnt} vehicle{'s' if inv_cnt != 1 else ''} in inventory"
+                    if stale_cnt > 0:
+                        inv_txt += f" ({stale_cnt} aging)"
+                    crm_details.append(inv_txt)
+                if sched_cnt > 0:
+                    crm_details.append(
+                        f"{sched_cnt} scheduled return{'s' if sched_cnt != 1 else ''}"
+                    )
+                if fu_cnt > 0:
+                    crm_details.append(
+                        f"{fu_cnt} overdue follow-up{'s' if fu_cnt != 1 else ''}"
+                    )
+                if ins_handoff_cnt > 0:
+                    crm_details.append(
+                        f"{ins_handoff_cnt} pending insurance validation{'s' if ins_handoff_cnt != 1 else ''}"
+                    )
+                if stale_cnt > 0 or fu_cnt > 0:
+                    severity = "red"
+                else:
+                    severity = "amber"
+                target_url = (
+                    reverse("crm:dashboard") + "?tab=opportunities&filter=follow_up_due"
+                    if (fu_cnt > 0 and inv_cnt == 0 and sched_cnt == 0)
+                    else reverse("crm:dashboard")
+                )
+                cards.append(
+                    {
+                        "key": "crm_ops_alerts",
+                        "module_label": "CRM",
+                        "title": "CRM Pipeline & Inventory",
+                        "count": crm_total,
+                        "severity": severity,
+                        "details": crm_details,
+                        "url": target_url,
+                        "cta_label": "Review",
+                    }
+                )
+
         return cards
 
     attention_cards = cached_call(
@@ -561,6 +612,7 @@ def ops_dashboard(request):
         "can_access_tif": can_access_tif,
         "can_access_csuite": can_access_csuite,
         "can_access_insurance_ops": can_access_insurance_ops,
+        "can_access_crm": can_access_crm,
     }
     return render(request, "ops/dashboard.html", context)
 
