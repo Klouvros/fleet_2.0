@@ -119,6 +119,7 @@ class DashboardSettings(models.Model):
     show_finance_scorecards = models.BooleanField(default=True)
     show_operations_scorecards = models.BooleanField(default=True)
     announcement_banner = models.CharField(max_length=255, blank=True, default="")
+    sidebar_module_order = models.JSONField(default=list, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -155,10 +156,17 @@ class DashboardSettings(models.Model):
                     "show_finance_scorecards",
                     "show_operations_scorecards",
                     "announcement_banner",
+                    "sidebar_module_order",
                 )
                 .first()
             )
             if row is not None:
+                raw_order = row.get("sidebar_module_order")
+                clean_order = (
+                    [str(k).strip() for k in raw_order if str(k).strip()]
+                    if isinstance(raw_order, list)
+                    else []
+                )
                 payload = {
                     "bekmans_stale_minutes": int(row["bekmans_stale_minutes"] or 15),
                     "tlc_inspection_warn_days": int(row["tlc_inspection_warn_days"] or 14),
@@ -167,6 +175,7 @@ class DashboardSettings(models.Model):
                     "show_finance_scorecards": bool(row["show_finance_scorecards"]),
                     "show_operations_scorecards": bool(row["show_operations_scorecards"]),
                     "announcement_banner": row["announcement_banner"] or "",
+                    "sidebar_module_order": clean_order,
                 }
             else:
                 payload = {
@@ -177,6 +186,7 @@ class DashboardSettings(models.Model):
                     "show_finance_scorecards": True,
                     "show_operations_scorecards": True,
                     "announcement_banner": "",
+                    "sidebar_module_order": [],
                 }
         except Exception:
             payload = {
@@ -187,6 +197,7 @@ class DashboardSettings(models.Model):
                 "show_finance_scorecards": True,
                 "show_operations_scorecards": True,
                 "announcement_banner": "",
+                "sidebar_module_order": [],
             }
         cache.set(DASHBOARD_SETTINGS_CACHE_KEY, payload, timeout=300)
         return payload

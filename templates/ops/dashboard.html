@@ -24,41 +24,106 @@
     {% elif attention_cards %}
         <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {% for card in attention_cards %}
-                <a href="{{ card.url }}"
-                   data-attention-card="{{ card.key }}"
-                   class="group bg-white rounded-xl border border-slate-200 border-l-4 {% if card.severity == 'red' %}border-l-red-600 hover:border-red-300{% else %}border-l-amber-500 hover:border-amber-300{% endif %} p-5 shadow-sm hover:shadow-md transition flex flex-col justify-between gap-4">
-                    <div>
-                        <div class="flex items-center justify-between gap-2">
-                            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold {% if card.severity == 'red' %}bg-red-50 text-red-700 border border-red-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
-                                {{ card.module_label }}
-                            </span>
-                            <span class="h-2.5 w-2.5 rounded-full shrink-0 {% if card.severity == 'red' %}bg-red-500{% else %}bg-amber-500{% endif %}"></span>
+                {% if card.sub_links or card.pills %}
+                    <div data-attention-card="{{ card.key }}"
+                         class="bg-white rounded-xl border border-slate-200 border-l-4 {% if card.severity == 'red' %}border-l-red-600{% elif card.severity == 'green' %}border-l-emerald-500{% else %}border-l-amber-500{% endif %} p-5 shadow-sm hover:shadow-md transition flex flex-col justify-between gap-4">
+                        <div>
+                            <a href="{{ card.url }}" class="block group">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold {% if card.severity == 'red' %}bg-red-50 text-red-700 border border-red-200{% elif card.severity == 'green' %}bg-emerald-50 text-emerald-700 border border-emerald-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
+                                        {{ card.module_label }}
+                                    </span>
+                                    <span class="h-2.5 w-2.5 rounded-full shrink-0 {% if card.severity == 'red' %}bg-red-500{% elif card.severity == 'green' %}bg-emerald-500{% else %}bg-amber-500{% endif %}"></span>
+                                </div>
+
+                                <h2 class="mt-3 text-base font-semibold text-slate-900 group-hover:text-slate-700">
+                                    {{ card.title }}
+                                </h2>
+
+                                <div class="mt-2 flex items-baseline gap-2.5 flex-wrap">
+                                    <span class="text-4xl font-bold tracking-tight {% if card.severity == 'red' %}text-red-700{% elif card.severity == 'green' %}text-emerald-700{% else %}text-amber-700{% endif %}">
+                                        {{ card.count }}
+                                    </span>
+                                    {% if card.subtext %}
+                                        <span class="text-xs font-medium text-slate-500">{{ card.subtext }}</span>
+                                    {% endif %}
+                                </div>
+                            </a>
+
+                            {% if card.sub_links %}
+                                <div class="mt-3.5 divide-y divide-slate-100 border-t border-slate-100">
+                                    {% for sub in card.sub_links %}
+                                        <a href="{{ sub.url }}"
+                                           class="py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50 rounded px-1 -mx-1 transition">
+                                            <span class="font-medium text-slate-700">{{ sub.label }}</span>
+                                            <span class="flex items-center gap-2 shrink-0">
+                                                <span class="font-semibold {% if sub.overdue > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
+                                                    {{ sub.overdue }} overdue
+                                                </span>
+                                                <span class="text-slate-400">&middot;</span>
+                                                <span class="{% if sub.due_soon > 0 %}text-amber-700 font-medium{% else %}text-slate-400{% endif %}">
+                                                    {{ sub.due_soon }} due soon
+                                                </span>
+                                            </span>
+                                        </a>
+                                    {% endfor %}
+                                </div>
+                            {% endif %}
+
+                            {% if card.pills %}
+                                <div class="mt-3.5 flex flex-wrap gap-1.5">
+                                    {% for pill in card.pills %}
+                                        <a href="{{ pill.url }}"
+                                           class="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 transition">
+                                            {{ pill.label }}
+                                        </a>
+                                    {% endfor %}
+                                </div>
+                            {% endif %}
                         </div>
 
-                        <h2 class="mt-3 text-base font-semibold text-slate-900 group-hover:text-slate-700">
-                            {{ card.title }}
-                        </h2>
+                        <a href="{{ card.url }}"
+                           class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold {% if card.severity == 'red' %}text-red-700{% elif card.severity == 'green' %}text-emerald-700{% else %}text-amber-800{% endif %} hover:underline">
+                            <span>{{ card.cta_label }} &rarr;</span>
+                        </a>
+                    </div>
+                {% else %}
+                    <a href="{{ card.url }}"
+                       data-attention-card="{{ card.key }}"
+                       class="group bg-white rounded-xl border border-slate-200 border-l-4 {% if card.severity == 'red' %}border-l-red-600 hover:border-red-300{% else %}border-l-amber-500 hover:border-amber-300{% endif %} p-5 shadow-sm hover:shadow-md transition flex flex-col justify-between gap-4">
+                        <div>
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold {% if card.severity == 'red' %}bg-red-50 text-red-700 border border-red-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
+                                    {{ card.module_label }}
+                                </span>
+                                <span class="h-2.5 w-2.5 rounded-full shrink-0 {% if card.severity == 'red' %}bg-red-500{% else %}bg-amber-500{% endif %}"></span>
+                            </div>
 
-                        <div class="mt-2 text-4xl font-bold tracking-tight {% if card.severity == 'red' %}text-red-700{% else %}text-amber-700{% endif %}">
-                            {{ card.count }}
+                            <h2 class="mt-3 text-base font-semibold text-slate-900 group-hover:text-slate-700">
+                                {{ card.title }}
+                            </h2>
+
+                            <div class="mt-2 text-4xl font-bold tracking-tight {% if card.severity == 'red' %}text-red-700{% else %}text-amber-700{% endif %}">
+                                {{ card.count }}
+                            </div>
+
+                            {% if card.details %}
+                                <ul class="mt-3 space-y-1 text-xs text-slate-600">
+                                    {% for detail in card.details %}
+                                        <li class="flex items-center gap-1.5">
+                                            <span class="h-1.5 w-1.5 rounded-full shrink-0 {% if card.severity == 'red' %}bg-red-400{% else %}bg-amber-400{% endif %}"></span>
+                                            <span>{{ detail }}</span>
+                                        </li>
+                                    {% endfor %}
+                                </ul>
+                            {% endif %}
                         </div>
 
-                        {% if card.details %}
-                            <ul class="mt-3 space-y-1 text-xs text-slate-600">
-                                {% for detail in card.details %}
-                                    <li class="flex items-center gap-1.5">
-                                        <span class="h-1.5 w-1.5 rounded-full shrink-0 {% if card.severity == 'red' %}bg-red-400{% else %}bg-amber-400{% endif %}"></span>
-                                        <span>{{ detail }}</span>
-                                    </li>
-                                {% endfor %}
-                            </ul>
-                        {% endif %}
-                    </div>
-
-                    <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold {% if card.severity == 'red' %}text-red-700{% else %}text-amber-800{% endif %}">
-                        <span>{{ card.cta_label }} &rarr;</span>
-                    </div>
-                </a>
+                        <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold {% if card.severity == 'red' %}text-red-700{% else %}text-amber-800{% endif %}">
+                            <span>{{ card.cta_label }} &rarr;</span>
+                        </div>
+                    </a>
+                {% endif %}
             {% endfor %}
         </div>
     {% else %}

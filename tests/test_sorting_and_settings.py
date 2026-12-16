@@ -15,7 +15,12 @@ from apps.core.models import (
     StaffModuleAccess,
     User,
 )
-from apps.core.modules import get_valid_module_keys
+from apps.core.modules import (
+    FINANCE_CATEGORY,
+    OPERATIONS_CATEGORY,
+    get_ordered_modules,
+    get_valid_module_keys,
+)
 from apps.core.sorting import apply_table_sort
 from apps.driver_requests.models import DriverChangeRequest
 
@@ -246,3 +251,98 @@ def test_unified_admin_settings_hub_dashboard_and_operations_settings(
     assert AuditLog.objects.filter(
         module="core", action="OPS_MODULE_SETTINGS_UPDATED", actor=admin
     ).exists()
+
+
+@pytest.mark.django_db
+def test_admin_sidebar_module_order_rbac_rendering_finance_boundary_and_reset(client):
+    su = _make_staff_user("nav_su", "Admin", is_superuser=True, has_finance_access=True)
+    non_fin_admin = _make_staff_user("nav_admin", "Admin", is_superuser=False, has_finance_access=False)
+    ops = _make_staff_user(
+        "nav_ops",
+        "Operations",
+        modules=["balances", "crm", "sms"],
+    )
+
+    # Non-Admin gets 403 on GET & POST /ops/settings/navigation/
+    client.force_login(ops)
+    assert client.get(reverse("navigation_settings")).status_code == 403
+    assert (
+        client.post(
+            reverse("navigation_settings"),
+            {"action": "save", "ops_order": ["sms", "balances"]},
+        ).status_code
+        == 403
+    )
+
+    # Unknown/stale keys ignored; unlisted live modules append gracefully; category boundary preserved
+    ordered_ops = get_ordered_modules(
+        OPERATIONS_CATEGORY,
+        saved_order=["stale_removed_key", "csuite", "sms", "crm"],
+    )
+    ordered_ops_keys = [m["key"] for m in ordered_ops]
+    assert ordered_ops_keys[:2] == ["sms", "crm"]
+    assert "csuite" not in ordered_ops_keys
+    assert "balances" in ordered_ops_keys
+
+    # Superuser saves custom Operations & Finance order
+    client.force_login(su)
+    get_nav = client.get(reverse("navigation_settings"))
+    assert get_nav.status_code == 200
+    assert "Finance Menu" in get_nav.content.decode("utf-8")
+
+    save_resp = client.post(
+        reverse("navigation_settings"),
+        {
+            "action": "save",
+            "ops_order": ["sms", "crm", "balances", "contracts"],
+            "finance_order": ["insurance_finance", "csuite", "tif"],
+        },
+        follow=True,
+    )
+    assert save_resp.status_code == 200
+    cfg = DashboardSettings.get_solo()
+    assert cfg.sidebar_module_order[:4] == ["sms", "crm", "balances", "contracts"]
+    fin_tail = [k for k in cfg.sidebar_module_order if k in ("insurance_finance", "csuite", "tif")]
+    assert fin_tail == ["insurance_finance", "csuite", "tif"]
+    assert AuditLog.objects.filter(
+        module="core", action="SIDEBAR_ORDER_UPDATED", actor=su
+    ).exists()
+
+    # Non-Finance Admin sees Operations Menu only and saving Operations preserves Finance order untouched
+    client.force_login(non_fin_admin)
+    non_fin_html = client.get(reverse("navigation_settings")).content.decode("utf-8")
+    assert "Finance Menu" not in non_fin_html
+    client.post(
+        reverse("navigation_settings"),
+        {
+            "action": "save",
+            "ops_order": ["balances", "sms", "crm"],
+            "finance_order": ["tif", "csuite", "insurance_finance"],  # ignored!
+        },
+    )
+    cfg.refresh_from_db()
+    preserved_fin = [k for k in cfg.sidebar_module_order if k in ("insurance_finance", "csuite", "tif")]
+    assert preserved_fin == ["insurance_finance", "csuite", "tif"]
+
+    # Rendered left sidebar HTML respects Admin order AND user RBAC permissions
+    client.force_login(ops)
+    ops_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+    pos_bal = ops_html.index('data-nav-module="balances"')
+    pos_sms = ops_html.index('data-nav-module="sms"')
+    pos_crm = ops_html.index('data-nav-module="crm"')
+    assert pos_bal < pos_sms < pos_crm
+    assert 'data-nav-module="contracts"' not in ops_html
+    assert 'data-nav-module="tif"' not in ops_html
+
+    # Reset to default restores empty custom order
+    client.force_login(su)
+    reset_resp = client.post(
+        reverse("navigation_settings"),
+        {"action": "reset"},
+        follow=True,
+    )
+    assert reset_resp.status_code == 200
+    cfg.refresh_from_db()
+    assert cfg.sidebar_module_order == []
+    default_fin = [m["key"] for m in get_ordered_modules(FINANCE_CATEGORY)]
+    assert default_fin == ["tif", "csuite", "insurance_finance"]

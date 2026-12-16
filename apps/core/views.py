@@ -8,7 +8,7 @@ from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth.models import Group
 from django.core.paginator import Paginator
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Q
+from django.db.models import Count, Q, Subquery
 from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -46,13 +46,19 @@ from apps.core.models import (
     StaffModuleAccess,
     User,
 )
-from apps.core.services import get_fleet_inspection_compliance, user_can_view_inspections
+from apps.core.services import (
+    build_missing_driver_contacts_report,
+    get_fleet_inspection_compliance,
+    user_can_view_inspections,
+)
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today
 from apps.core.modules import (
     ACCESS_EDIT,
     ACCESS_NONE,
     ACCESS_READ_ONLY,
+    FINANCE_CATEGORY,
+    OPERATIONS_CATEGORY,
     can_manage_tif_settings,
     clear_user_permission_cache,
     get_finance_module_keys,
@@ -60,6 +66,7 @@ from apps.core.modules import (
     get_live_modules,
     get_operations_module_keys,
     get_operations_modules,
+    get_ordered_modules,
     get_user_module_keys,
     get_valid_module_keys,
     has_module_access,
@@ -138,19 +145,18 @@ def ops_dashboard(request):
             today = timezone.localdate()
             window_60 = today + timedelta(days=60)
 
-            # 1. Missing Contracts Card
-            covered_owner_ids = set(
-                OwnerContract.objects.filter(
-                    status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED]
-                ).values_list("pos_owner_id", flat=True)
-            )
-            exempt_owner_ids = set(
-                OwnerContractExemption.objects.values_list("pos_owner_id", flat=True)
-            )
+            # 1. Missing Contracts Card (single query using Subquery exclusions)
+            covered_sq = OwnerContract.objects.filter(
+                status__in=[OwnerContract.Status.EXECUTED, OwnerContract.Status.EXPIRED],
+                pos_owner_id__isnull=False,
+            ).values("pos_owner_id")
+            exempt_sq = OwnerContractExemption.objects.filter(
+                pos_owner_id__isnull=False
+            ).values("pos_owner_id")
             missing_count = (
                 PosOwner.objects.with_active_medallions()
-                .exclude(owner_id__in=covered_owner_ids)
-                .exclude(owner_id__in=exempt_owner_ids)
+                .exclude(owner_id__in=Subquery(covered_sq))
+                .exclude(owner_id__in=Subquery(exempt_sq))
                 .count()
             )
             if missing_count > 0:
@@ -170,20 +176,24 @@ def ops_dashboard(request):
                 )
 
             # 2. Expired / Coming Due (No Renewal) Card — excludes auto_renew=True contracts
-            expired_count = OwnerContract.objects.filter(
-                status=OwnerContract.Status.EXPIRED
-            ).count()
-            due_no_renewal_count = (
-                OwnerContract.objects.filter(
-                    status=OwnerContract.Status.EXECUTED,
-                    auto_renew=False,
-                )
-                .filter(
-                    Q(notice_cutoff_date__lte=window_60)
-                    | Q(expiration_date__lte=window_60)
-                )
-                .count()
+            contract_agg = OwnerContract.objects.aggregate(
+                expired_count=Count(
+                    "id", filter=Q(status=OwnerContract.Status.EXPIRED)
+                ),
+                due_no_renewal_count=Count(
+                    "id",
+                    filter=Q(
+                        status=OwnerContract.Status.EXECUTED,
+                        auto_renew=False,
+                    )
+                    & (
+                        Q(notice_cutoff_date__lte=window_60)
+                        | Q(expiration_date__lte=window_60)
+                    ),
+                ),
             )
+            expired_count = int(contract_agg["expired_count"] or 0)
+            due_no_renewal_count = int(contract_agg["due_no_renewal_count"] or 0)
             due_total = expired_count + due_no_renewal_count
             if due_total > 0:
                 due_details = []
@@ -658,45 +668,107 @@ def ops_dashboard(request):
                 comp = None
             if comp is not None:
                 summ = comp["summary"]
-                warns = comp["warn_days"]
-                for tkey, tlabel in (
-                    ("tlc", "TLC Inspections"),
-                    ("mile_run", "Mile Runs"),
-                    ("state", "State Inspections"),
-                ):
-                    bucket = summ[tkey]
-                    overdue = int(bucket["overdue"])
-                    due_soon = int(bucket["due_soon"])
-                    warn = int(warns[tkey])
-                    if overdue > 0:
-                        details = [f"{overdue} overdue medallion{'s' if overdue != 1 else ''}"]
-                        if due_soon > 0:
-                            details.append(f"{due_soon} due within {warn} days")
-                        cards.append(
-                            {
-                                "key": f"inspections_{tkey}",
-                                "module_label": "Fleet Inspections",
-                                "title": f"Overdue {tlabel}",
-                                "count": overdue,
-                                "severity": "red",
-                                "details": details,
-                                "url": reverse("inspections_dashboard") + f"?type={tkey}&status=overdue",
-                                "cta_label": "Review",
-                            }
+                tlc_od = int(summ["tlc"]["overdue"])
+                tlc_ds = int(summ["tlc"]["due_soon"])
+                mr_od = int(summ["mile_run"]["overdue"])
+                mr_ds = int(summ["mile_run"]["due_soon"])
+                st_od = int(summ["state"]["overdue"])
+                st_ds = int(summ["state"]["due_soon"])
+                total_od_items = tlc_od + mr_od + st_od
+                total_ds_items = tlc_ds + mr_ds + st_ds
+                distinct_od_cabs = int(summ["total_any_overdue"])
+                distinct_ds_cabs = int(summ["total_any_due_soon"])
+
+                if total_od_items > 0 or total_ds_items > 0:
+                    if total_od_items > 0:
+                        headline_count = total_od_items
+                        severity = "red"
+                        subtext = (
+                            f"{total_od_items} overdue item{'s' if total_od_items != 1 else ''} "
+                            f"across {distinct_od_cabs} cab{'s' if distinct_od_cabs != 1 else ''}"
                         )
-                    elif due_soon > 0:
-                        cards.append(
-                            {
-                                "key": f"inspections_{tkey}",
-                                "module_label": "Fleet Inspections",
-                                "title": f"{tlabel} Due Soon",
-                                "count": due_soon,
-                                "severity": "amber",
-                                "details": [f"{due_soon} due within {warn} days"],
-                                "url": reverse("inspections_dashboard") + f"?type={tkey}&status=due_soon",
-                                "cta_label": "Review",
-                            }
+                        target_url = reverse("inspections_dashboard") + "?type=all&status=overdue"
+                    else:
+                        headline_count = total_ds_items
+                        severity = "amber"
+                        subtext = (
+                            f"{total_ds_items} due soon across {distinct_ds_cabs} "
+                            f"cab{'s' if distinct_ds_cabs != 1 else ''}"
                         )
+                        target_url = reverse("inspections_dashboard") + "?type=all&status=due_soon"
+
+                    cards.append(
+                        {
+                            "key": "inspections_combined",
+                            "module_label": "Fleet Inspections",
+                            "title": "Inspections & Mile Runs",
+                            "count": headline_count,
+                            "subtext": subtext,
+                            "severity": severity,
+                            "url": target_url,
+                            "cta_label": "View All Inspections",
+                            "sub_links": [
+                                {
+                                    "label": "TLC Inspection",
+                                    "overdue": tlc_od,
+                                    "due_soon": tlc_ds,
+                                    "url": reverse("inspections_dashboard") + "?type=tlc&status=overdue",
+                                },
+                                {
+                                    "label": "Mile Run",
+                                    "overdue": mr_od,
+                                    "due_soon": mr_ds,
+                                    "url": reverse("inspections_dashboard") + "?type=mile_run&status=overdue",
+                                },
+                                {
+                                    "label": "State Inspection",
+                                    "overdue": st_od,
+                                    "due_soon": st_ds,
+                                    "url": reverse("inspections_dashboard") + "?type=state&status=overdue",
+                                },
+                            ],
+                        }
+                    )
+
+            try:
+                contact_report = build_missing_driver_contacts_report()
+            except DatabaseError:
+                contact_report = None
+            if contact_report is not None and contact_report["total_flagged_drivers"] > 0:
+                flagged_total = int(contact_report["total_flagged_drivers"])
+                miss_phone = int(contact_report["missing_phone_count"])
+                miss_email = int(contact_report["missing_email_count"])
+                miss_both = int(contact_report["missing_both_count"])
+                contact_pills = [
+                    {
+                        "label": f"{miss_phone} Missing Phone",
+                        "url": reverse("missing_contacts_dashboard") + "?filter=phone",
+                    },
+                    {
+                        "label": f"{miss_email} Missing Email",
+                        "url": reverse("missing_contacts_dashboard") + "?filter=email",
+                    },
+                ]
+                if miss_both > 0:
+                    contact_pills.append(
+                        {
+                            "label": f"{miss_both} Missing Both",
+                            "url": reverse("missing_contacts_dashboard") + "?filter=both",
+                        }
+                    )
+                cards.append(
+                    {
+                        "key": "missing_driver_contacts",
+                        "module_label": "Driver Contacts",
+                        "title": "Missing Driver Contact Info",
+                        "count": flagged_total,
+                        "subtext": f"out of {contact_report['active_drivers_checked']} active drivers",
+                        "severity": "red" if miss_both > 0 else "amber",
+                        "url": reverse("missing_contacts_dashboard") + "?filter=all",
+                        "cta_label": "Fix Driver Contacts",
+                        "pills": contact_pills,
+                    }
+                )
 
         return cards
 
@@ -1346,6 +1418,13 @@ def settings_hub(request):
             "badge_tone": "emerald",
         },
         {
+            "title": "Sidebar Menu Order",
+            "description": "Reorder Operations and Finance modules in the left sidebar navigation menu.",
+            "url": reverse("navigation_settings"),
+            "badge": "Custom Order" if dash_cfg.sidebar_module_order else "Default Order",
+            "badge_tone": "indigo" if dash_cfg.sidebar_module_order else "slate",
+        },
+        {
             "title": "Operations Defaults",
             "description": "Set fleet-wide pagination page size, downstream Bekman's auto-sync toggle, and override audit rules.",
             "url": reverse("operations_settings"),
@@ -1736,6 +1815,233 @@ def inspections_export_csv(request):
                 _sanitize_csv_cell(row["state_date"].isoformat() if row["state_date"] else ""),
                 _sanitize_csv_cell(row["state"]["status_label"]),
                 _sanitize_csv_cell(row["active_delta"] if row["active_delta"] is not None else ""),
+            ]
+        )
+    return response
+
+
+def _parse_posted_module_keys(post_data, field_name: str, valid_keys: set[str]) -> list[str]:
+    tokens: list[str] = []
+    for raw in post_data.getlist(field_name):
+        for part in str(raw or "").split(","):
+            key = part.strip()
+            if key in valid_keys and key not in tokens:
+                tokens.append(key)
+    return tokens
+
+
+@admin_required
+def navigation_settings_view(request):
+    """Admin-only configuration page for Left Sidebar Module Order (/ops/settings/navigation/)."""
+    cfg = DashboardSettings.get_solo()
+    can_edit_finance = user_has_finance_access(request.user)
+    ops_default_keys = [m["key"] for m in get_operations_modules()]
+    fin_default_keys = [m["key"] for m in get_finance_modules()]
+    ops_valid = set(ops_default_keys)
+    fin_valid = set(fin_default_keys)
+
+    if request.method == "POST":
+        action = (request.POST.get("action") or "save").strip().lower()
+        existing_saved = list(cfg.sidebar_module_order or [])
+        existing_fin_order = [k for k in existing_saved if k in fin_valid]
+
+        if action == "reset":
+            new_ops_order = []
+            new_fin_order = [] if can_edit_finance else existing_fin_order
+            new_order = list(new_fin_order)
+        else:
+            posted_ops = _parse_posted_module_keys(request.POST, "ops_order", ops_valid)
+            new_ops_order = posted_ops + [k for k in ops_default_keys if k not in posted_ops]
+            if can_edit_finance:
+                posted_fin = _parse_posted_module_keys(request.POST, "finance_order", fin_valid)
+                new_fin_order = posted_fin + [k for k in fin_default_keys if k not in posted_fin]
+            else:
+                new_fin_order = existing_fin_order
+            new_order = new_ops_order + new_fin_order
+
+        old_order = list(cfg.sidebar_module_order or [])
+        with transaction.atomic():
+            cfg.sidebar_module_order = new_order
+            cfg.updated_by = request.user
+            cfg.save()
+            AuditLog.objects.create(
+                actor=request.user,
+                module="core",
+                record_id="dashboard_settings",
+                action="SIDEBAR_ORDER_UPDATED",
+                diff_json={
+                    "action": action,
+                    "old_order": old_order,
+                    "new_order": new_order,
+                    "operations_order": new_ops_order,
+                    "finance_included": can_edit_finance,
+                },
+            )
+        invalidate_ops_dashboard_cache()
+        messages.success(
+            request,
+            "Reset sidebar menu order to default."
+            if action == "reset"
+            else "Saved sidebar menu order.",
+        )
+        return redirect("navigation_settings")
+
+    ops_modules = get_ordered_modules(
+        OPERATIONS_CATEGORY, saved_order=cfg.sidebar_module_order or []
+    )
+    finance_modules = (
+        get_ordered_modules(
+            FINANCE_CATEGORY, saved_order=cfg.sidebar_module_order or []
+        )
+        if can_edit_finance
+        else ()
+    )
+    return render(
+        request,
+        "core/settings_navigation.html",
+        {
+            "config": cfg,
+            "ops_modules": ops_modules,
+            "finance_modules": finance_modules,
+            "can_edit_finance": can_edit_finance,
+        },
+    )
+
+
+def _filter_missing_contacts_rows(request) -> tuple[dict, dict]:
+    req_filter = (request.GET.get("filter") or "all").strip().lower()
+    if req_filter not in ("all", "phone", "email", "both"):
+        req_filter = "all"
+    q = (request.GET.get("q") or "").strip()
+    q_lower = q.lower()
+
+    report = build_missing_driver_contacts_report()
+    filtered: list[dict] = []
+    for row in report["rows"]:
+        if req_filter == "phone" and not row["missing_phone"]:
+            continue
+        elif req_filter == "email" and not row["missing_email"]:
+            continue
+        elif req_filter == "both" and not row["missing_both"]:
+            continue
+
+        if q_lower:
+            haystack = " ".join(
+                (
+                    row["driver_name"],
+                    row["hack_license"],
+                    row["medallions_display"],
+                    row["lease_types_display"],
+                    row["phone_raw"],
+                    row["email_raw"],
+                )
+            ).lower()
+            if q_lower not in haystack:
+                continue
+
+        filtered.append(row)
+
+    filtered, sort_state = apply_table_sort(
+        filtered,
+        request,
+        {
+            "driver": "driver_name",
+            "hack": "hack_license",
+            "medallions": "medallions_display",
+            "phone_status": "phone_status_sort",
+            "email_status": "email_status_sort",
+        },
+    )
+    return report, {
+        "filters": {"filter": req_filter, "q": q},
+        "rows": filtered,
+        "sort_state": sort_state,
+    }
+
+
+@staff_required
+@require_GET
+def missing_contacts_dashboard(request):
+    """Sortable, paginated active drivers missing phone or email drill-down (/ops/missing-contacts/)."""
+    if not user_can_view_inspections(request.user):
+        return HttpResponseForbidden("Operational module access is required.")
+
+    report, parsed = _filter_missing_contacts_rows(request)
+    rows = parsed["rows"]
+    filters = parsed["filters"]
+    sort_state = parsed["sort_state"]
+
+    paginator = Paginator(rows, 50)
+    page_obj = paginator.get_page(request.GET.get("page"))
+
+    filter_params = {"filter": filters["filter"]}
+    if filters["q"]:
+        filter_params["q"] = filters["q"]
+    sort_params = {}
+    if sort_state.get("sort"):
+        sort_params["sort"] = sort_state["sort"]
+        sort_params["dir"] = sort_state["dir"]
+
+    return render(
+        request,
+        "core/missing_contacts_dashboard.html",
+        {
+            "report": report,
+            "filters": filters,
+            "page_obj": page_obj,
+            "total_filtered": len(rows),
+            "sort_state": sort_state,
+            "filter_qs": urlencode(filter_params),
+            "sort_qs": urlencode(sort_params),
+            "export_url": f"{reverse('missing_contacts_export_csv')}?{urlencode(filter_params)}",
+        },
+    )
+
+
+@staff_required
+@require_GET
+def missing_contacts_export_csv(request):
+    """Export filtered active drivers missing phone or email cleanly to CSV."""
+    if not user_can_view_inspections(request.user):
+        return HttpResponseForbidden("Operational module access is required.")
+
+    _, parsed = _filter_missing_contacts_rows(request)
+    today_str = eastern_today().isoformat()
+
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="missing_driver_contacts_{today_str}.csv"'
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Driver Name",
+            "Hack License",
+            "Medallion(s)",
+            "Lease Type(s)",
+            "Bekman's Phone",
+            "Phone Status",
+            "CRM Phone Fallback",
+            "Bekman's Email",
+            "Email Status",
+            "CRM Email Fallback",
+        ]
+    )
+    for row in parsed["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv_cell(row["driver_name"]),
+                _sanitize_csv_cell(row["hack_license"]),
+                _sanitize_csv_cell(row["medallions_display"]),
+                _sanitize_csv_cell(row["lease_types_display"]),
+                _sanitize_csv_cell(row["phone_raw"]),
+                _sanitize_csv_cell("Missing" if row["missing_phone"] else "Valid"),
+                _sanitize_csv_cell(row["crm_phone_fallback"]),
+                _sanitize_csv_cell(row["email_raw"]),
+                _sanitize_csv_cell("Missing" if row["missing_email"] else "Valid"),
+                _sanitize_csv_cell(row["crm_email_fallback"]),
             ]
         )
     return response

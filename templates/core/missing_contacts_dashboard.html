@@ -1,0 +1,209 @@
+{% extends "base.html" %}
+{% load fleet_tables %}
+
+{% block title %}Missing Driver Contact Info &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'ops_dashboard' %}" class="hover:underline">Operations Dashboard</a>
+                <span>/ Missing Driver Contact Info</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Missing Driver Contact Info</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Active Bekman's drivers ({{ report.active_drivers_checked }} checked) missing a valid cell phone number or email address.
+                If <strong>In CRM</strong> appears, update Bekman's driver profile with the fallback contact shown.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{{ export_url }}"
+               class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    <!-- Summary Strip -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=all"
+           class="bg-white rounded-xl border {% if report.total_flagged_drivers > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-emerald-200 border-l-4 border-l-emerald-500{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Flagged Drivers</div>
+            <div class="mt-1 text-2xl font-bold text-slate-900">{{ report.total_flagged_drivers }}</div>
+            <div class="mt-0.5 text-xs text-slate-500">Out of {{ report.active_drivers_checked }} active drivers</div>
+        </a>
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=phone"
+           class="bg-white rounded-xl border {% if report.missing_phone_count > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Phone</div>
+            <div class="mt-1 text-2xl font-bold {% if report.missing_phone_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ report.missing_phone_count }}
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">Blank, N/A, or non-10-digit</div>
+        </a>
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=email"
+           class="bg-white rounded-xl border {% if report.missing_email_count > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Email</div>
+            <div class="mt-1 text-2xl font-bold {% if report.missing_email_count > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">
+                {{ report.missing_email_count }}
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">Blank or invalid email format</div>
+        </a>
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=both"
+           class="bg-white rounded-xl border {% if report.missing_both_count > 0 %}border-red-200 border-l-4 border-l-red-700{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Both</div>
+            <div class="mt-1 text-2xl font-bold {% if report.missing_both_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ report.missing_both_count }}
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">No phone &amp; no email on file</div>
+        </a>
+    </div>
+
+    <!-- Filter Pills & Search -->
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{% url 'missing_contacts_dashboard' %}?filter=all{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                All Flagged ({{ report.total_flagged_drivers }})
+            </a>
+            <a href="{% url 'missing_contacts_dashboard' %}?filter=phone{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'phone' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Missing Phone ({{ report.missing_phone_count }})
+            </a>
+            <a href="{% url 'missing_contacts_dashboard' %}?filter=email{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'email' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Missing Email ({{ report.missing_email_count }})
+            </a>
+            <a href="{% url 'missing_contacts_dashboard' %}?filter=both{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'both' %}bg-red-800 text-white border-red-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Missing Both ({{ report.missing_both_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'missing_contacts_dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="filter" value="{{ filters.filter }}">
+            <input type="search"
+                   name="q"
+                   value="{{ filters.q }}"
+                   placeholder="Search driver name, hack license, or medallion..."
+                   class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Search
+            </button>
+            {% if filters.q or filters.filter != "all" %}
+                <a href="{% url 'missing_contacts_dashboard' %}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    Reset
+                </a>
+            {% endif %}
+        </form>
+    </div>
+
+    <!-- Results Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                    <tr>
+                        <th class="px-4 py-3 text-left">{% sort_th "Driver Name" "driver" %}</th>
+                        <th class="px-4 py-3 text-left">{% sort_th "Hack License" "hack" %}</th>
+                        <th class="px-4 py-3 text-left">{% sort_th "Medallion(s)" "medallions" %}</th>
+                        <th class="px-4 py-3 text-left">Lease Type(s)</th>
+                        <th class="px-4 py-3 text-left">{% sort_th "Phone Status" "phone_status" %}</th>
+                        <th class="px-4 py-3 text-left">{% sort_th "Email Status" "email_status" %}</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for row in page_obj %}
+                        <tr class="hover:bg-slate-50/80 transition">
+                            <td class="px-4 py-3 font-semibold text-slate-900">
+                                {{ row.driver_name }}
+                            </td>
+                            <td class="px-4 py-3 font-mono text-slate-700">
+                                {{ row.hack_license }}
+                            </td>
+                            <td class="px-4 py-3 font-mono font-semibold text-slate-900">
+                                {{ row.medallions_display }}
+                            </td>
+                            <td class="px-4 py-3 text-slate-600">
+                                {{ row.lease_types_display }}
+                            </td>
+                            <td class="px-4 py-3">
+                                {% if row.missing_phone %}
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="px-2 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 font-semibold">
+                                            Missing
+                                        </span>
+                                        {% if row.phone_raw %}
+                                            <span class="font-mono text-[11px] text-slate-400">({{ row.phone_raw }})</span>
+                                        {% endif %}
+                                        {% if row.crm_phone_fallback %}
+                                            <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium"
+                                                  title="Found in CRM Contact: {{ row.crm_phone_fallback }}">
+                                                In CRM: <span class="font-mono">{{ row.crm_phone_fallback }}</span>
+                                            </span>
+                                        {% endif %}
+                                    </div>
+                                {% else %}
+                                    <span class="font-mono text-slate-700">{{ row.phone_raw }}</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-4 py-3">
+                                {% if row.missing_email %}
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                                            Missing
+                                        </span>
+                                        {% if row.email_raw %}
+                                            <span class="font-mono text-[11px] text-slate-400">({{ row.email_raw }})</span>
+                                        {% endif %}
+                                        {% if row.crm_email_fallback %}
+                                            <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium"
+                                                  title="Found in CRM Contact: {{ row.crm_email_fallback }}">
+                                                In CRM: <span class="font-mono">{{ row.crm_email_fallback }}</span>
+                                            </span>
+                                        {% endif %}
+                                    </div>
+                                {% else %}
+                                    <span class="font-mono text-slate-700">{{ row.email_raw }}</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="6" class="px-4 py-10 text-center text-sm text-slate-500">
+                                All clear! Every active Bekman's driver in this view has valid contact details.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if page_obj.paginator.num_pages > 1 %}
+            <div class="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                    Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ total_filtered }} drivers)
+                </span>
+                <div class="flex items-center gap-1.5">
+                    {% if page_obj.has_previous %}
+                        <a href="?{{ filter_qs }}{% if sort_qs %}&{{ sort_qs }}{% endif %}&page={{ page_obj.previous_page_number }}"
+                           class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700">
+                            &larr; Prev
+                        </a>
+                    {% endif %}
+                    {% if page_obj.has_next %}
+                        <a href="?{{ filter_qs }}{% if sort_qs %}&{{ sort_qs }}{% endif %}&page={{ page_obj.next_page_number }}"
+                           class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700">
+                            Next &rarr;
+                        </a>
+                    {% endif %}
+                </div>
+            </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

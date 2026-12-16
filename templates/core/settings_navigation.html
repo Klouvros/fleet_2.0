@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+
+{% block title %}Sidebar Menu Order &middot; Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-5xl space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Sidebar Menu Order</h1>
+        <p class="mt-1 text-sm text-slate-600">
+            Customize the order modules appear in the left sidebar across Fleet 2.0. Changes apply immediately to all staff while respecting each user's module permissions and the Finance Gate.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <form method="post" action="{% url 'navigation_settings' %}" id="sidebar-order-form" class="space-y-6">
+        {% csrf_token %}
+
+        <div class="grid grid-cols-1 {% if can_edit_finance %}lg:grid-cols-2{% endif %} gap-6">
+            <!-- Operations Menu -->
+            <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-5 py-4 border-b border-slate-200 bg-slate-50/70">
+                    <h2 class="text-sm font-semibold text-slate-900">Operations Menu ({{ ops_modules|length }})</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">Drag rows or use the arrow buttons to reorder Operations links.</p>
+                </div>
+                <ul id="ops-order-list" class="divide-y divide-slate-200 p-3 space-y-2" data-reorder-list="ops">
+                    {% for mod in ops_modules %}
+                        <li draggable="true"
+                            data-module-key="{{ mod.key }}"
+                            class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm cursor-grab active:cursor-grabbing hover:border-slate-300 transition">
+                            <input type="hidden" name="ops_order" value="{{ mod.key }}">
+                            <div class="flex items-center gap-3 min-w-0">
+                                <span class="text-slate-400 select-none text-sm font-mono" aria-hidden="true">&#8942;&#8942;</span>
+                                <span class="inline-flex h-8 w-8 rounded-lg bg-slate-900 text-white items-center justify-center shrink-0">
+                                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" d="{{ mod.icon_path }}" />
+                                    </svg>
+                                </span>
+                                <div class="min-w-0">
+                                    <div class="text-sm font-semibold text-slate-900 truncate">{{ mod.label }}</div>
+                                    <div class="text-[11px] font-mono text-slate-500">{{ mod.key }}</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1 shrink-0">
+                                <button type="button"
+                                        data-move="up"
+                                        aria-label="Move {{ mod.label }} up"
+                                        class="move-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">
+                                    &uarr;
+                                </button>
+                                <button type="button"
+                                        data-move="down"
+                                        aria-label="Move {{ mod.label }} down"
+                                        class="move-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">
+                                    &darr;
+                                </button>
+                            </div>
+                        </li>
+                    {% endfor %}
+                </ul>
+            </section>
+
+            {% if can_edit_finance %}
+                <!-- Finance Menu -->
+                <section class="bg-white rounded-xl border border-emerald-200 shadow-sm overflow-hidden">
+                    <div class="px-5 py-4 border-b border-emerald-200 bg-emerald-50/60">
+                        <h2 class="text-sm font-semibold text-slate-900">Finance Menu ({{ finance_modules|length }})</h2>
+                        <p class="text-xs text-slate-600 mt-0.5">Shown only to Superusers &amp; Finance Gate authorized staff.</p>
+                    </div>
+                    <ul id="finance-order-list" class="divide-y divide-slate-200 p-3 space-y-2" data-reorder-list="finance">
+                        {% for mod in finance_modules %}
+                            <li draggable="true"
+                                data-module-key="{{ mod.key }}"
+                                class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm cursor-grab active:cursor-grabbing hover:border-emerald-300 transition">
+                                <input type="hidden" name="finance_order" value="{{ mod.key }}">
+                                <div class="flex items-center gap-3 min-w-0">
+                                    <span class="text-slate-400 select-none text-sm font-mono" aria-hidden="true">&#8942;&#8942;</span>
+                                    <span class="inline-flex h-8 w-8 rounded-lg bg-emerald-900 text-emerald-100 items-center justify-center shrink-0">
+                                        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="{{ mod.icon_path }}" />
+                                        </svg>
+                                    </span>
+                                    <div class="min-w-0">
+                                        <div class="text-sm font-semibold text-slate-900 truncate">{{ mod.label }}</div>
+                                        <div class="text-[11px] font-mono text-slate-500">{{ mod.key }}</div>
+                                    </div>
+                                </div>
+                                <div class="flex items-center gap-1 shrink-0">
+                                    <button type="button"
+                                            data-move="up"
+                                            aria-label="Move {{ mod.label }} up"
+                                            class="move-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">
+                                        &uarr;
+                                    </button>
+                                    <button type="button"
+                                            data-move="down"
+                                            aria-label="Move {{ mod.label }} down"
+                                            class="move-btn px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">
+                                        &darr;
+                                    </button>
+                                </div>
+                            </li>
+                        {% endfor %}
+                    </ul>
+                </section>
+            {% endif %}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 px-5 py-4 shadow-sm">
+            <button type="submit"
+                    name="action"
+                    value="reset"
+                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 transition">
+                Reset to Default
+            </button>
+            <div class="flex items-center gap-3">
+                <span class="text-xs text-slate-500">
+                    {% if config.updated_by %}Last updated {{ config.updated_at|date:"M j, Y g:i A T" }} by {{ config.updated_by.username }}{% endif %}
+                </span>
+                <button type="submit"
+                        name="action"
+                        value="save"
+                        class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Save Order
+                </button>
+            </div>
+        </div>
+    </form>
+</div>
+
+<script>
+(function() {
+    let draggedItem = null;
+    let draggedList = null;
+
+    document.querySelectorAll("[data-reorder-list]").forEach(listEl => {
+        listEl.addEventListener("click", function(e) {
+            const btn = e.target.closest(".move-btn");
+            if (!btn) return;
+            const li = btn.closest("li[data-module-key]");
+            if (!li) return;
+            if (btn.dataset.move === "up" && li.previousElementSibling) {
+                listEl.insertBefore(li, li.previousElementSibling);
+            } else if (btn.dataset.move === "down" && li.nextElementSibling) {
+                listEl.insertBefore(li.nextElementSibling, li);
+            }
+        });
+
+        listEl.addEventListener("dragstart", function(e) {
+            const li = e.target.closest("li[data-module-key]");
+            if (!li) return;
+            draggedItem = li;
+            draggedList = listEl;
+            li.classList.add("opacity-60");
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", li.dataset.moduleKey || "");
+            }
+        });
+
+        listEl.addEventListener("dragend", function() {
+            if (draggedItem) {
+                draggedItem.classList.remove("opacity-60");
+            }
+            draggedItem = null;
+            draggedList = null;
+        });
+
+        listEl.addEventListener("dragover", function(e) {
+            if (!draggedItem || draggedList !== listEl) return;
+            e.preventDefault();
+            const targetLi = e.target.closest("li[data-module-key]");
+            if (!targetLi || targetLi === draggedItem) return;
+            const rect = targetLi.getBoundingClientRect();
+            const insertAfter = e.clientY > rect.top + rect.height / 2;
+            listEl.insertBefore(draggedItem, insertAfter ? targetLi.nextElementSibling : targetLi);
+        });
+    });
+})();
+</script>
+{% endblock %}

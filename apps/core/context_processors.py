@@ -4,12 +4,14 @@ from django.utils import timezone
 from apps.core.models import DashboardSettings
 from apps.core.modules import (
     ACCESS_READ_ONLY,
+    FINANCE_CATEGORY,
+    OPERATIONS_CATEGORY,
     can_manage_tif_settings,
     get_allowed_finance_modules,
     get_allowed_modules,
     get_allowed_operations_modules,
     get_editable_modules,
-    get_finance_modules,
+    get_ordered_modules,
     is_admin_user,
     user_has_finance_access,
 )
@@ -88,6 +90,7 @@ def staff_access_context(request):
         "editable_modules": set(),
         "allowed_operations_modules": set(),
         "allowed_finance_modules": set(),
+        "ops_nav_modules": [],
         "finance_nav_modules": [],
         "has_finance_access": False,
         "can_manage_tif_settings": False,
@@ -106,8 +109,17 @@ def staff_access_context(request):
         allowed_ops = get_allowed_operations_modules(user)
         allowed_fin = get_allowed_finance_modules(user)
         manage_tif = can_manage_tif_settings(user)
+        ops_nav = [
+            m
+            for m in get_ordered_modules(OPERATIONS_CATEGORY)
+            if m["key"] in allowed_ops
+        ]
         fin_nav = (
-            [m for m in get_finance_modules() if m["key"] in allowed_fin]
+            [
+                m
+                for m in get_ordered_modules(FINANCE_CATEGORY)
+                if m["key"] in allowed_fin
+            ]
             if finance_flag and allowed_fin
             else []
         )
@@ -120,6 +132,7 @@ def staff_access_context(request):
             "editable_modules": editable,
             "allowed_operations_modules": allowed_ops,
             "allowed_finance_modules": allowed_fin,
+            "ops_nav_modules": ops_nav,
             "finance_nav_modules": fin_nav,
             "has_finance_access": finance_flag,
             "can_manage_tif_settings": manage_tif,
