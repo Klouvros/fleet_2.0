@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}TIF Payments · Fleet 2.0{% endblock %}
 
@@ -171,16 +172,16 @@
                     <table class="min-w-full divide-y divide-slate-200 text-xs">
                         <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
                             <tr>
-                                <th class="px-4 py-3 text-left font-semibold">Medallion / Model</th>
-                                <th class="px-3 py-3 text-left font-semibold">Status</th>
-                                <th class="px-3 py-3 text-left font-semibold">TLC Hack-Up Date &amp; Exp</th>
-                                <th class="px-3 py-3 text-left font-semibold">Application</th>
-                                <th class="px-3 py-3 text-left font-semibold">Hack-Up Grant</th>
+                                {% sort_th "Medallion / Model" "medallion" th_class="px-4 py-3 text-left font-semibold" %}
+                                {% sort_th "Status" "status" th_class="px-3 py-3 text-left font-semibold" %}
+                                {% sort_th "TLC Hack-Up Date & Exp" "hack_up_date" th_class="px-3 py-3 text-left font-semibold" %}
+                                {% sort_th "Application" "app_sent" th_class="px-3 py-3 text-left font-semibold" %}
+                                {% sort_th "Hack-Up Grant" "hack_up_paid" th_class="px-3 py-3 text-left font-semibold" %}
                                 <th class="px-2 py-3 text-center font-semibold">Q1 {{ selected_year }}</th>
                                 <th class="px-2 py-3 text-center font-semibold">Q2 {{ selected_year }}</th>
                                 <th class="px-2 py-3 text-center font-semibold">Q3 {{ selected_year }}</th>
                                 <th class="px-2 py-3 text-center font-semibold">Q4 {{ selected_year }}</th>
-                                <th class="px-3 py-3 text-center font-semibold">Qtrs</th>
+                                {% sort_th "Qtrs" "qtrs_used" align="center" th_class="px-3 py-3 text-center font-semibold" %}
                                 <th class="px-3 py-3 text-right font-semibold">Detail</th>
                             </tr>
                         </thead>
@@ -326,13 +327,13 @@
                     <table class="min-w-full divide-y divide-slate-200 text-xs">
                         <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
                             <tr>
-                                <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Model</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Rate</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Trips So Far / {{ threshold }}</th>
-                                <th class="px-4 py-2.5 text-right font-semibold">Projected End</th>
-                                <th class="px-4 py-2.5 text-right font-semibold">Trips Needed</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Pace</th>
+                                {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Model" "model" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Rate" "rate" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Trips So Far" "trips" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Projected End" "projected" align="right" th_class="px-4 py-2.5 text-right font-semibold" %}
+                                {% sort_th "Trips Needed" "needed" align="right" th_class="px-4 py-2.5 text-right font-semibold" %}
+                                {% sort_th "Pace" "pace" th_class="px-4 py-2.5 text-left font-semibold" %}
                                 {% if can_write %}
                                     <th class="px-4 py-2.5 text-right font-semibold">Action</th>
                                 {% endif %}
@@ -600,13 +601,13 @@
                     <table class="min-w-full divide-y divide-slate-200 text-xs">
                         <thead class="bg-slate-50 text-slate-600 uppercase text-[11px]">
                             <tr>
-                                <th class="px-4 py-2.5 text-left font-semibold">Date</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Medallion</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Type</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Quarter</th>
-                                <th class="px-4 py-2.5 text-right font-semibold">Amount</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Bank Ref</th>
-                                <th class="px-4 py-2.5 text-left font-semibold">Recorded By</th>
+                                {% sort_th "Date" "date" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Type" "type" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Quarter" "quarter" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Amount" "amount" align="right" th_class="px-4 py-2.5 text-right font-semibold" %}
+                                {% sort_th "Bank Ref" "ref" th_class="px-4 py-2.5 text-left font-semibold" %}
+                                {% sort_th "Recorded By" "recorded_by" th_class="px-4 py-2.5 text-left font-semibold" %}
                                 {% if is_admin %}<th class="px-4 py-2.5 text-right font-semibold">Action</th>{% endif %}
                             </tr>
                         </thead>

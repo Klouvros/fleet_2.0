@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-1.5">
@@ -46,14 +47,14 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Policy / Medallion</th>
-                    <th class="px-4 py-2.5">Insured</th>
-                    <th class="px-4 py-2.5">Lease Type</th>
-                    <th class="px-4 py-2.5 text-right">Annual Premium</th>
-                    <th class="px-4 py-2.5 text-right">Regular Base</th>
-                    <th class="px-4 py-2.5 text-right">Carrier Surcharge</th>
-                    <th class="px-4 py-2.5 text-right">QML Billed / Wk</th>
-                    <th class="px-4 py-2.5 text-right">Gap / Yr</th>
+                    {% sort_th "Policy / Medallion" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Insured" "insured" th_class="px-4 py-2.5" %}
+                    {% sort_th "Lease Type" "lease_type" th_class="px-4 py-2.5" %}
+                    {% sort_th "Annual Premium" "annual" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Regular Base" "regular" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Carrier Surcharge" "surcharge" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "QML Billed / Wk" "billed" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Gap / Yr" "gap" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Action</th>{% endif %}
                 </tr>
             </thead>

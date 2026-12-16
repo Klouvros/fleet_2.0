@@ -1,44 +1,68 @@
 {% with path=request.path %}
 <div class="border-b border-slate-200 mb-6" data-settings-nav="true">
     <nav aria-label="Settings sections" class="flex flex-wrap items-center gap-1 -mb-px">
-        <a href="{% url 'notifications:email_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/email/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Email Settings
-        </a>
-        <a href="{% url 'notifications:notifications_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/notifications/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Notifications
+        <a href="{% url 'settings_hub' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if path == '/ops/settings/' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Overview
         </a>
         <a href="{% url 'staff_directory' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/staff/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/staff/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Staff &amp; Access
         </a>
+        <a href="{% url 'dashboard_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/dashboard/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Dashboard &amp; Alerts
+        </a>
+        <a href="{% url 'operations_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/operations/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Operations
+        </a>
+        <a href="{% url 'insurance_admin_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/insurance/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Insurance
+        </a>
+        <a href="{% url 'hack_up_admin_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/hack-ups/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Hack Ups
+        </a>
         <a href="{% url 'hack_ups_settings:list' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/vehicle-models/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/vehicle-models/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Vehicle Models
         </a>
-        <a href="{% url 'check_ins_settings:slack_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/slack/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Check-In &amp; Slack
-        </a>
-        <a href="{% url 'driver_requests_settings:curb_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/curb/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Curb API
-        </a>
-        <a href="{% url 'sms_settings:justcall_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/justcall/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            JustCall SMS
-        </a>
         <a href="{% url 'crm_settings:crm_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/crm/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/crm/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             CRM
         </a>
         {% if can_manage_tif_settings %}
         <a href="{% url 'tif_settings:tif_settings' %}"
-           class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/tif/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/tif/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             TIF Settings
         </a>
         {% endif %}
+        <a href="{% url 'driver_requests_settings:curb_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/curb/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Curb API
+        </a>
+        <a href="{% url 'sms_settings:justcall_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/justcall/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            JustCall SMS
+        </a>
+        <a href="{% url 'driver_email_settings:settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/driver-email/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Driver Email
+        </a>
+        <a href="{% url 'check_ins_settings:slack_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/slack/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Check-In &amp; Slack
+        </a>
+        <a href="{% url 'notifications:email_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/email/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Email Settings
+        </a>
+        <a href="{% url 'notifications:notifications_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/notifications/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Notifications
+        </a>
     </nav>
 </div>
 {% endwith %}

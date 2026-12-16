@@ -15,19 +15,33 @@ from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
-from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime
+from apps.core.sorting import apply_table_sort
+from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime, to_eastern
+from apps.sms.email_services import (
+    create_email_campaign,
+    get_emails_sent_last_24h,
+    send_test_driver_email,
+)
 from apps.sms.forms import (
     DirectSmsForm,
+    DriverEmailSettingsForm,
+    DriverTestEmailForm,
+    EmailTemplateForm,
     JustCallSettingsForm,
     SmsAutomationRuleForm,
     SmsTemplateForm,
 )
 from apps.sms.models import (
     MAX_SMS_LENGTH,
+    DriverEmailSettings,
+    EmailCampaign,
+    EmailRecipientLog,
+    EmailTemplate,
     JustCallSettings,
     SmsAutomationRule,
     SmsBatchJob,
@@ -44,19 +58,40 @@ from apps.sms.permissions import (
 )
 from apps.sms.services import (
     call_justcall_api,
+    clean_email,
     clean_phone,
     get_active_fleet_sms_drivers,
     get_upcoming_due_drivers,
+    parse_eastern_schedule_datetime,
     parse_pasted_tokens,
     preview_daily_automations,
+    resolve_audience_recipients,
     resolve_sms_template,
     run_daily_automations,
     sanitize_csv_cell,
     save_uploaded_mms_files,
 )
 
-VALID_SMS_TABS = ("batch", "direct", "upcoming", "templates", "automations", "logs")
-MERGE_TAGS = ("{NAME}", "{MEDALLION}", "{INSPECTION}", "{MILERUN}", "{STATE_INSPECTION}")
+VALID_SMS_TABS = (
+    "batch",
+    "email",
+    "scheduled",
+    "direct",
+    "upcoming",
+    "templates",
+    "automations",
+    "logs",
+)
+MERGE_TAGS = (
+    "{NAME}",
+    "{driver_name}",
+    "{MEDALLION}",
+    "{hack}",
+    "{lease_type}",
+    "{INSPECTION}",
+    "{MILERUN}",
+    "{STATE_INSPECTION}",
+)
 
 
 def _format_hour_window(hour: int) -> str:
@@ -127,6 +162,75 @@ def _spawn_background_sms_worker() -> None:
         pass
 
 
+def _spawn_background_email_worker() -> None:
+    """Spawn a detached process_email_queue runner so Gunicorn returns immediately."""
+    if getattr(settings, "IS_TESTING", False):
+        return
+    manage_py = str(settings.BASE_DIR / "manage.py")
+    cmd = [sys.executable, manage_py, "process_email_queue"]
+    try:
+        if os.name != "nt" and shutil.which("flock"):
+            full_cmd = ["flock", "-n", "/tmp/fleet2_email_queue.lock"] + cmd
+            subprocess.Popen(
+                full_cmd,
+                cwd=str(settings.BASE_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            subprocess.Popen(
+                cmd,
+                cwd=str(settings.BASE_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except OSError:
+        pass
+
+
+def _describe_audience_spec(spec: dict | None) -> str:
+    if not isinstance(spec, dict) or not spec:
+        return "Custom Snapshot"
+    mode = (spec.get("mode") or "").lower()
+    if mode in ("entire_fleet", "all_fleet"):
+        return "Entire Active Fleet"
+    if mode == "wav_only":
+        return "WAV Medallions Only"
+    parts: list[str] = []
+    if mode == "lease_type" or spec.get("lease_types") or spec.get("lease_type"):
+        lts = spec.get("lease_types") or ([spec["lease_type"]] if spec.get("lease_type") else [])
+        if lts:
+            parts.append("Lease: " + ", ".join(str(x) for x in lts))
+    if spec.get("medallions"):
+        meds = spec["medallions"]
+        parts.append(f"Medallions ({len(meds)})" if isinstance(meds, list) else f"Medallions: {meds}")
+    if spec.get("driver_hacks") or spec.get("hacks"):
+        hacks = spec.get("driver_hacks") or spec.get("hacks")
+        parts.append(f"Drivers ({len(hacks)})" if isinstance(hacks, list) else f"Drivers: {hacks}")
+    if spec.get("tokens"):
+        toks = spec["tokens"]
+        parts.append(f"Lookup ({len(toks)})" if isinstance(toks, list) else str(toks))
+    if spec.get("role") and spec.get("role") != "ALL":
+        parts.append(str(spec["role"]).title())
+    if spec.get("due_filter"):
+        parts.append(str(spec["due_filter"]))
+    if spec.get("unpaid_only"):
+        parts.append("Unpaid Balance")
+    return " · ".join(parts) or "Filtered Fleet"
+
+
+def _recent_email_campaigns_context():
+    campaigns = list(
+        EmailCampaign.objects.select_related("created_by").order_by("-created_at", "-id")[:15]
+    )
+    has_active_email_campaigns = any(c.is_active for c in campaigns)
+    return {
+        "email_campaigns": campaigns,
+        "has_active_email_campaigns": has_active_email_campaigns,
+    }
+
+
 def _parse_date_param(raw: str):
     cleaned = (raw or "").strip()
     if not cleaned:
@@ -183,6 +287,53 @@ def _build_filtered_logs_queryset(request):
     return qs, filters
 
 
+def _build_filtered_email_logs_queryset(request):
+    campaign_id = (request.GET.get("campaign_id") or "").strip()
+    status = (request.GET.get("status") or "").strip().upper()
+    valid_statuses = {c[0] for c in EmailRecipientLog.Status.choices}
+    if status not in valid_statuses:
+        status = ""
+
+    date_from = _parse_date_param(request.GET.get("date_from", ""))
+    date_to = _parse_date_param(request.GET.get("date_to", ""))
+    q = (request.GET.get("q") or "").strip()
+
+    qs = EmailRecipientLog.objects.select_related(
+        "campaign", "campaign__created_by"
+    ).order_by("-created_at", "-id")
+    if campaign_id.isdigit():
+        qs = qs.filter(campaign_id=int(campaign_id))
+    else:
+        campaign_id = ""
+    if status:
+        qs = qs.filter(status=status)
+    if date_from:
+        start_dt = datetime(date_from.year, date_from.month, date_from.day, tzinfo=EASTERN_TZ)
+        qs = qs.filter(created_at__gte=start_dt)
+    if date_to:
+        end_dt = datetime(date_to.year, date_to.month, date_to.day, tzinfo=EASTERN_TZ) + timedelta(days=1)
+        qs = qs.filter(created_at__lt=end_dt)
+    if q:
+        qs = qs.filter(
+            Q(medallion_no__icontains=q)
+            | Q(driver_name__icontains=q)
+            | Q(driver_hack__icontains=q)
+            | Q(email_address__icontains=q)
+            | Q(rendered_subject__icontains=q)
+            | Q(campaign__label__icontains=q)
+            | Q(error_message__icontains=q)
+        )
+
+    filters = {
+        "campaign_id": campaign_id,
+        "status": status,
+        "date_from": date_from.isoformat() if date_from else "",
+        "date_to": date_to.isoformat() if date_to else "",
+        "q": q,
+    }
+    return qs, filters
+
+
 def _recent_batch_jobs_context():
     jobs = list(
         SmsBatchJob.objects.select_related("created_by").order_by("-created_at", "-id")[:15]
@@ -191,10 +342,17 @@ def _recent_batch_jobs_context():
     return {"batch_jobs": jobs, "has_active_jobs": has_active_jobs}
 
 
+def _safe_ops_next(request, fallback: str) -> str:
+    candidate = (request.POST.get("next") or request.GET.get("next") or "").strip()
+    if candidate.startswith("/ops/"):
+        return candidate
+    return fallback
+
+
 @require_module_access("sms")
 @require_GET
 def dashboard(request):
-    """Main JustCall SMS console with Batch, Direct, Upcoming Due, Templates, Automations, and Delivery Log tabs."""
+    """Unified SMS & Email console."""
     tab = (request.GET.get("tab") or "batch").strip().lower()
     if tab == "optouts":
         tab = "logs"
@@ -202,19 +360,38 @@ def dashboard(request):
         tab = "batch"
 
     config = JustCallSettings.get_solo()
+    driver_email_config = DriverEmailSettings.get_solo()
     can_write = user_can_write_sms(request.user)
     is_admin = user_is_sms_admin(request.user)
+
+    scheduled_sms_count = SmsBatchJob.objects.filter(
+        status=SmsBatchJob.Status.SCHEDULED
+    ).count()
+    scheduled_email_count = EmailCampaign.objects.filter(
+        status=EmailCampaign.Status.SCHEDULED
+    ).count()
+    active_sms_count = SmsBatchJob.objects.filter(
+        status__in=[SmsBatchJob.Status.QUEUED, SmsBatchJob.Status.RUNNING]
+    ).count()
+    active_email_count = EmailCampaign.objects.filter(
+        status__in=[EmailCampaign.Status.QUEUED, EmailCampaign.Status.SENDING]
+    ).count()
 
     context = {
         "active_tab": tab,
         "config": config,
+        "driver_email_config": driver_email_config,
+        "sent_last_24h": get_emails_sent_last_24h(),
         "can_write": can_write,
         "is_admin": is_admin,
         "merge_tags": MERGE_TAGS,
         "max_sms_length": MAX_SMS_LENGTH,
-        "active_jobs_count": SmsBatchJob.objects.filter(
-            status__in=[SmsBatchJob.Status.QUEUED, SmsBatchJob.Status.RUNNING]
-        ).count(),
+        "active_jobs_count": active_sms_count + active_email_count,
+        "scheduled_count": scheduled_sms_count + scheduled_email_count,
+        "lease_type_choices": ("DOV", "WKLY", "MANAGER", "MOD"),
+        "scheduled_default_min_et": (
+            to_eastern(timezone.now() + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M")
+        ),
     }
 
     if tab == "batch":
@@ -236,6 +413,145 @@ def dashboard(request):
             }
         )
         context.update(_recent_batch_jobs_context())
+    elif tab == "email":
+        email_templates_list = list(EmailTemplate.objects.filter(is_active=True))
+        preload_meds = (request.GET.get("medallions") or "").strip()
+        context.update(
+            {
+                "email_templates_list": email_templates_list,
+                "email_templates_data": [
+                    {
+                        "id": t.pk,
+                        "name": t.name,
+                        "subject": t.subject,
+                        "body": t.body,
+                        "category": t.category,
+                    }
+                    for t in email_templates_list
+                ],
+                "preload_medallions": preload_meds,
+            }
+        )
+        context.update(_recent_email_campaigns_context())
+    elif tab == "scheduled":
+        sched_channel = (request.GET.get("channel") or "all").strip().lower()
+        if sched_channel not in ("all", "sms", "email"):
+            sched_channel = "all"
+        sched_q = (request.GET.get("q") or "").strip().lower()
+
+        items: list[dict] = []
+        if sched_channel in ("all", "sms"):
+            sms_sched = SmsBatchJob.objects.filter(
+                status__in=[
+                    SmsBatchJob.Status.SCHEDULED,
+                    SmsBatchJob.Status.QUEUED,
+                    SmsBatchJob.Status.RUNNING,
+                ]
+            ).select_related("created_by")
+            for j in sms_sched:
+                if sched_q and sched_q not in (j.label or "").lower() and sched_q not in (j.message_template or "").lower():
+                    continue
+                if j.refresh_recipients_at_send and j.audience_spec:
+                    live_cnt = resolve_audience_recipients(j.audience_spec, channel="sms")["total_matched"]
+                else:
+                    live_cnt = j.total_count
+                sched_dt = j.scheduled_for or j.created_at
+                items.append(
+                    {
+                        "channel": "SMS",
+                        "channel_key": "sms",
+                        "pk": j.pk,
+                        "label": j.label,
+                        "preview_text": j.message_template[:140],
+                        "status": j.status,
+                        "status_display": j.get_status_display(),
+                        "scheduled_for": sched_dt,
+                        "scheduled_for_input": (
+                            to_eastern(j.scheduled_for).strftime("%Y-%m-%dT%H:%M")
+                            if j.scheduled_for
+                            else ""
+                        ),
+                        "refresh_recipients_at_send": j.refresh_recipients_at_send,
+                        "audience_summary": _describe_audience_spec(j.audience_spec),
+                        "live_count": live_cnt,
+                        "snapshot_count": j.total_count,
+                        "created_by_name": j.created_by.username if j.created_by else "System",
+                        "created_at": j.created_at,
+                        "is_scheduled": j.is_scheduled,
+                        "cancel_url": reverse("sms:batch_cancel", args=[j.pk]),
+                        "reschedule_url": reverse("sms:batch_reschedule", args=[j.pk]),
+                    }
+                )
+
+        if sched_channel in ("all", "email"):
+            email_sched = EmailCampaign.objects.filter(
+                status__in=[
+                    EmailCampaign.Status.SCHEDULED,
+                    EmailCampaign.Status.QUEUED,
+                    EmailCampaign.Status.SENDING,
+                ]
+            ).select_related("created_by")
+            for c in email_sched:
+                if (
+                    sched_q
+                    and sched_q not in (c.label or "").lower()
+                    and sched_q not in (c.subject or "").lower()
+                ):
+                    continue
+                if c.refresh_recipients_at_send and c.audience_spec:
+                    live_cnt = resolve_audience_recipients(c.audience_spec, channel="email")["total_matched"]
+                else:
+                    live_cnt = c.total_recipients
+                sched_dt = c.scheduled_for or c.created_at
+                items.append(
+                    {
+                        "channel": "Email",
+                        "channel_key": "email",
+                        "pk": c.pk,
+                        "label": c.label,
+                        "preview_text": c.subject[:140],
+                        "status": c.status,
+                        "status_display": c.get_status_display(),
+                        "scheduled_for": sched_dt,
+                        "scheduled_for_input": (
+                            to_eastern(c.scheduled_for).strftime("%Y-%m-%dT%H:%M")
+                            if c.scheduled_for
+                            else ""
+                        ),
+                        "refresh_recipients_at_send": c.refresh_recipients_at_send,
+                        "audience_summary": _describe_audience_spec(c.audience_spec),
+                        "live_count": live_cnt,
+                        "snapshot_count": c.total_recipients,
+                        "created_by_name": c.created_by.username if c.created_by else "System",
+                        "created_at": c.created_at,
+                        "is_scheduled": c.is_scheduled,
+                        "cancel_url": reverse("sms:email_campaign_cancel", args=[c.pk]),
+                        "reschedule_url": reverse("sms:email_campaign_reschedule", args=[c.pk]),
+                    }
+                )
+
+        items.sort(key=lambda x: (x["scheduled_for"] or x["created_at"], x["pk"]))
+        items, sort_state = apply_table_sort(
+            items,
+            request,
+            {
+                "scheduled_for": "scheduled_for",
+                "channel": "channel",
+                "label": "label",
+                "status": "status",
+                "live_count": "live_count",
+                "created_at": "created_at",
+            },
+        )
+        paginator = Paginator(items, 50)
+        context.update(
+            {
+                "scheduled_page_obj": paginator.get_page(request.GET.get("page")),
+                "sched_channel": sched_channel,
+                "sched_q": request.GET.get("q", ""),
+                "sort_state": sort_state,
+            }
+        )
     elif tab == "direct":
         context["recent_direct_logs"] = list(
             SmsMessageLog.objects.filter(source=SmsMessageLog.Source.DIRECT)
@@ -261,6 +577,18 @@ def dashboard(request):
             due_type=due_type,
             overdue_only=overdue_only,
         )
+        upcoming_rows, sort_state = apply_table_sort(
+            upcoming_rows,
+            request,
+            {
+                "medallion": "medallion",
+                "driver": "full_name",
+                "phone": "phone",
+                "due_type": "due_type_label",
+                "due_date": "due_date",
+                "status": "days_until",
+            },
+        )
         unique_meds = list(dict.fromkeys(r["medallion"] for r in upcoming_rows))
         context.update(
             {
@@ -268,15 +596,24 @@ def dashboard(request):
                 "upcoming_window": "overdue" if overdue_only else str(window_days),
                 "upcoming_due_type": due_type,
                 "upcoming_medallions_csv": ",".join(unique_meds),
+                "sort_state": sort_state,
             }
         )
     elif tab == "templates":
         context["templates_list"] = list(
             SmsTemplate.objects.select_related("updated_by").all()
         )
+        context["email_templates_list"] = list(
+            EmailTemplate.objects.select_related("updated_by").all()
+        )
         edit_id = request.GET.get("edit")
         if edit_id and edit_id.isdigit():
             context["editing_template"] = SmsTemplate.objects.filter(pk=int(edit_id)).first()
+        edit_email_id = request.GET.get("edit_email")
+        if edit_email_id and edit_email_id.isdigit():
+            context["editing_email_template"] = EmailTemplate.objects.filter(
+                pk=int(edit_email_id)
+            ).first()
     elif tab == "automations":
         context["rules"] = list(
             SmsAutomationRule.objects.select_related("updated_by").all()
@@ -289,20 +626,69 @@ def dashboard(request):
         if edit_id and edit_id.isdigit():
             context["editing_rule"] = SmsAutomationRule.objects.filter(pk=int(edit_id)).first()
     elif tab == "logs":
-        logs_qs, log_filters = _build_filtered_logs_queryset(request)
-        paginator = Paginator(logs_qs, 50)
-        page_obj = paginator.get_page(request.GET.get("page"))
-        filter_params = {k: v for k, v in log_filters.items() if v}
-        context.update(
-            {
-                "page_obj": page_obj,
-                "log_filters": log_filters,
-                "log_filter_qs": urlencode(filter_params),
-                "log_source_choices": SmsMessageLog.Source.choices,
-                "log_status_choices": SmsMessageLog.Status.choices,
-                "logs_export_url": f"{reverse('sms:export_logs')}?{urlencode(filter_params)}",
-            }
-        )
+        log_channel = (request.GET.get("channel") or "sms").strip().lower()
+        if log_channel not in ("sms", "email"):
+            log_channel = "sms"
+        context["log_channel"] = log_channel
+
+        if log_channel == "email":
+            elogs_qs, elog_filters = _build_filtered_email_logs_queryset(request)
+            elogs_qs, sort_state = apply_table_sort(
+                elogs_qs,
+                request,
+                {
+                    "time": "created_at",
+                    "campaign": ("campaign__label", "id"),
+                    "medallion": ("medallion_no", "driver_name"),
+                    "email": "email_address",
+                    "status": "status",
+                },
+            )
+            paginator = Paginator(elogs_qs, 50)
+            page_obj = paginator.get_page(request.GET.get("page"))
+            filter_params = {k: v for k, v in elog_filters.items() if v}
+            context.update(
+                {
+                    "email_page_obj": page_obj,
+                    "email_log_filters": elog_filters,
+                    "email_log_filter_qs": urlencode(filter_params),
+                    "email_log_status_choices": EmailRecipientLog.Status.choices,
+                    "email_campaigns_choices": list(
+                        EmailCampaign.objects.order_by("-created_at")[:50]
+                    ),
+                    "email_logs_export_url": (
+                        f"{reverse('sms:export_email_logs')}?{urlencode(filter_params)}"
+                    ),
+                    "sort_state": sort_state,
+                }
+            )
+        else:
+            logs_qs, log_filters = _build_filtered_logs_queryset(request)
+            logs_qs, sort_state = apply_table_sort(
+                logs_qs,
+                request,
+                {
+                    "time": "created_at",
+                    "source": ("source", "label"),
+                    "medallion": ("medallion_no", "driver_name"),
+                    "phone": "phone",
+                    "status": "status",
+                },
+            )
+            paginator = Paginator(logs_qs, 50)
+            page_obj = paginator.get_page(request.GET.get("page"))
+            filter_params = {k: v for k, v in log_filters.items() if v}
+            context.update(
+                {
+                    "page_obj": page_obj,
+                    "log_filters": log_filters,
+                    "log_filter_qs": urlencode(filter_params),
+                    "log_source_choices": SmsMessageLog.Source.choices,
+                    "log_status_choices": SmsMessageLog.Status.choices,
+                    "logs_export_url": f"{reverse('sms:export_logs')}?{urlencode(filter_params)}",
+                    "sort_state": sort_state,
+                }
+            )
 
     return render(request, "sms/dashboard.html", context)
 
@@ -311,28 +697,46 @@ def dashboard(request):
 @require_GET
 def resolve_recipients(request):
     """
-    JSON endpoint powering Batch Composer audience resolution.
-    - mode="all_fleet" (or "fleet"): explicitly ignores pasted medallions/filters and returns ALL active drivers.
-    - mode="lookup" (or "list"): filters by pasted medallions/hacks + Smart Segment filters, returning
-      an inline validation notice when both medallions and segment filters are blank.
+    JSON endpoint powering SMS & Email Composer audience resolution.
+    Supports both legacy params (mode=all_fleet|lookup) and rich audience_mode + channel=sms|email.
     """
-    raw_mode = (request.GET.get("mode") or "lookup").strip().lower()
-    is_all_fleet = raw_mode in ("all_fleet", "fleet")
+    channel = (request.GET.get("channel") or "sms").strip().lower()
+    if channel not in ("sms", "email"):
+        channel = "sms"
+
+    raw_mode = (
+        request.GET.get("audience_mode") or request.GET.get("mode") or "lookup"
+    ).strip().lower()
+    is_all_fleet = raw_mode in ("all_fleet", "fleet", "entire_fleet")
 
     if is_all_fleet:
-        res = get_active_fleet_sms_drivers()
+        audience_spec = {"mode": "entire_fleet"}
         resolved_mode = "all_fleet"
+        res = resolve_audience_recipients(audience_spec, channel=channel)
     else:
-        resolved_mode = "lookup"
+        resolved_mode = raw_mode if raw_mode in ("lease_type", "wav_only", "medallions", "drivers", "inspection_filter") else "lookup"
         raw_tokens = (
             request.GET.get("medallions")
             or request.GET.get("tokens")
             or ""
         ).strip()
+        raw_drivers = (request.GET.get("driver_hacks") or "").strip()
         role = (request.GET.get("role") or "ALL").strip().upper()
         if role not in ("ALL", "PRIMARY", "SECONDARY"):
             role = "ALL"
         lease_type = (request.GET.get("lease_type") or "").strip().upper()
+        lease_types = [
+            lt.strip().upper()
+            for lt in request.GET.getlist("lease_types")
+            if lt.strip()
+        ]
+        if not lease_types:
+            raw_lts = (request.GET.get("lease_types") or "").strip()
+            if raw_lts:
+                lease_types = parse_pasted_tokens(raw_lts)
+        if lease_type and lease_type not in lease_types:
+            lease_types.append(lease_type)
+
         due_filter = (request.GET.get("due_filter") or "").strip().upper()
         unpaid_only = (request.GET.get("unpaid_only") or "").strip().lower() in (
             "1",
@@ -340,32 +744,57 @@ def resolve_recipients(request):
             "on",
             "yes",
         )
+        wav_only = (request.GET.get("wav_only") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        ) or raw_mode == "wav_only"
 
         tokens = parse_pasted_tokens(raw_tokens)
+        driver_tokens = parse_pasted_tokens(raw_drivers)
         has_segment_filter = (
-            role != "ALL" or bool(lease_type) or bool(due_filter) or unpaid_only
+            role != "ALL"
+            or bool(lease_types)
+            or bool(due_filter)
+            or unpaid_only
+            or wav_only
+            or bool(driver_tokens)
         )
         if not tokens and not has_segment_filter:
             return JsonResponse(
                 {
                     "mode": "lookup",
+                    "channel": channel,
                     "validation_error": (
                         "Enter one or more medallions/hacks, choose a segment filter, "
-                        "or click Message Entire Fleet."
+                        "or select Entire Active Fleet."
                     ),
                     "matched": [],
                     "unmatched": [],
                     "missing_phone": [],
+                    "missing_email": [],
+                    "audience_spec": {},
+                    "live_count": 0,
                 }
             )
 
-        res = get_active_fleet_sms_drivers(
-            tokens=tokens or None,
-            role=role,
-            lease_type=lease_type,
-            due_filter=due_filter,
-            unpaid_only=unpaid_only,
-        )
+        audience_spec = {
+            "mode": raw_mode if raw_mode in ("lease_type", "wav_only", "medallions", "drivers", "inspection_filter") else "lookup",
+            "role": role,
+            "lease_types": lease_types,
+            "due_filter": due_filter,
+            "unpaid_only": unpaid_only,
+            "wav_only": wav_only,
+        }
+        if raw_mode == "medallions":
+            audience_spec["medallions"] = tokens
+        elif raw_mode == "drivers":
+            audience_spec["driver_hacks"] = driver_tokens or tokens
+        elif tokens:
+            audience_spec["tokens"] = tokens
+
+        res = resolve_audience_recipients(audience_spec, channel=channel)
 
     def _serialize(row: dict) -> dict:
         return {
@@ -375,20 +804,28 @@ def resolve_recipients(request):
             "full_name": row["full_name"],
             "phone": row["phone"],
             "raw_phone": row["raw_phone"],
+            "email": row.get("email", ""),
+            "email_source": row.get("email_source", ""),
             "role_label": row["role_label"],
             "lease_type": row["lease_type"],
+            "is_wav": bool(row.get("is_wav")),
             "inspection": row["inspection"],
             "milerun": row["milerun"],
             "state_inspection": row["state_inspection"],
         }
 
+    missing_serialized = [_serialize(r) for r in res["missing_contact"]]
     return JsonResponse(
         {
             "mode": resolved_mode,
+            "channel": channel,
             "validation_error": "",
-            "matched": [_serialize(r) for r in res["matched"]],
+            "matched": [_serialize(r) for r in res["recipients"]],
             "unmatched": res["unmatched"],
-            "missing_phone": [_serialize(r) for r in res["missing_phone"]],
+            "missing_phone": missing_serialized if channel == "sms" else [],
+            "missing_email": missing_serialized if channel == "email" else [],
+            "audience_spec": audience_spec,
+            "live_count": res["total_matched"],
         }
     )
 
@@ -396,10 +833,18 @@ def resolve_recipients(request):
 @sms_write_required
 @require_POST
 def batch_create(request):
-    """Queue a new SmsBatchJob + SmsBatchRecipients and trigger background worker."""
+    """Queue (or schedule) a new SmsBatchJob + SmsBatchRecipients."""
     message_template = (request.POST.get("message_template") or "").strip()
     label = (request.POST.get("label") or "").strip()[:150] or "Custom Batch"
     raw_recipients_json = (request.POST.get("recipients_json") or "").strip()
+    raw_audience_spec_json = (request.POST.get("audience_spec_json") or "").strip()
+    raw_scheduled_for = (request.POST.get("scheduled_for") or "").strip()
+    refresh_at_send = (request.POST.get("refresh_recipients_at_send") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
 
     if not message_template:
         messages.error(request, "SMS message text is required.")
@@ -409,14 +854,47 @@ def batch_create(request):
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
     try:
+        scheduled_dt = parse_eastern_schedule_datetime(raw_scheduled_for)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+    if scheduled_dt is not None and scheduled_dt <= timezone.now():
+        messages.error(request, "Scheduled send date & time (Eastern Time) must be in the future.")
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+    audience_spec = {}
+    if raw_audience_spec_json:
+        try:
+            parsed_spec = json.loads(raw_audience_spec_json)
+            if isinstance(parsed_spec, dict):
+                audience_spec = parsed_spec
+        except json.JSONDecodeError:
+            audience_spec = {}
+
+    try:
         parsed_recipients = json.loads(raw_recipients_json) if raw_recipients_json else []
     except json.JSONDecodeError:
         messages.error(request, "Invalid recipients payload.")
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
+    if (
+        (not isinstance(parsed_recipients, list) or not parsed_recipients)
+        and scheduled_dt is not None
+        and refresh_at_send
+        and audience_spec
+    ):
+        parsed_recipients = resolve_audience_recipients(audience_spec, channel="sms")[
+            "recipients"
+        ]
+
     if not isinstance(parsed_recipients, list) or not parsed_recipients:
-        messages.error(request, "Select at least one matched recipient before queueing a batch.")
-        return redirect(reverse("sms:dashboard") + "?tab=batch")
+        if not (scheduled_dt is not None and refresh_at_send and audience_spec):
+            messages.error(
+                request, "Select at least one matched recipient before queueing a batch."
+            )
+            return redirect(reverse("sms:dashboard") + "?tab=batch")
+        parsed_recipients = []
 
     try:
         media_urls = save_uploaded_mms_files(
@@ -454,7 +932,8 @@ def batch_create(request):
             )
         )
 
-    if not recipient_objs:
+    is_scheduled = scheduled_dt is not None
+    if not recipient_objs and not (is_scheduled and refresh_at_send and audience_spec):
         messages.error(request, "No recipients with valid phone numbers were selected.")
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
@@ -464,25 +943,40 @@ def batch_create(request):
             source=SmsBatchJob.Source.BATCH,
             message_template=message_template,
             media_urls=media_urls,
-            status=SmsBatchJob.Status.QUEUED,
+            status=SmsBatchJob.Status.SCHEDULED if is_scheduled else SmsBatchJob.Status.QUEUED,
+            scheduled_for=scheduled_dt,
+            refresh_recipients_at_send=bool(refresh_at_send),
+            audience_spec=audience_spec,
             total_count=len(recipient_objs),
             created_by=request.user,
         )
         for rec in recipient_objs:
             rec.job = job
-        SmsBatchRecipient.objects.bulk_create(recipient_objs)
+        if recipient_objs:
+            SmsBatchRecipient.objects.bulk_create(recipient_objs)
 
         AuditLog.objects.create(
             actor=request.user,
             module="sms",
             record_id=str(job.pk),
-            action="SMS_BATCH_QUEUED",
+            action="SMS_BATCH_SCHEDULED" if is_scheduled else "SMS_BATCH_QUEUED",
             diff_json={
                 "label": job.label,
                 "total_count": job.total_count,
                 "has_mms": bool(media_urls),
+                "scheduled_for": job.scheduled_for.isoformat() if job.scheduled_for else None,
+                "refresh_recipients_at_send": job.refresh_recipients_at_send,
             },
         )
+
+    if is_scheduled:
+        sched_et = to_eastern(scheduled_dt).strftime("%b %d, %Y %I:%M %p %Z")
+        messages.success(
+            request,
+            f"Scheduled SMS batch #{job.pk} ({job.label}) for {sched_et}"
+            + (" (audience will refresh at send time)." if job.refresh_recipients_at_send else "."),
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=scheduled")
 
     _spawn_background_sms_worker()
 
@@ -506,28 +1000,85 @@ def batch_jobs_partial(request):
 @sms_write_required
 @require_POST
 def batch_cancel(request, pk: int):
-    """Request mid-batch cancellation of a QUEUED or RUNNING SmsBatchJob."""
+    """Cancel a SCHEDULED, QUEUED, or RUNNING SmsBatchJob."""
     job = get_object_or_404(SmsBatchJob, pk=pk)
-    if job.is_active:
+    was_scheduled = job.is_scheduled
+    if job.is_cancellable:
         with transaction.atomic():
             job.cancel_requested = True
             update_fields = ["cancel_requested"]
-            if job.status == SmsBatchJob.Status.QUEUED:
+            if job.status in (SmsBatchJob.Status.QUEUED, SmsBatchJob.Status.SCHEDULED):
                 job.status = SmsBatchJob.Status.CANCELLED
+                job.finished_at = timezone.now()
                 job.recipients.filter(status=SmsBatchRecipient.Status.PENDING).update(
                     status=SmsBatchRecipient.Status.CANCELLED
                 )
-                update_fields.append("status")
+                update_fields.extend(["status", "finished_at"])
             job.save(update_fields=update_fields)
             AuditLog.objects.create(
                 actor=request.user,
                 module="sms",
                 record_id=str(job.pk),
-                action="SMS_BATCH_CANCEL_REQUESTED",
+                action="SMS_BATCH_CANCELLED" if was_scheduled else "SMS_BATCH_CANCEL_REQUESTED",
                 diff_json={"label": job.label, "status": job.status},
             )
-        messages.success(request, f"Stop requested for SMS batch #{job.pk}.")
-    return redirect(reverse("sms:dashboard") + "?tab=batch")
+        messages.success(
+            request,
+            f"{'Cancelled scheduled' if was_scheduled else 'Stop requested for'} SMS batch #{job.pk}.",
+        )
+    fallback = reverse("sms:dashboard") + ("?tab=scheduled" if was_scheduled else "?tab=batch")
+    return redirect(_safe_ops_next(request, fallback))
+
+
+@sms_write_required
+@require_POST
+def batch_reschedule(request, pk: int):
+    """Update scheduled_for and refresh_recipients_at_send on a SCHEDULED SmsBatchJob."""
+    job = get_object_or_404(SmsBatchJob, pk=pk)
+    if not job.is_scheduled:
+        messages.error(request, "Only pending scheduled SMS batches can be rescheduled.")
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    raw_scheduled_for = (request.POST.get("scheduled_for") or "").strip()
+    try:
+        new_dt = parse_eastern_schedule_datetime(raw_scheduled_for)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    if new_dt is None or new_dt <= timezone.now():
+        messages.error(request, "New scheduled time (Eastern Time) must be in the future.")
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    old_dt = job.scheduled_for
+    if "refresh_present" in request.POST:
+        refresh_flag = (request.POST.get("refresh_recipients_at_send") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+    else:
+        refresh_flag = job.refresh_recipients_at_send
+
+    with transaction.atomic():
+        job.scheduled_for = new_dt
+        job.refresh_recipients_at_send = refresh_flag
+        job.save(update_fields=["scheduled_for", "refresh_recipients_at_send"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id=str(job.pk),
+            action="SMS_BATCH_RESCHEDULED",
+            diff_json={
+                "old_scheduled_for": old_dt.isoformat() if old_dt else None,
+                "new_scheduled_for": new_dt.isoformat(),
+                "refresh_recipients_at_send": refresh_flag,
+            },
+        )
+    sched_et = to_eastern(new_dt).strftime("%b %d, %Y %I:%M %p %Z")
+    messages.success(request, f"Rescheduled SMS batch #{job.pk} to {sched_et}.")
+    return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
 
 
 @sms_write_required
@@ -1151,3 +1702,419 @@ def justcall_settings_test(request):
     else:
         messages.error(request, f"Test SMS failed: {res['error']}")
     return redirect("sms_settings:justcall_settings")
+
+
+# ============================================================================
+# Driver Emailing Campaigns, Templates & Delivery Logs
+# ============================================================================
+
+@sms_write_required
+@require_POST
+def email_campaign_create(request):
+    """Create a queued or scheduled EmailCampaign from the Send / Schedule Email tab."""
+    subject = (request.POST.get("subject") or "").strip()[:255]
+    body = (request.POST.get("body") or "").strip()
+    label = (request.POST.get("label") or "").strip()[:150] or "Driver Email Campaign"
+    raw_recipients_json = (request.POST.get("recipients_json") or "").strip()
+    raw_missing_json = (request.POST.get("missing_recipients_json") or "").strip()
+    raw_audience_spec_json = (request.POST.get("audience_spec_json") or "").strip()
+    raw_scheduled_for = (request.POST.get("scheduled_for") or "").strip()
+    refresh_at_send = (request.POST.get("refresh_recipients_at_send") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+    if not subject:
+        messages.error(request, "Email subject is required.")
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+    if not body:
+        messages.error(request, "Email message body is required.")
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    try:
+        scheduled_dt = parse_eastern_schedule_datetime(raw_scheduled_for)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    if scheduled_dt is not None and scheduled_dt <= timezone.now():
+        messages.error(request, "Scheduled send date & time (Eastern Time) must be in the future.")
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    audience_spec = {}
+    if raw_audience_spec_json:
+        try:
+            parsed_spec = json.loads(raw_audience_spec_json)
+            if isinstance(parsed_spec, dict):
+                audience_spec = parsed_spec
+        except json.JSONDecodeError:
+            audience_spec = {}
+
+    try:
+        parsed_recipients = json.loads(raw_recipients_json) if raw_recipients_json else []
+        parsed_missing = json.loads(raw_missing_json) if raw_missing_json else []
+    except json.JSONDecodeError:
+        messages.error(request, "Invalid recipients payload.")
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    is_scheduled = scheduled_dt is not None
+    if not parsed_recipients and not (is_scheduled and refresh_at_send and audience_spec):
+        messages.error(
+            request,
+            "Resolve and select at least one matched driver with an email address.",
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    if parsed_recipients and not any(clean_email(r.get("email")) for r in parsed_recipients if isinstance(r, dict)):
+        if not (is_scheduled and refresh_at_send and audience_spec):
+            messages.error(request, "None of the selected drivers have a valid email address.")
+            return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    campaign = create_email_campaign(
+        subject=subject,
+        body=body,
+        label=label,
+        recipients=parsed_recipients if isinstance(parsed_recipients, list) else [],
+        missing_contact=parsed_missing if isinstance(parsed_missing, list) else [],
+        audience_spec=audience_spec,
+        scheduled_for=scheduled_dt,
+        refresh_recipients_at_send=refresh_at_send,
+        created_by=request.user,
+    )
+
+    if campaign.is_scheduled:
+        sched_et = to_eastern(campaign.scheduled_for).strftime("%b %d, %Y %I:%M %p %Z")
+        messages.success(
+            request,
+            f"Scheduled Email campaign #{campaign.pk} ({campaign.label}) for {sched_et}"
+            + (" (audience will refresh at send time)." if campaign.refresh_recipients_at_send else "."),
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=scheduled")
+
+    _spawn_background_email_worker()
+    messages.success(
+        request,
+        f"Queued Email campaign #{campaign.pk} ({campaign.label}) for "
+        f"{campaign.total_recipients} driver(s)"
+        + (f" ({campaign.skipped_count} skipped without email)." if campaign.skipped_count else "."),
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=email")
+
+
+@require_module_access("sms")
+@require_GET
+def email_campaigns_partial(request):
+    """HTMX polling partial for Recent Driver Email Campaigns."""
+    ctx = _recent_email_campaigns_context()
+    ctx["can_write"] = user_can_write_sms(request.user)
+    return render(request, "sms/_email_campaigns_panel.html", ctx)
+
+
+@sms_write_required
+@require_POST
+def email_campaign_cancel(request, pk: int):
+    """Cancel a SCHEDULED, QUEUED, or SENDING EmailCampaign."""
+    campaign = get_object_or_404(EmailCampaign, pk=pk)
+    was_scheduled = campaign.is_scheduled
+    if campaign.is_cancellable:
+        with transaction.atomic():
+            campaign.cancel_requested = True
+            update_fields = ["cancel_requested"]
+            if campaign.status in (EmailCampaign.Status.SCHEDULED, EmailCampaign.Status.QUEUED):
+                campaign.status = EmailCampaign.Status.CANCELLED
+                campaign.completed_at = timezone.now()
+                campaign.recipients.filter(status=EmailRecipientLog.Status.PENDING).update(
+                    status=EmailRecipientLog.Status.CANCELLED
+                )
+                update_fields.extend(["status", "completed_at"])
+            campaign.save(update_fields=update_fields)
+            AuditLog.objects.create(
+                actor=request.user,
+                module="sms",
+                record_id=str(campaign.pk),
+                action="EMAIL_CAMPAIGN_CANCELLED",
+                diff_json={"label": campaign.label, "status": campaign.status},
+            )
+        messages.success(
+            request,
+            f"{'Cancelled scheduled' if was_scheduled else 'Stop requested for'} Email campaign #{campaign.pk}.",
+        )
+    fallback = reverse("sms:dashboard") + ("?tab=scheduled" if was_scheduled else "?tab=email")
+    return redirect(_safe_ops_next(request, fallback))
+
+
+@sms_write_required
+@require_POST
+def email_campaign_reschedule(request, pk: int):
+    """Update scheduled_for and refresh_recipients_at_send on a SCHEDULED EmailCampaign."""
+    campaign = get_object_or_404(EmailCampaign, pk=pk)
+    if not campaign.is_scheduled:
+        messages.error(request, "Only pending scheduled email campaigns can be rescheduled.")
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    raw_scheduled_for = (request.POST.get("scheduled_for") or "").strip()
+    try:
+        new_dt = parse_eastern_schedule_datetime(raw_scheduled_for)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    if new_dt is None or new_dt <= timezone.now():
+        messages.error(request, "New scheduled time (Eastern Time) must be in the future.")
+        return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+    old_dt = campaign.scheduled_for
+    if "refresh_present" in request.POST:
+        refresh_flag = (request.POST.get("refresh_recipients_at_send") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+    else:
+        refresh_flag = campaign.refresh_recipients_at_send
+
+    with transaction.atomic():
+        campaign.scheduled_for = new_dt
+        campaign.refresh_recipients_at_send = refresh_flag
+        campaign.save(update_fields=["scheduled_for", "refresh_recipients_at_send"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id=str(campaign.pk),
+            action="EMAIL_CAMPAIGN_RESCHEDULED",
+            diff_json={
+                "old_scheduled_for": old_dt.isoformat() if old_dt else None,
+                "new_scheduled_for": new_dt.isoformat(),
+                "refresh_recipients_at_send": refresh_flag,
+            },
+        )
+    sched_et = to_eastern(new_dt).strftime("%b %d, %Y %I:%M %p %Z")
+    messages.success(request, f"Rescheduled Email campaign #{campaign.pk} to {sched_et}.")
+    return redirect(_safe_ops_next(request, reverse("sms:dashboard") + "?tab=scheduled"))
+
+
+@sms_write_required
+@require_POST
+def email_template_create(request):
+    form = EmailTemplateForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+    try:
+        tpl = EmailTemplate.objects.create(
+            name=form.cleaned_data["name"],
+            subject=form.cleaned_data["subject"],
+            body=form.cleaned_data["body"],
+            category=form.cleaned_data["category"],
+            is_active=bool(form.cleaned_data.get("is_active", True)),
+            created_by=request.user,
+            updated_by=request.user,
+        )
+    except IntegrityError:
+        messages.error(
+            request, f"An email template named '{form.cleaned_data['name']}' already exists."
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(tpl.pk),
+        action="EMAIL_TEMPLATE_CREATED",
+        diff_json={"name": tpl.name, "subject": tpl.subject},
+    )
+    messages.success(request, f"Created email template '{tpl.name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+
+@sms_write_required
+@require_POST
+def email_template_edit(request, pk: int):
+    tpl = get_object_or_404(EmailTemplate, pk=pk)
+    form = EmailTemplateForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(reverse("sms:dashboard") + f"?tab=templates&edit_email={tpl.pk}")
+
+    old_name = tpl.name
+    tpl.name = form.cleaned_data["name"]
+    tpl.subject = form.cleaned_data["subject"]
+    tpl.body = form.cleaned_data["body"]
+    tpl.category = form.cleaned_data["category"]
+    tpl.is_active = bool(form.cleaned_data.get("is_active"))
+    tpl.updated_by = request.user
+    try:
+        tpl.save()
+    except IntegrityError:
+        messages.error(
+            request, f"Another email template named '{tpl.name}' already exists."
+        )
+        return redirect(reverse("sms:dashboard") + f"?tab=templates&edit_email={tpl.pk}")
+
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(tpl.pk),
+        action="EMAIL_TEMPLATE_UPDATED",
+        diff_json={"old_name": old_name, "new_name": tpl.name},
+    )
+    messages.success(request, f"Updated email template '{tpl.name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+
+@sms_write_required
+@require_POST
+def email_template_delete(request, pk: int):
+    tpl = get_object_or_404(EmailTemplate, pk=pk)
+    name = tpl.name
+    tpl_id = str(tpl.pk)
+    tpl.delete()
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=tpl_id,
+        action="EMAIL_TEMPLATE_DELETED",
+        diff_json={"name": name},
+    )
+    messages.success(request, f"Deleted email template '{name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=templates")
+
+
+@require_module_access("sms")
+@require_GET
+def export_email_logs_csv(request):
+    """Export filtered EmailRecipientLog entries to CSV with Eastern Time timestamps."""
+    logs_qs, _ = _build_filtered_email_logs_queryset(request)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="driver_email_logs_{today_str}.csv"'
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Created (ET)",
+            "Sent (ET)",
+            "Campaign",
+            "Medallion",
+            "Hack License",
+            "Driver Name",
+            "Email Address",
+            "Status",
+            "Subject",
+            "Error Message",
+        ]
+    )
+    for log in logs_qs:
+        writer.writerow(
+            [
+                sanitize_csv_cell(format_est_csv_datetime(log.created_at)),
+                sanitize_csv_cell(format_est_csv_datetime(log.sent_at)),
+                sanitize_csv_cell(log.campaign.label if log.campaign else ""),
+                sanitize_csv_cell(log.medallion_no),
+                sanitize_csv_cell(log.driver_hack),
+                sanitize_csv_cell(log.driver_name),
+                sanitize_csv_cell(log.email_address),
+                sanitize_csv_cell(log.get_status_display()),
+                sanitize_csv_cell(log.rendered_subject),
+                sanitize_csv_cell(log.error_message),
+            ]
+        )
+    return response
+
+
+# ============================================================================
+# Admin Settings -> Driver Email (Google Workspace SMTP) (/ops/settings/driver-email/)
+# ============================================================================
+
+@admin_required
+def driver_email_settings(request):
+    """Admin-only configuration page for Driver Emailing (drive@qmltaxi.com via SMTP)."""
+    config = DriverEmailSettings.get_solo()
+
+    if request.method == "POST":
+        form = DriverEmailSettingsForm(request.POST)
+        if form.is_valid():
+            data = form.cleaned_data
+            diff: dict = {}
+            for field_name in (
+                "is_enabled",
+                "from_display_name",
+                "reply_to",
+                "daily_send_cap",
+                "batch_size",
+                "pacing_ms",
+            ):
+                old_val = getattr(config, field_name)
+                new_val = data[field_name]
+                if old_val != new_val:
+                    diff[field_name] = {"old": old_val, "new": new_val}
+
+            with transaction.atomic():
+                config.is_enabled = bool(data["is_enabled"])
+                config.from_display_name = data["from_display_name"]
+                config.reply_to = data["reply_to"]
+                config.daily_send_cap = int(data["daily_send_cap"])
+                config.batch_size = int(data["batch_size"])
+                config.pacing_ms = int(data["pacing_ms"])
+                config.updated_by = request.user
+                config.save()
+
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="sms",
+                    record_id="driver_email_settings",
+                    action="DRIVER_EMAIL_SETTINGS_UPDATED",
+                    diff_json=diff,
+                )
+
+            messages.success(request, "Saved Driver Email (SMTP) settings.")
+            return redirect("driver_email_settings:settings")
+    else:
+        form = DriverEmailSettingsForm(
+            initial={
+                "is_enabled": config.is_enabled,
+                "from_display_name": config.from_display_name,
+                "reply_to": config.reply_to,
+                "daily_send_cap": config.daily_send_cap,
+                "batch_size": config.batch_size,
+                "pacing_ms": config.pacing_ms,
+            }
+        )
+
+    return render(
+        request,
+        "sms/driver_email_settings.html",
+        {
+            "config": config,
+            "form": form,
+            "sent_last_24h": get_emails_sent_last_24h(),
+            "smtp_port": getattr(settings, "EMAIL_PORT", 587),
+            "smtp_use_tls": getattr(settings, "EMAIL_USE_TLS", True),
+        },
+    )
+
+
+@admin_required
+@require_POST
+def driver_email_settings_test(request):
+    """Admin-only 1-click Send Test Email verification inside /ops/settings/driver-email/."""
+    form = DriverTestEmailForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect("driver_email_settings:settings")
+
+    res = send_test_driver_email(form.cleaned_data["to_email"], actor=request.user)
+    if res["success"]:
+        messages.success(
+            request, f"Verification email sent to {form.cleaned_data['to_email']}."
+        )
+    else:
+        messages.error(request, f"Test email failed: {res['error']}")
+    return redirect("driver_email_settings:settings")

@@ -253,6 +253,7 @@ class SmsBatchJob(models.Model):
         AUTO = "AUTO", "Automated"
 
     class Status(models.TextChoices):
+        SCHEDULED = "SCHEDULED", "Scheduled"
         QUEUED = "QUEUED", "Queued"
         RUNNING = "RUNNING", "Running"
         COMPLETED = "COMPLETED", "Completed"
@@ -274,6 +275,10 @@ class SmsBatchJob(models.Model):
         default=Status.QUEUED,
         db_index=True,
     )
+    scheduled_for = models.DateTimeField(null=True, blank=True, db_index=True)
+    refresh_recipients_at_send = models.BooleanField(default=True)
+    audience_spec = models.JSONField(default=dict, blank=True)
+    recipients_refreshed_at = models.DateTimeField(null=True, blank=True)
     cancel_requested = models.BooleanField(default=False)
     total_count = models.PositiveIntegerField(default=0)
     sent_count = models.PositiveIntegerField(default=0)
@@ -308,6 +313,18 @@ class SmsBatchJob(models.Model):
     @property
     def is_active(self) -> bool:
         return self.status in (self.Status.QUEUED, self.Status.RUNNING)
+
+    @property
+    def is_scheduled(self) -> bool:
+        return self.status == self.Status.SCHEDULED
+
+    @property
+    def is_cancellable(self) -> bool:
+        return self.status in (
+            self.Status.SCHEDULED,
+            self.Status.QUEUED,
+            self.Status.RUNNING,
+        )
 
     @property
     def media_url_list(self) -> list[str]:
@@ -419,3 +436,229 @@ class SmsMessageLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.source} | {self.phone or self.medallion_no} | {self.status}"
+
+
+class DriverEmailSettings(models.Model):
+    """Singleton configuration (pk=1) for Driver Emailing via Google Workspace SMTP."""
+
+    is_enabled = models.BooleanField(default=True)
+    from_display_name = models.CharField(
+        max_length=120,
+        default="Queens Medallion Leasing",
+    )
+    reply_to = models.EmailField(blank=True, default="")
+    daily_send_cap = models.PositiveIntegerField(
+        default=1500,
+        validators=[MinValueValidator(1), MaxValueValidator(2000)],
+    )
+    batch_size = models.PositiveSmallIntegerField(
+        default=25,
+        validators=[MinValueValidator(1), MaxValueValidator(200)],
+    )
+    pacing_ms = models.PositiveIntegerField(
+        default=350,
+        validators=[MinValueValidator(0), MaxValueValidator(5000)],
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "Driver Email Settings"
+        verbose_name_plural = "Driver Email Settings"
+
+    @classmethod
+    def get_solo(cls) -> "DriverEmailSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    @property
+    def is_smtp_configured(self) -> bool:
+        return bool(
+            (getattr(settings, "EMAIL_HOST", "") or "").strip()
+            and (getattr(settings, "EMAIL_HOST_USER", "") or "").strip()
+            and (getattr(settings, "EMAIL_HOST_PASSWORD", "") or "").strip()
+        )
+
+    @property
+    def smtp_host(self) -> str:
+        return (getattr(settings, "EMAIL_HOST", "") or "").strip()
+
+    @property
+    def smtp_user(self) -> str:
+        return (getattr(settings, "EMAIL_HOST_USER", "") or "").strip()
+
+    @property
+    def from_header(self) -> str:
+        sender_email = self.smtp_user or (
+            getattr(settings, "DEFAULT_FROM_EMAIL", "") or "drive@qmltaxi.com"
+        )
+        if "<" in sender_email and ">" in sender_email:
+            return sender_email
+        display = (self.from_display_name or "").strip()
+        if display:
+            return f"{display} <{sender_email}>"
+        return sender_email
+
+    @property
+    def pacing_seconds(self) -> float:
+        return max(0.0, float(self.pacing_ms or 0) / 1000.0)
+
+    def __str__(self) -> str:
+        state = "Enabled" if self.is_enabled else "Disabled"
+        return f"Driver Email Settings ({state} · {self.from_header})"
+
+
+class EmailTemplate(models.Model):
+    """Reusable driver email template supporting subject & body merge tags."""
+
+    name = models.CharField(max_length=120, unique=True)
+    subject = models.CharField(max_length=255)
+    body = models.TextField()
+    category = models.CharField(max_length=60, blank=True, default="General")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "Email Template"
+        verbose_name_plural = "Email Templates"
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class EmailCampaign(models.Model):
+    """Queued / scheduled / sending / completed driver email campaign."""
+
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        SCHEDULED = "SCHEDULED", "Scheduled"
+        QUEUED = "QUEUED", "Queued"
+        SENDING = "SENDING", "Sending"
+        COMPLETED = "COMPLETED", "Completed"
+        CANCELLED = "CANCELLED", "Cancelled"
+        FAILED = "FAILED", "Failed"
+
+    label = models.CharField(max_length=150, default="Driver Email Campaign")
+    subject = models.CharField(max_length=255)
+    body = models.TextField()
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.QUEUED,
+        db_index=True,
+    )
+    scheduled_for = models.DateTimeField(null=True, blank=True, db_index=True)
+    refresh_recipients_at_send = models.BooleanField(default=True)
+    audience_spec = models.JSONField(default=dict, blank=True)
+    recipients_refreshed_at = models.DateTimeField(null=True, blank=True)
+    cancel_requested = models.BooleanField(default=False)
+    total_recipients = models.PositiveIntegerField(default=0)
+    sent_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    skipped_count = models.PositiveIntegerField(default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="email_campaigns",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "Email Campaign"
+        verbose_name_plural = "Email Campaigns"
+
+    @property
+    def processed_count(self) -> int:
+        return self.sent_count + self.failed_count + self.skipped_count
+
+    @property
+    def progress_percent(self) -> int:
+        if self.total_recipients <= 0:
+            return 100
+        return min(100, int((self.processed_count / self.total_recipients) * 100))
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in (self.Status.QUEUED, self.Status.SENDING)
+
+    @property
+    def is_scheduled(self) -> bool:
+        return self.status == self.Status.SCHEDULED
+
+    @property
+    def is_cancellable(self) -> bool:
+        return self.status in (
+            self.Status.SCHEDULED,
+            self.Status.QUEUED,
+            self.Status.SENDING,
+        )
+
+    def __str__(self) -> str:
+        return f"Email #{self.pk} {self.label} ({self.status})"
+
+
+class EmailRecipientLog(models.Model):
+    """Per-recipient email queue item & permanent delivery audit log."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    campaign = models.ForeignKey(
+        EmailCampaign,
+        on_delete=models.CASCADE,
+        related_name="recipients",
+    )
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    email_address = models.CharField(max_length=254, blank=True, default="", db_index=True)
+    rendered_subject = models.CharField(max_length=255, blank=True, default="")
+    rendered_body = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    error_message = models.CharField(max_length=350, blank=True, default="")
+    sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Email Recipient Log"
+        verbose_name_plural = "Email Recipient Logs"
+
+    def __str__(self) -> str:
+        return f"Email #{self.campaign_id} -> {self.email_address or self.driver_hack} ({self.status})"

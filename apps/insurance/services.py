@@ -17,6 +17,7 @@ from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
     AccidentRecord,
+    DEFAULT_BEKMANS_SURCHARGE_KEYWORDS,
     DdcComplianceItem,
     DriverWatchListEntry,
     InsuranceSettings,
@@ -82,12 +83,64 @@ _SURCHARGE_PATTERNS = (
 )
 
 
-def parse_bekmans_surcharge_note(note_text: str | None) -> dict:
+def _split_surcharge_keywords(raw_text: str | None) -> list[str]:
+    seen: set[str] = set()
+    terms: list[str] = []
+    for token in re.split(r"[,;\n\r]+", raw_text or ""):
+        cleaned = re.sub(r"\s+", " ", (token or "").strip())
+        key = cleaned.upper()
+        if cleaned and key not in seen:
+            seen.add(key)
+            terms.append(cleaned)
+    return terms
+
+
+def get_configured_bekmans_surcharge_keywords() -> list[str]:
+    """Load Admin-configured surcharge keywords from DB with safe fallback for non-DB tests."""
+    try:
+        return InsuranceSettings.get_solo().get_bekmans_surcharge_keywords()
+    except Exception:  # noqa: BLE001
+        return _split_surcharge_keywords(DEFAULT_BEKMANS_SURCHARGE_KEYWORDS)
+
+
+def compile_bekmans_keyword_patterns(
+    keywords: list[str] | None = None,
+) -> list[tuple[str, re.Pattern, re.Pattern]]:
+    kw_list = (
+        _split_surcharge_keywords(",".join(keywords))
+        if keywords is not None
+        else get_configured_bekmans_surcharge_keywords()
+    )
+    compiled: list[tuple[str, re.Pattern, re.Pattern]] = []
+    for term in kw_list:
+        parts = [re.escape(part) for part in term.split() if part]
+        if not parts:
+            continue
+        kw_pat = r"\s+".join(parts)
+        p_amt_before = re.compile(
+            rf"(?P<amt>\$\s*\d+(?:\.\d{{1,2}})?)\s*(?:/\s*WK|WK|WEEKLY)?\s*"
+            rf"[^$\n;,.]{{0,45}}?{kw_pat}",
+            re.IGNORECASE,
+        )
+        p_amt_after = re.compile(
+            rf"{kw_pat}[^$\n;,.]{{0,45}}?(?P<amt>\$\s*\d+(?:\.\d{{1,2}})?)",
+            re.IGNORECASE,
+        )
+        compiled.append((term, p_amt_before, p_amt_after))
+    return compiled
+
+
+def parse_bekmans_surcharge_note(
+    note_text: str | None,
+    *,
+    keywords: list[str] | None = None,
+    _compiled_keywords: list[tuple[str, re.Pattern, re.Pattern]] | None = None,
+) -> dict:
     """
-    Extract all weekly surcharge dollar amounts from Bekman's lease/driver notes.
-    Deduplicates by exact `$amount` character position so stacked surcharges
-    (e.g. "$35 Manager Insurance Surcharge + $50 Probation Surcahrge") sum cleanly
-    without double-counting any single amount.
+    Extract all weekly surcharge dollar amounts from Bekman's lease/driver notes
+    using both built-in surcharge regexes and Admin-editable `InsuranceSettings`
+    keywords (`re.escape`-safe). Deduplicates by exact `$amount` character position
+    so stacked surcharges sum cleanly without double-counting any single amount.
     """
     text = (note_text or "").strip()
     if not text or "$" not in text:
@@ -96,23 +149,44 @@ def parse_bekmans_surcharge_note(note_text: str | None) -> dict:
             "total_weekly": ZERO,
             "amounts": [],
             "matched_snippets": [],
+            "matched_keywords": [],
         }
 
     found_by_pos: dict[int, tuple[Decimal, str]] = {}
-    for pattern in _SURCHARGE_PATTERNS:
-        for match in pattern.finditer(text):
-            amt_start = match.start("amt")
-            if amt_start in found_by_pos:
-                continue
-            raw_num = match.group("amt").replace("$", "").strip()
-            try:
-                val = _q2(Decimal(raw_num))
-            except (InvalidOperation, ValueError):
-                continue
-            if val <= ZERO or val > Decimal("2000.00"):
-                continue
+    matched_keywords: list[str] = []
+    seen_kw: set[str] = set()
+
+    def _record_match(match: re.Match) -> bool:
+        amt_start = match.start("amt")
+        raw_num = match.group("amt").replace("$", "").strip()
+        try:
+            val = _q2(Decimal(raw_num))
+        except (InvalidOperation, ValueError):
+            return False
+        if val <= ZERO or val > Decimal("2000.00"):
+            return False
+        if amt_start not in found_by_pos:
             snippet = " ".join(match.group(0).split())[:100]
             found_by_pos[amt_start] = (val, snippet)
+        return True
+
+    for pattern in _SURCHARGE_PATTERNS:
+        for match in pattern.finditer(text):
+            _record_match(match)
+
+    compiled_kws = (
+        _compiled_keywords
+        if _compiled_keywords is not None
+        else compile_bekmans_keyword_patterns(keywords)
+    )
+    for term, p_before, p_after in compiled_kws:
+        for pat in (p_before, p_after):
+            for match in pat.finditer(text):
+                if _record_match(match):
+                    ku = term.upper()
+                    if ku not in seen_kw:
+                        seen_kw.add(ku)
+                        matched_keywords.append(term)
 
     ordered = [found_by_pos[pos] for pos in sorted(found_by_pos.keys())]
     amounts = [item[0] for item in ordered]
@@ -123,6 +197,7 @@ def parse_bekmans_surcharge_note(note_text: str | None) -> dict:
         "total_weekly": total,
         "amounts": amounts,
         "matched_snippets": snippets,
+        "matched_keywords": matched_keywords,
     }
 
 
@@ -558,6 +633,72 @@ def compute_wc_summary(
     )
 
 
+def evaluate_wc_compliance(
+    *,
+    has_wc_policy: bool,
+    lease_type: str | None,
+    active_driver_count: int,
+    wc_exempt_approved: bool,
+) -> dict:
+    """
+    Evaluate Workers' Comp compliance for an active medallion:
+    - COVERED: has an active WC policy.
+    - EXEMPT_APPROVED: Admin-approved exemption, lease_type == MOD, active_driver_count <= 1.
+    - EXEMPTION_VIOLATION: Admin-approved exemption BUT >=2 active drivers or lease_type != MOD.
+    - EXEMPT_ELIGIBLE: lease_type == MOD and active_driver_count == 1 (needs Admin approval).
+    - MISSING_WC: no WC policy and not eligible/approved.
+    """
+    lt = normalize_lease_type(lease_type)
+    if has_wc_policy:
+        return {
+            "status": "COVERED",
+            "label": "Covered",
+            "is_compliant": True,
+            "is_missing": False,
+            "is_violation": False,
+            "reason": "",
+        }
+    if wc_exempt_approved:
+        if lt == "MOD" and active_driver_count <= 1:
+            return {
+                "status": "EXEMPT_APPROVED",
+                "label": "MOD 1-Driver Exempt",
+                "is_compliant": True,
+                "is_missing": False,
+                "is_violation": False,
+                "reason": "",
+            }
+        if lt != "MOD":
+            reason = f"Lease type changed from MOD ({lt or 'Unknown'})"
+        else:
+            reason = f"MOD WC Exemption Violated: {active_driver_count} active drivers (max 1)"
+        return {
+            "status": "EXEMPTION_VIOLATION",
+            "label": "Exemption Violated",
+            "is_compliant": False,
+            "is_missing": True,
+            "is_violation": True,
+            "reason": reason,
+        }
+    if lt == "MOD" and active_driver_count == 1:
+        return {
+            "status": "EXEMPT_ELIGIBLE",
+            "label": "Exempt Eligible (Needs Approval)",
+            "is_compliant": False,
+            "is_missing": True,
+            "is_violation": False,
+            "reason": "1 active driver on MOD lease — awaiting Admin approval",
+        }
+    return {
+        "status": "MISSING_WC",
+        "label": "Missing WC Policy",
+        "is_compliant": False,
+        "is_missing": True,
+        "is_violation": False,
+        "reason": "",
+    }
+
+
 def _compute_wc_summary_uncached(
     *,
     filter_mode: str = "all",
@@ -574,6 +715,9 @@ def _compute_wc_summary_uncached(
     resolved_wc_pol_no_by_med: dict[str, str] = {}
     allocation_rows: list[dict] = []
     missing_wc_meds: list[str] = []
+    exempt_approved_meds: list[str] = []
+    exempt_eligible_meds: list[str] = []
+    violation_meds: list[str] = []
 
     for med in fleet_meds:
         wc_cands = maps.get("wc_policy_candidates_by_med", {}).get(med, [])
@@ -589,7 +733,26 @@ def _compute_wc_summary_uncached(
             meds_by_wc_pol[wc_pol.policy_number.upper()].append(med)
         else:
             resolved_wc_pol_no_by_med[med] = wc_cands[0] if wc_cands else ""
+
+        lnk = maps["link_by_med"].get(med)
+        lease_type = maps["lease_type_by_med"].get(med, "")
+        drivers_list = maps.get("drivers_by_med", {}).get(med, [])
+        active_driver_count = len(drivers_list)
+        wc_exempt_approved = bool(lnk and lnk.wc_exempt_approved)
+        comp = evaluate_wc_compliance(
+            has_wc_policy=(wc_pol is not None),
+            lease_type=lease_type,
+            active_driver_count=active_driver_count,
+            wc_exempt_approved=wc_exempt_approved,
+        )
+        if comp["is_missing"]:
             missing_wc_meds.append(med)
+        if comp["status"] == "EXEMPT_APPROVED":
+            exempt_approved_meds.append(med)
+        elif comp["status"] == "EXEMPT_ELIGIBLE":
+            exempt_eligible_meds.append(med)
+        elif comp["status"] == "EXEMPTION_VIOLATION":
+            violation_meds.append(med)
 
     policy_rows: list[dict] = []
     total_wc_annual = ZERO
@@ -622,16 +785,38 @@ def _compute_wc_summary_uncached(
         pol_no = resolved_wc_pol_no_by_med.get(med, "")
         wc_pol = wc_policy_by_num.get(pol_no) if pol_no else None
         pm = maps["active_pos_meds"].get(med)
+        lnk = maps["link_by_med"].get(med)
+        lease_type = maps["lease_type_by_med"].get(med, "")
+        drivers_list = maps.get("drivers_by_med", {}).get(med, [])
+        active_driver_count = len(drivers_list)
+        wc_exempt_approved = bool(lnk and lnk.wc_exempt_approved)
+        comp = evaluate_wc_compliance(
+            has_wc_policy=(wc_pol is not None),
+            lease_type=lease_type,
+            active_driver_count=active_driver_count,
+            wc_exempt_approved=wc_exempt_approved,
+        )
         allocation_rows.append(
             {
                 "medallion_no": med,
                 "owner_name": (pm.owner_name or "").strip() if pm else "",
-                "lease_type": maps["lease_type_by_med"].get(med, ""),
+                "lease_type": lease_type,
+                "active_driver_count": active_driver_count,
+                "drivers": drivers_list,
                 "wc_policy_no": pol_no,
                 "wc_policy": wc_pol,
                 "insured_name": wc_pol.insured_name if wc_pol else "",
                 "price_per_medallion": price_per_med_by_pol.get(pol_no, ZERO) if wc_pol else ZERO,
-                "is_missing": wc_pol is None,
+                "is_missing": comp["is_missing"],
+                "wc_compliance_status": comp["status"],
+                "wc_compliance_label": comp["label"],
+                "wc_compliance_reason": comp["reason"],
+                "is_exempt_approved": comp["status"] == "EXEMPT_APPROVED",
+                "is_exempt_eligible": comp["status"] == "EXEMPT_ELIGIBLE",
+                "is_exemption_violation": comp["is_violation"],
+                "wc_exempt_approved": wc_exempt_approved,
+                "wc_exempt_approved_at": lnk.wc_exempt_approved_at if lnk else None,
+                "wc_exempt_notes": lnk.wc_exempt_notes if lnk else "",
             }
         )
 
@@ -705,8 +890,17 @@ def _compute_wc_summary_uncached(
     filtered_allocations = allocation_rows
     filtered_due = due_rows
 
-    if (filter_mode or "").strip().lower() == "missing_wc":
+    f_mode = (filter_mode or "").strip().lower()
+    if f_mode == "missing_wc":
         filtered_allocations = [r for r in filtered_allocations if r["is_missing"]]
+    elif f_mode == "exempt":
+        filtered_allocations = [
+            r
+            for r in filtered_allocations
+            if r["is_exempt_approved"] or r["is_exempt_eligible"] or r["is_exemption_violation"]
+        ]
+    elif f_mode == "violation":
+        filtered_allocations = [r for r in filtered_allocations if r["is_exemption_violation"]]
 
     if q_low:
         filtered_policies = [
@@ -723,6 +917,7 @@ def _compute_wc_summary_uncached(
             or q_low in r["wc_policy_no"].lower()
             or q_low in r["owner_name"].lower()
             or q_low in r["insured_name"].lower()
+            or q_low in r["wc_compliance_label"].lower()
         ]
         filtered_due = [
             r
@@ -733,6 +928,8 @@ def _compute_wc_summary_uncached(
             or q_low in r["can_reason"].lower()
         ]
 
+    exemption_violation_rows = [r for r in allocation_rows if r["is_exemption_violation"]]
+
     return {
         "active_count": len(active_policies),
         "total_wc_annual": total_wc_annual,
@@ -740,6 +937,10 @@ def _compute_wc_summary_uncached(
         "fleet_medallions_count": len(fleet_meds),
         "missing_wc_medallions": missing_wc_meds,
         "missing_wc_count": len(missing_wc_meds),
+        "exempt_approved_count": len(exempt_approved_meds),
+        "exempt_eligible_count": len(exempt_eligible_meds),
+        "exemption_violation_count": len(violation_meds),
+        "exemption_violation_rows": exemption_violation_rows,
         "avg_per_medallion_annual": avg_per_med_annual,
         "avg_per_medallion_monthly": avg_per_med_monthly,
         "open_due_count": len(open_due_qs),
@@ -750,6 +951,104 @@ def _compute_wc_summary_uncached(
         "allocation_rows": filtered_allocations,
         "due_rows": filtered_due,
     }
+
+
+def get_wc_exemption_violation_summary() -> dict:
+    """
+    Lightweight query helper returning active medallions with an approved MOD 1-driver WC
+    exemption that are currently in violation (>=2 active drivers or lease_type != MOD).
+    """
+    try:
+        approved_links = list(
+            MedallionInsuranceLink.objects.filter(wc_exempt_approved=True).values(
+                "medallion_no", "wc_policy_no", "lease_type"
+            )
+        )
+        if not approved_links:
+            return {"violation_count": 0, "violated_medallions": []}
+
+        approved_meds = {lnk["medallion_no"].strip().upper(): lnk for lnk in approved_links if lnk["medallion_no"]}
+        med_list = list(approved_meds.keys())
+        active_wc_nums = set(
+            WorkersCompPolicy.objects.filter(is_active=True).values_list("policy_number", flat=True)
+        )
+        active_wc_nums = {p.upper() for p in active_wc_nums if p}
+
+        pos_med_map: dict[str, str] = {}
+        try:
+            with transaction.atomic():
+                for m_no, wp_no in (
+                    PosMedallion.objects.filter(
+                        medallion_no__in=med_list, status__iexact="ACTIVE"
+                    )
+                    .order_by("medallion_no", "-taxi_id")
+                    .values_list("medallion_no", "wcomp_policy")
+                ):
+                    mk = (m_no or "").strip().upper()
+                    if mk and mk not in pos_med_map:
+                        pos_med_map[mk] = (wp_no or "").strip().upper()
+        except DatabaseError:
+            pos_med_map = {}
+
+        driver_hacks_by_med: dict[str, set[str]] = defaultdict(set)
+        try:
+            with transaction.atomic():
+                for m_no, hk in PosDriverLeaseCard.objects.filter(
+                    medallion_no__in=med_list
+                ).values_list("medallion_no", "hack_license"):
+                    mk = (m_no or "").strip().upper()
+                    if mk:
+                        driver_hacks_by_med[mk].add(_norm_hack(hk) or str(len(driver_hacks_by_med[mk])))
+        except DatabaseError:
+            pass
+
+        lease_type_by_med: dict[str, str] = {}
+        try:
+            with transaction.atomic():
+                for m_no, hk, lt_txt in (
+                    PosDriver.objects.filter(
+                        medallion_no__in=med_list, status_id__in=(0, 1)
+                    )
+                    .order_by("status_id", "-driver_id")
+                    .values_list("medallion_no", "hack_license", "lease_type_txt")
+                ):
+                    mk = (m_no or "").strip().upper()
+                    if not mk:
+                        continue
+                    if mk not in driver_hacks_by_med:
+                        driver_hacks_by_med[mk].add(_norm_hack(hk) or str(len(driver_hacks_by_med[mk])))
+                    if mk not in lease_type_by_med and lt_txt:
+                        lease_type_by_med[mk] = normalize_lease_type(lt_txt)
+        except DatabaseError:
+            pass
+
+        violated: list[dict] = []
+        for med, lnk in sorted(approved_meds.items()):
+            if pos_med_map and med not in pos_med_map:
+                continue
+            pm_wc = pos_med_map.get(med, "")
+            lnk_wc = (lnk["wc_policy_no"] or "").strip().upper()
+            has_wc = bool((pm_wc and pm_wc in active_wc_nums) or (lnk_wc and lnk_wc in active_wc_nums))
+            lt = lease_type_by_med.get(med) or normalize_lease_type(lnk["lease_type"])
+            drv_cnt = len(driver_hacks_by_med.get(med, set()))
+            comp = evaluate_wc_compliance(
+                has_wc_policy=has_wc,
+                lease_type=lt,
+                active_driver_count=drv_cnt,
+                wc_exempt_approved=True,
+            )
+            if comp["is_violation"]:
+                violated.append(
+                    {
+                        "medallion_no": med,
+                        "active_driver_count": drv_cnt,
+                        "lease_type": lt,
+                        "reason": comp["reason"],
+                    }
+                )
+        return {"violation_count": len(violated), "violated_medallions": violated}
+    except Exception:  # noqa: BLE001
+        return {"violation_count": 0, "violated_medallions": []}
 
 
 # ============================================================================
@@ -764,6 +1063,9 @@ def _build_surcharge_medallion_board_base(
     """Uncached builder for the full Medallion-First Surcharges dataset."""
     exp_cutoff = today + timedelta(days=30)
     settings_obj = InsuranceSettings.get_solo()
+    compiled_keywords = compile_bekmans_keyword_patterns(
+        settings_obj.get_bekmans_surcharge_keywords()
+    )
     maps = bekmans_maps or _load_bekmans_insurance_maps()
 
     # Load all surcharges grouped by medallion
@@ -897,7 +1199,9 @@ def _build_surcharge_medallion_board_base(
         )
 
         raw_note = note_by_med.get(med, "")
-        parsed_note = parse_bekmans_surcharge_note(raw_note)
+        parsed_note = parse_bekmans_surcharge_note(
+            raw_note, _compiled_keywords=compiled_keywords
+        )
         bekmans_weekly = parsed_note["total_weekly"]
 
         # Cross-check status between Fleet 2.0 active surcharges and Bekman's lease note
@@ -981,11 +1285,26 @@ def _build_surcharge_medallion_board_base(
         if expiring_soon:
             kpis["expiring_soon_count"] += 1
 
+        liab_policy_no = (
+            (liab_pol.policy_number if liab_pol else "")
+            or maps.get("liab_policy_no_by_med", {}).get(med, "")
+        )
+        derived_liab_pol = (
+            (liab_pol.derived_policy if liab_pol else "")
+            or (
+                maps.get("liab_policy_candidates_by_med", {}).get(med, [""])[0]
+                if maps.get("liab_policy_candidates_by_med", {}).get(med)
+                else ""
+            )
+        )
+
         all_rows.append(
             {
                 "medallion_no": med,
                 "is_active_med": is_active_med,
                 "lease_type": eff_lt,
+                "liability_policy_no": liab_policy_no,
+                "derived_liability_policy": derived_liab_pol,
                 "drivers": drivers,
                 "carrier_surcharge_annual": carrier_surcharge_annual,
                 "carrier_surcharge_weekly": carrier_surcharge_weekly,
@@ -1075,6 +1394,8 @@ def build_surcharge_medallion_board(
             for r in filtered
             if q_low in r["medallion_no"].lower()
             or q_low in r["lease_type"].lower()
+            or q_low in r.get("liability_policy_no", "").lower()
+            or q_low in r.get("derived_liability_policy", "").lower()
             or q_low in r["raw_bekmans_note"].lower()
             or any(q_low in (d["name"].lower() + " " + d["hack"].lower()) for d in r["drivers"])
             or any(
@@ -1581,6 +1902,7 @@ def build_accidents_analytics(
     cause_filter: str = "",
     q: str = "",
     page_number: int = 1,
+    log_sort_fn=None,
 ) -> dict:
     """
     Dynamic Accidents Analytics replacing Accidents Summary & Accidents pivots via ORM aggregations.
@@ -1859,12 +2181,17 @@ def build_accidents_analytics(
         summary = _compute_analytics_summary()
 
     # 6. Paginated Accident Log (50/page)
-    paginator = Paginator(qs.order_by("-accident_datetime", "-id"), 50)
+    log_qs = qs.order_by("-accident_datetime", "-id")
+    log_sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
+    if log_sort_fn is not None:
+        log_qs, log_sort_state = log_sort_fn(log_qs)
+    paginator = Paginator(log_qs, 50)
     page_obj = paginator.get_page(page_number)
 
     return {
         **summary,
         "page_obj": page_obj,
+        "log_sort_state": log_sort_state,
     }
 
 

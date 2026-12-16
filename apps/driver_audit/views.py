@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 
 from apps.core.permissions import require_module_access
+from apps.core.sorting import apply_table_sort
 from apps.driver_audit.services import (
     ISSUE_FILTER_CHOICES,
     LEASE_TYPE_FILTER_CHOICES,
@@ -62,6 +63,28 @@ def driver_audit_dashboard(request):
         lease_type=lease_type,
     )
 
+    flagged_sorts = {
+        "driver": "driver_name",
+        "hack": "hack_license",
+        "medallion": "medallion_no",
+        "lease_type": "lease_type",
+        "charge": "amount",
+        "issue": "issue_reason",
+    }
+    covered_sorts = {
+        "driver": "driver_name",
+        "hack": "hack_license",
+        "medallion": "medallion_no",
+        "lease_type": "lease_type",
+        "charge": "amount",
+        "date_from": "date_from",
+    }
+
+    if tab == "covered":
+        filtered_covered, sort_state = apply_table_sort(filtered_covered, request, covered_sorts)
+    else:
+        filtered_flagged, sort_state = apply_table_sort(filtered_flagged, request, flagged_sorts)
+
     covered_paginator = Paginator(filtered_covered, COVERED_PAGE_SIZE)
     covered_page_obj = covered_paginator.get_page(request.GET.get("page"))
 
@@ -85,6 +108,7 @@ def driver_audit_dashboard(request):
         "covered_page_obj": covered_page_obj,
         "filtered_flagged_count": len(filtered_flagged),
         "filtered_covered_count": len(filtered_covered),
+        "sort_state": sort_state,
         "export_query_string": export_query_string,
     }
     return render(request, "driver_audit/dashboard.html", context)

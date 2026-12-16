@@ -3,6 +3,7 @@ from django.utils import timezone
 
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
+    HackUpSettings,
     HackUpVehicle,
     VehicleModel,
 )
@@ -133,3 +134,35 @@ class VehicleModelForm(forms.ModelForm):
     def clean_sort_order(self):
         val = self.cleaned_data.get("sort_order")
         return 0 if val is None else int(val)
+
+
+class HackUpSettingsForm(forms.ModelForm):
+    class Meta:
+        model = HackUpSettings
+        fields = [
+            "auto_notify_tif_on_wav_complete",
+            "default_hack_type",
+            "default_vehicle_type",
+            "notes",
+        ]
+        widgets = {
+            "auto_notify_tif_on_wav_complete": forms.CheckboxInput(
+                attrs={"class": "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"}
+            ),
+            "default_hack_type": forms.Select(
+                attrs={
+                    "class": "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                }
+            ),
+            "default_vehicle_type": forms.Select(
+                attrs={
+                    "class": "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                }
+            ),
+            "notes": forms.TextInput(
+                attrs={
+                    "class": "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900",
+                    "placeholder": "Optional internal note for Hack Ups workflow",
+                }
+            ),
+        }

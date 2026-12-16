@@ -1,6 +1,7 @@
 from collections import Counter
 from datetime import date
 
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from apps.hack_ups.models import MILESTONE_DEFINITIONS, HackUpVehicle
@@ -142,27 +143,25 @@ def filter_hack_up_rows(
 def get_hack_ups_kpis(as_of: date | None = None) -> dict:
     """
     Compute live Hack Ups KPI counts shared cleanly between /ops/hack-ups/ and /ops/.
+    Consolidated into a single SQL aggregate query.
     """
     today = as_of or timezone.localdate()
-    active_qs = HackUpVehicle.objects.filter(leased=False)
-
-    onsite_unreserved_count = active_qs.filter(hack_up=True, reserved=False).count()
-    onsite_reserved_count = active_qs.filter(hack_up=True, reserved=True).count()
-    overdue_appt_count = active_qs.filter(
-        hack_up=False,
-        tlc_appt_date__isnull=False,
-        tlc_appt_date__lt=today,
-    ).count()
-    active_pipeline_count = active_qs.count()
-    leased_count = HackUpVehicle.objects.filter(leased=True).count()
-
-    return {
-        "onsite_unreserved_count": onsite_unreserved_count,
-        "onsite_reserved_count": onsite_reserved_count,
-        "overdue_appt_count": overdue_appt_count,
-        "active_pipeline_count": active_pipeline_count,
-        "leased_count": leased_count,
-    }
+    agg = HackUpVehicle.objects.aggregate(
+        onsite_unreserved_count=Count("id", filter=Q(leased=False, hack_up=True, reserved=False)),
+        onsite_reserved_count=Count("id", filter=Q(leased=False, hack_up=True, reserved=True)),
+        overdue_appt_count=Count(
+            "id",
+            filter=Q(
+                leased=False,
+                hack_up=False,
+                tlc_appt_date__isnull=False,
+                tlc_appt_date__lt=today,
+            ),
+        ),
+        active_pipeline_count=Count("id", filter=Q(leased=False)),
+        leased_count=Count("id", filter=Q(leased=True)),
+    )
+    return {k: int(v or 0) for k, v in agg.items()}
 
 
 def serialize_vehicle_snapshot(vehicle: HackUpVehicle) -> dict:

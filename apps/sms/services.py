@@ -4,17 +4,19 @@ import math
 import os
 import re
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from urllib.parse import urlparse
 
 import requests
-from django.db import DatabaseError
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
 from apps.balances.services import normalize_lease_type
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
-from apps.pos_mirror.models import PosDriver, PosMedallion
+from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosMedallion
 from apps.sms.models import (
     ALLOWED_MMS_CONTENT_TYPES,
     MAX_SMS_LENGTH,
@@ -31,7 +33,7 @@ ALLOWED_MMS_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif"})
 MAX_MMS_FILES = 10
 MAX_MMS_TOTAL_BYTES = 5 * 1024 * 1024
 MERGE_TAG_PATTERN = re.compile(
-    r"\{(NAME|MEDALLION|INSPECTION|MILERUN|STATE_INSPECTION)\}",
+    r"\{(NAME|DRIVER_NAME|FULL_NAME|MEDALLION|HACK|LEASE_TYPE|INSPECTION|MILERUN|STATE_INSPECTION)\}",
     re.IGNORECASE,
 )
 
@@ -143,6 +145,43 @@ def sanitize_csv_cell(value) -> str:
     return text
 
 
+def clean_email(raw: str | None) -> str:
+    """Return a normalized valid email address or empty string."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    for candidate in re.split(r"[,\s;]+", text):
+        cleaned = candidate.strip().lower()
+        if not cleaned or "@" not in cleaned:
+            continue
+        try:
+            validate_email(cleaned)
+            return cleaned
+        except ValidationError:
+            continue
+    return ""
+
+
+def parse_eastern_schedule_datetime(raw: str | None) -> datetime | None:
+    """
+    Parse a datetime string (typically YYYY-MM-DDTHH:MM from datetime-local input)
+    in America/New_York Eastern Time and return an aware UTC datetime, or None if blank.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    normalized = cleaned.replace(" ", "T")
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError("Enter a valid scheduled date and time (Eastern Time).") from exc
+    if timezone.is_naive(parsed):
+        parsed = parsed.replace(tzinfo=EASTERN_TZ)
+    return parsed.astimezone(dt_timezone.utc)
+
+
 def clean_phone(raw) -> str:
     """
     Normalize US phone numbers to E.164 (+1XXXXXXXXXX).
@@ -185,21 +224,35 @@ def format_date_mmddyyyy(val: date | datetime | None) -> str:
     return val.strftime("%m/%d/%Y")
 
 
-def resolve_sms_template(template: str, driver: dict) -> str:
+def render_comms_template(template: str, driver: dict) -> str:
     """
-    Case-insensitive merge tag replacement:
-    {NAME}, {MEDALLION}, {INSPECTION}, {MILERUN}, {STATE_INSPECTION}.
-    Missing name falls back to "Driver"; missing dates fall back to "[No Date]".
+    Case-insensitive merge tag replacement across SMS and Driver Email:
+    {NAME}, {driver_name}, {FULL_NAME}, {MEDALLION}, {hack}, {lease_type},
+    {INSPECTION}, {MILERUN}, {STATE_INSPECTION}.
+    Missing names fall back to "Driver"; missing dates fall back to "[No Date]".
     """
-    name = (driver.get("name") or driver.get("first_name") or "").strip() or "Driver"
+    first = (driver.get("name") or driver.get("first_name") or "").strip()
+    full_name = (
+        driver.get("full_name")
+        or driver.get("driver_name")
+        or first
+        or ""
+    ).strip() or "Driver"
+    short_name = first or full_name or "Driver"
     medallion = (driver.get("medallion") or driver.get("medallion_no") or "").strip()
+    hack = (driver.get("hack_license") or driver.get("hack") or "").strip()
+    lease_type = (driver.get("lease_type") or driver.get("lease_type_txt") or "").strip()
     inspection = (driver.get("inspection") or "").strip() or "[No Date]"
     milerun = (driver.get("milerun") or "").strip() or "[No Date]"
     state_insp = (driver.get("state_inspection") or "").strip() or "[No Date]"
 
     mapping = {
-        "NAME": name,
+        "NAME": short_name,
+        "DRIVER_NAME": full_name,
+        "FULL_NAME": full_name,
         "MEDALLION": medallion,
+        "HACK": hack,
+        "LEASE_TYPE": lease_type,
         "INSPECTION": inspection,
         "MILERUN": milerun,
         "STATE_INSPECTION": state_insp,
@@ -209,6 +262,11 @@ def resolve_sms_template(template: str, driver: dict) -> str:
         return mapping[match.group(1).upper()]
 
     return MERGE_TAG_PATTERN.sub(_replace, template or "")
+
+
+def resolve_sms_template(template: str, driver: dict) -> str:
+    """Backward-compatible wrapper for SMS merge tag replacement."""
+    return render_comms_template(template, driver)
 
 
 def _parse_429_wait_seconds(headers, retry_count: int) -> int:
@@ -373,9 +431,99 @@ def parse_pasted_tokens(raw: str) -> list[str]:
     return result
 
 
+def _load_crm_email_map() -> dict[str, str]:
+    """Safely return {normalized_hack: cleaned_email} from CrmContact as email fallback."""
+    try:
+        from apps.crm.models import CrmContact
+
+        out: dict[str, str] = {}
+        for hack, raw_email in CrmContact.objects.exclude(email="").values_list(
+            "hack_license", "email"
+        ):
+            hack_norm = (hack or "").strip().upper()
+            cleaned = clean_email(raw_email)
+            if hack_norm and cleaned and hack_norm not in out:
+                out[hack_norm] = cleaned
+        return out
+    except (DatabaseError, ImportError):
+        return {}
+
+
+def _is_medallion_wav(med: PosMedallion) -> bool:
+    if getattr(med, "wav_accessible", False):
+        return True
+    try:
+        from apps.tif.services import TifSettings, is_wav_model
+
+        return bool(
+            is_wav_model(f"{med.maker or ''} {med.model or ''}", TifSettings.get_solo())
+        )
+    except (DatabaseError, ImportError):
+        model_text = f"{med.maker or ''} {med.model or ''}".lower()
+        return any(k in model_text for k in ("sienna", "transit", "nv200"))
+
+
+def _build_driver_row(
+    *,
+    med: PosMedallion,
+    med_key: str,
+    drv: PosDriver | None,
+    hack_clean: str,
+    driver_name: str,
+    status_id: int | None,
+    crm_email_map: dict[str, str],
+) -> dict:
+    first_name = (drv.first_name or "").strip() if drv else ""
+    full_name = (
+        ((drv.full_name or "").strip() or (drv.nickname or "").strip())
+        if drv
+        else ""
+    ) or (driver_name or "").strip() or "Driver"
+    if not first_name and full_name and full_name != "Driver":
+        first_name = full_name.split()[0]
+    name_for_merge = first_name or full_name.split()[0] or "Driver"
+    raw_phone = (drv.cell_phone or "").strip() if drv else ""
+    phone_clean = clean_phone(raw_phone)
+    bekmans_email = clean_email(drv.email if drv else "")
+    crm_email = crm_email_map.get(hack_clean, "") if hack_clean else ""
+    email_clean = bekmans_email or crm_email
+    email_source = "bekmans" if bekmans_email else ("crm" if crm_email else "")
+    lease_txt = (drv.lease_type_txt or "").strip() if drv else ""
+    tlc_insp_dt = med.tlc_inspection
+    tlc_insp_date = to_eastern(tlc_insp_dt).date() if tlc_insp_dt else None
+
+    return {
+        "medallion": med_key,
+        "medallion_no": med_key,
+        "hack": hack_clean,
+        "hack_license": hack_clean,
+        "name": name_for_merge,
+        "first_name": first_name,
+        "full_name": full_name,
+        "phone": phone_clean,
+        "raw_phone": raw_phone,
+        "email": email_clean,
+        "raw_email": ((drv.email or "").strip() if drv else "") or crm_email,
+        "email_source": email_source,
+        "status_id": status_id,
+        "role_label": "Primary" if status_id == 0 else ("Secondary" if status_id == 1 else "Driver"),
+        "lease_type": normalize_lease_type(lease_txt),
+        "lease_type_txt": lease_txt,
+        "is_wav": _is_medallion_wav(med),
+        "tlc_inspection_dt": tlc_insp_dt,
+        "tlc_inspection_date": tlc_insp_date,
+        "mile_run_date": med.mile_run,
+        "state_inspection_date": med.state_inspection,
+        "inspection": format_inspection_display(tlc_insp_dt),
+        "milerun": format_date_mmddyyyy(med.mile_run),
+        "state_inspection": format_date_mmddyyyy(med.state_inspection),
+    }
+
+
 def _load_active_medallion_and_driver_rows() -> list[dict]:
     """
-    Join active PosMedallion (status='ACTIVE' / status_id=0) with active PosDriver (status_id IN (0, 1)).
+    Join active PosMedallion (status='ACTIVE' / status_id=0) with active PosDriver (status_id IN (0, 1))
+    and supplement with active PosDriverLeaseCard rows (enriching phone/email from PosDriver + CrmContact).
     Never exposes raw driver_id or owner_id.
     """
     active_meds: dict[str, PosMedallion] = {}
@@ -387,49 +535,270 @@ def _load_active_medallion_and_driver_rows() -> list[dict]:
     if not active_meds:
         return []
 
+    crm_email_map = _load_crm_email_map()
     rows: list[dict] = []
+    seen_med_hack: set[tuple[str, str]] = set()
+    driver_by_hack: dict[str, PosDriver] = {}
+
     drivers = (
         PosDriver.objects.filter(status_id__in=[0, 1])
         .order_by("medallion_no", "status_id", "last_name", "first_name")
     )
     for drv in drivers:
+        hack_clean = (drv.hack_license or "").strip().upper()
+        if hack_clean and hack_clean not in driver_by_hack:
+            driver_by_hack[hack_clean] = drv
+
         med_key = (drv.medallion_no or "").strip().upper()
         med = active_meds.get(med_key)
         if med is None:
             continue
 
-        first_name = (drv.first_name or "").strip()
-        full_name = (drv.full_name or "").strip() or (drv.nickname or "").strip() or "Driver"
-        name_for_merge = first_name or full_name.split()[0] or "Driver"
-        hack_clean = (drv.hack_license or "").strip().upper()
-        phone_clean = clean_phone(drv.cell_phone)
-        tlc_insp_dt = med.tlc_inspection
-        tlc_insp_date = to_eastern(tlc_insp_dt).date() if tlc_insp_dt else None
-
-        rows.append(
-            {
-                "medallion": med_key,
-                "medallion_no": med_key,
-                "hack_license": hack_clean,
-                "name": name_for_merge,
-                "first_name": first_name,
-                "full_name": full_name,
-                "phone": phone_clean,
-                "raw_phone": (drv.cell_phone or "").strip(),
-                "status_id": drv.status_id,
-                "role_label": "Primary" if drv.status_id == 0 else "Secondary",
-                "lease_type": normalize_lease_type(drv.lease_type_txt),
-                "lease_type_txt": (drv.lease_type_txt or "").strip(),
-                "tlc_inspection_dt": tlc_insp_dt,
-                "tlc_inspection_date": tlc_insp_date,
-                "mile_run_date": med.mile_run,
-                "state_inspection_date": med.state_inspection,
-                "inspection": format_inspection_display(tlc_insp_dt),
-                "milerun": format_date_mmddyyyy(med.mile_run),
-                "state_inspection": format_date_mmddyyyy(med.state_inspection),
-            }
+        row = _build_driver_row(
+            med=med,
+            med_key=med_key,
+            drv=drv,
+            hack_clean=hack_clean,
+            driver_name=drv.full_name,
+            status_id=drv.status_id,
+            crm_email_map=crm_email_map,
         )
+        rows.append(row)
+        if hack_clean:
+            seen_med_hack.add((med_key, hack_clean))
+
+    # Supplement with active lease cards when a driver drives a medallion on lease card
+    # whose PosDriver.medallion_no did not already match that medallion.
+    lease_cards = list(
+        PosDriverLeaseCard.objects.filter(
+            status_id__in=[0, 1],
+            medallion_no__in=list(active_meds.keys()),
+        ).order_by("medallion_no", "status_id", "driver_name")
+    )
+    missing_hacks = {
+        (lc.hack_license or "").strip().upper()
+        for lc in lease_cards
+        if (lc.hack_license or "").strip()
+        and (lc.hack_license or "").strip().upper() not in driver_by_hack
+    }
+    if missing_hacks:
+        for drv in PosDriver.objects.filter(hack_license__in=list(missing_hacks)).order_by(
+            "status_id", "-driver_id"
+        ):
+            hk = (drv.hack_license or "").strip().upper()
+            if hk and hk not in driver_by_hack:
+                driver_by_hack[hk] = drv
+
+    for lc in lease_cards:
+        med_key = (lc.medallion_no or "").strip().upper()
+        hack_clean = (lc.hack_license or "").strip().upper()
+        med = active_meds.get(med_key)
+        if med is None or not hack_clean or (med_key, hack_clean) in seen_med_hack:
+            continue
+        drv = driver_by_hack.get(hack_clean)
+        rows.append(
+            _build_driver_row(
+                med=med,
+                med_key=med_key,
+                drv=drv,
+                hack_clean=hack_clean,
+                driver_name=lc.driver_name or "",
+                status_id=lc.status_id,
+                crm_email_map=crm_email_map,
+            )
+        )
+        seen_med_hack.add((med_key, hack_clean))
+
     return rows
+
+
+def _parse_spec_token_list(val) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        return parse_pasted_tokens(val)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in val:
+        cleaned = str(item or "").strip().upper()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def resolve_audience_recipients(
+    audience_spec: dict | None,
+    *,
+    channel: str = "sms",
+    today: date | None = None,
+) -> dict:
+    """
+    Unified live audience resolver querying active Bekman's pos_mirror + CrmContact fallback.
+    Supports SMS ("sms") and Email ("email") channels cleanly.
+
+    Supported audience_spec fields:
+      - mode: "entire_fleet" | "lease_type" | "wav_only" | "medallions" | "drivers" | "inspection_filter" | "lookup"
+      - lease_types: list[str] (or lease_type: str)
+      - medallions: list[str]
+      - driver_hacks: list[str]
+      - tokens: list[str] (mixed medallion/hack lookup)
+      - role: "ALL" | "PRIMARY" | "SECONDARY"
+      - due_filter: "" | "TLC_7D" | "MILE_14D" | "STATE_30D" | "OVERDUE"
+      - unpaid_only: bool
+      - wav_only: bool
+    """
+    spec = audience_spec if isinstance(audience_spec, dict) else {}
+    channel_norm = (channel or "sms").strip().lower()
+    mode = (spec.get("mode") or "entire_fleet").strip().lower()
+    if mode in ("all_fleet", "fleet"):
+        mode = "entire_fleet"
+
+    today_ny = today or eastern_today()
+    all_rows = _load_active_medallion_and_driver_rows()
+
+    role_norm = (spec.get("role") or "ALL").strip().upper()
+    due_norm = (spec.get("due_filter") or "").strip().upper()
+    unpaid_only = bool(spec.get("unpaid_only"))
+    wav_only = bool(spec.get("wav_only")) or mode == "wav_only"
+
+    lease_types_raw = spec.get("lease_types") or []
+    if isinstance(lease_types_raw, str):
+        lease_types_list = _parse_spec_token_list(lease_types_raw)
+    else:
+        lease_types_list = [str(x or "").strip().upper() for x in lease_types_raw if str(x or "").strip()]
+    single_lease = (spec.get("lease_type") or "").strip().upper()
+    if single_lease and single_lease not in lease_types_list:
+        lease_types_list.append(single_lease)
+    lease_set = {normalize_lease_type(lt) for lt in lease_types_list if lt}
+
+    med_list = _parse_spec_token_list(spec.get("medallions"))
+    hack_list = _parse_spec_token_list(spec.get("driver_hacks") or spec.get("hacks"))
+    token_list = _parse_spec_token_list(spec.get("tokens"))
+
+    if mode == "medallions" and not med_list and token_list:
+        med_list = token_list
+        token_list = []
+    if mode == "drivers" and not hack_list and token_list:
+        hack_list = token_list
+        token_list = []
+    if mode == "entire_fleet":
+        med_list = []
+        hack_list = []
+        token_list = []
+        lease_set = set()
+        role_norm = "ALL"
+        due_norm = ""
+        unpaid_only = False
+        wav_only = False
+
+    med_filter = set(med_list)
+    hack_filter = set(hack_list)
+    combined_tokens = token_list
+    unpaid_hacks = _get_latest_unpaid_hacks() if unpaid_only else set()
+
+    filtered: list[dict] = []
+    matched_meds: set[str] = set()
+    matched_hacks: set[str] = set()
+    matched_tokens: set[str] = set()
+
+    for row in all_rows:
+        if med_filter and row["medallion"] not in med_filter:
+            continue
+        if hack_filter and row["hack_license"] not in hack_filter:
+            continue
+        if combined_tokens:
+            if row["medallion"] in combined_tokens:
+                matched_tokens.add(row["medallion"])
+            elif row["hack_license"] and row["hack_license"] in combined_tokens:
+                matched_tokens.add(row["hack_license"])
+            else:
+                continue
+
+        if med_filter:
+            matched_meds.add(row["medallion"])
+        if hack_filter and row["hack_license"]:
+            matched_hacks.add(row["hack_license"])
+
+        if role_norm == "PRIMARY" and row["status_id"] != 0:
+            continue
+        if role_norm == "SECONDARY" and row["status_id"] != 1:
+            continue
+        if lease_set and normalize_lease_type(row["lease_type"]) not in lease_set:
+            continue
+        if wav_only and not row.get("is_wav"):
+            continue
+        if unpaid_only and row["hack_license"] not in unpaid_hacks:
+            continue
+
+        if due_norm == "TLC_7D":
+            d = row["tlc_inspection_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 7):
+                continue
+        elif due_norm == "MILE_14D":
+            d = row["mile_run_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 14):
+                continue
+        elif due_norm == "STATE_30D":
+            d = row["state_inspection_date"]
+            if d is None or not (0 <= (d - today_ny).days <= 30):
+                continue
+        elif due_norm == "OVERDUE":
+            dates = [
+                d
+                for d in (
+                    row["tlc_inspection_date"],
+                    row["mile_run_date"],
+                    row["state_inspection_date"],
+                )
+                if d is not None
+            ]
+            if not any(d < today_ny for d in dates):
+                continue
+
+        filtered.append(row)
+
+    unmatched: list[str] = []
+    if med_filter:
+        unmatched.extend([m for m in med_list if m not in matched_meds])
+    if hack_filter:
+        unmatched.extend([h for h in hack_list if h not in matched_hacks])
+    if combined_tokens:
+        unmatched.extend([t for t in combined_tokens if t not in matched_tokens])
+    unmatched = list(dict.fromkeys(unmatched))
+
+    recipients: list[dict] = []
+    missing_contact: list[dict] = []
+    seen_contact_keys: set = set()
+
+    for row in filtered:
+        if channel_norm == "email":
+            addr = (row.get("email") or "").strip().lower()
+            if not addr:
+                missing_contact.append(row)
+                continue
+            if addr in seen_contact_keys:
+                continue
+            seen_contact_keys.add(addr)
+            recipients.append(row)
+        else:
+            phone = (row.get("phone") or "").strip()
+            if not phone:
+                missing_contact.append(row)
+                continue
+            pair_key = (row["medallion"], phone)
+            if pair_key in seen_contact_keys:
+                continue
+            seen_contact_keys.add(pair_key)
+            recipients.append(row)
+
+    return {
+        "recipients": recipients,
+        "missing_contact": missing_contact,
+        "unmatched": unmatched,
+        "skipped_no_contact": len(missing_contact),
+        "total_matched": len(recipients),
+    }
 
 
 def _get_latest_unpaid_hacks() -> set[str]:
@@ -616,12 +985,90 @@ def get_upcoming_due_drivers(
     return results
 
 
+def promote_due_scheduled_sms_jobs(job_id: int | None = None) -> int:
+    """
+    Promote SCHEDULED SmsBatchJob rows whose scheduled_for <= now().
+    When refresh_recipients_at_send=True and audience_spec is populated,
+    rebuild PENDING recipients dynamically from live pos_mirror.
+    Returns count of jobs promoted.
+    """
+    now = timezone.now()
+    due_qs = SmsBatchJob.objects.filter(
+        status=SmsBatchJob.Status.SCHEDULED,
+        scheduled_for__lte=now,
+    ).order_by("scheduled_for", "id")
+    if job_id is not None:
+        due_qs = due_qs.filter(pk=job_id)
+
+    due_ids = list(due_qs.values_list("pk", flat=True))
+    promoted = 0
+    for jid in due_ids:
+        with transaction.atomic():
+            job = SmsBatchJob.objects.filter(pk=jid).first()
+            if (
+                job is None
+                or job.status != SmsBatchJob.Status.SCHEDULED
+                or not job.scheduled_for
+                or job.scheduled_for > timezone.now()
+            ):
+                continue
+
+            if job.refresh_recipients_at_send and job.audience_spec:
+                res = resolve_audience_recipients(job.audience_spec, channel="sms")
+                fresh_list = res["recipients"]
+                job.recipients.filter(status=SmsBatchRecipient.Status.PENDING).delete()
+                new_objs = [
+                    SmsBatchRecipient(
+                        job=job,
+                        medallion_no=item["medallion"],
+                        hack_license=item["hack_license"],
+                        driver_name=item["full_name"],
+                        phone=item["phone"],
+                        rendered_body=render_comms_template(job.message_template, item)[:MAX_SMS_LENGTH],
+                        media_urls=job.media_urls,
+                    )
+                    for item in fresh_list
+                ]
+                if new_objs:
+                    SmsBatchRecipient.objects.bulk_create(new_objs)
+                job.recipients_refreshed_at = timezone.now()
+                job.total_count = len(new_objs)
+                if not new_objs:
+                    job.status = SmsBatchJob.Status.COMPLETED
+                    job.finished_at = timezone.now()
+                    job.save(
+                        update_fields=[
+                            "status",
+                            "recipients_refreshed_at",
+                            "total_count",
+                            "finished_at",
+                        ]
+                    )
+                else:
+                    job.status = SmsBatchJob.Status.QUEUED
+                    job.save(
+                        update_fields=[
+                            "status",
+                            "recipients_refreshed_at",
+                            "total_count",
+                        ]
+                    )
+            else:
+                job.status = SmsBatchJob.Status.QUEUED
+                job.save(update_fields=["status"])
+            promoted += 1
+    return promoted
+
+
 def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
     """
-    Drain QUEUED or interrupted RUNNING SmsBatchJob rows oldest-first.
+    Promote due SCHEDULED jobs (with optional send-time audience refresh), then drain
+    QUEUED or interrupted RUNNING SmsBatchJob rows oldest-first.
     Respects cancel_requested mid-batch, re-checks AUTO dedup keys,
     writes SmsMessageLog per recipient, updates counters live, and paces sends.
     """
+    promote_due_scheduled_sms_jobs(job_id=job_id)
+
     config = JustCallSettings.get_solo()
 
     qs = SmsBatchJob.objects.filter(

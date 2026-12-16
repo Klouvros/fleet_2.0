@@ -11,6 +11,11 @@ from apps.core.time_utils import EASTERN_TZ, eastern_today
 ZERO = Decimal("0.00")
 HUNDRED = Decimal("100")
 
+DEFAULT_BEKMANS_SURCHARGE_KEYWORDS = (
+    "SURCHARGE, SURCAHRGE, SURCHAGE, EXTRA INS, INSURANCE SUR, "
+    "2 OR 3 DRIV, 2+ DRIV, MULTI-DRIV, PROBATION, MANAGER, PKD, BKD"
+)
+
 
 def normalize_medallion_excel(raw: str | None) -> str:
     """
@@ -79,6 +84,10 @@ class InsuranceSettings(models.Model):
     broker_commission_pct = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal("9.00")
     )
+    bekmans_surcharge_keywords = models.TextField(
+        blank=True,
+        default=DEFAULT_BEKMANS_SURCHARGE_KEYWORDS,
+    )
 
     last_liability_upload_at = models.DateTimeField(null=True, blank=True)
     last_wc_upload_at = models.DateTimeField(null=True, blank=True)
@@ -118,6 +127,18 @@ class InsuranceSettings(models.Model):
         if lt == "WKLY":
             return Decimal(self.base_rate_wkly)
         return Decimal(self.base_rate_default)
+
+    def get_bekmans_surcharge_keywords(self) -> list[str]:
+        raw = self.bekmans_surcharge_keywords or DEFAULT_BEKMANS_SURCHARGE_KEYWORDS
+        seen: set[str] = set()
+        terms: list[str] = []
+        for token in re.split(r"[,;\n\r]+", raw):
+            cleaned = re.sub(r"\s+", " ", (token or "").strip())
+            key = cleaned.upper()
+            if cleaned and key not in seen:
+                seen.add(key)
+                terms.append(cleaned)
+        return terms
 
     def __str__(self) -> str:
         return "Insurance Settings"
@@ -233,6 +254,16 @@ class MedallionInsuranceLink(models.Model):
     source = models.CharField(
         max_length=20, choices=Source.choices, default=Source.WORKBOOK
     )
+    wc_exempt_approved = models.BooleanField(default=False, db_index=True)
+    wc_exempt_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    wc_exempt_approved_at = models.DateTimeField(null=True, blank=True)
+    wc_exempt_notes = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

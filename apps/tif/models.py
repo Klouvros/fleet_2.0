@@ -35,6 +35,7 @@ class TifSettings(models.Model):
     )
     trip_threshold = models.PositiveIntegerField(default=750)
     missing_payment_grace_days = models.PositiveSmallIntegerField(default=75)
+    hack_up_payment_overdue_days = models.PositiveSmallIntegerField(default=60)
 
     # Annual Forecast defaults (all editable)
     operational_miss_rate_pct = models.DecimalField(

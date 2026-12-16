@@ -52,7 +52,7 @@
 
     <div class="overflow-x-auto">
         {% if ownership_sub == 'cap_table' %}
-            <table class="w-full divide-y divide-slate-200 text-sm">
+            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-2.5">Owner</th>
@@ -84,7 +84,7 @@
                 </tbody>
             </table>
         {% elif ownership_sub == 'distributions' %}
-            <table class="w-full divide-y divide-slate-200 text-sm">
+            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-4 py-2.5">Medallion</th>
@@ -127,7 +127,7 @@
                 </tfoot>
             </table>
         {% else %}
-            <table class="w-full divide-y divide-slate-200 text-sm">
+            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-4 py-2.5">Medallion</th>

@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with ws=weekly_series cd=curb_data %}
 <!-- Top Sub-Navigation & Actions Bar -->
 <div class="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
@@ -70,20 +71,20 @@
             <table class="w-full divide-y divide-slate-200 text-xs">
                 <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-3 py-2.5">Week</th>
-                        <th class="px-3 py-2.5">Dates</th>
-                        <th class="px-3 py-2.5">Src</th>
-                        <th class="px-3 py-2.5 text-right">Curb Net</th>
-                        <th class="px-3 py-2.5 text-right">Reimb</th>
-                        <th class="px-3 py-2.5 text-right">EZ/Tix</th>
+                        {% sort_th "Week" "week" th_class="px-3 py-2.5" %}
+                        {% sort_th "Dates" "date" th_class="px-3 py-2.5" %}
+                        {% sort_th "Src" "source" th_class="px-3 py-2.5" %}
+                        {% sort_th "Curb Net" "curb_net" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "Reimb" "reimb" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "EZ/Tix" "ez_tix" align="right" th_class="px-3 py-2.5 text-right" %}
                         <th class="px-3 py-2.5 text-right">Med Exp + Ovh</th>
                         <th class="px-3 py-2.5 text-right">Loans</th>
-                        <th class="px-3 py-2.5 text-right">Cash Flow</th>
-                        <th class="px-3 py-2.5 text-right">Net Profit</th>
-                        <th class="px-3 py-2.5 text-right">Meds</th>
-                        <th class="px-3 py-2.5 text-right">Lease/Med</th>
-                        <th class="px-3 py-2.5 text-right">CC/Med</th>
-                        <th class="px-3 py-2.5 text-right">YTD CF</th>
+                        {% sort_th "Cash Flow" "cash_flow" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "Net Profit" "net_profit" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "Meds" "meds" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "Lease/Med" "lease_per_med" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "CC/Med" "cc_per_med" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "YTD CF" "ytd_cf" align="right" th_class="px-3 py-2.5 text-right" %}
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">

@@ -16,10 +16,11 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
-from apps.core.cache_utils import invalidate_tif_cache
+from apps.core.cache_utils import invalidate_ops_dashboard_cache, invalidate_tif_cache
 from apps.core.models import AuditLog
 from apps.core.modules import has_module_access
 from apps.core.pagination import paginate_items
+from apps.core.sorting import apply_table_sort
 from apps.core.permissions import (
     require_module_access,
     require_tif_settings_access,
@@ -271,12 +272,26 @@ def _payments_tab_context(request) -> dict:
     else:
         pay_type = ""
 
+    qs, pay_sort_state = apply_table_sort(
+        qs,
+        request,
+        {
+            "date": "payment_date",
+            "medallion": "medallion_no",
+            "type": "payment_type",
+            "quarter": ("year", "quarter"),
+            "amount": "amount",
+            "ref": "bank_reference",
+            "recorded_by": "recorded_by__username",
+        },
+    )
     paginator = Paginator(qs, 50)
     page_obj = paginator.get_page(request.GET.get("page"))
     today_ny = eastern_today()
     cur_yr, cur_q = date_to_quarter(today_ny)
     return {
         "payments_page": page_obj,
+        "sort_state": pay_sort_state,
         "pay_search": q_search,
         "pay_type": pay_type,
         "pay_type_choices": TifPayment.PaymentType.choices,
@@ -373,12 +388,25 @@ def dashboard(request):
         if pill and pill != "all":
             export_params["pill"] = pill
 
+        rows, sort_state = apply_table_sort(
+            rows,
+            request,
+            {
+                "medallion": "enrollment.medallion_no",
+                "status": "enrollment.status",
+                "hack_up_date": "enrollment.initial_hack_up_date",
+                "app_sent": "enrollment.application_sent_date",
+                "hack_up_paid": "enrollment.hack_up_paid_amount",
+                "qtrs_used": "qtrs_used",
+            },
+        )
         tracker_pg = paginate_items(rows, request, per_page=50)
 
         context.update(
             {
                 "tracker_rows": tracker_pg["items"],
                 "tracker_pg": tracker_pg,
+                "sort_state": sort_state,
                 "q_search": q_search,
                 "status_filter": status_filter,
                 "active_pill": pill,
@@ -409,7 +437,22 @@ def dashboard(request):
                 quarter_options.append((f"{yr}Q{q}", f"Q{q} {yr}"))
 
         context["quarter_options"] = quarter_options
-        context.update(_build_trips_pace_context(t_year, t_qtr, today_ny, cfg))
+        trips_ctx = _build_trips_pace_context(t_year, t_qtr, today_ny, cfg)
+        trips_ctx["pace_rows"], trips_sort_state = apply_table_sort(
+            trips_ctx["pace_rows"],
+            request,
+            {
+                "medallion": "enrollment.medallion_no",
+                "model": "enrollment.vehicle_model",
+                "rate": "enrollment.expected_quarterly_rate",
+                "trips": "trips",
+                "projected": "projected",
+                "needed": "trips_needed",
+                "pace": "pace_sort",
+            },
+        )
+        trips_ctx["sort_state"] = trips_sort_state
+        context.update(trips_ctx)
     elif tab == "payments":
         context.update(_payments_tab_context(request))
     elif tab == "forecast":
@@ -1291,12 +1334,15 @@ def tif_settings_view(request):
                         "default_quarterly_rate": str(updated.default_quarterly_rate),
                         "trip_threshold": updated.trip_threshold,
                         "missing_payment_grace_days": updated.missing_payment_grace_days,
+                        "hack_up_payment_overdue_days": updated.hack_up_payment_overdue_days,
                         "operational_miss_rate_pct": str(updated.operational_miss_rate_pct),
                         "estimated_growth_rate_pct": str(updated.estimated_growth_rate_pct),
                         "retirement_years": str(updated.retirement_years),
                         "forecast_fleet_scope": updated.forecast_fleet_scope,
                     },
                 )
+            invalidate_tif_cache()
+            invalidate_ops_dashboard_cache()
             messages.success(request, "Saved TIF Payments settings.")
             return redirect("tif_settings:tif_settings")
     else:

@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with k=peters.kpis %}
 <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
     <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
@@ -69,11 +70,11 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Driver / Hack</th>
-                    <th class="px-4 py-2.5">Medallion &amp; Role</th>
-                    <th class="px-4 py-2.5 text-right">Baseline &rarr; Total</th>
-                    <th class="px-4 py-2.5 text-right">New Accidents</th>
-                    <th class="px-4 py-2.5">Status &amp; Notes</th>
+                    {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
+                    {% sort_th "Medallion & Role" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Baseline -> Total" "total" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "New Accidents" "new_accidents" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Status & Notes" "status" th_class="px-4 py-2.5" %}
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
                 </tr>
             </thead>

@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 <div id="dr-queue-panel"
      {% if active_tab == 'open' %}
          hx-get="{{ live_refresh_url }}"
@@ -37,16 +38,16 @@
                 <table class="min-w-full divide-y divide-slate-200 text-left">
                     <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
-                            <th class="px-3 py-2.5">Submitted</th>
-                            <th class="px-3 py-2.5">Medallion</th>
-                            <th class="px-3 py-2.5">Type &amp; Drivers</th>
+                            {% sort_th "Submitted" "submitted" th_class="px-3 py-2.5" %}
+                            {% sort_th "Medallion" "medallion" th_class="px-3 py-2.5" %}
+                            {% sort_th "Type & Drivers" "type" th_class="px-3 py-2.5" %}
                             <th class="px-3 py-2.5">Net +/-</th>
                             <th class="px-3 py-2.5">Timing</th>
-                            <th class="px-3 py-2.5">MVR Paid</th>
-                            <th class="px-2 py-2.5 text-center">Bekman's Rate Card</th>
-                            <th class="px-2 py-2.5 text-center">Curb</th>
-                            <th class="px-2 py-2.5 text-center">Charged</th>
-                            <th class="px-2 py-2.5 text-center">INS</th>
+                            {% sort_th "MVR Paid" "mvr" th_class="px-3 py-2.5" %}
+                            {% sort_th "Bekman's Rate Card" "bekmans" align="center" th_class="px-2 py-2.5 text-center" %}
+                            {% sort_th "Curb" "curb" align="center" th_class="px-2 py-2.5 text-center" %}
+                            {% sort_th "Charged" "charged" align="center" th_class="px-2 py-2.5 text-center" %}
+                            {% sort_th "INS" "ins" align="center" th_class="px-2 py-2.5 text-center" %}
                             <th class="px-3 py-2.5">Notes</th>
                             <th class="px-3 py-2.5 text-right">Actions</th>
                         </tr>
@@ -66,13 +67,13 @@
                     </div>
                     <div class="flex items-center gap-2">
                         {% if page_obj.has_previous %}
-                            <a href="?{{ filter_qs }}&page={{ page_obj.previous_page_number }}"
+                            <a href="?{{ filter_qs }}&page={{ page_obj.previous_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
                                 Previous
                             </a>
                         {% endif %}
                         {% if page_obj.has_next %}
-                            <a href="?{{ filter_qs }}&page={{ page_obj.next_page_number }}"
+                            <a href="?{{ filter_qs }}&page={{ page_obj.next_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
                                 Next
                             </a>

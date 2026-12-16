@@ -283,3 +283,40 @@ class HackUpVehicle(models.Model):
     def __str__(self) -> str:
         label = self.medallion_no or "Unassigned"
         return f"{label} ({self.vehicle_summary})"
+
+
+class HackUpSettings(models.Model):
+    """Singleton (pk=1) for Admin-editable Hack Ups workflow defaults & TIF notification behavior."""
+
+    auto_notify_tif_on_wav_complete = models.BooleanField(default=True)
+    default_hack_type = models.CharField(
+        max_length=20,
+        choices=HackUpVehicle.HackType.choices,
+        default=HackUpVehicle.HackType.NEW_CAR,
+    )
+    default_vehicle_type = models.CharField(
+        max_length=10,
+        choices=HackUpVehicle.VehicleType.choices,
+        default=HackUpVehicle.VehicleType.WAV,
+    )
+    notes = models.CharField(max_length=255, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "Hack Up Settings"
+        verbose_name_plural = "Hack Up Settings"
+
+    @classmethod
+    def get_solo(cls) -> "HackUpSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self) -> str:
+        return "Hack Up Settings"

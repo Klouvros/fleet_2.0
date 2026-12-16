@@ -1270,3 +1270,247 @@ def test_sync_accidents_from_bekmans_zero_duplicate_upgrade_watch_list_and_rbac(
         seeded_pos_mirror.commit()
 
 
+@pytest.mark.django_db
+def test_wc_mod_exemption_and_hard_violation_flag(client, seeded_pos_mirror):
+    from apps.csuite.services import get_csuite_medallion_ops_scorecard_summary
+    from apps.insurance.services import (
+        compute_wc_summary,
+        evaluate_wc_compliance,
+        get_wc_exemption_violation_summary,
+    )
+
+    su = _make_user("wc_ex_su", "Admin", is_superuser=True, has_finance_access=True)
+    fin_non_admin = _make_user(
+        "wc_fin_only",
+        "Operations",
+        has_finance_access=True,
+        module_levels={"insurance_finance": ACCESS_EDIT},
+    )
+    ops_admin = _make_user(
+        "wc_ops_admin",
+        "Admin",
+        has_finance_access=False,
+        module_levels={"insurance_ops": ACCESS_EDIT},
+    )
+
+    # Pure compliance evaluator edge cases
+    assert evaluate_wc_compliance(
+        has_wc_policy=True, lease_type="DOV", active_driver_count=2, wc_exempt_approved=False
+    )["status"] == "COVERED"
+    assert evaluate_wc_compliance(
+        has_wc_policy=False, lease_type="MOD", active_driver_count=1, wc_exempt_approved=False
+    )["status"] == "EXEMPT_ELIGIBLE"
+    assert evaluate_wc_compliance(
+        has_wc_policy=False, lease_type="MOD", active_driver_count=1, wc_exempt_approved=True
+    )["status"] == "EXEMPT_APPROVED"
+    viol_eval = evaluate_wc_compliance(
+        has_wc_policy=False, lease_type="MOD", active_driver_count=2, wc_exempt_approved=True
+    )
+    assert viol_eval["status"] == "EXEMPTION_VIOLATION"
+    assert viol_eval["is_violation"] is True
+    assert "2 active drivers" in viol_eval["reason"]
+
+    # Seed active WC policy for 2B14 only, leaving 1A32 uncovered, and configure 1A32 as MOD + 1 driver
+    WorkersCompPolicy.objects.create(
+        policy_number="WC9900",
+        insured_name="Test WC Policy",
+        annual_premium=Decimal("2400.00"),
+    )
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "UPDATE pos_mirror.pos_medallions SET wcomp_policy = 'WC9900' WHERE medallion_no = '2B14';"
+            )
+            cur.execute(
+                "UPDATE pos_mirror.pos_medallions SET wcomp_policy = '' WHERE medallion_no = '1A32';"
+            )
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no = '1A32';"
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (card_dated, medallion_no, hack_license, driver_name, dr_lic, status_id, synced_at)
+                VALUES (NOW(), '1A32', '5410001', 'Marcus Alvarez', 'DL1', 0, NOW())
+                """
+            )
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET lease_type_txt = 'MOD' WHERE medallion_no = '1A32' OR hack_license = '5410001';"
+            )
+        seeded_pos_mirror.commit()
+
+        # Before approval -> EXEMPT_ELIGIBLE still counts as missing WC
+        wc0 = compute_wc_summary()
+        row0 = next(r for r in wc0["allocation_rows"] if r["medallion_no"] == "1A32")
+        assert row0["wc_compliance_status"] == "EXEMPT_ELIGIBLE"
+        assert row0["is_missing"] is True
+
+        approve_url = reverse("insurance:wc_exemption_approve", kwargs={"medallion_no": "1A32"})
+        revoke_url = reverse("insurance:wc_exemption_revoke", kwargs={"medallion_no": "1A32"})
+
+        # Non-Admin Finance Edit and Non-Finance Admin both receive 403
+        client.force_login(fin_non_admin)
+        assert client.post(approve_url, {}).status_code == 403
+        client.force_login(ops_admin)
+        assert client.post(approve_url, {}).status_code == 403
+
+        # Superuser + Finance Gate approves 1A32
+        client.force_login(su)
+        resp_app = client.post(approve_url, {"wc_exempt_notes": "Verified single MOD driver"})
+        assert resp_app.status_code == 302
+        lnk = MedallionInsuranceLink.objects.get(medallion_no="1A32")
+        assert lnk.wc_exempt_approved is True
+        assert lnk.wc_exempt_approved_by == su
+
+        wc1 = compute_wc_summary()
+        row1 = next(r for r in wc1["allocation_rows"] if r["medallion_no"] == "1A32")
+        assert row1["wc_compliance_status"] == "EXEMPT_APPROVED"
+        assert row1["is_missing"] is False
+        assert "1A32" not in wc1["missing_wc_medallions"]
+
+        matrix1 = build_medallion_reconciliation_matrix()
+        m_row1 = next(r for r in matrix1["rows"] if r["medallion_no"] == "1A32")
+        assert m_row1["wc_exempt_ok"] is True
+        assert m_row1["missing_wc_policy"] is False
+
+        # Adding a 2nd active driver triggers HARD RED EXEMPTION_VIOLATION everywhere!
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (card_dated, medallion_no, hack_license, driver_name, dr_lic, status_id, synced_at)
+                VALUES (NOW(), '1A32', '5760683', 'Jane Second', 'DL2', 1, NOW())
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        from apps.core.cache_utils import invalidate_csuite_cache, invalidate_insurance_cache, invalidate_ops_dashboard_cache
+        invalidate_insurance_cache()
+        invalidate_csuite_cache()
+        invalidate_ops_dashboard_cache()
+
+        wc2 = compute_wc_summary()
+        assert wc2["exemption_violation_count"] == 1
+        row2 = next(r for r in wc2["allocation_rows"] if r["medallion_no"] == "1A32")
+        assert row2["wc_compliance_status"] == "EXEMPTION_VIOLATION"
+        assert row2["is_exemption_violation"] is True
+        assert row2["is_missing"] is True
+
+        assert get_wc_exemption_violation_summary()["violation_count"] == 1
+        matrix2 = build_medallion_reconciliation_matrix()
+        m_row2 = next(r for r in matrix2["rows"] if r["medallion_no"] == "1A32")
+        assert m_row2["wc_exemption_violation"] is True
+        assert get_csuite_medallion_ops_scorecard_summary()["total_gaps"] >= 1
+
+        # /ops/ surfaces red MOD WC Exemption Violations card
+        ops_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+        assert "MOD WC Exemption Violations" in ops_html
+        assert "1A32" in ops_html
+
+        # Revoke clears exemption
+        assert client.post(revoke_url, {}).status_code == 302
+        lnk.refresh_from_db()
+        assert lnk.wc_exempt_approved is False
+        assert get_wc_exemption_violation_summary()["violation_count"] == 0
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no = '1A32';")
+        seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_surcharge_policy_display_search_and_editable_keywords(client, seeded_pos_mirror):
+    from apps.insurance.services import build_surcharge_medallion_board
+
+    ops_admin = _make_user(
+        "ins_kw_ops_admin",
+        "Admin",
+        has_finance_access=False,
+        module_levels={"insurance_ops": ACCESS_EDIT},
+    )
+    fin_admin = _make_user(
+        "ins_kw_fin_admin",
+        "Admin",
+        is_superuser=True,
+        has_finance_access=True,
+    )
+
+    # Create liability policy & link on 1A32
+    LiabilityPolicy.objects.create(
+        derived_policy="CAP-POL123",
+        policy_number="CAP-POL123456",
+        medallion_no="1A32",
+        insured_name="Alpha Medallion Corp",
+        lease_type="DOV",
+        annual_premium=Decimal("10671.00"),
+        is_active=True,
+    )
+    MedallionInsuranceLink.objects.update_or_create(
+        medallion_no="1A32",
+        defaults={
+            "liability_policy_no": "CAP-POL123456",
+            "bekmans_lease_note": "DRIVER CHARGED $45 SAFETY+FEE WEEKLY",
+            "lease_type": "DOV",
+        },
+    )
+
+    # Search by full liability policy number finds 1A32 cleanly & board exposes policy number
+    board = build_surcharge_medallion_board(query="CAP-POL123")
+    meds = [r["medallion_no"] for r in board["rows"]]
+    assert "1A32" in meds
+    row_1a32 = next(r for r in board["rows"] if r["medallion_no"] == "1A32")
+    assert "CAP-POL123" in row_1a32["liability_policy_no"]
+
+    # Non-Finance Admin accesses /ops/settings/insurance/ -> Finance section hidden, keywords editable!
+    client.force_login(ops_admin)
+    resp_settings = client.get(reverse("insurance_admin_settings"))
+    assert resp_settings.status_code == 200
+    settings_html = resp_settings.content.decode("utf-8")
+    assert "Bekman&#x27;s Lease-Note Surcharge Keywords" in settings_html or "Bekman's Lease-Note Surcharge Keywords" in settings_html
+    assert 'name="base_rate_mod"' not in settings_html
+
+    # Non-Finance Admin gets 403 if trying to submit Finance rates section
+    assert (
+        client.post(
+            reverse("insurance_admin_settings"),
+            {"section": "finance", "base_rate_mod": "5000.00"},
+        ).status_code
+        == 403
+    )
+
+    # Non-Finance Admin saves custom keyword with special regex chars ('SAFETY+FEE') safely via re.escape()
+    save_kw = client.post(
+        reverse("insurance_admin_settings"),
+        {
+            "section": "keywords",
+            "bekmans_surcharge_keywords": "SURCHARGE, SAFETY+FEE, EXTRA INS",
+        },
+        follow=True,
+    )
+    assert save_kw.status_code == 200
+    assert "SAFETY+FEE" in InsuranceSettings.get_solo().get_bekmans_surcharge_keywords()
+
+    # Custom keyword now parses "$45 SAFETY+FEE" cleanly
+    parsed = parse_bekmans_surcharge_note("DRIVER CHARGED $45 SAFETY+FEE WEEKLY")
+    assert parsed["detected"] is True
+    assert parsed["total_weekly"] == Decimal("45.00")
+
+    # Live sample note tester endpoint returns JSON cleanly
+    test_resp = client.post(
+        reverse("insurance_test_surcharge_note"),
+        {"sample_note": "$45 SAFETY+FEE", "format": "json"},
+    )
+    assert test_resp.status_code == 200
+    assert test_resp.json()["total_weekly"] == "45.00"
+
+    # Superuser with Finance access sees Finance base rates section AND Surcharges Ops board renders policy #
+    client.force_login(fin_admin)
+    assert 'name="base_rate_mod"' in client.get(reverse("insurance_admin_settings")).content.decode("utf-8")
+    ops_board_html = client.get(
+        reverse("insurance:ops_dashboard"), {"tab": "surcharges", "q": "CAP-POL123"}
+    ).content.decode("utf-8")
+    assert "1A32" in ops_board_html
+    assert "CAP-POL123" in ops_board_html
+
+
+

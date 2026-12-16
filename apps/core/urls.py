@@ -2,6 +2,8 @@ from django.urls import include, path
 from django.views.generic import RedirectView
 
 from apps.core import views
+from apps.hack_ups import views as hack_up_views
+from apps.insurance import views as insurance_views
 
 urlpatterns = [
     path("", views.ops_dashboard, name="ops_dashboard"),
@@ -11,10 +13,18 @@ urlpatterns = [
     path("staff/<int:user_id>/reset-password/", views.staff_reset_password, name="staff_reset_password"),
     path("staff/<int:user_id>/toggle-active/", views.staff_toggle_active, name="staff_toggle_active"),
     path("account/password/", views.account_password_change, name="account_password_change"),
+    path("settings/", views.settings_hub, name="settings_hub"),
+    path("settings/users/", RedirectView.as_view(pattern_name="staff_directory", permanent=False), name="settings_users_redirect"),
+    path("settings/dashboard/", views.dashboard_settings_view, name="dashboard_settings"),
+    path("settings/operations/", views.operations_settings_view, name="operations_settings"),
+    path("settings/hack-ups/", hack_up_views.hack_up_settings_view, name="hack_up_admin_settings"),
+    path("settings/insurance/", insurance_views.insurance_admin_settings_view, name="insurance_admin_settings"),
+    path("settings/insurance/test-note/", insurance_views.test_bekmans_surcharge_note_view, name="insurance_test_surcharge_note"),
     path("settings/vehicle-models/", include("apps.hack_ups.settings_urls")),
     path("settings/slack/", include("apps.check_ins.settings_urls")),
     path("settings/curb/", include("apps.driver_requests.settings_urls")),
     path("settings/justcall/", include("apps.sms.settings_urls")),
+    path("settings/driver-email/", include("apps.sms.driver_email_settings_urls")),
     path("settings/tif/", include("apps.tif.settings_urls")),
     path("settings/crm/", include("apps.crm.settings_urls")),
     path("settings/", include("apps.notifications.urls")),

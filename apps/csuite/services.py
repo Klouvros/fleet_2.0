@@ -1667,15 +1667,21 @@ def _build_medallion_reconciliation_matrix_base(
     liab_by_derived: dict[str, object] = {}
     wc_by_policy: dict[str, object] = {}
     ins_link_by_med: dict[str, object] = {}
+    wc_driver_hacks_by_med: dict[str, set[str]] = defaultdict(set)
+    wc_lease_type_by_med: dict[str, str] = {}
     has_loaded_liab = False
     has_loaded_wc = False
+    evaluate_wc_fn = None
     try:
         from apps.insurance.models import (
             LiabilityPolicy,
             MedallionInsuranceLink,
             WorkersCompPolicy,
             normalize_derived_policy,
+            normalize_lease_type,
         )
+        from apps.insurance.services import evaluate_wc_compliance as evaluate_wc_fn
+        from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard
 
         with transaction.atomic():
             for lp in LiabilityPolicy.objects.filter(is_active=True):
@@ -1688,8 +1694,25 @@ def _build_medallion_reconciliation_matrix_base(
                 wc_by_policy[wp.policy_number.upper()] = wp
             for lnk in MedallionInsuranceLink.objects.all():
                 ins_link_by_med[lnk.medallion_no.upper()] = lnk
+            for m_no, hk in PosDriverLeaseCard.objects.values_list("medallion_no", "hack_license"):
+                mk = (m_no or "").strip().upper()
+                if mk:
+                    wc_driver_hacks_by_med[mk].add((hk or "").strip().upper() or f"_IDX_{len(wc_driver_hacks_by_med[mk])}")
+            for m_no, hk, lt_txt in (
+                PosDriver.objects.filter(status_id__in=(0, 1))
+                .order_by("status_id", "-driver_id")
+                .values_list("medallion_no", "hack_license", "lease_type_txt")
+            ):
+                mk = (m_no or "").strip().upper()
+                if not mk:
+                    continue
+                if mk not in wc_driver_hacks_by_med:
+                    wc_driver_hacks_by_med[mk].add((hk or "").strip().upper() or f"_IDX_{len(wc_driver_hacks_by_med[mk])}")
+                if mk not in wc_lease_type_by_med and lt_txt:
+                    wc_lease_type_by_med[mk] = normalize_lease_type(lt_txt)
     except Exception:  # noqa: BLE001
         normalize_derived_policy = lambda s: (s or "").strip().upper()[:10]  # noqa: E731
+        normalize_lease_type = lambda s: (s or "").strip().upper()[:30]  # noqa: E731
 
     # Anchor universe: active Bekman's medallions + departed medallions with open loans or open TIF
     departed_with_open: set[str] = set()
@@ -1725,6 +1748,8 @@ def _build_medallion_reconciliation_matrix_base(
         "departed_open_records": 0,
         "missing_liability_policy": 0,
         "missing_wc_policy": 0,
+        "wc_exemption_violation": 0,
+        "wc_exempt_approved": 0,
         "has_loaded_insurance": bool(has_loaded_liab or has_loaded_wc),
         "unassigned_vehicle_loans": len(unassigned_vehicle_loans),
         "rows_with_gaps": 0,
@@ -1774,7 +1799,23 @@ def _build_medallion_reconciliation_matrix_base(
         resolved_wc_pol = wc_by_policy.get(pm_wc_pol) or wc_by_policy.get(link_wc_pol)
 
         missing_liability_policy = bool(is_active_pos and has_loaded_liab and resolved_liab_pol is None)
-        missing_wc_policy = bool(is_active_pos and has_loaded_wc and resolved_wc_pol is None)
+        eff_lt = wc_lease_type_by_med.get(med) or (normalize_lease_type(ins_link.lease_type) if ins_link else "")
+        wc_drv_count = len(wc_driver_hacks_by_med.get(med, set()))
+        wc_exempt_approved = bool(ins_link and ins_link.wc_exempt_approved)
+        if evaluate_wc_fn is not None:
+            wc_comp = evaluate_wc_fn(
+                has_wc_policy=(resolved_wc_pol is not None),
+                lease_type=eff_lt,
+                active_driver_count=wc_drv_count,
+                wc_exempt_approved=wc_exempt_approved,
+            )
+            wc_exempt_ok = bool(wc_comp["status"] == "EXEMPT_APPROVED")
+            wc_exemption_violation = bool(is_active_pos and wc_comp["is_violation"])
+            missing_wc_policy = bool(is_active_pos and has_loaded_wc and wc_comp["is_missing"])
+        else:
+            wc_exempt_ok = False
+            wc_exemption_violation = False
+            missing_wc_policy = bool(is_active_pos and has_loaded_wc and resolved_wc_pol is None)
 
         # Gap flags
         dist_needs_setup = bool(is_active_pos and (dist is None or not dist.is_active or dist.needs_setup))
@@ -1827,7 +1868,9 @@ def _build_medallion_reconciliation_matrix_base(
             gap_labels.append("Departed w/ Open Records")
         if missing_liability_policy:
             gap_labels.append("Missing Liability Policy")
-        if missing_wc_policy:
+        if wc_exemption_violation:
+            gap_labels.append("WC Exemption Violated")
+        elif missing_wc_policy:
             gap_labels.append("Missing WC Policy")
 
         has_any_gap = bool(gap_labels)
@@ -1856,6 +1899,10 @@ def _build_medallion_reconciliation_matrix_base(
             counts["departed_open_records"] += 1
         if missing_liability_policy:
             counts["missing_liability_policy"] += 1
+        if wc_exemption_violation:
+            counts["wc_exemption_violation"] += 1
+        if wc_exempt_ok and is_active_pos:
+            counts["wc_exempt_approved"] += 1
         if missing_wc_policy:
             counts["missing_wc_policy"] += 1
         if has_any_gap:
@@ -1883,6 +1930,8 @@ def _build_medallion_reconciliation_matrix_base(
                 "is_contract_exempt": is_contract_exempt,
                 "liability_policy": resolved_liab_pol,
                 "wc_policy": resolved_wc_pol,
+                "wc_exempt_ok": wc_exempt_ok,
+                "wc_exemption_violation": wc_exemption_violation,
                 "missing_liability_policy": missing_liability_policy,
                 "missing_wc_policy": missing_wc_policy,
                 "dist_needs_setup": dist_needs_setup,
@@ -2069,16 +2118,22 @@ def get_csuite_medallion_ops_scorecard_summary() -> dict:
         liab_meds: set[str] = set()
         liab_derived: set[str] = set()
         wc_policies: set[str] = set()
-        ins_links: dict[str, tuple[str, str]] = {}
+        ins_links: dict[str, tuple[str, str, bool, str]] = {}
+        wc_drv_hacks: dict[str, set[str]] = defaultdict(set)
+        wc_lt_map: dict[str, str] = {}
         has_loaded_liab = False
         has_loaded_wc = False
+        evaluate_wc_score = None
         try:
             from apps.insurance.models import (
                 LiabilityPolicy,
                 MedallionInsuranceLink,
                 WorkersCompPolicy,
                 normalize_derived_policy,
+                normalize_lease_type as norm_lt_fn,
             )
+            from apps.insurance.services import evaluate_wc_compliance as evaluate_wc_score
+            from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard
 
             for dp, lm in LiabilityPolicy.objects.filter(is_active=True).values_list(
                 "derived_policy", "medallion_no"
@@ -2094,14 +2149,33 @@ def get_csuite_medallion_ops_scorecard_summary() -> dict:
                 has_loaded_wc = True
                 if wp:
                     wc_policies.add(wp.upper())
-            for lm, lp_no, wp_no in MedallionInsuranceLink.objects.values_list(
-                "medallion_no", "liability_policy_no", "wc_policy_no"
+            for lm, lp_no, wp_no, ex_app, lnk_lt in MedallionInsuranceLink.objects.values_list(
+                "medallion_no", "liability_policy_no", "wc_policy_no", "wc_exempt_approved", "lease_type"
             ):
                 if lm:
                     ins_links[lm.upper()] = (
                         (lp_no or "").strip().upper(),
                         (wp_no or "").strip().upper(),
+                        bool(ex_app),
+                        norm_lt_fn(lnk_lt),
                     )
+            if has_loaded_wc and any(v[2] for v in ins_links.values()):
+                for m_no, hk in PosDriverLeaseCard.objects.values_list("medallion_no", "hack_license"):
+                    mk = (m_no or "").strip().upper()
+                    if mk:
+                        wc_drv_hacks[mk].add((hk or "").strip().upper() or f"_IDX_{len(wc_drv_hacks[mk])}")
+                for m_no, hk, lt_txt in (
+                    PosDriver.objects.filter(status_id__in=(0, 1))
+                    .order_by("status_id", "-driver_id")
+                    .values_list("medallion_no", "hack_license", "lease_type_txt")
+                ):
+                    mk = (m_no or "").strip().upper()
+                    if not mk:
+                        continue
+                    if mk not in wc_drv_hacks:
+                        wc_drv_hacks[mk].add((hk or "").strip().upper() or f"_IDX_{len(wc_drv_hacks[mk])}")
+                    if mk not in wc_lt_map and lt_txt:
+                        wc_lt_map[mk] = norm_lt_fn(lt_txt)
         except Exception:  # noqa: BLE001
             normalize_derived_policy = lambda s: (s or "").strip().upper()[:10]  # noqa: E731
 
@@ -2126,7 +2200,7 @@ def get_csuite_medallion_ops_scorecard_summary() -> dict:
                     tif_missing_wav += 1
             if has_loaded_liab:
                 pm_liab = normalize_derived_policy(ins_pol) if ins_pol else ""
-                lnk_liab = ins_links.get(med, ("", ""))[0]
+                lnk_liab = ins_links.get(med, ("", "", False, ""))[0]
                 if not (
                     (pm_liab and pm_liab in liab_derived)
                     or (lnk_liab and lnk_liab in liab_derived)
@@ -2134,8 +2208,19 @@ def get_csuite_medallion_ops_scorecard_summary() -> dict:
                 ):
                     missing_liability_policy += 1
             if has_loaded_wc:
-                lnk_wc = ins_links.get(med, ("", ""))[1]
-                if not ((wc_pol and wc_pol in wc_policies) or (lnk_wc and lnk_wc in wc_policies)):
+                lnk_info = ins_links.get(med, ("", "", False, ""))
+                lnk_wc = lnk_info[1]
+                has_wc_pol = bool((wc_pol and wc_pol in wc_policies) or (lnk_wc and lnk_wc in wc_policies))
+                if evaluate_wc_score is not None:
+                    comp = evaluate_wc_score(
+                        has_wc_policy=has_wc_pol,
+                        lease_type=wc_lt_map.get(med) or lnk_info[3],
+                        active_driver_count=len(wc_drv_hacks.get(med, set())),
+                        wc_exempt_approved=lnk_info[2],
+                    )
+                    if comp["is_missing"]:
+                        missing_wc_policy += 1
+                elif not has_wc_pol:
                     missing_wc_policy += 1
 
         open_tif_statuses = {

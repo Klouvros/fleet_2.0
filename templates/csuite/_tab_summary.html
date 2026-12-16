@@ -57,7 +57,7 @@
             <a href="{% url 'csuite:dashboard' %}?tab=loans" class="text-xs font-medium text-slate-600 hover:text-slate-900">View Loans &rarr;</a>
         </div>
         <div class="overflow-x-auto">
-            <table class="w-full divide-y divide-slate-200 text-sm">
+            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-2.5">Facility / Lender</th>
@@ -158,7 +158,7 @@
         <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=cap_table" class="text-xs font-medium text-slate-600 hover:text-slate-900">Manage Cap Table &rarr;</a>
     </div>
     <div class="overflow-x-auto">
-        <table class="w-full divide-y divide-slate-200 text-sm">
+        <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
                     <th class="px-5 py-2.5">Owner</th>

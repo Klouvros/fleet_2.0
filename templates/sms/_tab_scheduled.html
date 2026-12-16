@@ -1,0 +1,155 @@
+{% load fleet_tables %}
+<div class="space-y-4">
+    <!-- Filter Bar -->
+    <form method="get" action="{% url 'sms:dashboard' %}"
+          class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-end gap-3">
+        <input type="hidden" name="tab" value="scheduled">
+        <div>
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Channel</label>
+            <select name="channel" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                <option value="all" {% if sched_channel == 'all' %}selected{% endif %}>All Channels</option>
+                <option value="sms" {% if sched_channel == 'sms' %}selected{% endif %}>SMS Only</option>
+                <option value="email" {% if sched_channel == 'email' %}selected{% endif %}>Email Only</option>
+            </select>
+        </div>
+        <div class="flex-1 min-w-[200px]">
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
+            <input type="text" name="q" value="{{ sched_q }}"
+                   placeholder="Label, subject, or message snippet..."
+                   class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
+        </div>
+        <div class="flex items-center gap-2">
+            <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+            <a href="{% url 'sms:dashboard' %}?tab=scheduled" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
+        </div>
+    </form>
+
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <h2 class="text-sm font-semibold text-slate-900">Scheduled &amp; Active Send Queue</h2>
+                <p class="text-xs text-slate-500">
+                    All timestamps are in Eastern Time (<span class="font-mono">America/New_York</span>). Jobs with <strong>Refresh at Send</strong> dynamically pull active Bekman's drivers at dispatch time.
+                </p>
+            </div>
+            <span class="text-xs font-semibold text-slate-600">{{ scheduled_page_obj.paginator.count }} item(s)</span>
+        </div>
+
+        {% if scheduled_page_obj.object_list %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                        <tr>
+                            {% sort_th "Scheduled / Queued (ET)" "scheduled_for" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Channel" "channel" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Campaign / Snippet" "label" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Audience" "live_count" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Status" "status" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% if can_write %}
+                                <th class="px-4 py-2.5 text-left font-semibold">Reschedule / Cancel</th>
+                            {% endif %}
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for item in scheduled_page_obj %}
+                            <tr class="hover:bg-slate-50 align-top">
+                                <td class="px-4 py-3 whitespace-nowrap text-slate-800">
+                                    <div class="font-semibold">{{ item.scheduled_for|date:"M j, Y g:i A T" }}</div>
+                                    <div class="text-[11px] text-slate-400">By {{ item.created_by_name }}</div>
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    {% if item.channel_key == "email" %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Email</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">SMS</span>
+                                    {% endif %}
+                                    <div class="text-[10px] font-mono text-slate-400 mt-0.5">#{{ item.pk }}</div>
+                                </td>
+                                <td class="px-4 py-3 max-w-sm">
+                                    <div class="font-semibold text-slate-900">{{ item.label }}</div>
+                                    <div class="text-[11px] text-slate-600 truncate" title="{{ item.preview_text }}">{{ item.preview_text }}</div>
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-semibold text-slate-800">{{ item.audience_summary }}</div>
+                                    {% if item.refresh_recipients_at_send %}
+                                        <div class="text-[11px] text-emerald-700 font-medium">
+                                            Refresh at Send · Live est: {{ item.live_count }} driver{{ item.live_count|pluralize }}
+                                        </div>
+                                    {% else %}
+                                        <div class="text-[11px] text-slate-500">
+                                            Snapshot: {{ item.snapshot_count }} driver{{ item.snapshot_count|pluralize }}
+                                        </div>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    {% if item.status == "SCHEDULED" %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Scheduled</span>
+                                    {% elif item.status == "QUEUED" %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">Queued</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">{{ item.status_display }}</span>
+                                    {% endif %}
+                                </td>
+                                {% if can_write %}
+                                    <td class="px-4 py-3 whitespace-nowrap">
+                                        <div class="flex flex-wrap items-center gap-2">
+                                            {% if item.is_scheduled %}
+                                                <form method="post" action="{{ item.reschedule_url }}" class="flex flex-wrap items-center gap-1.5">
+                                                    {% csrf_token %}
+                                                    <input type="hidden" name="next" value="{% url 'sms:dashboard' %}?tab=scheduled">
+                                                    <input type="hidden" name="refresh_present" value="1">
+                                                    <input type="datetime-local"
+                                                           name="scheduled_for"
+                                                           value="{{ item.scheduled_for_input }}"
+                                                           min="{{ scheduled_default_min_et }}"
+                                                           required
+                                                           class="rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-900">
+                                                    <label class="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer" title="Refresh fleet recipients at send time">
+                                                        <input type="checkbox" name="refresh_recipients_at_send" {% if item.refresh_recipients_at_send %}checked{% endif %} class="h-3.5 w-3.5 rounded border-slate-300">
+                                                        <span>Refresh</span>
+                                                    </label>
+                                                    <button type="submit"
+                                                            class="px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-50">
+                                                        Reschedule
+                                                    </button>
+                                                </form>
+                                            {% endif %}
+                                            <form method="post" action="{{ item.cancel_url }}">
+                                                {% csrf_token %}
+                                                <input type="hidden" name="next" value="{% url 'sms:dashboard' %}?tab=scheduled">
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded border border-red-200 bg-red-50 text-[11px] font-semibold text-red-700 hover:bg-red-100">
+                                                    Cancel
+                                                </button>
+                                            </form>
+                                        </div>
+                                    </td>
+                                {% endif %}
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% if scheduled_page_obj.paginator.num_pages > 1 %}
+                <div class="px-5 py-3 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between text-xs text-slate-600">
+                    <span>Page {{ scheduled_page_obj.number }} of {{ scheduled_page_obj.paginator.num_pages }}</span>
+                    <div class="flex items-center gap-2">
+                        {% if scheduled_page_obj.has_previous %}
+                            <a href="{% url 'sms:dashboard' %}?tab=scheduled&channel={{ sched_channel }}&q={{ sched_q|urlencode }}&page={{ scheduled_page_obj.previous_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Previous</a>
+                        {% endif %}
+                        {% if scheduled_page_obj.has_next %}
+                            <a href="{% url 'sms:dashboard' %}?tab=scheduled&channel={{ sched_channel }}&q={{ sched_q|urlencode }}&page={{ scheduled_page_obj.next_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Next</a>
+                        {% endif %}
+                    </div>
+                </div>
+            {% endif %}
+        {% else %}
+            <div class="px-5 py-10 text-center text-sm text-slate-500">
+                No scheduled or active SMS/Email dispatches in queue.
+            </div>
+        {% endif %}
+    </div>
+</div>

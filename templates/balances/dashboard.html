@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Driver Balances &middot; Fleet 2.0 Ops{% endblock %}
 
@@ -218,16 +219,16 @@
                     <table class="w-full divide-y divide-slate-300/70 text-sm">
                         <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-3 py-3">Medallion</th>
-                                <th class="px-3 py-3">Driver Name</th>
-                                <th class="px-3 py-3">Hack License</th>
-                                <th class="px-2.5 py-3">Lease Type</th>
-                                <th class="px-3 py-3 text-right">Monday Balance</th>
-                                <th class="px-3 py-3">Payment Status &amp; Amount Paid</th>
+                                {% sort_th "Medallion" "medallion" th_class="px-3 py-3" %}
+                                {% sort_th "Driver Name" "driver" th_class="px-3 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-3 py-3" %}
+                                {% sort_th "Lease Type" "lease_type" th_class="px-2.5 py-3" %}
+                                {% sort_th "Monday Balance" "monday_balance" align="right" th_class="px-3 py-3 text-right" %}
+                                {% sort_th "Payment Status & Amount Paid" "status" th_class="px-3 py-3" %}
                                 <th class="px-3 py-3">Notes</th>
-                                <th class="px-3 py-3 text-right">Open CC</th>
-                                <th class="px-3 py-3 text-right">Installments (Live)</th>
-                                <th class="px-3 py-3 text-right">Savings (Live)</th>
+                                {% sort_th "Open CC" "open_cc" align="right" th_class="px-3 py-3 text-right" %}
+                                {% sort_th "Installments (Live)" "installments" align="right" th_class="px-3 py-3 text-right" %}
+                                {% sort_th "Savings (Live)" "savings" align="right" th_class="px-3 py-3 text-right" %}
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-300/70">

@@ -17,6 +17,7 @@ from apps.core.cache_utils import invalidate_csuite_cache, invalidate_tif_cache
 from apps.core.models import AuditLog
 from apps.core.pagination import paginate_items
 from apps.core.permissions import require_module_access, require_superuser
+from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.curb_payments import sync_csuite_curb_payments
 from apps.csuite.forms import (
@@ -113,6 +114,7 @@ def dashboard(request):
     q_lower = query.lower()
     req_week_end = _parse_iso_date(request.GET.get("week_end"))
 
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
     context = {
         "active_tab": tab,
         "snapshot": snapshot,
@@ -120,6 +122,7 @@ def dashboard(request):
         "can_edit": can_edit,
         "is_superuser": is_superuser,
         "query": query,
+        "sort_state": sort_state,
     }
 
     if tab == "weekly_report":
@@ -136,13 +139,32 @@ def dashboard(request):
         req_year = int(raw_year) if raw_year.isdigit() else None
         series = build_weekly_series(year=req_year, snapshot=snapshot)
         curb_data = get_curb_settlements_and_chargebacks()
-        weekly_pnl_pg = paginate_items(series["rows_desc"], request, per_page=52)
+        ledger_rows, sort_state = apply_table_sort(
+            series["rows_desc"],
+            request,
+            {
+                "week": ("year", "week_number"),
+                "date": "week_end",
+                "source": "source_label",
+                "curb_net": "curb_net",
+                "reimb": "reimbursements",
+                "ez_tix": "ezpass_tickets",
+                "cash_flow": "cash_flow",
+                "net_profit": "net_profit",
+                "meds": "medallion_count",
+                "lease_per_med": "lease_per_med",
+                "cc_per_med": "cc_per_med",
+                "ytd_cf": "ytd_cash_flow",
+            },
+        )
+        weekly_pnl_pg = paginate_items(ledger_rows, request, per_page=52)
         context.update(
             {
                 "weekly_pnl_sub": sub,
                 "weekly_series": series,
                 "weekly_pnl_pg": weekly_pnl_pg,
                 "curb_data": curb_data,
+                "sort_state": sort_state,
             }
         )
 
@@ -162,9 +184,28 @@ def dashboard(request):
             query=query,
             snapshot=snapshot,
         )
-        medallion_pnl_pg = paginate_items(mp["rows"], request, per_page=50)
+        sorted_mp_rows, sort_state = apply_table_sort(
+            mp["rows"],
+            request,
+            {
+                "medallion": "medallion_no",
+                "lender": "lender",
+                "owners": "owners",
+                "cc_card": "cc_card_amount",
+                "payout": "payment_amount",
+                "ezpass": "ez_pass_amount",
+                "tickets": "ticket_amount",
+                "savings": "savings_amount",
+                "cc_proc": "cc_processing",
+                "car_loan": "car_payment",
+                "med_lease": "medallion_lease",
+                "grand_total": "grand_total",
+            },
+        )
+        medallion_pnl_pg = paginate_items(sorted_mp_rows, request, per_page=50)
         context["medallion_pnl"] = mp
         context["medallion_pnl_pg"] = medallion_pnl_pg
+        context["sort_state"] = sort_state
 
     elif tab == "budget":
         cat_filter = (request.GET.get("category") or "").strip()
@@ -182,11 +223,25 @@ def dashboard(request):
                 or q_lower in r["category"].lower()
                 or q_lower in r["note"].lower()
             ]
+        filtered, sort_state = apply_table_sort(
+            filtered,
+            request,
+            {
+                "account": "account",
+                "category": "category",
+                "calc_mode": "calc_mode_label",
+                "per_car": "per_car",
+                "monthly": "monthly",
+                "annual": "annual",
+                "pct_gross": "pct_of_gross",
+            },
+        )
         context.update(
             {
                 "budget_rows": filtered,
                 "budget_categories": categories,
                 "category_filter": cat_filter,
+                "sort_state": sort_state,
             }
         )
 
@@ -301,8 +356,19 @@ def dashboard(request):
             query=query,
             snapshot=snapshot,
         )
+        sorted_med_rows, sort_state = apply_table_sort(
+            matrix["rows"],
+            request,
+            {
+                "medallion": "medallion_no",
+                "owner": "owner_name",
+                "shares": "total_shares",
+                "status": "has_any_gap",
+            },
+        )
         context["medallions_matrix"] = matrix
-        context["medallions_pg"] = paginate_items(matrix["rows"], request, per_page=50)
+        context["medallions_pg"] = paginate_items(sorted_med_rows, request, per_page=50)
+        context["sort_state"] = sort_state
 
     elif tab == "growth":
         context["settings_form"] = CsuiteSettingsForm(instance=snapshot["settings"])

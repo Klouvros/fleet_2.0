@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with m=medallions_matrix c=medallions_matrix.counts %}
 <!-- Top KPI Strip -->
 <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
@@ -99,15 +100,15 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-4 py-2.5">Medallion &amp; Vehicle</th>
-                    <th class="px-4 py-2.5">Bekman's Owner</th>
+                    {% sort_th "Medallion & Vehicle" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Bekman's Owner" "owner" th_class="px-4 py-2.5" %}
                     <th class="px-4 py-2.5">Distribution</th>
-                    <th class="px-4 py-2.5">Ownership</th>
+                    {% sort_th "Ownership" "shares" th_class="px-4 py-2.5" %}
                     <th class="px-4 py-2.5">TIF (WAV)</th>
                     <th class="px-4 py-2.5">Insurance (Liab / WC)</th>
                     <th class="px-4 py-2.5">Loans</th>
                     <th class="px-4 py-2.5">Contract</th>
-                    <th class="px-4 py-2.5 text-right">Status &amp; Quick Fix</th>
+                    {% sort_th "Status & Quick Fix" "status" align="right" th_class="px-4 py-2.5 text-right" %}
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
@@ -191,6 +192,10 @@
                             {% endif %}
                             {% if row.wc_policy %}
                                 <div class="font-mono text-slate-600">WC: {{ row.wc_policy.policy_number }}</div>
+                            {% elif row.wc_exempt_ok %}
+                                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-100 text-indigo-800">MOD Exempt</span>
+                            {% elif row.wc_exemption_violation %}
+                                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800">WC Exempt Violated</span>
                             {% elif row.missing_wc_policy %}
                                 <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Missing WC</span>
                             {% else %}

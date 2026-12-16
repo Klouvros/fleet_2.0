@@ -13,6 +13,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
+from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.driver_requests.curb import fetch_cab_drivers_from_curb
 from apps.driver_requests.forms import (
@@ -380,11 +381,21 @@ def dashboard(request):
     recon_rows = []
     recon_export_url = ""
 
+    sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
     if tab == "reconciliation":
         recon_rows = _get_filtered_reconciliation_rows(
             filters["recon_filter"],
             filters["q"],
             recon_summary["open_request_medallions"],
+        )
+        recon_rows, sort_state = apply_table_sort(
+            recon_rows,
+            request,
+            {
+                "medallion": "medallion_no",
+                "status": "status",
+                "last_checked": "last_checked_at",
+            },
         )
         recon_params = {"recon_filter": filters["recon_filter"]}
         if filters["q"]:
@@ -392,6 +403,20 @@ def dashboard(request):
         recon_export_url = f"{reverse('driver_requests:recon_export')}?{urlencode(recon_params)}"
     else:
         qs = _build_filtered_queryset(filters)
+        qs, sort_state = apply_table_sort(
+            qs,
+            request,
+            {
+                "submitted": "created_at",
+                "medallion": "medallion_no",
+                "type": "request_type",
+                "mvr": "mvr_paid",
+                "bekmans": "bekmans_confirmed",
+                "curb": "curb_confirmed",
+                "charged": "charged",
+                "ins": "ins_confirmed",
+            },
+        )
         if tab == "open":
             rows = list(qs)
         else:
@@ -401,6 +426,9 @@ def dashboard(request):
         enrich_requests_with_live_bekmans(rows)
 
     filter_qs = _filters_to_querystring(filters)
+    refresh_qs = filter_qs
+    if sort_state["sort"]:
+        refresh_qs = f"{filter_qs}&{urlencode({'sort': sort_state['sort'], 'dir': sort_state['dir']})}"
     context = {
         "active_tab": tab,
         "filters": filters,
@@ -411,12 +439,13 @@ def dashboard(request):
         "recon_summary": recon_summary,
         "recon_rows": recon_rows,
         "recon_export_url": recon_export_url,
+        "sort_state": sort_state,
         "can_write": user_can_write_driver_requests(request.user),
         "is_admin": user_is_driver_requests_admin(request.user),
         "fulfillment_steps": FULFILLMENT_STEPS,
         "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
         "export_url": f"{reverse('driver_requests:export')}?{filter_qs}",
-        "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{filter_qs}",
+        "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{refresh_qs}",
     }
     return render(request, "driver_requests/dashboard.html", context)
 
@@ -429,9 +458,27 @@ def live_queue_partial(request):
 
     filters = _parse_board_filters(request)
     filters["tab"] = "open"
-    rows = list(_build_filtered_queryset(filters))
+    qs = _build_filtered_queryset(filters)
+    qs, sort_state = apply_table_sort(
+        qs,
+        request,
+        {
+            "submitted": "created_at",
+            "medallion": "medallion_no",
+            "type": "request_type",
+            "mvr": "mvr_paid",
+            "bekmans": "bekmans_confirmed",
+            "curb": "curb_confirmed",
+            "charged": "charged",
+            "ins": "ins_confirmed",
+        },
+    )
+    rows = list(qs)
     enrich_requests_with_live_bekmans(rows)
     filter_qs = _filters_to_querystring(filters)
+    refresh_qs = filter_qs
+    if sort_state["sort"]:
+        refresh_qs = f"{filter_qs}&{urlencode({'sort': sort_state['sort'], 'dir': sort_state['dir']})}"
     return render(
         request,
         "driver_requests/_queue_panel.html",
@@ -441,12 +488,13 @@ def live_queue_partial(request):
             "filter_qs": filter_qs,
             "rows": rows,
             "page_obj": None,
+            "sort_state": sort_state,
             "kpis": get_driver_requests_kpis(),
             "can_write": user_can_write_driver_requests(request.user),
             "is_admin": user_is_driver_requests_admin(request.user),
             "fulfillment_steps": FULFILLMENT_STEPS,
             "mvr_choices": DriverChangeRequest.MvrPaymentStatus.choices,
-            "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{filter_qs}",
+            "live_refresh_url": f"{reverse('driver_requests:live_queue')}?{refresh_qs}",
         },
     )
 

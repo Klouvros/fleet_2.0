@@ -41,6 +41,7 @@ from apps.check_ins.services import (
     send_check_in_assignment_slack,
     send_test_slack_message,
 )
+from apps.core.sorting import apply_table_sort
 from apps.core.models import AuditLog, User
 from apps.core.permissions import admin_required, require_module_access
 from apps.insurance.services import (
@@ -181,6 +182,19 @@ def check_ins_dashboard(request):
             .order_by("-serviced_at", "-checked_in_at", "-id")
         )
         filtered_qs, filters = _filter_history_queryset(request, base_qs)
+        filtered_qs, sort_state = apply_table_sort(
+            filtered_qs,
+            request,
+            {
+                "checked_in": "checked_in_at",
+                "completed": "serviced_at",
+                "relationship": "relationship",
+                "visitor": "visitor_name",
+                "reason": "reason_for_visit",
+                "assigned_to": "assigned_to__display_name",
+                "serviced_by": "serviced_by__username",
+            },
+        )
         paginator = Paginator(filtered_qs, 50)
         page_obj = paginator.get_page(request.GET.get("page"))
         _attach_not_approved_alerts(page_obj.object_list)
@@ -191,10 +205,14 @@ def check_ins_dashboard(request):
         )
         export_params = {"scope": "history", **{k: v for k, v in filters.items() if v}}
         pagination_params = {"tab": "history", **{k: v for k, v in filters.items() if v}}
+        if sort_state["sort"]:
+            pagination_params["sort"] = sort_state["sort"]
+            pagination_params["dir"] = sort_state["dir"]
         context.update(
             {
                 "page_obj": page_obj,
                 "history_filters": filters,
+                "sort_state": sort_state,
                 "serviced_staff": serviced_staff,
                 "history_export_url": f"{reverse('check_ins:export')}?{urlencode(export_params)}",
                 "pagination_qs": urlencode(pagination_params),

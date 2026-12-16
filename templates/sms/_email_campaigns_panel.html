@@ -1,0 +1,95 @@
+<div id="email-campaigns-panel"
+     class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden"
+     {% if has_active_email_campaigns %}
+     hx-get="{% url 'sms:email_campaigns_partial' %}"
+     hx-trigger="every 3s"
+     hx-swap="outerHTML"
+     {% endif %}>
+    <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+        <div class="flex items-center gap-2">
+            <h2 class="text-sm font-semibold text-slate-900">Recent &amp; Active Email Campaigns</h2>
+            {% if has_active_email_campaigns %}
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-blue-600 animate-pulse"></span>
+                    Sending Live
+                </span>
+            {% endif %}
+        </div>
+        <a href="{% url 'sms:dashboard' %}?tab=logs&channel=email"
+           class="text-xs font-semibold text-slate-600 hover:text-slate-900">
+            View Email Delivery Logs &rarr;
+        </a>
+    </div>
+
+    {% if email_campaigns %}
+        <div class="divide-y divide-slate-200">
+            {% for camp in email_campaigns %}
+                <div class="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                    <div class="min-w-0 flex-1 space-y-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-mono text-xs text-slate-400">#{{ camp.pk }}</span>
+                            <span class="text-sm font-semibold text-slate-900 truncate">{{ camp.label }}</span>
+                            <span class="text-xs text-slate-500 truncate">· {{ camp.subject }}</span>
+
+                            {% if camp.status == "COMPLETED" %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Completed</span>
+                            {% elif camp.status == "SENDING" %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">Sending</span>
+                            {% elif camp.status == "QUEUED" %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">Queued</span>
+                            {% elif camp.status == "SCHEDULED" %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Scheduled</span>
+                            {% elif camp.status == "CANCELLED" %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-300">Cancelled</span>
+                            {% else %}
+                                <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">{{ camp.get_status_display }}</span>
+                            {% endif %}
+
+                            <span class="text-xs text-slate-400">
+                                {% if camp.scheduled_for %}
+                                    Scheduled: {{ camp.scheduled_for|date:"M j, Y g:i A T" }}
+                                {% else %}
+                                    {{ camp.created_at|date:"M j, Y g:i A T" }}
+                                {% endif %}
+                                {% if camp.created_by %} · {{ camp.created_by.username }}{% endif %}
+                            </span>
+                        </div>
+
+                        <div class="flex items-center gap-3">
+                            <div class="flex-1 max-w-md h-2 bg-slate-100 rounded-full overflow-hidden">
+                                <div class="h-full transition-all {% if camp.status == 'FAILED' %}bg-red-500{% elif camp.status == 'CANCELLED' %}bg-slate-400{% elif camp.status == 'COMPLETED' %}bg-emerald-500{% else %}bg-blue-600{% endif %}"
+                                     style="width: {{ camp.progress_percent }}%;"></div>
+                            </div>
+                            <span class="text-xs font-mono text-slate-600 whitespace-nowrap">
+                                {{ camp.processed_count }}/{{ camp.total_recipients }} ({{ camp.progress_percent }}%)
+                            </span>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-3 text-xs">
+                            <span class="text-emerald-700 font-semibold">Sent: {{ camp.sent_count }}</span>
+                            <span class="{% if camp.failed_count > 0 %}text-red-700 font-semibold{% else %}text-slate-500{% endif %}">Failed: {{ camp.failed_count }}</span>
+                            <span class="text-amber-700">Skipped (No Email): {{ camp.skipped_count }}</span>
+                        </div>
+                    </div>
+
+                    {% if can_write and camp.is_cancellable %}
+                        <div class="flex items-center gap-2 shrink-0">
+                            <form method="post" action="{% url 'sms:email_campaign_cancel' camp.pk %}">
+                                {% csrf_token %}
+                                <input type="hidden" name="next" value="{% url 'sms:dashboard' %}?tab=email">
+                                <button type="submit"
+                                        class="px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100 transition">
+                                    Cancel
+                                </button>
+                            </form>
+                        </div>
+                    {% endif %}
+                </div>
+            {% endfor %}
+        </div>
+    {% else %}
+        <div class="px-5 py-8 text-center text-sm text-slate-500">
+            No driver email campaigns queued yet. Resolve recipients above to compose or schedule your first campaign.
+        </div>
+    {% endif %}
+</div>

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Driver Lease Audit &middot; Fleet 2.0 Ops{% endblock %}
 
@@ -187,12 +188,12 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-5 py-3">Driver Name</th>
-                                <th class="px-5 py-3">Hack License</th>
-                                <th class="px-5 py-3">Medallion</th>
-                                <th class="px-5 py-3">Lease Type</th>
-                                <th class="px-5 py-3">Preset Type / Charge</th>
-                                <th class="px-5 py-3">Issue Flag</th>
+                                {% sort_th "Driver Name" "driver" th_class="px-5 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-5 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-5 py-3" %}
+                                {% sort_th "Lease Type" "lease_type" th_class="px-5 py-3" %}
+                                {% sort_th "Preset Type / Charge" "charge" th_class="px-5 py-3" %}
+                                {% sort_th "Issue Flag" "issue" th_class="px-5 py-3" %}
                                 <th class="px-5 py-3">Preset Note</th>
                             </tr>
                         </thead>
@@ -258,12 +259,12 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-5 py-3">Driver Name</th>
-                                <th class="px-5 py-3">Hack License</th>
-                                <th class="px-5 py-3">Medallion</th>
-                                <th class="px-5 py-3">Lease Type</th>
-                                <th class="px-5 py-3">Lease Charge</th>
-                                <th class="px-5 py-3">Effective From</th>
+                                {% sort_th "Driver Name" "driver" th_class="px-5 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-5 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-5 py-3" %}
+                                {% sort_th "Lease Type" "lease_type" th_class="px-5 py-3" %}
+                                {% sort_th "Lease Charge" "charge" th_class="px-5 py-3" %}
+                                {% sort_th "Effective From" "date_from" th_class="px-5 py-3" %}
                                 <th class="px-5 py-3">Billing Status</th>
                             </tr>
                         </thead>
@@ -313,13 +314,13 @@
                         </div>
                         <div class="flex items-center gap-2">
                             {% if covered_page_obj.has_previous %}
-                                <a href="{% url 'driver_audit:dashboard' %}?tab=covered&page={{ covered_page_obj.previous_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+                                <a href="{% url 'driver_audit:dashboard' %}?tab=covered&page={{ covered_page_obj.previous_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 font-medium hover:bg-slate-100">
                                     &larr; Previous
                                 </a>
                             {% endif %}
                             {% if covered_page_obj.has_next %}
-                                <a href="{% url 'driver_audit:dashboard' %}?tab=covered&page={{ covered_page_obj.next_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+                                <a href="{% url 'driver_audit:dashboard' %}?tab=covered&page={{ covered_page_obj.next_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 font-medium hover:bg-slate-100">
                                     Next &rarr;
                                 </a>

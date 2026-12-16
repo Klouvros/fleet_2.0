@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Driver Savings &middot; Fleet 2.0 Ops{% endblock %}
 
@@ -196,13 +197,13 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-5 py-3">Driver Name</th>
-                                <th class="px-5 py-3">Hack License</th>
-                                <th class="px-5 py-3">Medallion</th>
-                                <th class="px-5 py-3">Status</th>
-                                <th class="px-5 py-3 text-right">Current Balance</th>
-                                <th class="px-5 py-3">Active Preset</th>
-                                <th class="px-5 py-3">Last Transaction</th>
+                                {% sort_th "Driver Name" "driver" th_class="px-5 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-5 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-5 py-3" %}
+                                {% sort_th "Status" "status" th_class="px-5 py-3" %}
+                                {% sort_th "Current Balance" "balance" align="right" th_class="px-5 py-3 text-right" %}
+                                {% sort_th "Active Preset" "preset" th_class="px-5 py-3" %}
+                                {% sort_th "Last Transaction" "last_tx" th_class="px-5 py-3" %}
                                 <th class="px-5 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
@@ -296,14 +297,14 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-5 py-3">Driver Name</th>
-                                <th class="px-5 py-3">Hack License</th>
-                                <th class="px-5 py-3">Medallion</th>
-                                <th class="px-5 py-3">Status</th>
-                                <th class="px-5 py-3 text-right">Current Balance</th>
-                                <th class="px-5 py-3">Active Preset</th>
-                                <th class="px-5 py-3 text-right">Txns</th>
-                                <th class="px-5 py-3">Last Transaction</th>
+                                {% sort_th "Driver Name" "driver" th_class="px-5 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-5 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-5 py-3" %}
+                                {% sort_th "Status" "status" th_class="px-5 py-3" %}
+                                {% sort_th "Current Balance" "balance" align="right" th_class="px-5 py-3 text-right" %}
+                                {% sort_th "Active Preset" "preset" th_class="px-5 py-3" %}
+                                {% sort_th "Txns" "tx_count" align="right" th_class="px-5 py-3 text-right" %}
+                                {% sort_th "Last Transaction" "last_tx" th_class="px-5 py-3" %}
                                 <th class="px-5 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
@@ -371,13 +372,13 @@
                         </div>
                         <div class="flex items-center gap-2">
                             {% if summary_page_obj.has_previous %}
-                                <a href="{% url 'savings:dashboard' %}?tab=summary&filter={{ balance_filter }}&page={{ summary_page_obj.previous_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+                                <a href="{% url 'savings:dashboard' %}?tab=summary&filter={{ balance_filter }}&page={{ summary_page_obj.previous_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     &larr; Previous
                                 </a>
                             {% endif %}
                             {% if summary_page_obj.has_next %}
-                                <a href="{% url 'savings:dashboard' %}?tab=summary&filter={{ balance_filter }}&page={{ summary_page_obj.next_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+                                <a href="{% url 'savings:dashboard' %}?tab=summary&filter={{ balance_filter }}&page={{ summary_page_obj.next_page_number }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
                                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
                                     Next &rarr;
                                 </a>
@@ -398,11 +399,11 @@
                     <table class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th class="px-5 py-3">Driver Name</th>
-                                <th class="px-5 py-3">Hack License</th>
-                                <th class="px-5 py-3">Medallion</th>
-                                <th class="px-5 py-3">Driver Status</th>
-                                <th class="px-5 py-3 text-right">Weekly Amount</th>
+                                {% sort_th "Driver Name" "driver" th_class="px-5 py-3" %}
+                                {% sort_th "Hack License" "hack" th_class="px-5 py-3" %}
+                                {% sort_th "Medallion" "medallion" th_class="px-5 py-3" %}
+                                {% sort_th "Driver Status" "status" th_class="px-5 py-3" %}
+                                {% sort_th "Weekly Amount" "amount" align="right" th_class="px-5 py-3 text-right" %}
                                 <th class="px-5 py-3">Preset Note</th>
                                 <th class="px-5 py-3 text-right">Actions</th>
                             </tr>

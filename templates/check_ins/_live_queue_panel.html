@@ -18,7 +18,7 @@
 
         {% if live_records %}
             <div class="overflow-x-auto">
-                <table class="min-w-full divide-y divide-slate-200 text-left">
+                <table data-client-sort="true" class="min-w-full divide-y divide-slate-200 text-left">
                     <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
                             <th class="px-3 py-2.5">Wait Time</th>
@@ -27,7 +27,7 @@
                             <th class="px-3 py-2.5">Visitor / Hack / Med</th>
                             <th class="px-3 py-2.5">Reason for Visit</th>
                             <th class="px-3 py-2.5">Assigned Rep / Group</th>
-                            <th class="px-3 py-2.5 text-right">Action</th>
+                            <th class="px-3 py-2.5 text-right" data-no-sort="true">Action</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-200 bg-white">

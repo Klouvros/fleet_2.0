@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load fleet_tables %}
 
 {% block title %}Insurance &amp; Surcharges &middot; Fleet 2.0 Ops{% endblock %}
 
@@ -121,8 +122,8 @@
                     <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
                         <input type="hidden" name="tab" value="surcharges">
                         <input type="hidden" name="filter" value="{{ board.filter_mode }}">
-                        <input type="search" name="q" value="{{ query }}" placeholder="Search med, driver, hack, reason..."
-                               class="w-52 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <input type="search" name="q" value="{{ query }}" placeholder="Search med, policy #, driver, hack, reason..."
+                               class="w-60 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
                         <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                             Search
                         </button>
@@ -139,11 +140,11 @@
                 <table class="w-full divide-y divide-slate-200 text-sm">
                     <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
-                            <th class="px-4 py-2.5">Medallion / Lease</th>
+                            {% sort_th "Medallion / Lease" "medallion" th_class="px-4 py-2.5" %}
                             <th class="px-4 py-2.5">Current Drivers (Bekman's)</th>
-                            <th class="px-4 py-2.5 text-right">Carrier Surcharge</th>
-                            <th class="px-4 py-2.5 text-right">QML Active Surcharge</th>
-                            <th class="px-4 py-2.5">Bekman's Note Cross-Check</th>
+                            {% sort_th "Carrier Surcharge" "carrier" align="right" th_class="px-4 py-2.5 text-right" %}
+                            {% sort_th "QML Active Surcharge" "qml" align="right" th_class="px-4 py-2.5 text-right" %}
+                            {% sort_th "Bekman's Note Cross-Check" "cross_check" th_class="px-4 py-2.5" %}
                             <th class="px-4 py-2.5">Reasons &amp; Exceptions</th>
                             <th class="px-4 py-2.5 text-right">Manage</th>
                         </tr>
@@ -156,6 +157,9 @@
                                     <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">
                                         {{ row.lease_type|default:"—" }}
                                     </span>
+                                    {% if row.liability_policy_no %}
+                                        <div class="font-mono text-[11px] text-slate-500 mt-0.5">{{ row.liability_policy_no }}</div>
+                                    {% endif %}
                                 </td>
 
                                 <td class="px-4 py-2.5 align-top text-xs">

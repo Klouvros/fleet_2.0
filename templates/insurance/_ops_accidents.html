@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with k=accidents.kpis %}
 <!-- Top KPI Strip -->
 <div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
@@ -95,7 +96,7 @@
                         Monthly Trend (YYYY-MM)
                     </div>
                     <div class="overflow-x-auto max-h-80">
-                        <table class="w-full divide-y divide-slate-200 text-xs">
+                        <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-xs">
                             <thead class="bg-slate-50 text-left text-slate-500">
                                 <tr>
                                     <th class="px-3 py-2">Month</th>
@@ -130,7 +131,7 @@
                         By Incident Type / Cause
                     </div>
                     <div class="overflow-x-auto max-h-80">
-                        <table class="w-full divide-y divide-slate-200 text-xs">
+                        <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-xs">
                             <thead class="bg-slate-50 text-left text-slate-500">
                                 <tr>
                                     <th class="px-3 py-2">Cause / Incident Type</th>
@@ -219,11 +220,11 @@
             <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Driver / Hack</th>
-                        <th class="px-4 py-2.5">Current Medallion</th>
-                        <th class="px-4 py-2.5 text-right">Total Accidents</th>
-                        <th class="px-4 py-2.5 text-right">Claims</th>
-                        <th class="px-4 py-2.5">Last Accident</th>
+                        {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
+                        {% sort_th "Current Medallion" "medallion" th_class="px-4 py-2.5" %}
+                        {% sort_th "Total Accidents" "total" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Claims" "claims" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Last Accident" "last_accident" th_class="px-4 py-2.5" %}
                         <th class="px-4 py-2.5">Status Signals</th>
                         {% if can_edit %}<th class="px-4 py-2.5 text-right">Quick Actions</th>{% endif %}
                     </tr>
@@ -302,12 +303,12 @@
             <table class="w-full divide-y divide-slate-200 text-xs">
                 <thead class="bg-slate-50 text-left uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Date / Time (ET)</th>
-                        <th class="px-4 py-2.5">Medallion</th>
-                        <th class="px-4 py-2.5">Driver / Hack</th>
-                        <th class="px-4 py-2.5">Status</th>
-                        <th class="px-4 py-2.5">Incident Type &amp; Secondary Note</th>
-                        <th class="px-4 py-2.5">Lease / Role</th>
+                        {% sort_th "Date / Time (ET)" "date" th_class="px-4 py-2.5" %}
+                        {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5" %}
+                        {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
+                        {% sort_th "Status" "status" th_class="px-4 py-2.5" %}
+                        {% sort_th "Incident Type & Secondary Note" "incident" th_class="px-4 py-2.5" %}
+                        {% sort_th "Lease / Role" "lease" th_class="px-4 py-2.5" %}
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
@@ -372,10 +373,10 @@
                 <span>Page {{ accidents.page_obj.number }} of {{ accidents.page_obj.paginator.num_pages }}</span>
                 <div class="flex gap-2">
                     {% if accidents.page_obj.has_previous %}
-                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.previous_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Previous</a>
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.previous_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Previous</a>
                     {% endif %}
                     {% if accidents.page_obj.has_next %}
-                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.next_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Next</a>
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.next_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Next</a>
                     {% endif %}
                 </div>
             </div>

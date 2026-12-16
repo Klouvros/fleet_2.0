@@ -3,7 +3,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.db.models import Q
 
-from apps.core.models import User
+from apps.core.models import DashboardSettings, OpsModuleSettings, User
 from apps.core.modules import (
     ACCESS_EDIT,
     ACCESS_NONE,
@@ -297,3 +297,76 @@ class StaffPasswordResetForm(forms.Form):
         password = self.cleaned_data.get("new_password") or ""
         validate_password(password, user=self.target_user)
         return password
+
+
+_SETTINGS_INPUT_CSS = (
+    "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm "
+    "text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+)
+_SETTINGS_CHECKBOX_CSS = "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+
+
+class DashboardSettingsForm(forms.ModelForm):
+    class Meta:
+        model = DashboardSettings
+        fields = [
+            "bekmans_stale_minutes",
+            "show_finance_scorecards",
+            "show_operations_scorecards",
+            "announcement_banner",
+        ]
+        widgets = {
+            "bekmans_stale_minutes": forms.NumberInput(
+                attrs={"class": _SETTINGS_INPUT_CSS, "min": 1, "max": 1440}
+            ),
+            "show_finance_scorecards": forms.CheckboxInput(
+                attrs={"class": _SETTINGS_CHECKBOX_CSS}
+            ),
+            "show_operations_scorecards": forms.CheckboxInput(
+                attrs={"class": _SETTINGS_CHECKBOX_CSS}
+            ),
+            "announcement_banner": forms.TextInput(
+                attrs={
+                    "class": _SETTINGS_INPUT_CSS,
+                    "placeholder": "Optional staff-wide alert banner shown below the header",
+                }
+            ),
+        }
+
+    def clean_bekmans_stale_minutes(self):
+        val = self.cleaned_data.get("bekmans_stale_minutes")
+        if val is None or int(val) < 1 or int(val) > 1440:
+            raise forms.ValidationError("Stale threshold must be between 1 and 1440 minutes.")
+        return int(val)
+
+    def clean_announcement_banner(self):
+        return (self.cleaned_data.get("announcement_banner") or "").strip()[:255]
+
+
+class OpsModuleSettingsForm(forms.ModelForm):
+    PAGE_SIZE_CHOICES = [
+        (25, "25 rows / page"),
+        (50, "50 rows / page (Recommended)"),
+        (100, "100 rows / page"),
+    ]
+    default_page_size = forms.TypedChoiceField(
+        choices=PAGE_SIZE_CHOICES,
+        coerce=int,
+        widget=forms.Select(attrs={"class": _SETTINGS_INPUT_CSS}),
+    )
+
+    class Meta:
+        model = OpsModuleSettings
+        fields = [
+            "default_page_size",
+            "auto_sync_downstream_on_bekmans",
+            "require_audit_notes_on_override",
+        ]
+        widgets = {
+            "auto_sync_downstream_on_bekmans": forms.CheckboxInput(
+                attrs={"class": _SETTINGS_CHECKBOX_CSS}
+            ),
+            "require_audit_notes_on_override": forms.CheckboxInput(
+                attrs={"class": _SETTINGS_CHECKBOX_CSS}
+            ),
+        }

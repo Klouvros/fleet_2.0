@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.conf import settings
 from django.db import DatabaseError, close_old_connections, transaction
-from django.db.models import Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 
 from apps.core.cache_utils import (
@@ -300,12 +300,21 @@ def handle_hack_up_completed(hack_up, actor=None) -> TifEnrollment | None:
     if not medallion_no:
         return None
 
+    try:
+        from apps.hack_ups.models import HackUpSettings
+
+        if not HackUpSettings.get_solo().auto_notify_tif_on_wav_complete:
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+
     cfg = TifSettings.get_solo()
     if not cfg.auto_create_on_hack_up:
         return None
 
+    v_type = (getattr(hack_up, "vehicle_type", "") or "").strip().upper()
     model_str = (getattr(hack_up, "vehicle_model", "") or "").strip()
-    if not is_wav_model(model_str, settings_obj=cfg):
+    if v_type != "WAV" and not is_wav_model(model_str, settings_obj=cfg):
         return None
 
     # Idempotency guard: never duplicate or re-email for the same HackUpVehicle
@@ -1680,15 +1689,34 @@ def get_tif_ops_scorecard_summary(today: date | None = None) -> dict:
     - pending_app_count: TifEnrollment with status=PENDING_APP
     - missing_payment_count: TifQuarterRecord with status=MISSING_PAYMENT on eligible enrollments
     - overdue_hack_up_count: TifEnrollment with status=APP_SENT, hack_up_paid_amount == 0,
-      and application_sent_date <= today - 45 days
+      and application_sent_date <= today - TifSettings.hack_up_payment_overdue_days (default 60)
     """
     try:
         today_ny = today or eastern_today()
-        cutoff_45 = today_ny - timedelta(days=45)
-        pending_app_count = TifEnrollment.objects.filter(
+        overdue_days = int(
+            TifSettings.objects.filter(pk=1)
+            .values_list("hack_up_payment_overdue_days", flat=True)
+            .first()
+            or 60
+        )
+        overdue_days = max(1, overdue_days)
+        cutoff_overdue = today_ny - timedelta(days=overdue_days)
+        enr_agg = TifEnrollment.objects.filter(
             is_owner_direct_override=False,
-            status=TifEnrollment.Status.PENDING_APP,
-        ).count()
+        ).aggregate(
+            pending_app_count=Count("id", filter=Q(status=TifEnrollment.Status.PENDING_APP)),
+            overdue_hack_up_count=Count(
+                "id",
+                filter=Q(
+                    status=TifEnrollment.Status.APP_SENT,
+                    hack_up_paid_amount=Decimal("0.00"),
+                    application_sent_date__isnull=False,
+                    application_sent_date__lte=cutoff_overdue,
+                ),
+            ),
+        )
+        pending_app_count = int(enr_agg.get("pending_app_count") or 0)
+        overdue_hack_up_count = int(enr_agg.get("overdue_hack_up_count") or 0)
         missing_payment_count = TifQuarterRecord.objects.filter(
             status=TifQuarterRecord.Status.MISSING_PAYMENT,
             enrollment__is_owner_direct_override=False,
@@ -1698,17 +1726,11 @@ def get_tif_ops_scorecard_summary(today: date | None = None) -> dict:
                 TifEnrollment.Status.ACTIVE,
             ],
         ).count()
-        overdue_hack_up_count = TifEnrollment.objects.filter(
-            is_owner_direct_override=False,
-            status=TifEnrollment.Status.APP_SENT,
-            hack_up_paid_amount=Decimal("0.00"),
-            application_sent_date__isnull=False,
-            application_sent_date__lte=cutoff_45,
-        ).count()
         return {
             "pending_app_count": pending_app_count,
             "missing_payment_count": missing_payment_count,
             "overdue_hack_up_count": overdue_hack_up_count,
+            "overdue_hack_up_days": overdue_days,
             "total_count": pending_app_count + missing_payment_count + overdue_hack_up_count,
         }
     except DatabaseError:
@@ -1716,5 +1738,6 @@ def get_tif_ops_scorecard_summary(today: date | None = None) -> dict:
             "pending_app_count": 0,
             "missing_payment_count": 0,
             "overdue_hack_up_count": 0,
+            "overdue_hack_up_days": 60,
             "total_count": 0,
         }

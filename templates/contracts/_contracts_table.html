@@ -1,12 +1,13 @@
+{% load fleet_tables %}
 <div class="w-full overflow-x-auto">
     {% if tab == 'missing' %}
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-5 py-3">Owner</th>
-                    <th class="px-5 py-3">Officer</th>
-                    <th class="px-5 py-3">Live Active Medallions</th>
-                    <th class="px-5 py-3">Bekman's Email / Phone</th>
+                    {% sort_th "Owner" "owner" th_class="px-5 py-3" %}
+                    {% sort_th "Officer" "officer" th_class="px-5 py-3" %}
+                    {% sort_th "Live Active Medallions" "medallions" th_class="px-5 py-3" %}
+                    {% sort_th "Bekman's Email / Phone" "contact" th_class="px-5 py-3" %}
                     <th class="px-5 py-3 text-right">Actions</th>
                 </tr>
             </thead>
@@ -65,11 +66,11 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-5 py-3">Owner</th>
-                    <th class="px-5 py-3">Officer</th>
-                    <th class="px-5 py-3">Active Medallions</th>
-                    <th class="px-5 py-3">Reason</th>
-                    <th class="px-5 py-3">Exempted By / Date</th>
+                    {% sort_th "Owner" "owner" th_class="px-5 py-3" %}
+                    {% sort_th "Officer" "officer" th_class="px-5 py-3" %}
+                    {% sort_th "Active Medallions" "medallions" th_class="px-5 py-3" %}
+                    {% sort_th "Reason" "reason" th_class="px-5 py-3" %}
+                    {% sort_th "Exempted By / Date" "exempted" th_class="px-5 py-3" %}
                     <th class="px-5 py-3 text-right">Action</th>
                 </tr>
             </thead>
@@ -165,7 +166,7 @@
 
                 {% if cleanup_inactive_rows %}
                     <div class="w-full overflow-x-auto {% if cleanup_orphan_medallions %}mt-4{% endif %}">
-                        <table class="w-full divide-y divide-slate-200 text-sm">
+                        <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                 <tr>
                                     <th class="px-5 py-3">Owner Name</th>
@@ -285,7 +286,7 @@
 
                 {% if cleanup_archive_rows %}
                     <div class="w-full overflow-x-auto">
-                        <table class="w-full divide-y divide-slate-200 text-sm">
+                        <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                 <tr>
                                     <th class="px-5 py-3">Owner Name</th>
@@ -357,14 +358,14 @@
         <table class="w-full divide-y divide-slate-200 text-sm">
             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                    <th class="px-5 py-3">Owner</th>
-                    <th class="px-5 py-3">Officer</th>
-                    <th class="px-5 py-3">Live Medallions</th>
-                    <th class="px-5 py-3">Status</th>
-                    <th class="px-5 py-3">Notice Cutoff</th>
-                    <th class="px-5 py-3">Expiration Date</th>
-                    <th class="px-5 py-3">Auto-Renew</th>
-                    <th class="px-5 py-3">Auto-Email</th>
+                    {% sort_th "Owner" "owner" th_class="px-5 py-3" %}
+                    {% sort_th "Officer" "officer" th_class="px-5 py-3" %}
+                    {% sort_th "Live Medallions" "medallions" th_class="px-5 py-3" %}
+                    {% sort_th "Status" "status" th_class="px-5 py-3" %}
+                    {% sort_th "Notice Cutoff" "cutoff" th_class="px-5 py-3" %}
+                    {% sort_th "Expiration Date" "expiration" th_class="px-5 py-3" %}
+                    {% sort_th "Auto-Renew" "auto_renew" th_class="px-5 py-3" %}
+                    {% sort_th "Auto-Email" "auto_email" th_class="px-5 py-3" %}
                     <th class="px-5 py-3 text-right">Actions</th>
                 </tr>
             </thead>

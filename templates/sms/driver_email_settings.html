@@ -1,0 +1,189 @@
+{% extends "base.html" %}
+
+{% block title %}Driver Email Settings · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+            Configure Google Workspace SMTP settings for driver communications (<span class="font-mono">{{ config.smtp_user|default:"drive@qmltaxi.com" }}</span>), daily cap, and batch pacing.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Driver Email SMTP Configuration</h2>
+                <p class="text-xs text-slate-500">
+                    Uses <span class="font-mono">EMAIL_HOST={{ config.smtp_host|default:"smtp.gmail.com" }}:{{ smtp_port }}</span>
+                    (TLS={{ smtp_use_tls|yesno:"On,Off" }}) &amp; App Password from environment (<span class="font-mono">EMAIL_HOST_PASSWORD</span>) — never displayed or stored in plain text.
+                </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                {% if config.is_smtp_configured %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        SMTP Configured ({{ config.smtp_user }})
+                    </span>
+                {% else %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                        <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                        Missing App Password (Console Fallback Active)
+                    </span>
+                {% endif %}
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                    24h Sent: {{ sent_last_24h }} / {{ config.daily_send_cap }}
+                </span>
+            </div>
+        </div>
+
+        <form method="post" action="{% url 'driver_email_settings:settings' %}" class="space-y-5">
+            {% csrf_token %}
+
+            <label class="flex items-center gap-2.5 text-sm font-medium text-slate-900 cursor-pointer">
+                <input type="checkbox"
+                       name="is_enabled"
+                       {% if form.is_enabled.value %}checked{% endif %}
+                       class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                <span>Enable Driver Email dispatch (master toggle for scheduled &amp; queued driver email campaigns)</span>
+            </label>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_from_display_name" class="block text-xs font-semibold text-slate-700 mb-1">
+                        From Display Name
+                    </label>
+                    <input type="text"
+                           name="from_display_name"
+                           id="id_from_display_name"
+                           required
+                           maxlength="120"
+                           value="{{ form.from_display_name.value|default:'Queens Medallion Leasing' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="mt-1 text-[11px] text-slate-500">
+                        Formatted sender header: <span class="font-mono">{{ config.from_header }}</span>
+                    </p>
+                    {% if form.from_display_name.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.from_display_name.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_reply_to" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Reply-To Address (Optional)
+                    </label>
+                    <input type="email"
+                           name="reply_to"
+                           id="id_reply_to"
+                           value="{{ form.reply_to.value|default:'' }}"
+                           placeholder="e.g. leasing@qmltaxi.com"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.reply_to.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.reply_to.errors.0 }}</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="id_daily_send_cap" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Daily Send Cap (Rolling 24h)
+                    </label>
+                    <input type="number"
+                           name="daily_send_cap"
+                           id="id_daily_send_cap"
+                           min="1"
+                           max="2000"
+                           required
+                           value="{{ form.daily_send_cap.value|default:'1500' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="mt-1 text-[11px] text-slate-500">
+                        Google Workspace allows ~2,000/day; default 1,500 keeps headroom.
+                    </p>
+                    {% if form.daily_send_cap.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.daily_send_cap.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_batch_size" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Batch Size per SMTP Connection
+                    </label>
+                    <input type="number"
+                           name="batch_size"
+                           id="id_batch_size"
+                           min="1"
+                           max="200"
+                           required
+                           value="{{ form.batch_size.value|default:'25' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.batch_size.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.batch_size.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_pacing_ms" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Inter-Email Pacing (ms)
+                    </label>
+                    <input type="number"
+                           name="pacing_ms"
+                           id="id_pacing_ms"
+                           min="0"
+                           max="5000"
+                           step="50"
+                           required
+                           value="{{ form.pacing_ms.value|default:'350' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.pacing_ms.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.pacing_ms.errors.0 }}</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="flex items-center justify-between pt-2">
+                <a href="{% url 'sms:dashboard' %}?tab=email"
+                   class="text-xs font-semibold text-slate-600 hover:text-slate-900">
+                    &larr; Open SMS &amp; Email Console
+                </a>
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Save Driver Email Settings
+                </button>
+            </div>
+        </form>
+    </div>
+
+    <!-- 2. Send Test Email Verification -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div>
+            <h2 class="text-base font-semibold text-slate-900">Send Test Email</h2>
+            <p class="text-xs text-slate-500">
+                Verify live Google Workspace SMTP delivery using the saved sender display name and <span class="font-mono">{{ config.smtp_user|default:"drive@qmltaxi.com" }}</span>.
+            </p>
+        </div>
+
+        <form method="post" action="{% url 'driver_email_settings:test' %}" class="flex flex-wrap items-end gap-3">
+            {% csrf_token %}
+            <div class="flex-1 min-w-[240px]">
+                <label for="id_test_to_email" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Recipient Email Address
+                </label>
+                <input type="email"
+                       name="to_email"
+                       id="id_test_to_email"
+                       required
+                       placeholder="manager@qmltaxi.com"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 transition">
+                Send Test Email
+            </button>
+        </form>
+    </div>
+</div>
+{% endblock %}
