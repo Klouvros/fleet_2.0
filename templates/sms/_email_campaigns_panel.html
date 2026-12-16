@@ -30,6 +30,17 @@
                             <span class="font-mono text-xs text-slate-400">#{{ camp.pk }}</span>
                             <span class="text-sm font-semibold text-slate-900 truncate">{{ camp.label }}</span>
                             <span class="text-xs text-slate-500 truncate">· {{ camp.subject }}</span>
+                            {% if camp.has_inline_image %}
+                                <a href="{% url 'sms:email_inline_image' 'campaign' camp.pk %}"
+                                   target="_blank"
+                                   rel="noopener"
+                                   class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100">
+                                    <img src="{% url 'sms:email_inline_image' 'campaign' camp.pk %}"
+                                         alt="{{ camp.inline_image_alt|default:camp.label }}"
+                                         class="w-3.5 h-3.5 rounded-sm object-cover">
+                                    Image
+                                </a>
+                            {% endif %}
 
                             {% if camp.status == "COMPLETED" %}
                                 <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Completed</span>

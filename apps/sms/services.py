@@ -1498,3 +1498,13 @@ def get_sms_failed_today_count() -> int:
         ).count()
     except DatabaseError:
         return 0
+
+
+from apps.sms.email_services import (  # noqa: E402, F401
+    build_email_message_parts,
+    clone_inline_image_file,
+    load_inline_image_payload,
+    process_email_queue,
+    process_inline_email_image,
+    send_single_driver_email,
+)

@@ -137,12 +137,15 @@
 
     <!-- Right: Compose Email, Live Preview & Schedule -->
     <div class="xl:col-span-6 space-y-5">
-        <form method="post" action="{% url 'sms:email_campaign_create' %}" id="email-campaign-form"
+        <form method="post" action="{% url 'sms:email_campaign_create' %}" id="email-campaign-form" enctype="multipart/form-data"
               class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
             {% csrf_token %}
             <input type="hidden" name="recipients_json" id="email-recipients-json" value="[]">
             <input type="hidden" name="missing_recipients_json" id="email-missing-json" value="[]">
             <input type="hidden" name="audience_spec_json" id="email-audience-spec-json" value="{}">
+            <input type="hidden" name="source_template_id" id="email-source-template-id" value="">
+            <input type="hidden" name="keep_template_image_present" value="1">
+            <input type="hidden" name="keep_template_image" id="email-keep-template-image" value="1">
 
             <div class="flex flex-wrap items-center justify-between gap-2">
                 <h2 class="text-base font-semibold text-slate-900">2. Compose &amp; Send / Schedule Email</h2>
@@ -195,6 +198,13 @@
                             {{ tag }}
                         </button>
                     {% endfor %}
+                    <button type="button"
+                            id="btn-email-insert-image-tag"
+                            data-insert-tag="{image}"
+                            data-target-textarea="email-body-input"
+                            class="sms-tag-btn px-2.5 py-1 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-mono font-semibold text-indigo-700 hover:bg-indigo-100 transition">
+                        Insert {image} at Cursor
+                    </button>
                 </div>
             </div>
 
@@ -210,16 +220,92 @@
                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
             </div>
 
-            <!-- Live Preview -->
-            <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
-                <div class="flex items-center justify-between">
-                    <span class="text-xs font-semibold text-slate-700">Live Preview (First Selected Driver)</span>
+            <!-- Inline Embedded Picture -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <span class="text-xs font-semibold text-slate-800">Embed Picture in Email Body (Optional)</span>
+                        <p class="text-[11px] text-slate-500">Sent inline inside the email via MIME Content-ID. Auto-resized &le; 900px wide (max 5 MB, JPG/PNG/GIF/WEBP).</p>
+                    </div>
+                    <button type="button"
+                            id="btn-email-remove-image"
+                            class="hidden px-2.5 py-1 rounded-md border border-red-200 bg-white text-[11px] font-semibold text-red-700 hover:bg-red-50 transition">
+                        Remove Picture
+                    </button>
+                </div>
+
+                <div id="email-template-image-banner" class="hidden flex items-center gap-3 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2">
+                    <img id="email-template-image-thumb" src="" alt="Template inline picture" class="w-12 h-12 rounded object-cover border border-indigo-200 bg-white">
+                    <div class="min-w-0 flex-1 text-xs">
+                        <div class="font-semibold text-indigo-900">Using picture from selected template</div>
+                        <div class="text-[11px] text-indigo-700">Upload a new file below to replace it, or click Remove Picture to exclude it.</div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                        <label for="email-inline-image-input" class="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Picture File
+                        </label>
+                        <input type="file"
+                               name="inline_image"
+                               id="email-inline-image-input"
+                               accept="image/png,image/jpeg,image/gif,image/webp"
+                               class="block w-full text-xs text-slate-700 file:mr-2.5 file:py-1.5 file:px-2.5 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800">
+                    </div>
+                    <div>
+                        <label for="email-inline-image-position" class="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Placement in Body
+                        </label>
+                        <select name="inline_image_position"
+                                id="email-inline-image-position"
+                                class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                            {% for pos_val, pos_label in inline_image_positions %}
+                                <option value="{{ pos_val }}" {% if pos_val == "BOTTOM" %}selected{% endif %}>{{ pos_label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="email-inline-image-alt" class="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Alt Text / Caption
+                        </label>
+                        <input type="text"
+                               name="inline_image_alt"
+                               id="email-inline-image-alt"
+                               maxlength="160"
+                               placeholder="e.g. TLC Notice Diagram"
+                               class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                    </div>
+                </div>
+                <div id="email-inline-image-error" class="hidden text-xs font-medium text-red-600"></div>
+            </div>
+
+            <!-- Live Visual Preview & Send Preview to Me -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs font-semibold text-slate-700">Live Visual Preview (First Selected Driver)</span>
                     <span id="email-preview-driver" class="text-[11px] text-slate-500">No driver selected</span>
                 </div>
                 <div id="email-preview-subject" class="text-xs font-semibold text-slate-900"></div>
-                <p id="email-preview-body" class="text-xs text-slate-800 whitespace-pre-wrap min-h-[2.5rem] italic text-slate-400">
-                    Select a recipient and enter subject/body to preview merge tags...
-                </p>
+                <div id="email-preview-html-wrap" class="rounded-lg border border-slate-200 bg-white p-4 text-xs text-slate-800 min-h-[3rem]">
+                    <span class="italic text-slate-400">Select a recipient and enter subject/body (or attach a picture) to preview...</span>
+                </div>
+                {% if can_edit %}
+                    <div class="pt-2 border-t border-slate-200 flex flex-wrap items-center gap-2">
+                        <label for="email-preview-to-input" class="text-[11px] font-semibold text-slate-600">Preview To:</label>
+                        <input type="email"
+                               id="email-preview-to-input"
+                               value="{{ default_preview_email|default:'' }}"
+                               placeholder="your-email@qmltaxi.com"
+                               class="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900">
+                        <button type="button"
+                                id="btn-email-send-preview"
+                                class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 transition">
+                            Send Preview to Me
+                        </button>
+                    </div>
+                    <div id="email-preview-send-status" class="hidden text-xs font-medium"></div>
+                {% endif %}
             </div>
 
             <!-- Optional Scheduling Box -->
@@ -303,7 +389,26 @@
     const bodyInput = document.getElementById("email-body-input");
     const previewDriverEl = document.getElementById("email-preview-driver");
     const previewSubjectEl = document.getElementById("email-preview-subject");
-    const previewBodyEl = document.getElementById("email-preview-body");
+    const previewHtmlWrap = document.getElementById("email-preview-html-wrap");
+    const sourceTemplateInput = document.getElementById("email-source-template-id");
+    const keepTemplateImageInput = document.getElementById("email-keep-template-image");
+    const inlineImageInput = document.getElementById("email-inline-image-input");
+    const inlinePosSel = document.getElementById("email-inline-image-position");
+    const inlineAltInput = document.getElementById("email-inline-image-alt");
+    const removeImageBtn = document.getElementById("btn-email-remove-image");
+    const templateImageBanner = document.getElementById("email-template-image-banner");
+    const templateImageThumb = document.getElementById("email-template-image-thumb");
+    const inlineImageErrorEl = document.getElementById("email-inline-image-error");
+    const insertImageTagBtn = document.getElementById("btn-email-insert-image-tag");
+    const previewToInput = document.getElementById("email-preview-to-input");
+    const sendPreviewBtn = document.getElementById("btn-email-send-preview");
+    const previewSendStatusEl = document.getElementById("email-preview-send-status");
+    const PREVIEW_SEND_URL = "{% url 'sms:email_preview_send' %}";
+    let uploadedObjectUrl = "";
+    let templateImageUrl = "";
+    let keepTemplateImage = true;
+    const MAX_INLINE_BYTES = 5 * 1024 * 1024;
+    const ALLOWED_INLINE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
     const etaLabelEl = document.getElementById("email-eta-label");
     const recipientsJsonEl = document.getElementById("email-recipients-json");
     const missingJsonEl = document.getElementById("email-missing-json");
@@ -343,22 +448,86 @@
         return out;
     }
 
+    function getActivePreviewImageUrl() {
+        if (uploadedObjectUrl) return uploadedObjectUrl;
+        if (keepTemplateImage && templateImageUrl) return templateImageUrl;
+        return "";
+    }
+
+    function syncInlineImageControls() {
+        const hasUploaded = Boolean(uploadedObjectUrl);
+        const hasInherited = Boolean(keepTemplateImage && templateImageUrl && !hasUploaded);
+        if (removeImageBtn) {
+            removeImageBtn.classList.toggle("hidden", !(hasUploaded || hasInherited));
+        }
+        if (templateImageBanner && templateImageThumb) {
+            if (hasInherited) {
+                templateImageThumb.src = templateImageUrl;
+                templateImageBanner.classList.remove("hidden");
+            } else {
+                templateImageBanner.classList.add("hidden");
+            }
+        }
+        if (keepTemplateImageInput) {
+            keepTemplateImageInput.value = keepTemplateImage ? "1" : "0";
+        }
+    }
+
+    function buildInlineImgHtml(imgUrl, altText) {
+        if (!imgUrl) return "";
+        const safeUrl = escapeHtml(imgUrl);
+        const safeAlt = escapeHtml(altText || "Driver notice picture");
+        return '<div style="margin:10px 0;"><img src="' + safeUrl + '" alt="' + safeAlt + '" style="display:block;max-width:100%;max-height:320px;width:auto;height:auto;border-radius:8px;border:1px solid #e2e8f0;"></div>';
+    }
+
+    function renderParagraphHtml(textBlock) {
+        const trimmed = (textBlock || "").trim();
+        if (!trimmed) return "";
+        return trimmed.split(/\r?\n\s*\r?\n/).map(p => {
+            return '<p style="margin:0 0 8px 0;line-height:1.5;color:#1e293b;">' + escapeHtml(p).replace(/\r?\n/g, "<br>") + "</p>";
+        }).join("");
+    }
+
     function updatePreview() {
         const subj = subjectInput.value || "";
         const body = bodyInput.value || "";
+        const imgUrl = getActivePreviewImageUrl();
+        const pos = inlinePosSel ? inlinePosSel.value : "BOTTOM";
+        const altText = inlineAltInput ? inlineAltInput.value : "";
         const selected = getSelectedDrivers();
-        if (!selected.length || (!subj.trim() && !body.trim())) {
-            previewDriverEl.textContent = selected.length ? (selected[0].full_name + " (" + selected[0].email + ")") : "No driver selected";
+        const first = selected.length ? selected[0] : null;
+        if (previewDriverEl) {
+            previewDriverEl.textContent = first
+                ? (first.full_name + " · Med " + first.medallion + " <" + first.email + ">")
+                : "Sample preview (no driver selected)";
+        }
+        if (!subj.trim() && !body.trim() && !imgUrl) {
             previewSubjectEl.textContent = "";
-            previewBodyEl.textContent = "Select a recipient and enter subject/body to preview merge tags...";
-            previewBodyEl.classList.add("italic", "text-slate-400");
+            previewHtmlWrap.innerHTML = '<span class="italic text-slate-400">Select a recipient and enter subject/body (or attach a picture) to preview...</span>';
             return;
         }
-        const first = selected[0];
-        previewDriverEl.textContent = first.full_name + " · Med " + first.medallion + " <" + first.email + ">";
-        previewSubjectEl.textContent = subj ? ("Subject: " + renderMerge(subj, first)) : "";
-        previewBodyEl.textContent = renderMerge(body, first);
-        previewBodyEl.classList.remove("italic", "text-slate-400");
+        const sampleDriver = first || {
+            name: "Driver", full_name: "Sample Driver", medallion: "1A11", hack_license: "5000000", lease_type: "DOV",
+            inspection: "Jan 15, 2027", milerun: "Feb 01, 2027", state_inspection: "Mar 01, 2027"
+        };
+        previewSubjectEl.textContent = subj ? ("Subject: " + renderMerge(subj, sampleDriver)) : "";
+        const mergedBody = renderMerge(body, sampleDriver);
+        const imgHtml = buildInlineImgHtml(imgUrl, altText);
+        let htmlParts = "";
+        if (imgHtml && pos === "PLACEHOLDER" && /\{image\}/i.test(mergedBody)) {
+            const segments = mergedBody.split(/\{image\}/i);
+            htmlParts = renderParagraphHtml(segments[0]) + imgHtml + renderParagraphHtml(segments.slice(1).join(" "));
+        } else {
+            const cleanBody = mergedBody.replace(/\{image\}/gi, "");
+            if (imgHtml && pos === "TOP") {
+                htmlParts = imgHtml + renderParagraphHtml(cleanBody);
+            } else if (imgHtml) {
+                htmlParts = renderParagraphHtml(cleanBody) + imgHtml;
+            } else {
+                htmlParts = renderParagraphHtml(cleanBody);
+            }
+        }
+        previewHtmlWrap.innerHTML = htmlParts || '<span class="italic text-slate-400">Picture attached (enter body text to complete email)...</span>';
     }
 
     function updateSelectionUI() {
@@ -547,13 +716,168 @@
 
     templateSel.addEventListener("change", function() {
         const tpl = templateById[this.value];
+        if (sourceTemplateInput) {
+            sourceTemplateInput.value = tpl ? String(tpl.id) : "";
+        }
         if (tpl) {
             subjectInput.value = tpl.subject;
             bodyInput.value = tpl.body;
             labelInput.value = tpl.name;
+            if (inlinePosSel && tpl.inline_image_position) {
+                inlinePosSel.value = tpl.inline_image_position;
+            }
+            if (inlineAltInput) {
+                inlineAltInput.value = tpl.inline_image_alt || "";
+            }
+            templateImageUrl = tpl.has_inline_image ? (tpl.inline_image_url || "") : "";
+            keepTemplateImage = Boolean(templateImageUrl);
+            if (inlineImageInput && inlineImageInput.value) {
+                inlineImageInput.value = "";
+                if (uploadedObjectUrl) {
+                    URL.revokeObjectURL(uploadedObjectUrl);
+                    uploadedObjectUrl = "";
+                }
+            }
+            syncInlineImageControls();
+            updatePreview();
+        } else {
+            templateImageUrl = "";
+            keepTemplateImage = false;
+            syncInlineImageControls();
             updatePreview();
         }
     });
+
+    if (inlineImageInput) {
+        inlineImageInput.addEventListener("change", function() {
+            if (inlineImageErrorEl) {
+                inlineImageErrorEl.classList.add("hidden");
+                inlineImageErrorEl.textContent = "";
+            }
+            if (uploadedObjectUrl) {
+                URL.revokeObjectURL(uploadedObjectUrl);
+                uploadedObjectUrl = "";
+            }
+            const file = this.files && this.files[0];
+            if (file) {
+                const nameLower = (file.name || "").toLowerCase();
+                const dotIdx = nameLower.lastIndexOf(".");
+                const ext = dotIdx >= 0 ? nameLower.slice(dotIdx) : "";
+                if (!ALLOWED_INLINE_EXTS.has(ext)) {
+                    if (inlineImageErrorEl) {
+                        inlineImageErrorEl.textContent = "Unsupported image format. Please choose a JPG, PNG, GIF, or WEBP image.";
+                        inlineImageErrorEl.classList.remove("hidden");
+                    }
+                    this.value = "";
+                    syncInlineImageControls();
+                    updatePreview();
+                    return;
+                }
+                if (file.size > MAX_INLINE_BYTES) {
+                    if (inlineImageErrorEl) {
+                        inlineImageErrorEl.textContent = "Image exceeds the 5 MB limit.";
+                        inlineImageErrorEl.classList.remove("hidden");
+                    }
+                    this.value = "";
+                    syncInlineImageControls();
+                    updatePreview();
+                    return;
+                }
+                uploadedObjectUrl = URL.createObjectURL(file);
+                if (inlinePosSel && /\{image\}/i.test(bodyInput.value || "")) {
+                    inlinePosSel.value = "PLACEHOLDER";
+                }
+            }
+            syncInlineImageControls();
+            updatePreview();
+        });
+    }
+
+    if (removeImageBtn) {
+        removeImageBtn.addEventListener("click", function() {
+            if (inlineImageInput) inlineImageInput.value = "";
+            if (uploadedObjectUrl) {
+                URL.revokeObjectURL(uploadedObjectUrl);
+                uploadedObjectUrl = "";
+            }
+            keepTemplateImage = false;
+            if (inlineImageErrorEl) {
+                inlineImageErrorEl.classList.add("hidden");
+                inlineImageErrorEl.textContent = "";
+            }
+            syncInlineImageControls();
+            updatePreview();
+        });
+    }
+
+    if (insertImageTagBtn && inlinePosSel) {
+        insertImageTagBtn.addEventListener("click", function() {
+            inlinePosSel.value = "PLACEHOLDER";
+            updatePreview();
+        });
+    }
+
+    if (inlinePosSel) inlinePosSel.addEventListener("change", updatePreview);
+    if (inlineAltInput) inlineAltInput.addEventListener("input", updatePreview);
+
+    if (sendPreviewBtn && previewToInput) {
+        sendPreviewBtn.addEventListener("click", async function() {
+            const toAddr = (previewToInput.value || "").trim();
+            if (!toAddr) {
+                if (previewSendStatusEl) {
+                    previewSendStatusEl.textContent = "Enter an email address to receive the preview.";
+                    previewSendStatusEl.className = "text-xs font-medium text-red-600";
+                    previewSendStatusEl.classList.remove("hidden");
+                }
+                return;
+            }
+            sendPreviewBtn.disabled = true;
+            sendPreviewBtn.textContent = "Sending...";
+            if (previewSendStatusEl) {
+                previewSendStatusEl.classList.add("hidden");
+            }
+            try {
+                const fd = new FormData();
+                fd.append("preview_to_email", toAddr);
+                fd.append("subject", subjectInput.value || "");
+                fd.append("body", bodyInput.value || "");
+                fd.append("inline_image_position", inlinePosSel ? inlinePosSel.value : "BOTTOM");
+                fd.append("inline_image_alt", inlineAltInput ? inlineAltInput.value : "");
+                fd.append("source_template_id", sourceTemplateInput ? sourceTemplateInput.value : "");
+                fd.append("keep_template_image", keepTemplateImage ? "1" : "0");
+                const selected = getSelectedDrivers();
+                if (selected.length) {
+                    fd.append("sample_driver_json", JSON.stringify(selected[0]));
+                }
+                if (inlineImageInput && inlineImageInput.files && inlineImageInput.files[0]) {
+                    fd.append("inline_image", inlineImageInput.files[0]);
+                }
+                const csrfInput = emailForm ? emailForm.querySelector('input[name="csrfmiddlewaretoken"]') : null;
+                const resp = await fetch(PREVIEW_SEND_URL, {
+                    method: "POST",
+                    headers: csrfInput ? { "X-CSRFToken": csrfInput.value } : {},
+                    body: fd
+                });
+                const data = await resp.json();
+                if (previewSendStatusEl) {
+                    previewSendStatusEl.textContent = data.success ? data.message : (data.error || "Could not send preview.");
+                    previewSendStatusEl.className = "text-xs font-medium " + (data.success ? "text-emerald-700" : "text-red-600");
+                    previewSendStatusEl.classList.remove("hidden");
+                }
+            } catch (err) {
+                if (previewSendStatusEl) {
+                    previewSendStatusEl.textContent = "Preview send failed: " + err.message;
+                    previewSendStatusEl.className = "text-xs font-medium text-red-600";
+                    previewSendStatusEl.classList.remove("hidden");
+                }
+            } finally {
+                sendPreviewBtn.disabled = false;
+                sendPreviewBtn.textContent = "Send Preview to Me";
+            }
+        });
+    }
+
+    syncInlineImageControls();
 
     subjectInput.addEventListener("input", updatePreview);
     bodyInput.addEventListener("input", updatePreview);

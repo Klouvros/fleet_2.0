@@ -1,6 +1,6 @@
 from django import forms
 
-from apps.sms.models import MAX_SMS_LENGTH, SmsAutomationRule
+from apps.sms.models import MAX_SMS_LENGTH, InlineImagePosition, SmsAutomationRule
 from apps.sms.services import clean_email, clean_phone
 
 
@@ -135,6 +135,13 @@ class EmailTemplateForm(forms.Form):
     body = forms.CharField(required=True)
     category = forms.CharField(max_length=60, required=False, initial="General")
     is_active = forms.BooleanField(required=False)
+    inline_image_position = forms.ChoiceField(
+        choices=InlineImagePosition.choices,
+        required=False,
+        initial=InlineImagePosition.BOTTOM,
+    )
+    inline_image_alt = forms.CharField(max_length=160, required=False)
+    remove_inline_image = forms.BooleanField(required=False)
 
     def clean_name(self) -> str:
         val = (self.cleaned_data.get("name") or "").strip()
@@ -156,3 +163,12 @@ class EmailTemplateForm(forms.Form):
 
     def clean_category(self) -> str:
         return (self.cleaned_data.get("category") or "").strip()[:60] or "General"
+
+    def clean_inline_image_position(self) -> str:
+        val = (self.cleaned_data.get("inline_image_position") or "").strip().upper()
+        if val not in InlineImagePosition.values:
+            return InlineImagePosition.BOTTOM
+        return val
+
+    def clean_inline_image_alt(self) -> str:
+        return (self.cleaned_data.get("inline_image_alt") or "").strip()[:160]
