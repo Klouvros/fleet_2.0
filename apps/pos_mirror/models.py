@@ -108,6 +108,9 @@ class PosMedallion(models.Model):
     tlc_inspection = models.DateTimeField(null=True, blank=True)
     mile_run = models.DateField(null=True, blank=True)
     state_inspection = models.DateField(null=True, blank=True)
+    tlc_inspection_date = models.DateField(null=True, blank=True)
+    mile_run_date = models.DateField(null=True, blank=True)
+    state_inspection_date = models.DateField(null=True, blank=True)
     synced_at = models.DateTimeField(null=True, blank=True)
 
     objects = PosActiveQuerySet.as_manager()

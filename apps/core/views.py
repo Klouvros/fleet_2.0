@@ -1,12 +1,15 @@
+import csv
 from datetime import timedelta
+from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth.models import Group
+from django.core.paginator import Paginator
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -43,6 +46,9 @@ from apps.core.models import (
     StaffModuleAccess,
     User,
 )
+from apps.core.services import get_fleet_inspection_compliance, user_can_view_inspections
+from apps.core.sorting import apply_table_sort
+from apps.core.time_utils import eastern_today
 from apps.core.modules import (
     ACCESS_EDIT,
     ACCESS_NONE,
@@ -59,7 +65,7 @@ from apps.core.modules import (
     has_module_access,
     user_has_finance_access,
 )
-from apps.core.permissions import admin_required, staff_required
+from apps.core.permissions import ADMIN_GROUP_NAME, admin_required, staff_required
 from apps.crm.services import get_crm_ops_scorecard_summary
 from apps.csuite.services import get_csuite_medallion_ops_scorecard_summary
 from apps.driver_audit.services import get_driver_lease_audit
@@ -110,6 +116,7 @@ def ops_dashboard(request):
     can_access_insurance_finance = "insurance_finance" in allowed_set
     can_access_insurance_ops = "insurance_ops" in allowed_set
     can_access_crm = "crm" in allowed_set
+    can_access_inspections = user_can_view_inspections(request.user)
     has_any_module = bool(allowed_set)
 
     dash_cfg = DashboardSettings.get_cached_values()
@@ -120,6 +127,7 @@ def ops_dashboard(request):
         f"su={int(bool(request.user.is_superuser))}"
         f"|fin={int(user_has_finance_access(request.user))}"
         f"|so={int(show_ops_cards)}|sf={int(show_fin_cards)}"
+        f"|insp={int(can_access_inspections)}"
         f"|mods={','.join(allowed_keys_sorted)}"
     )
 
@@ -642,6 +650,53 @@ def ops_dashboard(request):
                         "cta_label": "Review",
                     }
                 )
+
+        if can_access_inspections and show_ops_cards:
+            try:
+                comp = get_fleet_inspection_compliance()
+            except DatabaseError:
+                comp = None
+            if comp is not None:
+                summ = comp["summary"]
+                warns = comp["warn_days"]
+                for tkey, tlabel in (
+                    ("tlc", "TLC Inspections"),
+                    ("mile_run", "Mile Runs"),
+                    ("state", "State Inspections"),
+                ):
+                    bucket = summ[tkey]
+                    overdue = int(bucket["overdue"])
+                    due_soon = int(bucket["due_soon"])
+                    warn = int(warns[tkey])
+                    if overdue > 0:
+                        details = [f"{overdue} overdue medallion{'s' if overdue != 1 else ''}"]
+                        if due_soon > 0:
+                            details.append(f"{due_soon} due within {warn} days")
+                        cards.append(
+                            {
+                                "key": f"inspections_{tkey}",
+                                "module_label": "Fleet Inspections",
+                                "title": f"Overdue {tlabel}",
+                                "count": overdue,
+                                "severity": "red",
+                                "details": details,
+                                "url": reverse("inspections_dashboard") + f"?type={tkey}&status=overdue",
+                                "cta_label": "Review",
+                            }
+                        )
+                    elif due_soon > 0:
+                        cards.append(
+                            {
+                                "key": f"inspections_{tkey}",
+                                "module_label": "Fleet Inspections",
+                                "title": f"{tlabel} Due Soon",
+                                "count": due_soon,
+                                "severity": "amber",
+                                "details": [f"{due_soon} due within {warn} days"],
+                                "url": reverse("inspections_dashboard") + f"?type={tkey}&status=due_soon",
+                                "cta_label": "Review",
+                            }
+                        )
 
         return cards
 
@@ -1414,6 +1469,9 @@ def dashboard_settings_view(request):
                     action="DASHBOARD_SETTINGS_UPDATED",
                     diff_json={
                         "bekmans_stale_minutes": obj.bekmans_stale_minutes,
+                        "tlc_inspection_warn_days": obj.tlc_inspection_warn_days,
+                        "mile_run_warn_days": obj.mile_run_warn_days,
+                        "state_inspection_warn_days": obj.state_inspection_warn_days,
                         "show_finance_scorecards": obj.show_finance_scorecards,
                         "show_operations_scorecards": obj.show_operations_scorecards,
                         "announcement_banner": obj.announcement_banner,
@@ -1464,3 +1522,220 @@ def operations_settings_view(request):
         "core/settings_operations.html",
         {"config": cfg, "form": form},
     )
+
+
+def _sanitize_csv_cell(val) -> str:
+    if val is None:
+        return ""
+    text = str(val)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _filter_inspection_rows(request) -> tuple[dict, dict]:
+    """Filter and sort active medallion compliance rows for /ops/inspections/ and CSV export."""
+    req_type = (request.GET.get("type") or "all").strip().lower()
+    if req_type not in ("all", "tlc", "mile_run", "state"):
+        req_type = "all"
+
+    default_status = "overdue"
+    if not request.GET.get("status") and (request.GET.get("q") or "").strip():
+        default_status = "all"
+    req_status = (request.GET.get("status") or default_status).strip().lower()
+    if req_status not in ("overdue", "due_soon", "missing", "all"):
+        req_status = "overdue"
+
+    q = (request.GET.get("q") or "").strip()
+    q_lower = q.lower()
+
+    comp = get_fleet_inspection_compliance()
+    rows = comp["rows"]
+    target_status = {
+        "overdue": "OVERDUE",
+        "due_soon": "DUE_SOON",
+        "missing": "MISSING",
+    }.get(req_status, "")
+
+    filtered: list[dict] = []
+    for row in rows:
+        if req_status == "overdue":
+            if req_type == "all":
+                if not row["any_overdue"]:
+                    continue
+            elif row[f"{req_type}_status"] != "OVERDUE":
+                continue
+        elif req_status == "due_soon":
+            if req_type == "all":
+                if not row["any_due_soon"]:
+                    continue
+            elif row[f"{req_type}_status"] != "DUE_SOON":
+                continue
+        elif req_status == "missing":
+            if req_type == "all":
+                if not row["any_missing"]:
+                    continue
+            elif row[f"{req_type}_status"] != "MISSING":
+                continue
+
+        if q_lower:
+            haystack = " ".join(
+                (
+                    row["medallion_no"],
+                    row["driver_name"],
+                    row["hack_license"],
+                    row["plate"],
+                    row["vin"],
+                    row["vehicle_desc"],
+                )
+            ).lower()
+            if q_lower not in haystack:
+                continue
+
+        if req_type != "all":
+            type_delta = row[req_type]["delta"]
+        else:
+            type_delta = row["worst_delta"]
+
+        item = dict(row)
+        item["active_delta"] = type_delta
+        filtered.append(item)
+
+    if not request.GET.get("sort"):
+        filtered.sort(
+            key=lambda r: (
+                0 if r["active_delta"] is not None else 1,
+                r["active_delta"] if r["active_delta"] is not None else 99999,
+                r["medallion_no"],
+            )
+        )
+
+    filtered, sort_state = apply_table_sort(
+        filtered,
+        request,
+        {
+            "medallion": "medallion_no",
+            "driver": "driver_name",
+            "tlc_date": "tlc_date",
+            "mile_run_date": "mile_run_date",
+            "state_date": "state_date",
+            "days_delta": "active_delta",
+        },
+    )
+
+    filters = {
+        "type": req_type,
+        "status": req_status,
+        "q": q,
+        "target_status": target_status,
+    }
+    return comp, {
+        "filters": filters,
+        "rows": filtered,
+        "sort_state": sort_state,
+    }
+
+
+@staff_required
+@require_GET
+def inspections_dashboard(request):
+    """Sortable, paginated Fleet Inspections & Mile Runs drill-down (/ops/inspections/)."""
+    if not user_can_view_inspections(request.user):
+        return HttpResponseForbidden("Operational module access is required.")
+
+    comp, parsed = _filter_inspection_rows(request)
+    rows = parsed["rows"]
+    filters = parsed["filters"]
+    sort_state = parsed["sort_state"]
+
+    paginator = Paginator(rows, 50)
+    page_obj = paginator.get_page(request.GET.get("page"))
+
+    filtered_meds = list(dict.fromkeys(r["medallion_no"] for r in rows if r["medallion_no"]))
+    filtered_meds_csv = ",".join(filtered_meds)
+    can_access_sms = "sms" in get_user_module_keys(request.user)
+    is_admin = bool(
+        request.user.is_superuser
+        or request.user.groups.filter(name=ADMIN_GROUP_NAME).exists()
+    )
+
+    filter_params = {
+        "type": filters["type"],
+        "status": filters["status"],
+    }
+    if filters["q"]:
+        filter_params["q"] = filters["q"]
+
+    return render(
+        request,
+        "core/inspections_dashboard.html",
+        {
+            "as_of": comp["as_of"],
+            "warn_days": comp["warn_days"],
+            "summary": comp["summary"],
+            "filters": filters,
+            "page_obj": page_obj,
+            "total_filtered": len(rows),
+            "sort_state": sort_state,
+            "filter_qs": urlencode(filter_params),
+            "export_url": f"{reverse('inspections_export_csv')}?{urlencode(filter_params)}",
+            "filtered_medallions_csv": filtered_meds_csv,
+            "can_access_sms": can_access_sms,
+            "is_admin": is_admin,
+        },
+    )
+
+
+@staff_required
+@require_GET
+def inspections_export_csv(request):
+    """Export filtered Fleet Inspections & Mile Runs rows cleanly to CSV."""
+    if not user_can_view_inspections(request.user):
+        return HttpResponseForbidden("Operational module access is required.")
+
+    comp, parsed = _filter_inspection_rows(request)
+    today_str = comp["as_of"].isoformat()
+
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="fleet_inspections_{today_str}.csv"'
+    response["X-Content-Type-Options"] = "nosniff"
+
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Medallion",
+            "Plate",
+            "VIN",
+            "Vehicle",
+            "Driver",
+            "Hack License",
+            "Driver Phone",
+            "TLC Inspection Date",
+            "TLC Status",
+            "Mile Run Date",
+            "Mile Run Status",
+            "State Inspection Date",
+            "State Status",
+            "Worst Days Delta",
+        ]
+    )
+    for row in parsed["rows"]:
+        writer.writerow(
+            [
+                _sanitize_csv_cell(row["medallion_no"]),
+                _sanitize_csv_cell(row["plate"]),
+                _sanitize_csv_cell(row["vin"]),
+                _sanitize_csv_cell(row["vehicle_desc"]),
+                _sanitize_csv_cell(row["driver_name"]),
+                _sanitize_csv_cell(row["hack_license"]),
+                _sanitize_csv_cell(row["driver_phone"]),
+                _sanitize_csv_cell(row["tlc_date"].isoformat() if row["tlc_date"] else ""),
+                _sanitize_csv_cell(row["tlc"]["status_label"]),
+                _sanitize_csv_cell(row["mile_run_date"].isoformat() if row["mile_run_date"] else ""),
+                _sanitize_csv_cell(row["mile_run"]["status_label"]),
+                _sanitize_csv_cell(row["state_date"].isoformat() if row["state_date"] else ""),
+                _sanitize_csv_cell(row["state"]["status_label"]),
+                _sanitize_csv_cell(row["active_delta"] if row["active_delta"] is not None else ""),
+            ]
+        )
+    return response

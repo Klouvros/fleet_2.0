@@ -7,6 +7,8 @@ from apps.insurance import views as insurance_views
 
 urlpatterns = [
     path("", views.ops_dashboard, name="ops_dashboard"),
+    path("inspections/", views.inspections_dashboard, name="inspections_dashboard"),
+    path("inspections/export/", views.inspections_export_csv, name="inspections_export_csv"),
     path("staff/", views.staff_directory, name="staff_directory"),
     path("staff/create/", views.staff_create, name="staff_create"),
     path("staff/<int:user_id>/edit/", views.staff_edit, name="staff_edit"),

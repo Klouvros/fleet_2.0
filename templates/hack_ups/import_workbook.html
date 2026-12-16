@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+
+{% block title %}Import Hack Ups Workbook &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'hack_ups:dashboard' %}" class="hover:underline">Hack Ups</a>
+                <span>/ Import Workbook</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Streaming Hack Ups.xlsx Preloader</h1>
+            <p class="text-sm text-slate-500 mt-1">
+                Superuser-only idempotent preloader reading <code class="font-mono">TLC Appts Live</code> (header row 2). Historical completed rows will not trigger TIF notifications.
+            </p>
+        </div>
+        <a href="{% url 'hack_ups:dashboard' %}"
+           class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">
+            &larr; Back to Hack Ups
+        </a>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+        <form method="post" enctype="multipart/form-data" class="space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="preview">
+            <div>
+                <label for="id_workbook" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                    Select <code class="font-mono">Hack Ups.xlsx</code>
+                </label>
+                <input type="file"
+                       id="id_workbook"
+                       name="workbook"
+                       accept=".xlsx"
+                       required
+                       class="block w-full text-sm text-slate-700 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800">
+            </div>
+
+            <label class="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                <input type="checkbox"
+                       name="include_all_agents"
+                       value="1"
+                       {% if include_all_agents %}checked{% endif %}
+                       class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900">
+                <span>
+                    Include non-QML agents (such as <code class="font-mono">SEP</code> rows) in addition to <code class="font-mono">QML</code>
+                    <span class="block text-xs text-slate-500">Unchecked by default so only QML medallions are imported.</span>
+                </span>
+            </label>
+
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
+                Run Dry-Run Preview
+            </button>
+        </form>
+    </div>
+
+    {% if preview %}
+        <div class="bg-white rounded-xl border border-indigo-200 shadow-sm p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-lg font-bold text-slate-900">
+                    Dry-Run Preview &mdash; {{ staged_filename }}
+                </h2>
+                <span class="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-semibold">
+                    Zero rows written yet
+                </span>
+            </div>
+
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Matched Rows ({{ preview.include_all_agents|yesno:"All Agents,QML Only" }})</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        {{ preview.matched_rows }}
+                        <span class="text-xs font-normal text-slate-500">({{ preview.active_rows }} active / {{ preview.completed_rows }} completed)</span>
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Creates / Updates</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        +{{ preview.created }} / ~{{ preview.updated }}
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Already Matching</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        {{ preview.unchanged }} unchanged
+                    </div>
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div class="text-xs text-slate-500">Skipped Rows</div>
+                    <div class="font-bold text-slate-900 mt-1">
+                        {{ preview.skipped_blank_med }} blank · {{ preview.skipped_other_agents }} non-QML
+                    </div>
+                </div>
+            </div>
+
+            {% if preview.sample_rows %}
+                <div class="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table class="min-w-full divide-y divide-slate-200 text-xs">
+                        <thead class="bg-slate-50 text-slate-600 uppercase text-[11px]">
+                            <tr>
+                                <th class="px-3 py-2 text-left">Agent</th>
+                                <th class="px-3 py-2 text-left">Medallion</th>
+                                <th class="px-3 py-2 text-left">Hack Type</th>
+                                <th class="px-3 py-2 text-left">Type / Vehicle</th>
+                                <th class="px-3 py-2 text-left">VIN</th>
+                                <th class="px-3 py-2 text-left">TLC Appt</th>
+                                <th class="px-3 py-2 text-left">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            {% for r in preview.sample_rows %}
+                                <tr>
+                                    <td class="px-3 py-2 font-mono">{{ r.agent }}</td>
+                                    <td class="px-3 py-2 font-mono font-bold text-slate-900">{{ r.medallion_no }}</td>
+                                    <td class="px-3 py-2">{{ r.hack_type }}</td>
+                                    <td class="px-3 py-2">{{ r.vehicle_type }} · {{ r.vehicle_year|default:"" }} {{ r.vehicle_model }}</td>
+                                    <td class="px-3 py-2 font-mono text-slate-600">{{ r.vin|default:"—" }}</td>
+                                    <td class="px-3 py-2 font-mono">{{ r.tlc_appt_date|date:"Y-m-d"|default:"—" }}</td>
+                                    <td class="px-3 py-2">
+                                        {% if r.leased %}Leased{% elif r.hack_up %}Hack Up Done{% else %}In Pipeline{% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% endif %}
+
+            <form method="post" class="pt-3 border-t border-slate-200 flex items-center gap-3">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="commit">
+                <input type="hidden" name="staged_token" value="{{ staged_token }}">
+                <input type="hidden" name="include_all_present" value="1">
+                {% if include_all_agents %}
+                    <input type="hidden" name="include_all_agents" value="1">
+                {% endif %}
+                <button type="submit"
+                        class="px-5 py-2 rounded-lg bg-emerald-700 text-white text-sm font-semibold hover:bg-emerald-800">
+                    Commit Hack Ups Import
+                </button>
+            </form>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

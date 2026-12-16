@@ -1,11 +1,14 @@
 import csv
+import tempfile
+import uuid
+from pathlib import Path
 from urllib.parse import urlencode
 
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Count, F
-from django.http import Http404, HttpResponse
+from django.http import Http404, HttpResponse, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
@@ -14,6 +17,7 @@ from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.hack_ups.forms import HackUpSettingsForm, HackUpVehicleForm, VehicleModelForm
+from apps.hack_ups.importers import import_hack_ups_workbook
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
     MILESTONE_MAP,
@@ -633,5 +637,106 @@ def hack_up_settings_view(request):
         {
             "config": cfg,
             "form": form,
+        },
+    )
+
+
+def _staged_hack_ups_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / "fleet2_hack_ups_imports"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def import_hack_ups_workbook_view(request):
+    """Superuser-only streaming Hack Ups.xlsx (`TLC Appts Live`) preloader with dry-run preview."""
+    if not request.user.is_authenticated:
+        return redirect("login")
+    if not (request.user.is_superuser and getattr(request.user, "is_staff_user", True)):
+        return HttpResponseForbidden("Superuser access is required to import Hack Ups workbooks.")
+
+    preview = None
+    staged_token = ""
+    staged_filename = ""
+    include_all_agents = False
+
+    if request.method == "POST":
+        action = (request.POST.get("action") or "preview").strip().lower()
+        include_all_agents = (request.POST.get("include_all_agents") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+        if action == "commit":
+            token = (request.POST.get("staged_token") or "").strip()
+            session_token = request.session.get("hack_ups_import_staged_token", "")
+            if not token or token != session_token:
+                messages.error(request, "Invalid or expired staged workbook session. Please upload again.")
+                return redirect("hack_ups:import_workbook")
+            staged_path = _staged_hack_ups_dir() / f"{token}.xlsx"
+            if not staged_path.is_file():
+                messages.error(request, "Staged workbook file not found. Please upload again.")
+                return redirect("hack_ups:import_workbook")
+            session_include_all = bool(
+                request.session.get("hack_ups_import_include_all", False)
+            )
+            if "include_all_present" in request.POST:
+                use_include_all = include_all_agents
+            else:
+                use_include_all = session_include_all
+            try:
+                res = import_hack_ups_workbook(
+                    str(staged_path),
+                    include_all_agents=use_include_all,
+                    dry_run=False,
+                    actor=request.user,
+                )
+                messages.success(
+                    request,
+                    f"Hack Ups Workbook imported ({res['matched_rows']} rows): "
+                    f"+{res['created']} created, {res['updated']} updated, {res['unchanged']} unchanged.",
+                )
+            finally:
+                staged_path.unlink(missing_ok=True)
+                request.session.pop("hack_ups_import_staged_token", None)
+                request.session.pop("hack_ups_import_staged_name", None)
+                request.session.pop("hack_ups_import_include_all", None)
+            return redirect("hack_ups:dashboard")
+
+        uploaded = request.FILES.get("workbook")
+        if not uploaded:
+            messages.error(request, "Select a Hack Ups .xlsx workbook to preview.")
+        elif not uploaded.name.lower().endswith(".xlsx"):
+            messages.error(request, "Only .xlsx Excel workbooks are supported.")
+        else:
+            token = uuid.uuid4().hex
+            staged_path = _staged_hack_ups_dir() / f"{token}.xlsx"
+            with open(staged_path, "wb+") as dest:
+                for chunk in uploaded.chunks():
+                    dest.write(chunk)
+            try:
+                preview = import_hack_ups_workbook(
+                    str(staged_path),
+                    include_all_agents=include_all_agents,
+                    dry_run=True,
+                    actor=request.user,
+                )
+                staged_token = token
+                staged_filename = uploaded.name
+                request.session["hack_ups_import_staged_token"] = token
+                request.session["hack_ups_import_staged_name"] = uploaded.name
+                request.session["hack_ups_import_include_all"] = include_all_agents
+            except Exception as exc:  # noqa: BLE001
+                staged_path.unlink(missing_ok=True)
+                messages.error(request, f"Could not parse workbook: {exc}")
+
+    return render(
+        request,
+        "hack_ups/import_workbook.html",
+        {
+            "preview": preview,
+            "staged_token": staged_token,
+            "staged_filename": staged_filename,
+            "include_all_agents": include_all_agents,
         },
     )

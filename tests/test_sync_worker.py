@@ -931,3 +931,36 @@ def test_upsert_pos_accidents_batched_idempotent_and_preserves_older_rows(sync_w
             cur.execute("DELETE FROM pos_mirror.pos_accidents WHERE accident_id IN (999001, 999002);")
         sync_writer_conn.commit()
 
+
+def test_medallion_inspection_dates_normalized_and_sentinel_years_dropped():
+    # Valid dates map cleanly into tlc_inspection_date (42), mile_run_date (43), state_inspection_date (44)
+    valid_row = normalize_medallion_row(
+        (
+            7701, "9Z01", "Y901C", "VIN901", "2024", "TOYOTA", "CAMRY",
+            0, "EZ901", 0, "ACTIVE", 701, "Owner One", None, None, None, None, None, None,
+            None, None, None, None, 0, "0.00", "", 0, None,
+            datetime(2026, 7, 15, 9, 30), date(2026, 7, 20), date(2026, 8, 5),
+            None, None, None, None, None, None, None, "",
+            datetime(2026, 7, 15, 9, 30), date(2026, 7, 20), date(2026, 8, 5),
+        )
+    )
+    assert valid_row[42] == date(2026, 7, 15)
+    assert valid_row[43] == date(2026, 7, 20)
+    assert valid_row[44] == date(2026, 8, 5)
+
+    # Sentinel dates (< 2000 or > 2099) become None in clean calendar date columns
+    sentinel_row = normalize_medallion_row(
+        (
+            7702, "9Z02", "Y902C", "VIN902", "2024", "TOYOTA", "CAMRY",
+            0, "EZ902", 0, "ACTIVE", 701, "Owner One", None, None, None, None, None, None,
+            None, None, None, None, 0, "0.00", "", 0, None,
+            datetime(1900, 1, 1, 0, 0), date(2150, 1, 1), None,
+            None, None, None, None, None, None, None, "",
+            datetime(1900, 1, 1, 0, 0), date(2150, 1, 1), None,
+        )
+    )
+    assert sentinel_row[42] is None
+    assert sentinel_row[43] is None
+    assert sentinel_row[44] is None
+
+

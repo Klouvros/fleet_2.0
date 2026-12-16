@@ -30,6 +30,41 @@
                 </p>
             </div>
 
+            <div class="pt-1 border-t border-slate-200">
+                <div class="text-xs font-semibold uppercase tracking-wider text-slate-600 mb-2">
+                    Fleet Inspections Due-Soon Warning Windows (Days)
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label for="id_tlc_inspection_warn_days" class="block text-xs font-semibold text-slate-700 mb-1">
+                            TLC Inspection Warn Days
+                        </label>
+                        {{ form.tlc_inspection_warn_days }}
+                        {% if form.tlc_inspection_warn_days.errors %}
+                            <p class="mt-1 text-xs text-red-600">{{ form.tlc_inspection_warn_days.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+                    <div>
+                        <label for="id_mile_run_warn_days" class="block text-xs font-semibold text-slate-700 mb-1">
+                            Mile Run Warn Days
+                        </label>
+                        {{ form.mile_run_warn_days }}
+                        {% if form.mile_run_warn_days.errors %}
+                            <p class="mt-1 text-xs text-red-600">{{ form.mile_run_warn_days.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+                    <div>
+                        <label for="id_state_inspection_warn_days" class="block text-xs font-semibold text-slate-700 mb-1">
+                            State Inspection Warn Days
+                        </label>
+                        {{ form.state_inspection_warn_days }}
+                        {% if form.state_inspection_warn_days.errors %}
+                            <p class="mt-1 text-xs text-red-600">{{ form.state_inspection_warn_days.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                 <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
                     {{ form.show_operations_scorecards }}

@@ -529,3 +529,188 @@ def test_hack_up_admin_settings_and_rbac(client):
         module="hack_ups", action="HACK_UP_SETTINGS_UPDATED", actor=admin
     ).exists()
 
+
+@pytest.mark.django_db
+def test_hack_ups_workbook_preloader_idempotent_qml_only_and_suppresses_tif_alerts(
+    client, tmp_path
+):
+    from unittest.mock import patch
+
+    from django.core.management import call_command
+    from openpyxl import Workbook
+
+    from apps.hack_ups.importers import import_hack_ups_workbook
+
+    wb = Workbook()
+    # Sheet 1: Vehicles (must be skipped)
+    ws_veh = wb.active
+    ws_veh.title = "Vehicles"
+    ws_veh.append(["Ignored Sheet Row"])
+
+    # Sheet 2: TLC Appts Live (header on row 2, data row 3+)
+    ws = wb.create_sheet("TLC Appts Live")
+    ws.append(["Banner Row"])
+    headers = [f"H{i}" for i in range(32)]
+    headers[25] = "HACK UP "
+    ws.append(headers)
+
+    def _make_row(
+        *,
+        agent="QML",
+        med="9H01",
+        hack_type="New Car",
+        old_med="",
+        notes="Priority build",
+        tlc_appt=date(2026, 6, 15),
+        vtype="WAV",
+        vin="5TDKRKEC1PS900001",
+        year=2025,
+        model="SIENNA",
+        ordered=True,
+        ordered_date=date(2026, 5, 1),
+        delivered=True,
+        deliv_date=date(2026, 5, 10),
+        hack_up_done=False,
+        hack_up_date=None,
+        leased=False,
+        leased_date=None,
+        reserved_lic="",
+    ):
+        r = [None] * 32
+        r[0] = agent
+        r[1] = med
+        r[2] = hack_type
+        r[3] = old_med
+        r[4] = notes
+        r[5] = tlc_appt
+        r[7] = vtype
+        r[8] = vin
+        r[9] = year
+        r[10] = model
+        r[11] = ordered
+        r[12] = ordered_date
+        r[13] = delivered
+        r[14] = deliv_date
+        r[15] = True  # upholstery
+        r[16] = True  # paint
+        r[17] = True  # metro
+        r[18] = False  # camera
+        r[19] = True  # insured
+        r[20] = hack_up_done
+        r[21] = bool(reserved_lic)
+        r[22] = leased
+        r[23] = reserved_lic
+        r[24] = date(2026, 5, 11)
+        r[29] = hack_up_date
+        r[31] = leased_date
+        return r
+
+    # Active QML row with reserved TLC license
+    ws.append(
+        _make_row(
+            agent="QML",
+            med="9H01",
+            vtype="WAV",
+            vin="5TDKRKEC1PS900001",
+            reserved_lic="TLC9988",
+            hack_up_done=False,
+        )
+    )
+    # Historical completed & leased QML row
+    ws.append(
+        _make_row(
+            agent="QML",
+            med="9H02",
+            hack_type="Re-Hack",
+            vtype="HYB",
+            vin="4T1B11HK1PU900002",
+            model="CAMRY",
+            hack_up_done=True,
+            hack_up_date=date(2026, 4, 20),
+            leased=True,
+            leased_date=date(2026, 4, 25),
+        )
+    )
+    # QML row without VIN (dedup by medallion+hack_type+ordered_date)
+    ws.append(
+        _make_row(
+            agent="QML",
+            med="9H03",
+            vin="",
+            ordered_date=date(2026, 5, 2),
+        )
+    )
+    # SEP agent row (excluded unless include_all_agents=True)
+    ws.append(
+        _make_row(
+            agent="SEP",
+            med="9S01",
+            vin="5TDKRKEC1PS999999",
+        )
+    )
+    # Blank MED row (must be skipped)
+    ws.append([None] * 32)
+
+    wb_path = tmp_path / "Hack Ups.xlsx"
+    wb.save(wb_path)
+
+    # 1. Dry-run writes 0 rows
+    dry = import_hack_ups_workbook(wb_path, dry_run=True)
+    assert dry["matched_rows"] == 3
+    assert dry["active_rows"] == 2
+    assert dry["completed_rows"] == 1
+    assert dry["skipped_other_agents"] == 1
+    assert dry["skipped_blank_med"] == 1
+    assert HackUpVehicle.objects.count() == 0
+
+    # 2. Commit via CLI without triggering historical TIF emails/alerts
+    with patch("apps.tif.services.handle_hack_up_completed") as mock_tif_notify:
+        call_command("import_hack_ups_workbook", str(wb_path))
+        assert mock_tif_notify.call_count == 0
+
+    assert HackUpVehicle.objects.count() == 3
+    v1 = HackUpVehicle.objects.get(medallion_no="9H01")
+    assert v1.upholstery is True and v1.camera is False and v1.reserved is True
+    assert "Reserved TLC License: TLC9988" in v1.notes
+
+    v2 = HackUpVehicle.objects.get(medallion_no="9H02")
+    assert v2.hack_type == HackUpVehicle.HackType.RE_HACK
+    assert v2.hack_up is True and v2.leased is True and v2.leased_date == date(2026, 4, 25)
+
+    # 3. Re-running is idempotent (0 created, 0 updated, 3 unchanged)
+    re_run = import_hack_ups_workbook(wb_path, dry_run=False)
+    assert re_run["created"] == 0 and re_run["updated"] == 0 and re_run["unchanged"] == 3
+
+    # 4. --include-sep imports SEP row too
+    with_sep = import_hack_ups_workbook(wb_path, include_all_agents=True, dry_run=False)
+    assert with_sep["created"] == 1
+    assert HackUpVehicle.objects.filter(medallion_no="9S01").exists()
+
+    # 5. Superuser-only RBAC on /ops/hack-ups/import-workbook/
+    admin = _make_user("hu_non_su_admin", "Admin")
+    client.force_login(admin)
+    assert client.get(reverse("hack_ups:import_workbook")).status_code == 403
+
+    su = User.objects.create_superuser("hu_su_importer", "su@qml.test", "StrongPass#2026!")
+    su.user_type = User.UserType.STAFF
+    su.save(update_fields=["user_type"])
+    client.force_login(su)
+    assert client.get(reverse("hack_ups:import_workbook")).status_code == 200
+    assert "Import Workbook" in client.get(reverse("hack_ups:dashboard")).content.decode("utf-8")
+
+    with open(wb_path, "rb") as fh:
+        prev_resp = client.post(
+            reverse("hack_ups:import_workbook"),
+            {"action": "preview", "workbook": fh},
+        )
+    assert prev_resp.status_code == 200
+    html = prev_resp.content.decode("utf-8")
+    assert "Dry-Run Preview" in html
+    token = client.session["hack_ups_import_staged_token"]
+    commit_resp = client.post(
+        reverse("hack_ups:import_workbook"),
+        {"action": "commit", "staged_token": token, "include_all_present": "1"},
+    )
+    assert commit_resp.status_code == 302
+
+

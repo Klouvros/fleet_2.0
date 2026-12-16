@@ -307,10 +307,38 @@ _SETTINGS_CHECKBOX_CSS = "h-4 w-4 rounded border-slate-300 text-slate-900 focus:
 
 
 class DashboardSettingsForm(forms.ModelForm):
+    tlc_inspection_warn_days = forms.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=365,
+        widget=forms.NumberInput(
+            attrs={"class": _SETTINGS_INPUT_CSS, "min": 1, "max": 365}
+        ),
+    )
+    mile_run_warn_days = forms.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=365,
+        widget=forms.NumberInput(
+            attrs={"class": _SETTINGS_INPUT_CSS, "min": 1, "max": 365}
+        ),
+    )
+    state_inspection_warn_days = forms.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=365,
+        widget=forms.NumberInput(
+            attrs={"class": _SETTINGS_INPUT_CSS, "min": 1, "max": 365}
+        ),
+    )
+
     class Meta:
         model = DashboardSettings
         fields = [
             "bekmans_stale_minutes",
+            "tlc_inspection_warn_days",
+            "mile_run_warn_days",
+            "state_inspection_warn_days",
             "show_finance_scorecards",
             "show_operations_scorecards",
             "announcement_banner",
@@ -338,6 +366,24 @@ class DashboardSettingsForm(forms.ModelForm):
         if val is None or int(val) < 1 or int(val) > 1440:
             raise forms.ValidationError("Stale threshold must be between 1 and 1440 minutes.")
         return int(val)
+
+    def _clean_warn_days(self, field_name: str, label: str, fallback: int) -> int:
+        val = self.cleaned_data.get(field_name)
+        if val is None:
+            existing = getattr(self.instance, field_name, None)
+            return int(existing) if existing is not None else fallback
+        if int(val) < 1 or int(val) > 365:
+            raise forms.ValidationError(f"{label} warn days must be between 1 and 365.")
+        return int(val)
+
+    def clean_tlc_inspection_warn_days(self):
+        return self._clean_warn_days("tlc_inspection_warn_days", "TLC Inspection", 14)
+
+    def clean_mile_run_warn_days(self):
+        return self._clean_warn_days("mile_run_warn_days", "Mile Run", 14)
+
+    def clean_state_inspection_warn_days(self):
+        return self._clean_warn_days("state_inspection_warn_days", "State Inspection", 30)
 
     def clean_announcement_banner(self):
         return (self.cleaned_data.get("announcement_banner") or "").strip()[:255]

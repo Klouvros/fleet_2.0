@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+{% load fleet_tables %}
+
+{% block title %}Fleet Inspections &amp; Mile Runs &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'ops_dashboard' %}" class="hover:underline">Operations Dashboard</a>
+                <span>/ Fleet Inspections &amp; Mile Runs</span>
+            </div>
+            <h1 class="text-2xl font-bold text-slate-900 mt-1">Fleet Inspections &amp; Mile Runs</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Active Bekman's medallions audited as of <strong>{{ as_of|date:"M j, Y" }} ET</strong> ·
+                Warn thresholds: TLC {{ warn_days.tlc }}d, Mile Run {{ warn_days.mile_run }}d, State {{ warn_days.state }}d.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            {% if is_admin %}
+                <a href="{% url 'dashboard_settings' %}"
+                   class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Edit Warn Days
+                </a>
+            {% endif %}
+            <a href="{{ export_url }}"
+               class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                Export CSV
+            </a>
+            {% if can_access_sms and filtered_medallions_csv %}
+                <a href="{% url 'sms:dashboard' %}?tab=batch&medallions={{ filtered_medallions_csv|urlencode }}"
+                   class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Send SMS to Filtered Medallions ({{ total_filtered }})
+                </a>
+                <a href="{% url 'sms:dashboard' %}?tab=email&medallions={{ filtered_medallions_csv|urlencode }}"
+                   class="px-3.5 py-2 rounded-lg bg-indigo-700 text-white text-xs font-semibold hover:bg-indigo-800 transition">
+                    Send Email to Filtered Medallions
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Summary Strip -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Fleet</div>
+            <div class="mt-1 text-2xl font-bold text-slate-900">{{ summary.active_medallions }}</div>
+            <div class="mt-0.5 text-xs text-slate-500">{{ summary.total_any_missing }} missing a date</div>
+        </div>
+        <a href="{% url 'inspections_dashboard' %}?type=tlc&status=overdue"
+           class="bg-white rounded-xl border {% if summary.tlc.overdue > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">TLC Inspections</div>
+            <div class="mt-1 text-2xl font-bold {% if summary.tlc.overdue > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ summary.tlc.overdue }} Overdue
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">{{ summary.tlc.due_soon }} due within {{ warn_days.tlc }}d</div>
+        </a>
+        <a href="{% url 'inspections_dashboard' %}?type=mile_run&status=overdue"
+           class="bg-white rounded-xl border {% if summary.mile_run.overdue > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Mile Runs</div>
+            <div class="mt-1 text-2xl font-bold {% if summary.mile_run.overdue > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ summary.mile_run.overdue }} Overdue
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">{{ summary.mile_run.due_soon }} due within {{ warn_days.mile_run }}d</div>
+        </a>
+        <a href="{% url 'inspections_dashboard' %}?type=state&status=overdue"
+           class="bg-white rounded-xl border {% if summary.state.overdue > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">State Inspections</div>
+            <div class="mt-1 text-2xl font-bold {% if summary.state.overdue > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ summary.state.overdue }} Overdue
+            </div>
+            <div class="mt-0.5 text-xs text-slate-600">{{ summary.state.due_soon }} due within {{ warn_days.state }}d</div>
+        </a>
+    </div>
+
+    <!-- Filter Pills & Search -->
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{% url 'inspections_dashboard' %}?type=all&status=overdue{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.type == 'all' and filters.status == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                All Overdue ({{ summary.total_any_overdue }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type=tlc&status=overdue{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.type == 'tlc' and filters.status == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                TLC Overdue ({{ summary.tlc.overdue }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type=mile_run&status=overdue{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.type == 'mile_run' and filters.status == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Mile Run Overdue ({{ summary.mile_run.overdue }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type=state&status=overdue{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.type == 'state' and filters.status == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                State Insp Overdue ({{ summary.state.overdue }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type={{ filters.type }}&status=due_soon{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.status == 'due_soon' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Due Soon ({{ summary.total_any_due_soon }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type={{ filters.type }}&status=missing{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.status == 'missing' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                Missing Dates ({{ summary.total_any_missing }})
+            </a>
+            <a href="{% url 'inspections_dashboard' %}?type=all&status=all{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.status == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
+                All Active ({{ summary.active_medallions }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'inspections_dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="type" value="{{ filters.type }}">
+            <input type="hidden" name="status" value="{{ filters.status }}">
+            <input type="search"
+                   name="q"
+                   value="{{ filters.q }}"
+                   placeholder="Search medallion, driver, hack license, plate, or VIN..."
+                   class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Search
+            </button>
+            {% if filters.q %}
+                <a href="{% url 'inspections_dashboard' %}?type={{ filters.type }}&status={{ filters.status }}"
+                   class="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-900">
+                    Clear
+                </a>
+            {% endif %}
+            <span class="ml-auto text-xs text-slate-500">
+                Showing {{ total_filtered }} medallion{{ total_filtered|pluralize }}
+            </span>
+        </form>
+    </div>
+
+    <!-- Sortable Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        {% if page_obj.object_list %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                        <tr>
+                            {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Driver" "driver" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "TLC Inspection" "tlc_date" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Mile Run" "mile_run_date" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "State Inspection" "state_date" th_class="px-4 py-2.5 text-left font-semibold" %}
+                            {% sort_th "Days Overdue / Left" "days_delta" th_class="px-4 py-2.5 text-left font-semibold" %}
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for row in page_obj %}
+                            <tr class="hover:bg-slate-50 align-top">
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-mono font-bold text-slate-900 text-sm">{{ row.medallion_no }}</div>
+                                    {% if row.plate %}
+                                        <div class="text-[11px] font-mono text-slate-500">{{ row.plate }}</div>
+                                    {% endif %}
+                                    {% if row.vehicle_desc %}
+                                        <div class="text-[11px] text-slate-400">{{ row.vehicle_desc }}</div>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-semibold text-slate-900">{{ row.driver_name|default:"Unassigned" }}</div>
+                                    {% if row.hack_license %}
+                                        <div class="text-[11px] font-mono text-slate-500">Hack {{ row.hack_license }}</div>
+                                    {% endif %}
+                                    {% if row.driver_phone %}
+                                        <div class="text-[11px] font-mono text-slate-500">{{ row.driver_phone }}</div>
+                                    {% endif %}
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-mono text-slate-800">{{ row.tlc.date|date:"M j, Y"|default:"—" }}</div>
+                                    <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.tlc.status == 'OVERDUE' %}bg-red-50 text-red-700 border border-red-200{% elif row.tlc.status == 'DUE_SOON' %}bg-amber-50 text-amber-800 border border-amber-200{% elif row.tlc.status == 'MISSING' %}bg-slate-100 text-slate-600 border border-slate-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                                        {{ row.tlc.status_label }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-mono text-slate-800">{{ row.mile_run.date|date:"M j, Y"|default:"—" }}</div>
+                                    <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.mile_run.status == 'OVERDUE' %}bg-red-50 text-red-700 border border-red-200{% elif row.mile_run.status == 'DUE_SOON' %}bg-amber-50 text-amber-800 border border-amber-200{% elif row.mile_run.status == 'MISSING' %}bg-slate-100 text-slate-600 border border-slate-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                                        {{ row.mile_run.status_label }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    <div class="font-mono text-slate-800">{{ row.state.date|date:"M j, Y"|default:"—" }}</div>
+                                    <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.state.status == 'OVERDUE' %}bg-red-50 text-red-700 border border-red-200{% elif row.state.status == 'DUE_SOON' %}bg-amber-50 text-amber-800 border border-amber-200{% elif row.state.status == 'MISSING' %}bg-slate-100 text-slate-600 border border-slate-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                                        {{ row.state.status_label }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3 whitespace-nowrap">
+                                    {% if row.active_delta is None %}
+                                        <span class="text-slate-400">No Date</span>
+                                    {% elif row.active_delta < 0 %}
+                                        <span class="font-bold text-red-700">{{ row.active_delta }}d overdue</span>
+                                    {% elif row.active_delta == 0 %}
+                                        <span class="font-bold text-amber-800">Due today</span>
+                                    {% else %}
+                                        <span class="font-semibold text-slate-700">+{{ row.active_delta }}d left</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% if page_obj.paginator.num_pages > 1 %}
+                <div class="px-5 py-3 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between text-xs text-slate-600">
+                    <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} total)</span>
+                    <div class="flex items-center gap-2">
+                        {% if page_obj.has_previous %}
+                            <a href="{% url 'inspections_dashboard' %}?{{ filter_qs }}&page={{ page_obj.previous_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Previous</a>
+                        {% endif %}
+                        {% if page_obj.has_next %}
+                            <a href="{% url 'inspections_dashboard' %}?{{ filter_qs }}&page={{ page_obj.next_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}"
+                               class="px-3 py-1 rounded border border-slate-300 bg-white font-semibold hover:bg-slate-50">Next</a>
+                        {% endif %}
+                    </div>
+                </div>
+            {% endif %}
+        {% else %}
+            <div class="px-5 py-10 text-center text-sm text-slate-500">
+                No active medallions match these inspection filters.
+            </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

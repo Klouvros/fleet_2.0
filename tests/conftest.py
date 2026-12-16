@@ -7,6 +7,7 @@ from django.core.management import call_command
 from django.db import connections
 
 from sync_worker.seed_mock_pos import get_sync_writer_connection, seed_mock_pos
+from sync_worker.sync_pos import ensure_pos_medallions_inspection_columns
 
 TEST_DB_NAME = os.getenv("POSTGRES_TEST_DB", "test_fleet_2_0")
 
@@ -39,6 +40,13 @@ def django_db_setup(django_db_blocker):
         connections["default"].settings_dict["NAME"] = TEST_DB_NAME
         connections["default"].close()
         call_command("migrate", verbosity=0, interactive=False)
+        sw_conn = get_sync_writer_connection(dbname=TEST_DB_NAME)
+        try:
+            with sw_conn.cursor() as cur:
+                ensure_pos_medallions_inspection_columns(cur)
+            sw_conn.commit()
+        finally:
+            sw_conn.close()
 
 
 @pytest.fixture

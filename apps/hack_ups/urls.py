@@ -7,6 +7,7 @@ app_name = "hack_ups"
 urlpatterns = [
     path("", views.hack_ups_dashboard, name="dashboard"),
     path("create/", views.hack_up_create, name="create"),
+    path("import-workbook/", views.import_hack_ups_workbook_view, name="import_workbook"),
     path("export/", views.export_hack_ups_csv, name="export"),
     path("<int:pk>/edit/", views.hack_up_edit, name="edit"),
     path("<int:pk>/toggle/<str:milestone>/", views.toggle_milestone, name="toggle_milestone"),
