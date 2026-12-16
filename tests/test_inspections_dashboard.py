@@ -7,8 +7,12 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from apps.core.models import DashboardSettings, StaffModuleAccess, User
-from apps.core.services import get_fleet_inspection_compliance
+from apps.core.services import (
+    build_missing_driver_contacts_report,
+    get_fleet_inspection_compliance,
+)
 from apps.core.time_utils import eastern_today
+from apps.crm.models import CrmContact
 
 
 def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
@@ -127,24 +131,39 @@ def test_inspections_dashboard_cards_drilldown_sorting_settings_and_rbac(sync_wr
         assert by_med["9I02"]["state_status"] == "OVERDUE"
         assert by_med["9I03"]["tlc_status"] == "MISSING"
 
-        # 2. Operational user sees Overdue cards on /ops/ linking to /ops/inspections/
+        # 2. Operational user sees ONE consolidated Inspections & Mile Runs card on /ops/ with all 3 drill-down links
         ops = _make_user("insp_ops_user", "Operations", modules=["driver_requests", "sms"])
         client.force_login(ops)
         ops_resp = client.get(reverse("ops_dashboard"))
         assert ops_resp.status_code == 200
         cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
-        assert cards["inspections_tlc"]["severity"] == "red"
-        assert cards["inspections_tlc"]["url"] == reverse("inspections_dashboard") + "?type=tlc&status=overdue"
-        assert cards["inspections_mile_run"]["severity"] == "red"
-        assert cards["inspections_state"]["severity"] == "red"
+        assert "inspections_tlc" not in cards
+        assert "inspections_mile_run" not in cards
+        assert "inspections_state" not in cards
+        combined = cards["inspections_combined"]
+        assert combined["title"] == "Inspections & Mile Runs"
+        assert combined["severity"] == "red"
+        assert combined["count"] == 3
+        assert "3 overdue items across 2 cabs" in combined["subtext"]
+        sub_urls = [s["url"] for s in combined["sub_links"]]
+        assert reverse("inspections_dashboard") + "?type=tlc&status=overdue" in sub_urls
+        assert reverse("inspections_dashboard") + "?type=mile_run&status=overdue" in sub_urls
+        assert reverse("inspections_dashboard") + "?type=state&status=overdue" in sub_urls
+        ops_html = ops_resp.content.decode("utf-8")
+        assert "Inspections &amp; Mile Runs" in ops_html
+        assert "?type=tlc&amp;status=overdue" in ops_html
+        assert "?type=mile_run&amp;status=overdue" in ops_html
+        assert "?type=state&amp;status=overdue" in ops_html
 
-        # 3. Non-operational Finance-only user does NOT get inspection alerts / gets 403 on /ops/inspections/
+        # 3. Non-operational Finance-only user does NOT get inspection/contact alerts / gets 403
         fin_only = _make_user("insp_fin_only", "Read-Only", modules=["tif"])
         client.force_login(fin_only)
         assert client.get(reverse("inspections_dashboard")).status_code == 403
         assert client.get(reverse("inspections_export_csv")).status_code == 403
+        assert client.get(reverse("missing_contacts_dashboard")).status_code == 403
         fin_cards = {c["key"]: c for c in client.get(reverse("ops_dashboard")).context["attention_cards"]}
-        assert "inspections_tlc" not in fin_cards
+        assert "inspections_combined" not in fin_cards
+        assert "missing_driver_contacts" not in fin_cards
 
         # 4. Operational drill-down filtering, sorting, CSV export & 1-click SMS handoff
         client.force_login(ops)
@@ -193,3 +212,138 @@ def test_inspections_dashboard_cards_drilldown_sorting_settings_and_rbac(sync_wr
         assert "9I01" not in updated_due.content.decode("utf-8")
     finally:
         _cleanup_inspection_medallions(sync_writer_conn)
+
+
+@pytest.mark.django_db
+def test_missing_driver_contacts_report_dashboard_card_filters_sorting_csv_and_rbac(
+    sync_writer_conn, client
+):
+    today = eastern_today()
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no IN ('9M01', '9M02', '9M03', '9M04', '9M05');")
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9961 AND 9966;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9961 AND 9966;")
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, status_id, status, owner_id, owner_name,
+                tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (9961, "9M01", 0, "ACTIVE", 501, "Contact Test Owner", today + timedelta(days=60), today + timedelta(days=60), today + timedelta(days=60)),
+                (9962, "9M02", 0, "ACTIVE", 501, "Contact Test Owner", today + timedelta(days=60), today + timedelta(days=60), today + timedelta(days=60)),
+                (9963, "9M03", 0, "ACTIVE", 501, "Contact Test Owner", today + timedelta(days=60), today + timedelta(days=60), today + timedelta(days=60)),
+                (9964, "9M04", 0, "ACTIVE", 501, "Contact Test Owner", today + timedelta(days=60), today + timedelta(days=60), today + timedelta(days=60)),
+                (9965, "9M05", 2, "INACTIVE", 501, "Contact Test Owner", today + timedelta(days=60), today + timedelta(days=60), today + timedelta(days=60)),
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, date_hire,
+                cell_phone, email, lease_type_txt, status_id, medallion_no, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                # 8961001: Multi-medallion active driver missing email only
+                (9961, "Marco", "Reyes", "8961001", datetime(2023, 1, 1), "(718) 555-1234", "bad-email", "DOV", 0, "9M01"),
+                # 8961002: Missing phone ("N/A") and email (blank) -> CRM has fallback!
+                (9962, "=Formula", "Khan", "8961002", datetime(2023, 1, 1), "N/A", "", "WKLY", 0, "9M03"),
+                # 8961003: Valid phone and email -> must NOT be flagged
+                (9963, "Clean", "Driver", "8961003", datetime(2023, 1, 1), "212-555-8888", "clean@qmltest.com", "MOD", 0, "9M04"),
+                # 8961004: Inactive medallion 9M05 -> must NOT be flagged
+                (9964, "Inactive", "Cab", "8961004", datetime(2023, 1, 1), "", "", "DOV", 0, "9M05"),
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards (
+                medallion_no, hack_license, driver_name, status_id, synced_at
+            ) VALUES (%s, %s, %s, %s, NOW());
+            """,
+            [
+                ("9M01", "8961001", "Marco Reyes", 0),
+                ("9M02", "8961001", "Marco Reyes", 0),
+                ("9M03", "8961002", "=Formula Khan", 0),
+                ("9M04", "8961003", "Clean Driver", 0),
+                ("9M05", "8961004", "Inactive Cab", 0),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    try:
+        # CRM has valid phone/email for 8961002 -> still flagged because Bekman's lacks it, with In CRM badge
+        CrmContact.objects.update_or_create(
+            hack_license="8961002",
+            defaults={"phone": "9175554321", "email": "khan.crm@qmltest.com"},
+        )
+
+        # Query count guard: <= 4 SQL queries
+        with CaptureQueriesContext(connection) as ctx:
+            report = build_missing_driver_contacts_report(bypass_cache=True)
+        assert len(ctx) <= 4
+
+        assert report["active_drivers_checked"] == 3
+        assert report["total_flagged_drivers"] == 2
+        assert report["missing_phone_count"] == 1
+        assert report["missing_email_count"] == 2
+        assert report["missing_both_count"] == 1
+
+        by_hack = {r["hack_license"]: r for r in report["rows"]}
+        assert "8961003" not in by_hack
+        assert "8961004" not in by_hack
+        assert by_hack["8961001"]["medallions"] == ["9M01", "9M02"]
+        assert by_hack["8961001"]["missing_phone"] is False
+        assert by_hack["8961001"]["missing_email"] is True
+        assert by_hack["8961002"]["missing_both"] is True
+        assert by_hack["8961002"]["crm_phone_fallback"] == "+19175554321"
+        assert by_hack["8961002"]["crm_email_fallback"] == "khan.crm@qmltest.com"
+
+        # /ops/ card & drill-down RBAC
+        ops = _make_user("mc_ops", "Operations", modules=["driver_requests"])
+        fin = _make_user("mc_fin", "Read-Only", modules=["tif"])
+
+        client.force_login(fin)
+        assert client.get(reverse("missing_contacts_dashboard")).status_code == 403
+        assert client.get(reverse("missing_contacts_export_csv")).status_code == 403
+
+        client.force_login(ops)
+        ops_resp = client.get(reverse("ops_dashboard"))
+        cards = {c["key"]: c for c in ops_resp.context["attention_cards"]}
+        mc_card = cards["missing_driver_contacts"]
+        assert mc_card["title"] == "Missing Driver Contact Info"
+        assert mc_card["count"] == 2
+        assert mc_card["severity"] == "red"
+        pill_urls = [p["url"] for p in mc_card["pills"]]
+        assert reverse("missing_contacts_dashboard") + "?filter=phone" in pill_urls
+        assert reverse("missing_contacts_dashboard") + "?filter=email" in pill_urls
+        assert reverse("missing_contacts_dashboard") + "?filter=both" in pill_urls
+
+        # Filter phone -> shows 8961002 (and CRM fallback), excludes 8961001
+        phone_html = client.get(reverse("missing_contacts_dashboard"), {"filter": "phone"}).content.decode("utf-8")
+        assert "8961002" in phone_html
+        assert "In CRM:" in phone_html
+        assert "+19175554321" in phone_html
+        assert "8961001" not in phone_html
+
+        # Sort & search
+        sorted_resp = client.get(
+            reverse("missing_contacts_dashboard"),
+            {"filter": "all", "q": "9M02", "sort": "driver", "dir": "desc"},
+        )
+        assert sorted_resp.status_code == 200
+        assert "8961001" in sorted_resp.content.decode("utf-8")
+
+        # CSV export sanitizes leading formula character (=Formula Khan -> '=Formula Khan)
+        csv_resp = client.get(reverse("missing_contacts_export_csv"), {"filter": "both"})
+        assert csv_resp.status_code == 200
+        csv_text = csv_resp.content.decode("utf-8")
+        assert "'=Formula Khan" in csv_text
+        assert "8961001" not in csv_text
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no IN ('9M01', '9M02', '9M03', '9M04', '9M05');")
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9961 AND 9966;")
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9961 AND 9966;")
+        sync_writer_conn.commit()
