@@ -549,7 +549,7 @@
         if (etaLabelEl) {
             if (selected.length > 0) {
                 const secs = Math.max(1, Math.round((selected.length * PACING_MS) / 1000));
-                etaLabelEl.textContent = selected.length + " selected · Est. ~" + secs + "s SMTP send";
+                etaLabelEl.textContent = selected.length + " selected · Est. ~" + secs + "s send";
             } else {
                 etaLabelEl.textContent = "";
             }

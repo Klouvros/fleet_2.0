@@ -22,6 +22,7 @@ from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime, to_eastern
+from apps.notifications.models import SmtpSettings
 from apps.sms.email_services import (
     _detect_image_subtype,
     create_email_campaign,
@@ -1825,7 +1826,13 @@ def email_preview_send(request):
     )
     if not res["success"]:
         return JsonResponse({"success": False, "error": res["error"]}, status=400)
-    return JsonResponse({"success": True, "message": f"Preview email sent to {to_email}."})
+    delivery = DriverEmailSettings.get_solo().delivery_status
+    return JsonResponse(
+        {
+            "success": True,
+            "message": f"Preview email sent to {to_email} via {delivery['provider_label']}.",
+        }
+    )
 
 
 @sms_write_required
@@ -2223,21 +2230,26 @@ def export_email_logs_csv(request):
 
 
 # ============================================================================
-# Admin Settings -> Driver Email (Google Workspace SMTP) (/ops/settings/driver-email/)
+# Admin Settings -> Driver Email (Google Workspace Gmail API) (/ops/settings/driver-email/)
 # ============================================================================
 
 @admin_required
 def driver_email_settings(request):
-    """Admin-only configuration page for Driver Emailing (drive@qmltaxi.com via SMTP)."""
+    """Admin-only configuration page for Driver Emailing (drive@qmltaxi.com via Gmail API)."""
     config = DriverEmailSettings.get_solo()
+    notifications_smtp = SmtpSettings.get_solo()
 
     if request.method == "POST":
-        form = DriverEmailSettingsForm(request.POST)
+        form = DriverEmailSettingsForm(request.POST, request.FILES)
         if form.is_valid():
             data = form.cleaned_data
+            raw_sa_json = (data.get("service_account_json") or "").strip()
+            clear_override = bool(data.get("clear_service_account_override")) and not raw_sa_json
+
             diff: dict = {}
             for field_name in (
                 "is_enabled",
+                "from_email",
                 "from_display_name",
                 "reply_to",
                 "daily_send_cap",
@@ -2251,11 +2263,19 @@ def driver_email_settings(request):
 
             with transaction.atomic():
                 config.is_enabled = bool(data["is_enabled"])
+                config.from_email = data["from_email"]
                 config.from_display_name = data["from_display_name"]
                 config.reply_to = data["reply_to"]
                 config.daily_send_cap = int(data["daily_send_cap"])
                 config.batch_size = int(data["batch_size"])
                 config.pacing_ms = int(data["pacing_ms"])
+                if raw_sa_json:
+                    config.set_service_account_json(raw_sa_json)
+                    diff["service_account_override_updated"] = True
+                    diff["service_account_client_email"] = config.service_account_client_email
+                elif clear_override and config.has_service_account_override:
+                    config.clear_service_account_override()
+                    diff["service_account_override_cleared"] = True
                 config.updated_by = request.user
                 config.save()
 
@@ -2267,12 +2287,18 @@ def driver_email_settings(request):
                     diff_json=diff,
                 )
 
-            messages.success(request, "Saved Driver Email (SMTP) settings.")
+            messages.success(
+                request,
+                "Saved Driver Email settings."
+                + (" Service Account override updated and encrypted." if raw_sa_json else "")
+                + (" Reverted to shared Email Settings Service Account." if clear_override else ""),
+            )
             return redirect("driver_email_settings:settings")
     else:
         form = DriverEmailSettingsForm(
             initial={
                 "is_enabled": config.is_enabled,
+                "from_email": config.effective_from_email,
                 "from_display_name": config.from_display_name,
                 "reply_to": config.reply_to,
                 "daily_send_cap": config.daily_send_cap,
@@ -2281,15 +2307,16 @@ def driver_email_settings(request):
             }
         )
 
+    delivery_status = config.delivery_status
     return render(
         request,
         "sms/driver_email_settings.html",
         {
             "config": config,
             "form": form,
+            "delivery_status": delivery_status,
+            "notifications_smtp": notifications_smtp,
             "sent_last_24h": get_emails_sent_last_24h(),
-            "smtp_port": getattr(settings, "EMAIL_PORT", 587),
-            "smtp_use_tls": getattr(settings, "EMAIL_USE_TLS", True),
         },
     )
 
@@ -2309,8 +2336,10 @@ def driver_email_settings_test(request):
         uploaded_image=request.FILES.get("inline_image"),
     )
     if res["success"]:
+        delivery = DriverEmailSettings.get_solo().delivery_status
         messages.success(
-            request, f"Verification email sent to {form.cleaned_data['to_email']}."
+            request,
+            f"Verification email sent to {form.cleaned_data['to_email']} via {delivery['provider_label']}.",
         )
     else:
         messages.error(request, f"Test email failed: {res['error']}")

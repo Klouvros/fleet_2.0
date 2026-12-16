@@ -1,4 +1,4 @@
-"""Driver Emailing service: inline image optimization, MIME CID builder, SMTP batch delivery, daily cap, and scheduling."""
+"""Driver Emailing service: inline image optimization, MIME CID builder, Gmail API (HTTPS 443) delivery, daily cap, and scheduling."""
 
 from email.mime.image import MIMEImage
 import html
@@ -11,12 +11,16 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.files.base import ContentFile
-from django.core.mail import EmailMultiAlternatives, get_connection
+from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.utils import timezone
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from apps.core.models import AuditLog
+from apps.notifications.services import (
+    create_gmail_api_session,
+    send_mime_message_via_gmail_api,
+)
 from apps.sms.models import (
     DriverEmailSettings,
     EmailCampaign,
@@ -271,6 +275,26 @@ def build_driver_email_html(
     return html_body
 
 
+def resolve_driver_email_gmail_credentials(
+    cfg: DriverEmailSettings | None = None,
+) -> tuple[dict, str, str]:
+    """
+    Resolve effective Google Workspace Gmail API credentials for Driver Email.
+    Prefers DriverEmailSettings' own override Service Account JSON if configured,
+    falling back to SmtpSettings (Email Settings) cleanly.
+    """
+    settings_obj = cfg if cfg is not None else DriverEmailSettings.get_solo()
+    sender_email = settings_obj.effective_from_email
+    info, source, _client_email = settings_obj.resolve_service_account_info()
+    if not info or not isinstance(info, dict):
+        raise ValueError(
+            "Google Service Account JSON is not configured in Driver Email Settings or Email Settings."
+        )
+    if not info.get("client_email") or not info.get("private_key"):
+        raise ValueError("Google Service Account JSON is missing required credentials.")
+    return info, sender_email, source
+
+
 def send_single_driver_email(
     *,
     to_email: str,
@@ -281,11 +305,11 @@ def send_single_driver_email(
     inline_image_position: str = InlineImagePosition.BOTTOM,
     inline_image_alt: str = "",
     cfg: DriverEmailSettings | None = None,
-    connection=None,
+    gmail_session=None,
+    sleep_fn=None,
 ) -> EmailMultiAlternatives:
-    """Construct and send one MIME-compliant driver email (supporting inline CID images)."""
+    """Construct and send one MIME-compliant driver email via Google Workspace Gmail API (HTTPS 443)."""
     settings_obj = cfg if cfg is not None else DriverEmailSettings.get_solo()
-    conn = connection if connection is not None else get_connection(fail_silently=False)
 
     inline_spec = None
     if inline_image_payload:
@@ -309,7 +333,6 @@ def send_single_driver_email(
         from_email=settings_obj.from_header,
         to=[to_email],
         reply_to=[settings_obj.reply_to] if settings_obj.reply_to else None,
-        connection=conn,
     )
     msg.attach_alternative(html_body, "text/html")
 
@@ -327,7 +350,22 @@ def send_single_driver_email(
         )
         msg.attach(mime_img)
 
-    msg.send(fail_silently=False)
+    if gmail_session is not None:
+        send_mime_message_via_gmail_api(
+            msg,
+            session=gmail_session,
+            timeout=15,
+            sleep_fn=sleep_fn,
+        )
+    else:
+        info, sender_email, _source = resolve_driver_email_gmail_credentials(settings_obj)
+        send_mime_message_via_gmail_api(
+            msg,
+            service_account_info=info,
+            delegated_user=sender_email,
+            timeout=15,
+            sleep_fn=sleep_fn,
+        )
     return msg
 
 
@@ -382,7 +420,7 @@ def send_test_driver_email(
     body = body_text or (
         "Hello,\n\n"
         "This is a test email from Fleet 2.0 Driver Communications confirming your "
-        f"Google Workspace SMTP configuration ({cfg.from_header}).\n\n"
+        f"Google Workspace Gmail API (HTTPS 443) configuration ({cfg.from_header}).\n\n"
         f"Configured Daily Send Cap: {cfg.daily_send_cap}/24h · Batch Size: {cfg.batch_size}\n"
     )
 
@@ -671,11 +709,16 @@ def promote_due_scheduled_email_campaigns(campaign_id: int | None = None) -> int
     return promoted
 
 
-def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> dict:
+def process_email_queue(
+    campaign_id: int | None = None,
+    sleep_fn=None,
+    min_pacing_seconds: float | None = None,
+) -> dict:
     """
     Promote due scheduled EmailCampaign rows and dispatch pending recipients in batches
-    over a reused SMTP connection while respecting Daily Send Cap and cancel requests.
+    over a reused mail backend connection while respecting Daily Send Cap and cancel requests.
     """
+    sleep_impl = time.sleep if sleep_fn is None else sleep_fn
     promoted = promote_due_scheduled_email_campaigns(campaign_id=campaign_id)
     cfg = DriverEmailSettings.get_solo()
 
@@ -721,6 +764,8 @@ def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> 
     cap_reached = False
     batch_size = max(1, int(cfg.batch_size or 25))
     pacing_seconds = cfg.pacing_seconds
+    if min_pacing_seconds is not None and min_pacing_seconds > 0:
+        pacing_seconds = max(pacing_seconds, float(min_pacing_seconds))
 
     for campaign in campaigns:
         if remaining_cap <= 0:
@@ -752,13 +797,13 @@ def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> 
 
         for chunk_start in range(0, len(to_process), batch_size):
             chunk = to_process[chunk_start : chunk_start + batch_size]
-            connection = get_connection(fail_silently=False)
-            opened = False
+            gmail_session = None
+            session_error: Exception | None = None
             try:
-                connection.open()
-                opened = True
-            except Exception:
-                opened = False
+                info, sender_email, _source = resolve_driver_email_gmail_credentials(cfg)
+                gmail_session = create_gmail_api_session(info, sender_email)
+            except Exception as exc:
+                session_error = exc
 
             try:
                 for idx, rec in enumerate(chunk):
@@ -795,6 +840,8 @@ def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> 
                         continue
 
                     try:
+                        if gmail_session is None and session_error is not None:
+                            raise session_error
                         send_single_driver_email(
                             to_email=rec.email_address,
                             subject=rec.rendered_subject or campaign.subject,
@@ -803,7 +850,8 @@ def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> 
                             inline_image_position=campaign.inline_image_position,
                             inline_image_alt=campaign.inline_image_alt,
                             cfg=cfg,
-                            connection=connection,
+                            gmail_session=gmail_session,
+                            sleep_fn=sleep_impl,
                         )
 
                         rec.status = EmailRecipientLog.Status.SENT
@@ -823,13 +871,15 @@ def process_email_queue(campaign_id: int | None = None, sleep_fn=time.sleep) -> 
                         campaign.save(update_fields=["failed_count"])
 
                     if idx < len(chunk) - 1 and pacing_seconds > 0:
-                        sleep_fn(pacing_seconds)
+                        sleep_impl(pacing_seconds)
             finally:
-                if opened:
-                    try:
-                        connection.close()
-                    except Exception:
-                        pass
+                if gmail_session is not None:
+                    close_fn = getattr(gmail_session, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
             if cancelled_mid:
                 break

@@ -7,31 +7,83 @@
     <div>
         <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
         <p class="mt-0.5 text-sm text-slate-500">
-            Configure Google Workspace SMTP settings for driver communications (<span class="font-mono">{{ config.smtp_user|default:"drive@qmltaxi.com" }}</span>), daily cap, and batch pacing.
+            Configure Google Workspace Gmail API (<span class="font-mono">HTTPS 443</span>) delivery for driver communications (<span class="font-mono">{{ config.effective_from_email }}</span>), daily cap, batch pacing, and optional Service Account override.
         </p>
     </div>
 
     {% include "core/_settings_nav.html" %}
 
+    <!-- Side-by-side Notifications vs. Driver Email Sender Overview -->
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex items-center justify-between gap-3">
+            <div>
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Notifications (Email Settings)</div>
+                <div class="mt-0.5 text-sm font-semibold text-slate-900 font-mono">{{ notifications_smtp.from_email|default:"kosta@qmltaxi.com" }}</div>
+                <div class="text-xs text-slate-500">
+                    {% if notifications_smtp.has_service_account_json %}
+                        Service Account: <span class="font-mono">{{ notifications_smtp.service_account_client_email }}</span>
+                    {% else %}
+                        No Service Account saved in Email Settings yet
+                    {% endif %}
+                </div>
+            </div>
+            <a href="{% url 'notifications:email_settings' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 transition shrink-0">
+                Edit Notifications
+            </a>
+        </div>
+
+        <div class="rounded-xl border border-slate-200 bg-white p-4 flex items-center justify-between gap-3">
+            <div>
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Driver Email (SMS &amp; Email Console)</div>
+                <div class="mt-0.5 text-sm font-semibold text-slate-900 font-mono">{{ config.from_header }}</div>
+                <div class="text-xs text-slate-500">
+                    {% if delivery_status.credential_source == "override" %}
+                        Using dedicated override Service Account (<span class="font-mono">{{ delivery_status.service_account_client_email }}</span>)
+                    {% elif delivery_status.credential_source == "inherited" %}
+                        Inheriting Email Settings Service Account (<span class="font-mono">{{ delivery_status.service_account_client_email }}</span>)
+                    {% else %}
+                        No Google Service Account configured yet
+                    {% endif %}
+                </div>
+            </div>
+            {% if delivery_status.is_ready %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                    HTTPS 443 Ready
+                </span>
+            {% else %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                    Needs JSON Key
+                </span>
+            {% endif %}
+        </div>
+    </div>
+
     <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
-                <h2 class="text-base font-semibold text-slate-900">Driver Email SMTP Configuration</h2>
+                <h2 class="text-base font-semibold text-slate-900">
+                    Driver Email Delivery &middot; Gmail API (HTTPS 443)
+                </h2>
                 <p class="text-xs text-slate-500">
-                    Uses <span class="font-mono">EMAIL_HOST={{ config.smtp_host|default:"smtp.gmail.com" }}:{{ smtp_port }}</span>
-                    (TLS={{ smtp_use_tls|yesno:"On,Off" }}) &amp; App Password from environment (<span class="font-mono">EMAIL_HOST_PASSWORD</span>) — never displayed or stored in plain text.
+                    Sends directly via Google Workspace Gmail REST API over HTTPS port 443 as <span class="font-mono">{{ config.effective_from_email }}</span> (bypasses outbound SMTP port 587).
                 </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-                {% if config.is_smtp_configured %}
+                {% if delivery_status.credential_source == "override" %}
                     <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                         <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
-                        SMTP Configured ({{ config.smtp_user }})
+                        Dedicated Service Account ({{ delivery_status.service_account_client_email }})
+                    </span>
+                {% elif delivery_status.credential_source == "inherited" %}
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
+                        Inheriting Email Settings SA ({{ delivery_status.service_account_client_email }})
                     </span>
                 {% else %}
                     <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                         <span class="h-2 w-2 rounded-full bg-amber-500"></span>
-                        Missing App Password (Console Fallback Active)
+                        Service Account Not Configured
                     </span>
                 {% endif %}
                 <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
@@ -40,7 +92,7 @@
             </div>
         </div>
 
-        <form method="post" action="{% url 'driver_email_settings:settings' %}" class="space-y-5">
+        <form method="post" action="{% url 'driver_email_settings:settings' %}" enctype="multipart/form-data" class="space-y-5" autocomplete="off">
             {% csrf_token %}
 
             <label class="flex items-center gap-2.5 text-sm font-medium text-slate-900 cursor-pointer">
@@ -51,7 +103,40 @@
                 <span>Enable Driver Email dispatch (master toggle for scheduled &amp; queued driver email campaigns)</span>
             </label>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <div class="flex items-center justify-between gap-2 mb-1">
+                        <label for="id_from_email" class="block text-xs font-semibold text-slate-700">
+                            Delegated From Email *
+                        </label>
+                        <div class="flex items-center gap-1">
+                            <button type="button"
+                                    data-preset-email="drive@qmltaxi.com"
+                                    class="driver-email-preset px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-[10px] font-mono text-slate-700 hover:bg-slate-200">
+                                drive@qmltaxi.com
+                            </button>
+                            <button type="button"
+                                    data-preset-email="kosta@qmltaxi.com"
+                                    class="driver-email-preset px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-[10px] font-mono text-slate-700 hover:bg-slate-200">
+                                kosta@qmltaxi.com
+                            </button>
+                        </div>
+                    </div>
+                    <input type="email"
+                           name="from_email"
+                           id="id_from_email"
+                           required
+                           value="{{ form.from_email.value|default:config.effective_from_email }}"
+                           placeholder="drive@qmltaxi.com"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="mt-1 text-[11px] text-slate-500">
+                        Independent of Notifications (<span class="font-mono">{{ notifications_smtp.from_email|default:"kosta@qmltaxi.com" }}</span>).
+                    </p>
+                    {% if form.from_email.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.from_email.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
                 <div>
                     <label for="id_from_display_name" class="block text-xs font-semibold text-slate-700 mb-1">
                         From Display Name
@@ -110,7 +195,7 @@
 
                 <div>
                     <label for="id_batch_size" class="block text-xs font-semibold text-slate-700 mb-1">
-                        Batch Size per SMTP Connection
+                        Batch Size per Connection Session
                     </label>
                     <input type="number"
                            name="batch_size"
@@ -144,6 +229,49 @@
                 </div>
             </div>
 
+            <!-- Optional Dedicated Service Account JSON Override -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                            Optional Dedicated Service Account JSON Override
+                        </h3>
+                        <p class="text-[11px] text-slate-500 mt-0.5">
+                            Leave blank to inherit the encrypted Service Account from <strong>Email Settings</strong> (recommended when <span class="font-mono">{{ config.effective_from_email }}</span> shares Workspace Domain-Wide Delegation). Upload/paste a key here only if Driver Email uses a separate Google Cloud service account.
+                        </p>
+                    </div>
+                    <label for="id_driver_sa_file"
+                           class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer transition">
+                        <span>Load .json File</span>
+                        <input type="file"
+                               name="service_account_file"
+                               id="id_driver_sa_file"
+                               accept=".json,application/json"
+                               class="sr-only">
+                    </label>
+                </div>
+
+                <textarea name="service_account_json"
+                          id="id_service_account_json"
+                          rows="4"
+                          placeholder="Leave blank to keep existing key or inherit from Email Settings..."
+                          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+
+                {% if form.service_account_json.errors %}
+                    <p class="text-xs text-red-600">{{ form.service_account_json.errors.0 }}</p>
+                {% endif %}
+
+                {% if config.has_service_account_override %}
+                    <label class="inline-flex items-center gap-2 text-xs font-medium text-red-700 cursor-pointer">
+                        <input type="checkbox"
+                               name="clear_service_account_override"
+                               value="1"
+                               class="h-4 w-4 rounded border-slate-300 text-red-600">
+                        <span>Clear dedicated override and revert to inheriting Email Settings' Service Account</span>
+                    </label>
+                {% endif %}
+            </div>
+
             <div class="flex items-center justify-between pt-2">
                 <a href="{% url 'sms:dashboard' %}?tab=email"
                    class="text-xs font-semibold text-slate-600 hover:text-slate-900">
@@ -162,7 +290,7 @@
         <div>
             <h2 class="text-base font-semibold text-slate-900">Send Test Email</h2>
             <p class="text-xs text-slate-500">
-                Verify live Google Workspace SMTP delivery using the saved sender display name and <span class="font-mono">{{ config.smtp_user|default:"drive@qmltaxi.com" }}</span>.
+                Verify live delivery via <strong>Gmail API (HTTPS 443)</strong> using <span class="font-mono">{{ config.from_header }}</span>.
             </p>
         </div>
 
@@ -196,4 +324,27 @@
         </form>
     </div>
 </div>
+<script>
+(function() {
+    const emailInput = document.getElementById("id_from_email");
+    document.querySelectorAll(".driver-email-preset").forEach(btn => {
+        btn.addEventListener("click", function() {
+            if (emailInput) emailInput.value = this.dataset.presetEmail || "";
+        });
+    });
+    const saFile = document.getElementById("id_driver_sa_file");
+    const saText = document.getElementById("id_service_account_json");
+    if (saFile && saText) {
+        saFile.addEventListener("change", function() {
+            const file = this.files && this.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                saText.value = String(e.target.result || "");
+            };
+            reader.readAsText(file);
+        });
+    }
+})();
+</script>
 {% endblock %}

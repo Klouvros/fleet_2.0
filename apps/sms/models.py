@@ -1,3 +1,4 @@
+import json
 import uuid
 
 from django.conf import settings
@@ -439,14 +440,17 @@ class SmsMessageLog(models.Model):
 
 
 class DriverEmailSettings(models.Model):
-    """Singleton configuration (pk=1) for Driver Emailing via Google Workspace SMTP."""
+    """Singleton configuration (pk=1) for Driver Emailing via Google Workspace Gmail API (HTTPS 443)."""
 
     is_enabled = models.BooleanField(default=True)
+    from_email = models.EmailField(default="drive@qmltaxi.com", blank=True)
     from_display_name = models.CharField(
         max_length=120,
         default="Queens Medallion Leasing",
     )
     reply_to = models.EmailField(blank=True, default="")
+    encrypted_service_account_json = models.TextField(blank=True, default="")
+    service_account_client_email = models.CharField(max_length=255, blank=True, default="")
     daily_send_cap = models.PositiveIntegerField(
         default=1500,
         validators=[MinValueValidator(1), MaxValueValidator(2000)],
@@ -472,32 +476,123 @@ class DriverEmailSettings(models.Model):
         verbose_name = "Driver Email Settings"
         verbose_name_plural = "Driver Email Settings"
 
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
     @classmethod
     def get_solo(cls) -> "DriverEmailSettings":
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
 
+    def set_service_account_json(self, raw_json_str: str) -> None:
+        from apps.notifications.models import validate_service_account_json
+
+        data = validate_service_account_json(raw_json_str)
+        self.service_account_client_email = str(data["client_email"]).strip()[:255]
+        self.encrypted_service_account_json = encrypt_secret(raw_json_str)
+
+    def clear_service_account_override(self) -> None:
+        self.encrypted_service_account_json = ""
+        self.service_account_client_email = ""
+
+    def get_own_service_account_info(self) -> dict | None:
+        if not (self.encrypted_service_account_json or "").strip():
+            return None
+        decrypted = decrypt_secret(self.encrypted_service_account_json)
+        return json.loads(decrypted)
+
+    @property
+    def has_service_account_override(self) -> bool:
+        return bool((self.encrypted_service_account_json or "").strip())
+
+    def resolve_service_account_info(self) -> tuple[dict | None, str, str]:
+        """
+        Return (service_account_info, source, client_email) where source is
+        'override', 'inherited' (from Notifications SmtpSettings), or 'none'.
+        """
+        if self.has_service_account_override:
+            info = self.get_own_service_account_info()
+            client_email = (
+                self.service_account_client_email
+                or (info.get("client_email") if isinstance(info, dict) else "")
+                or ""
+            ).strip()
+            return info, "override", client_email
+
+        from apps.notifications.models import SmtpSettings
+
+        smtp = SmtpSettings.get_solo()
+        if smtp.has_service_account_json:
+            info = smtp.get_service_account_info()
+            client_email = (
+                smtp.service_account_client_email
+                or (info.get("client_email") if isinstance(info, dict) else "")
+                or ""
+            ).strip()
+            return info, "inherited", client_email
+
+        return None, "none", ""
+
+    @property
+    def effective_from_email(self) -> str:
+        return (self.from_email or "").strip() or "drive@qmltaxi.com"
+
+    @property
+    def sender_email(self) -> str:
+        return self.effective_from_email
+
+    @property
+    def delivery_status(self) -> dict:
+        from apps.notifications.models import SmtpSettings
+
+        smtp = SmtpSettings.get_solo()
+        sender_email = self.effective_from_email
+        if self.has_service_account_override:
+            source = "override"
+            client_email = (self.service_account_client_email or "").strip()
+            has_credentials = True
+        elif smtp.has_service_account_json:
+            source = "inherited"
+            client_email = (smtp.service_account_client_email or "").strip()
+            has_credentials = True
+        else:
+            source = "none"
+            client_email = ""
+            has_credentials = False
+
+        return {
+            "provider_key": "gmail_api",
+            "provider_label": "Gmail API (HTTPS 443)",
+            "is_ready": bool(has_credentials and sender_email),
+            "from_email": sender_email,
+            "sender_email": sender_email,
+            "credential_source": source,
+            "service_account_client_email": client_email,
+            "notifications_from_email": (smtp.from_email or "").strip() or "kosta@qmltaxi.com",
+            "notifications_has_sa": smtp.has_service_account_json,
+            "notifications_client_email": (smtp.service_account_client_email or "").strip(),
+        }
+
+    @property
+    def is_delivery_ready(self) -> bool:
+        return bool(self.delivery_status["is_ready"])
+
     @property
     def is_smtp_configured(self) -> bool:
-        return bool(
-            (getattr(settings, "EMAIL_HOST", "") or "").strip()
-            and (getattr(settings, "EMAIL_HOST_USER", "") or "").strip()
-            and (getattr(settings, "EMAIL_HOST_PASSWORD", "") or "").strip()
-        )
+        return self.is_delivery_ready
 
     @property
     def smtp_host(self) -> str:
-        return (getattr(settings, "EMAIL_HOST", "") or "").strip()
+        return "gmail.googleapis.com"
 
     @property
     def smtp_user(self) -> str:
-        return (getattr(settings, "EMAIL_HOST_USER", "") or "").strip()
+        return self.effective_from_email
 
     @property
     def from_header(self) -> str:
-        sender_email = self.smtp_user or (
-            getattr(settings, "DEFAULT_FROM_EMAIL", "") or "drive@qmltaxi.com"
-        )
+        sender_email = self.effective_from_email
         if "<" in sender_email and ">" in sender_email:
             return sender_email
         display = (self.from_display_name or "").strip()
