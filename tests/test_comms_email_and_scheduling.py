@@ -1,10 +1,13 @@
+import io
 import json
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 from django.contrib.auth.models import Group
 from django.core import mail
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
 from django.utils import timezone
@@ -12,7 +15,11 @@ from django.utils import timezone
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
 from apps.crm.models import CrmContact
-from apps.sms.email_services import process_email_queue
+from apps.sms.email_services import (
+    process_email_queue,
+    process_inline_email_image,
+    send_single_driver_email,
+)
 from apps.sms.models import (
     DriverEmailSettings,
     EmailCampaign,
@@ -612,3 +619,286 @@ def test_cancel_reschedule_email_templates_logs_and_rbac(sync_writer_conn, clien
         assert "QML Fleet Dispatch" in mail.outbox[0].from_email
     finally:
         _cleanup_comms_mirror(sync_writer_conn)
+
+
+def _make_test_image_bytes(fmt: str = "PNG", size: tuple[int, int] = (200, 120), mode: str = "RGBA", color=(30, 64, 175, 255)) -> bytes:
+    buf = io.BytesIO()
+    img = Image.new(mode, size, color)
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def test_process_inline_email_image_optimization_and_validation():
+    # 1. Resizes > 900px JPEG to <= 900px wide and generates UUID filename
+    wide_bytes = _make_test_image_bytes("JPEG", size=(1400, 700), mode="RGB", color=(15, 23, 42))
+    wide_upload = SimpleUploadedFile("camera-photo.jpg", wide_bytes, content_type="image/jpeg")
+    processed_jpg = process_inline_email_image(wide_upload)
+    assert processed_jpg.name.endswith(".jpg")
+    assert processed_jpg.name != "camera-photo.jpg"
+    with Image.open(io.BytesIO(processed_jpg.read())) as out_img:
+        assert out_img.format == "JPEG"
+        assert out_img.width <= 900
+        assert out_img.height <= 450
+
+    # 2. Preserves transparent PNG
+    rgba_buf = io.BytesIO()
+    rgba = Image.new("RGBA", (120, 80), (0, 0, 0, 0))
+    rgba.putpixel((10, 10), (220, 38, 38, 128))
+    rgba.save(rgba_buf, format="PNG")
+    png_upload = SimpleUploadedFile("badge.png", rgba_buf.getvalue(), content_type="image/png")
+    processed_png = process_inline_email_image(png_upload)
+    assert processed_png.name.endswith(".png")
+    with Image.open(io.BytesIO(processed_png.read())) as out_png:
+        assert out_png.format == "PNG"
+        assert out_png.mode in ("RGBA", "LA")
+
+    # 3. Preserves small animated GIF (distinct frame colors so Pillow retains n_frames=2)
+    gif_buf = io.BytesIO()
+    f1 = Image.new("RGB", (80, 60), color=(220, 38, 38)).convert("P")
+    f2 = Image.new("RGB", (80, 60), color=(37, 99, 235)).convert("P")
+    f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    gif_upload = SimpleUploadedFile("anim.gif", gif_buf.getvalue(), content_type="image/gif")
+    processed_gif = process_inline_email_image(gif_upload)
+    assert processed_gif.name.endswith(".gif")
+
+    # 4. Rejects oversized file (> 5 MB)
+    huge_upload = SimpleUploadedFile("huge.jpg", b"x" * (5 * 1024 * 1024 + 10), content_type="image/jpeg")
+    with pytest.raises(ValueError):
+        process_inline_email_image(huge_upload)
+
+    # 5. Rejects SVG and corrupt/non-image payloads
+    svg_upload = SimpleUploadedFile("vector.svg", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", content_type="image/svg+xml")
+    with pytest.raises(ValueError):
+        process_inline_email_image(svg_upload)
+
+    bad_upload = SimpleUploadedFile("notanimage.png", b"<html>not a png</html>", content_type="image/png")
+    with pytest.raises(ValueError):
+        process_inline_email_image(bad_upload)
+
+
+@pytest.mark.django_db
+def test_inline_image_email_delivery_positions_and_template_clone(client, settings, tmp_path, sync_writer_conn):
+    settings.MEDIA_ROOT = str(tmp_path / "email_media")
+    _seed_comms_mirror(sync_writer_conn)
+    try:
+        ops_user = _make_user("comms_img_editor", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.EDIT})
+        client.force_login(ops_user)
+
+        # Create EmailTemplate with inline picture at PLACEHOLDER
+        png_upload = SimpleUploadedFile(
+            "diagram.png",
+            _make_test_image_bytes("PNG", size=(240, 120), mode="RGBA"),
+            content_type="image/png",
+        )
+        tpl_resp = client.post(
+            reverse("sms:email_template_create"),
+            {
+                "name": "TLC Diagram Notice",
+                "category": "TLC",
+                "subject": "Medallion {MEDALLION} Notice",
+                "body": "Top greeting for {driver_name}.\n{image}\nBottom footer.",
+                "inline_image": png_upload,
+                "inline_image_position": "PLACEHOLDER",
+                "inline_image_alt": "TLC Inspection Map <script>alert(1)</script>",
+                "is_active": "on",
+            },
+        )
+        assert tpl_resp.status_code == 302
+        tpl = EmailTemplate.objects.get(name="TLC Diagram Notice")
+        assert tpl.has_inline_image is True
+
+        # Schedule EmailCampaign inheriting the template image
+        sched_et = (timezone.now().astimezone(EASTERN_TZ) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M")
+        camp_resp = client.post(
+            reverse("sms:email_campaign_create"),
+            {
+                "label": "Scheduled TLC Visual",
+                "subject": tpl.subject,
+                "body": tpl.body,
+                "source_template_id": str(tpl.pk),
+                "keep_template_image_present": "1",
+                "keep_template_image": "1",
+                "inline_image_position": "PLACEHOLDER",
+                "inline_image_alt": tpl.inline_image_alt,
+                "scheduled_for": sched_et,
+                "refresh_present": "1",
+                "refresh_recipients_at_send": "on",
+                "recipients_json": "[]",
+                "missing_recipients_json": "[]",
+                "audience_spec_json": json.dumps({"mode": "medallions", "medallions": ["8C01"]}),
+            },
+        )
+        assert camp_resp.status_code == 302
+        camp = EmailCampaign.objects.get(label="Scheduled TLC Visual")
+        assert camp.has_inline_image is True
+        assert camp.inline_image.name != tpl.inline_image.name
+
+        # Deleting template must NOT break cloned campaign image
+        assert client.post(reverse("sms:email_template_delete", args=[tpl.pk])).status_code == 302
+        camp.refresh_from_db()
+        assert camp.has_inline_image is True
+        assert camp.inline_image.storage.exists(camp.inline_image.name)
+
+        # Make due & process queue
+        EmailCampaign.objects.filter(pk=camp.pk).update(scheduled_for=timezone.now() - timedelta(minutes=1))
+        mail.outbox.clear()
+        res = process_email_queue(campaign_id=camp.pk, sleep_fn=lambda _s: None)
+        assert res["sent"] == 2
+        assert len(mail.outbox) == 2
+
+        msg = mail.outbox[0]
+        assert "{image}" not in msg.body
+        assert "Top greeting for" in msg.body
+        assert "Bottom footer." in msg.body
+
+        html_body = next(body for body, mime in msg.alternatives if mime == "text/html")
+        assert 'src="cid:' in html_body
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
+        assert "<script>" not in html_body
+        # Verify PLACEHOLDER puts image BETWEEN Top greeting and Bottom footer
+        assert html_body.index("Top greeting for") < html_body.index('src="cid:') < html_body.index("Bottom footer.")
+
+        raw_mime = msg.message()
+        assert raw_mime.get_content_type() == "multipart/related"
+        inline_parts = [p for p in raw_mime.walk() if p.get_content_maintype() == "image"]
+        assert len(inline_parts) == 1
+        cid_header = (inline_parts[0].get("Content-ID") or "").strip("<>")
+        assert cid_header
+        assert f"cid:{cid_header}" in html_body
+        assert "inline" in (inline_parts[0].get("Content-Disposition") or "").lower()
+
+        # Verify TOP and BOTTOM placement directly via send_single_driver_email
+        payload = {
+            "bytes": _make_test_image_bytes("PNG", size=(50, 50)),
+            "subtype": "png",
+            "cid": "unit-test-cid",
+            "filename": "unit-test.png",
+        }
+        mail.outbox.clear()
+        send_single_driver_email(
+            to_email="top@qmltest.com",
+            subject="Top Test",
+            body_text="Body text here",
+            inline_image_payload=payload,
+            inline_image_position="TOP",
+            inline_image_alt="Banner",
+        )
+        top_html = next(b for b, m in mail.outbox[0].alternatives if m == "text/html")
+        assert top_html.index('src="cid:unit-test-cid"') < top_html.index("Body text here")
+
+        mail.outbox.clear()
+        send_single_driver_email(
+            to_email="bottom@qmltest.com",
+            subject="Bottom Test",
+            body_text="Body text first",
+            inline_image_payload=payload,
+            inline_image_position="BOTTOM",
+            inline_image_alt="FooterBanner",
+        )
+        bottom_html = next(b for b, m in mail.outbox[0].alternatives if m == "text/html")
+        assert bottom_html.index("Body text first") < bottom_html.index('src="cid:unit-test-cid"')
+    finally:
+        _cleanup_comms_mirror(sync_writer_conn)
+
+
+@pytest.mark.django_db
+def test_inline_image_preview_send_and_rbac(client, settings, tmp_path):
+    settings.MEDIA_ROOT = str(tmp_path / "email_media")
+    editor = _make_user("comms_img_edit2", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.EDIT})
+    reader = _make_user("comms_img_ro", "OPERATIONS", modules={"sms": StaffModuleAccess.AccessLevel.READ_ONLY})
+    outsider = _make_user("comms_img_none", "OPERATIONS", modules={"contracts": StaffModuleAccess.AccessLevel.EDIT})
+    admin = _make_user("comms_img_admin", "ADMIN", modules={"sms": StaffModuleAccess.AccessLevel.EDIT}, is_superuser=True)
+
+    # Create campaign with inline image directly as editor
+    client.force_login(editor)
+    upload = SimpleUploadedFile(
+        "flyer.png",
+        _make_test_image_bytes("PNG", size=(160, 100)),
+        content_type="image/png",
+    )
+    resp = client.post(
+        reverse("sms:email_campaign_create"),
+        {
+            "label": "RBAC Inline Flyer",
+            "subject": "Notice {MEDALLION}",
+            "body": "Hello {driver_name}",
+            "inline_image": upload,
+            "inline_image_position": "BOTTOM",
+            "recipients_json": json.dumps([{"medallion": "8C01", "hack_license": "8901001", "name": "Samir", "full_name": "Samir Patel", "email": "s@qmltest.com", "lease_type": "DOV"}]),
+            "missing_recipients_json": "[]",
+            "audience_spec_json": json.dumps({"mode": "medallions", "medallions": ["8C01"]}),
+        },
+    )
+    assert resp.status_code == 302
+    camp = EmailCampaign.objects.get(label="RBAC Inline Flyer")
+    img_url = reverse("sms:email_inline_image", args=["campaign", camp.pk])
+
+    # Editor & Read-Only can view served image with nosniff; unauthorized user gets 403
+    r_edit = client.get(img_url)
+    assert r_edit.status_code == 200
+    assert r_edit["X-Content-Type-Options"] == "nosniff"
+    b"".join(r_edit.streaming_content) if getattr(r_edit, "streaming", False) else r_edit.content
+
+    # Preview-send works for Editor
+    mail.outbox.clear()
+    preview_upload = SimpleUploadedFile(
+        "preview.png",
+        _make_test_image_bytes("PNG", size=(150, 90)),
+        content_type="image/png",
+    )
+    prev_resp = client.post(
+        reverse("sms:email_preview_send"),
+        {
+            "preview_to_email": "ops-me@qmltaxi.com",
+            "subject": "Preview {MEDALLION}",
+            "body": "Hi {driver_name},\n{image}",
+            "inline_image": preview_upload,
+            "inline_image_position": "PLACEHOLDER",
+            "inline_image_alt": "Preview Graphic",
+            "sample_driver_json": json.dumps({"medallion": "8C01", "full_name": "Samir Patel", "name": "Samir"}),
+        },
+    )
+    assert prev_resp.status_code == 200
+    assert prev_resp.json()["success"] is True
+    assert len(mail.outbox) == 1
+    assert mail.outbox[0].subject == "Preview 8C01"
+    assert mail.outbox[0].message().get_content_type() == "multipart/related"
+
+    # Read-Only user can view the image, but gets 403 on mutations
+    client.force_login(reader)
+    r_ro = client.get(img_url)
+    assert r_ro.status_code == 200
+    if getattr(r_ro, "streaming", False):
+        b"".join(r_ro.streaming_content)
+
+    assert (
+        client.post(
+            reverse("sms:email_preview_send"),
+            {"preview_to_email": "ro@qmltaxi.com", "subject": "S", "body": "B"},
+        ).status_code
+        == 403
+    )
+    ro_upload = SimpleUploadedFile("ro.png", _make_test_image_bytes("PNG"), content_type="image/png")
+    assert (
+        client.post(
+            reverse("sms:email_template_create"),
+            {"name": "Blocked", "subject": "S", "body": "B", "inline_image": ro_upload},
+        ).status_code
+        == 403
+    )
+
+    # Unauthorized user gets 403 on protected inline image route
+    client.force_login(outsider)
+    assert client.get(img_url).status_code == 403
+
+    # Admin test email with optional inline image sends multipart/related
+    client.force_login(admin)
+    mail.outbox.clear()
+    test_upload = SimpleUploadedFile("admin-test.png", _make_test_image_bytes("PNG"), content_type="image/png")
+    admin_resp = client.post(
+        reverse("driver_email_settings:test"),
+        {"to_email": "admin-verify@qmltaxi.com", "inline_image": test_upload},
+    )
+    assert admin_resp.status_code == 302
+    assert len(mail.outbox) == 1
+    assert mail.outbox[0].message().get_content_type() == "multipart/related"

@@ -514,6 +514,12 @@ class DriverEmailSettings(models.Model):
         return f"Driver Email Settings ({state} · {self.from_header})"
 
 
+class InlineImagePosition(models.TextChoices):
+    TOP = "TOP", "Top of Message"
+    BOTTOM = "BOTTOM", "Bottom of Message"
+    PLACEHOLDER = "PLACEHOLDER", "At {image} Placeholder"
+
+
 class EmailTemplate(models.Model):
     """Reusable driver email template supporting subject & body merge tags."""
 
@@ -522,6 +528,17 @@ class EmailTemplate(models.Model):
     body = models.TextField()
     category = models.CharField(max_length=60, blank=True, default="General")
     is_active = models.BooleanField(default=True, db_index=True)
+    inline_image = models.FileField(
+        upload_to="email_inline/%Y/%m/",
+        null=True,
+        blank=True,
+    )
+    inline_image_position = models.CharField(
+        max_length=16,
+        choices=InlineImagePosition.choices,
+        default=InlineImagePosition.BOTTOM,
+    )
+    inline_image_alt = models.CharField(max_length=160, blank=True, default="")
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -544,6 +561,10 @@ class EmailTemplate(models.Model):
         verbose_name = "Email Template"
         verbose_name_plural = "Email Templates"
 
+    @property
+    def has_inline_image(self) -> bool:
+        return bool(self.inline_image and self.inline_image.name)
+
     def __str__(self) -> str:
         return self.name
 
@@ -563,6 +584,17 @@ class EmailCampaign(models.Model):
     label = models.CharField(max_length=150, default="Driver Email Campaign")
     subject = models.CharField(max_length=255)
     body = models.TextField()
+    inline_image = models.FileField(
+        upload_to="email_inline/%Y/%m/",
+        null=True,
+        blank=True,
+    )
+    inline_image_position = models.CharField(
+        max_length=16,
+        choices=InlineImagePosition.choices,
+        default=InlineImagePosition.BOTTOM,
+    )
+    inline_image_alt = models.CharField(max_length=160, blank=True, default="")
     status = models.CharField(
         max_length=16,
         choices=Status.choices,
@@ -593,6 +625,10 @@ class EmailCampaign(models.Model):
         ordering = ["-created_at"]
         verbose_name = "Email Campaign"
         verbose_name_plural = "Email Campaigns"
+
+    @property
+    def has_inline_image(self) -> bool:
+        return bool(self.inline_image and self.inline_image.name)
 
     @property
     def processed_count(self) -> int:

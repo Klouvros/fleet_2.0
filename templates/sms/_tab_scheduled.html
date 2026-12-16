@@ -66,7 +66,17 @@
                                     <div class="text-[10px] font-mono text-slate-400 mt-0.5">#{{ item.pk }}</div>
                                 </td>
                                 <td class="px-4 py-3 max-w-sm">
-                                    <div class="font-semibold text-slate-900">{{ item.label }}</div>
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="font-semibold text-slate-900">{{ item.label }}</span>
+                                        {% if item.has_inline_image and item.inline_image_url %}
+                                            <a href="{{ item.inline_image_url }}"
+                                               target="_blank"
+                                               rel="noopener"
+                                               class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100">
+                                                Image
+                                            </a>
+                                        {% endif %}
+                                    </div>
                                     <div class="text-[11px] text-slate-600 truncate" title="{{ item.preview_text }}">{{ item.preview_text }}</div>
                                 </td>
                                 <td class="px-4 py-3 whitespace-nowrap">

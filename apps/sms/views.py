@@ -23,8 +23,11 @@ from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime, to_eastern
 from apps.sms.email_services import (
+    _detect_image_subtype,
     create_email_campaign,
     get_emails_sent_last_24h,
+    load_inline_image_payload,
+    process_inline_email_image,
     send_test_driver_email,
 )
 from apps.sms.forms import (
@@ -42,6 +45,7 @@ from apps.sms.models import (
     EmailCampaign,
     EmailRecipientLog,
     EmailTemplate,
+    InlineImagePosition,
     JustCallSettings,
     SmsAutomationRule,
     SmsBatchJob,
@@ -385,6 +389,8 @@ def dashboard(request):
         "can_write": can_write,
         "is_admin": is_admin,
         "merge_tags": MERGE_TAGS,
+        "inline_image_positions": InlineImagePosition.choices,
+        "default_preview_email": (request.user.email or "").strip(),
         "max_sms_length": MAX_SMS_LENGTH,
         "active_jobs_count": active_sms_count + active_email_count,
         "scheduled_count": scheduled_sms_count + scheduled_email_count,
@@ -426,6 +432,14 @@ def dashboard(request):
                         "subject": t.subject,
                         "body": t.body,
                         "category": t.category,
+                        "has_inline_image": t.has_inline_image,
+                        "inline_image_url": (
+                            reverse("sms:email_inline_image", args=["template", t.pk])
+                            if t.has_inline_image
+                            else ""
+                        ),
+                        "inline_image_position": t.inline_image_position,
+                        "inline_image_alt": t.inline_image_alt,
                     }
                     for t in email_templates_list
                 ],
@@ -525,6 +539,12 @@ def dashboard(request):
                         "created_by_name": c.created_by.username if c.created_by else "System",
                         "created_at": c.created_at,
                         "is_scheduled": c.is_scheduled,
+                        "has_inline_image": c.has_inline_image,
+                        "inline_image_url": (
+                            reverse("sms:email_inline_image", args=["campaign", c.pk])
+                            if c.has_inline_image
+                            else ""
+                        ),
                         "cancel_url": reverse("sms:email_campaign_cancel", args=[c.pk]),
                         "reschedule_url": reverse("sms:email_campaign_reschedule", args=[c.pk]),
                     }
@@ -1708,6 +1728,106 @@ def justcall_settings_test(request):
 # Driver Emailing Campaigns, Templates & Delivery Logs
 # ============================================================================
 
+@require_module_access("sms")
+@require_GET
+def email_inline_image_view(request, kind: str, pk: int):
+    """
+    Authenticated inline image preview route (/ops/sms/email/image/<kind>/<pk>/)
+    serving stored images for EmailCampaign and EmailTemplate without exposing raw media URLs publicly.
+    """
+    kind_norm = (kind or "").strip().lower()
+    if kind_norm == "campaign":
+        obj = get_object_or_404(EmailCampaign, pk=pk)
+    elif kind_norm == "template":
+        obj = get_object_or_404(EmailTemplate, pk=pk)
+    else:
+        raise Http404("Unknown inline image kind.")
+
+    if not obj.has_inline_image:
+        raise Http404("Inline image not found.")
+
+    try:
+        file_handle = obj.inline_image.open("rb")
+        header = file_handle.read(16)
+        file_handle.seek(0)
+    except (FileNotFoundError, OSError):
+        raise Http404("Inline image not found.")
+
+    subtype = _detect_image_subtype(header, obj.inline_image.name)
+    response = FileResponse(file_handle, content_type=f"image/{subtype}")
+    response["Cache-Control"] = "private, max-age=3600"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@sms_write_required
+@require_POST
+def email_preview_send(request):
+    """Send 1 live test/preview email to the staff member before blasting the fleet."""
+    raw_to = (request.POST.get("preview_to_email") or request.user.email or "").strip()
+    to_email = clean_email(raw_to)
+    if not to_email:
+        return JsonResponse(
+            {"success": False, "error": "Enter a valid destination email for the preview send."},
+            status=400,
+        )
+
+    subject = (request.POST.get("subject") or "").strip()[:255]
+    body = (request.POST.get("body") or "").strip()
+    if not subject or not body:
+        return JsonResponse(
+            {"success": False, "error": "Both subject and message body are required for preview."},
+            status=400,
+        )
+
+    pos = (request.POST.get("inline_image_position") or InlineImagePosition.BOTTOM).strip().upper()
+    if pos not in InlineImagePosition.values:
+        pos = InlineImagePosition.BOTTOM
+    alt = (request.POST.get("inline_image_alt") or "").strip()[:160]
+
+    sample_driver = None
+    raw_sample = (request.POST.get("sample_driver_json") or "").strip()
+    if raw_sample:
+        try:
+            parsed = json.loads(raw_sample)
+            if isinstance(parsed, dict):
+                sample_driver = parsed
+        except json.JSONDecodeError:
+            sample_driver = None
+
+    uploaded_img = request.FILES.get("inline_image")
+    inline_payload = None
+    if uploaded_img is None:
+        source_tpl_id = (request.POST.get("source_template_id") or "").strip()
+        keep_tpl_img = (request.POST.get("keep_template_image") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+        if source_tpl_id.isdigit() and keep_tpl_img:
+            tpl = EmailTemplate.objects.filter(pk=int(source_tpl_id)).first()
+            if tpl is not None and tpl.has_inline_image:
+                inline_payload = load_inline_image_payload(
+                    tpl.inline_image, cid_seed=f"tpl-{tpl.pk}"
+                )
+
+    res = send_test_driver_email(
+        to_email,
+        actor=request.user,
+        subject=subject,
+        body_text=body,
+        context_vars=sample_driver,
+        uploaded_image=uploaded_img,
+        inline_image_payload=inline_payload,
+        inline_image_position=pos,
+        inline_image_alt=alt,
+    )
+    if not res["success"]:
+        return JsonResponse({"success": False, "error": res["error"]}, status=400)
+    return JsonResponse({"success": True, "message": f"Preview email sent to {to_email}."})
+
+
 @sms_write_required
 @require_POST
 def email_campaign_create(request):
@@ -1772,6 +1892,33 @@ def email_campaign_create(request):
             messages.error(request, "None of the selected drivers have a valid email address.")
             return redirect(reverse("sms:dashboard") + "?tab=email")
 
+    uploaded_img = request.FILES.get("inline_image")
+    processed_inline = None
+    if uploaded_img is not None:
+        try:
+            processed_inline = process_inline_email_image(uploaded_img)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(reverse("sms:dashboard") + "?tab=email")
+
+    source_tpl = None
+    source_tpl_id = (request.POST.get("source_template_id") or "").strip()
+    if source_tpl_id.isdigit():
+        source_tpl = EmailTemplate.objects.filter(pk=int(source_tpl_id)).first()
+
+    if "keep_template_image_present" in request.POST:
+        keep_tpl_img = (request.POST.get("keep_template_image") or "").strip().lower() in (
+            "1",
+            "true",
+            "on",
+            "yes",
+        )
+    else:
+        keep_tpl_img = True
+
+    inline_pos = (request.POST.get("inline_image_position") or InlineImagePosition.BOTTOM).strip().upper()
+    inline_alt = (request.POST.get("inline_image_alt") or "").strip()[:160]
+
     campaign = create_email_campaign(
         subject=subject,
         body=body,
@@ -1781,6 +1928,11 @@ def email_campaign_create(request):
         audience_spec=audience_spec,
         scheduled_for=scheduled_dt,
         refresh_recipients_at_send=refresh_at_send,
+        inline_image_file=processed_inline,
+        source_template=source_tpl,
+        keep_template_image=keep_tpl_img,
+        inline_image_position=inline_pos,
+        inline_image_alt=inline_alt,
         created_by=request.user,
     )
 
@@ -1904,6 +2056,15 @@ def email_template_create(request):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect(reverse("sms:dashboard") + "?tab=templates")
 
+    uploaded_img = request.FILES.get("inline_image")
+    processed_img = None
+    if uploaded_img is not None:
+        try:
+            processed_img = process_inline_email_image(uploaded_img)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(reverse("sms:dashboard") + "?tab=templates")
+
     try:
         tpl = EmailTemplate.objects.create(
             name=form.cleaned_data["name"],
@@ -1911,6 +2072,8 @@ def email_template_create(request):
             body=form.cleaned_data["body"],
             category=form.cleaned_data["category"],
             is_active=bool(form.cleaned_data.get("is_active", True)),
+            inline_image_position=form.cleaned_data["inline_image_position"],
+            inline_image_alt=form.cleaned_data["inline_image_alt"],
             created_by=request.user,
             updated_by=request.user,
         )
@@ -1920,12 +2083,19 @@ def email_template_create(request):
         )
         return redirect(reverse("sms:dashboard") + "?tab=templates")
 
+    if processed_img is not None:
+        tpl.inline_image.save(processed_img.name, processed_img, save=True)
+
     AuditLog.objects.create(
         actor=request.user,
         module="sms",
         record_id=str(tpl.pk),
         action="EMAIL_TEMPLATE_CREATED",
-        diff_json={"name": tpl.name, "subject": tpl.subject},
+        diff_json={
+            "name": tpl.name,
+            "subject": tpl.subject,
+            "has_inline_image": tpl.has_inline_image,
+        },
     )
     messages.success(request, f"Created email template '{tpl.name}'.")
     return redirect(reverse("sms:dashboard") + "?tab=templates")
@@ -1940,12 +2110,23 @@ def email_template_edit(request, pk: int):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect(reverse("sms:dashboard") + f"?tab=templates&edit_email={tpl.pk}")
 
+    uploaded_img = request.FILES.get("inline_image")
+    processed_img = None
+    if uploaded_img is not None:
+        try:
+            processed_img = process_inline_email_image(uploaded_img)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(reverse("sms:dashboard") + f"?tab=templates&edit_email={tpl.pk}")
+
     old_name = tpl.name
     tpl.name = form.cleaned_data["name"]
     tpl.subject = form.cleaned_data["subject"]
     tpl.body = form.cleaned_data["body"]
     tpl.category = form.cleaned_data["category"]
     tpl.is_active = bool(form.cleaned_data.get("is_active"))
+    tpl.inline_image_position = form.cleaned_data["inline_image_position"]
+    tpl.inline_image_alt = form.cleaned_data["inline_image_alt"]
     tpl.updated_by = request.user
     try:
         tpl.save()
@@ -1955,12 +2136,24 @@ def email_template_edit(request, pk: int):
         )
         return redirect(reverse("sms:dashboard") + f"?tab=templates&edit_email={tpl.pk}")
 
+    if form.cleaned_data.get("remove_inline_image") and processed_img is None:
+        if tpl.has_inline_image:
+            tpl.inline_image.delete(save=True)
+    elif processed_img is not None:
+        if tpl.has_inline_image:
+            tpl.inline_image.delete(save=False)
+        tpl.inline_image.save(processed_img.name, processed_img, save=True)
+
     AuditLog.objects.create(
         actor=request.user,
         module="sms",
         record_id=str(tpl.pk),
         action="EMAIL_TEMPLATE_UPDATED",
-        diff_json={"old_name": old_name, "new_name": tpl.name},
+        diff_json={
+            "old_name": old_name,
+            "new_name": tpl.name,
+            "has_inline_image": tpl.has_inline_image,
+        },
     )
     messages.success(request, f"Updated email template '{tpl.name}'.")
     return redirect(reverse("sms:dashboard") + "?tab=templates")
@@ -2110,7 +2303,11 @@ def driver_email_settings_test(request):
         messages.error(request, next(iter(form.errors.values()))[0])
         return redirect("driver_email_settings:settings")
 
-    res = send_test_driver_email(form.cleaned_data["to_email"], actor=request.user)
+    res = send_test_driver_email(
+        form.cleaned_data["to_email"],
+        actor=request.user,
+        uploaded_image=request.FILES.get("inline_image"),
+    )
     if res["success"]:
         messages.success(
             request, f"Verification email sent to {form.cleaned_data['to_email']}."

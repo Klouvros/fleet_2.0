@@ -97,8 +97,23 @@
                                 </td>
                                 <td class="px-4 py-2.5 max-w-md">
                                     <details>
-                                        <summary class="cursor-pointer font-semibold text-slate-800 list-none">{{ log.rendered_subject|default:"—" }}</summary>
+                                        <summary class="cursor-pointer font-semibold text-slate-800 list-none">
+                                            {{ log.rendered_subject|default:"—" }}
+                                            {% if log.campaign and log.campaign.has_inline_image %}
+                                                <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Inline Image</span>
+                                            {% endif %}
+                                        </summary>
                                         <div class="mt-1.5 p-2 rounded bg-slate-50 border border-slate-200 text-slate-800 whitespace-pre-wrap">{{ log.rendered_body }}</div>
+                                        {% if log.campaign and log.campaign.has_inline_image %}
+                                            <div class="mt-1.5 flex items-center gap-2">
+                                                <a href="{% url 'sms:email_inline_image' 'campaign' log.campaign.pk %}" target="_blank" rel="noopener">
+                                                    <img src="{% url 'sms:email_inline_image' 'campaign' log.campaign.pk %}"
+                                                         alt="{{ log.campaign.inline_image_alt|default:log.rendered_subject }}"
+                                                         class="w-16 h-16 rounded object-cover border border-slate-200 bg-white">
+                                                </a>
+                                                <span class="text-[11px] text-slate-500">Embedded ({{ log.campaign.get_inline_image_position_display }})</span>
+                                            </div>
+                                        {% endif %}
                                     </details>
                                     {% if log.error_message %}
                                         <div class="mt-1 text-[11px] text-red-600 font-medium">{{ log.error_message }}</div>
