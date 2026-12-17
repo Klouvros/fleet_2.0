@@ -1,0 +1,226 @@
+{% load fleet_tables %}
+<!-- Price Management KPIs -->
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Needs Validation</div>
+        <div class="mt-1.5 text-2xl font-bold {% if price_board.kpis.pending_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+            {{ price_board.kpis.pending_count }}
+        </div>
+        <div class="mt-1 text-xs text-slate-500">Closed Won deals pending manager review</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Validated</div>
+        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ price_board.kpis.validated_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Pricing &amp; terms verified</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Closed Won</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ price_board.kpis.total_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">All signed lease transactions</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">With Discounts / Free Days</div>
+        <div class="mt-1.5 text-2xl font-bold text-indigo-700">{{ price_board.kpis.with_concessions_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Deals with discounts or free starting days</div>
+    </div>
+</div>
+
+<!-- Filter Pills + Search -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'pending' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Needs Validation ({{ price_board.kpis.pending_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=validated{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'validated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Validated ({{ price_board.kpis.validated_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All Closed Won ({{ price_board.kpis.total_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+            <input type="hidden" name="tab" value="price_management">
+            <input type="hidden" name="filter" value="{{ filter_mode }}">
+            <input type="search"
+                   name="q"
+                   value="{{ query }}"
+                   placeholder="Search med, driver, hack, discount..."
+                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="w-full overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    {% sort_th "Close Date / Owner" "close_date" th_class="px-3 py-3" %}
+                    {% sort_th "Medallion & Vehicle" "medallion" th_class="px-3 py-3" %}
+                    {% sort_th "Driver" "driver" th_class="px-3 py-3" %}
+                    {% sort_th "Lease & Quote" "lease_amount" th_class="px-3 py-3" %}
+                    {% sort_th "Deposit Terms" "deposit" th_class="px-3 py-3" %}
+                    <th class="px-3 py-3">Discounts &amp; Free Days</th>
+                    <th class="px-3 py-3">Notes</th>
+                    {% sort_th "Validation" "validation" th_class="px-3 py-3" %}
+                    <th class="px-3 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in price_pg.items %}
+                    <tr class="hover:bg-slate-50 {% if not row.validated %}bg-amber-50/20{% endif %}">
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <div class="font-semibold text-slate-900">
+                                {% if row.close_date %}{{ row.close_date|date:"M j, Y" }}{% else %}&mdash;{% endif %}
+                            </div>
+                            <div class="text-[11px] text-slate-400">
+                                Lead {{ row.created_datetime|date:"m/d/Y" }}
+                            </div>
+                            {% if row.owner %}
+                                <div class="text-[11px] text-slate-500 mt-0.5 truncate max-w-[140px]" title="{{ row.owner }}">{{ row.owner }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <div class="font-bold text-slate-900">
+                                {{ row.medallion_no|default:"-" }}
+                                {% if row.lease_type %}
+                                    <span class="ml-1 inline-flex px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-semibold">
+                                        {{ row.lease_type }}
+                                    </span>
+                                {% endif %}
+                            </div>
+                            <div class="text-slate-600 mt-0.5">{{ row.vehicle_label|default:"-" }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs">
+                            <div class="font-semibold text-slate-900">{{ row.driver_name|default:"Unnamed Driver" }}</div>
+                            {% if row.driver_hack %}
+                                <div class="font-mono text-slate-600">Hack: {{ row.driver_hack }}</div>
+                            {% endif %}
+                            {% if row.phone %}
+                                <div class="text-slate-500">{{ row.phone }}</div>
+                            {% endif %}
+                            {% if row.email %}
+                                <div class="text-slate-500 truncate max-w-[170px]" title="{{ row.email }}">{{ row.email }}</div>
+                            {% endif %}
+                            {% if row.source %}
+                                <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                                    {{ row.source }}
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            {% if row.lease_amount != None %}
+                                <div class="font-bold text-emerald-800 text-sm">${{ row.lease_amount }}/wk</div>
+                            {% else %}
+                                <div class="text-slate-400">Lease: &mdash;</div>
+                            {% endif %}
+                            {% if row.quoted_amount != None %}
+                                <div class="text-slate-500">Quoted: ${{ row.quoted_amount }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-700 min-w-[150px]">
+                            {% if row.deposit != None %}
+                                <div class="font-semibold text-slate-900">Deposit: ${{ row.deposit }}</div>
+                            {% else %}
+                                <div class="text-slate-400">Deposit: &mdash;</div>
+                            {% endif %}
+                            {% if row.deposit_weekly != None or row.deposit_weeks != None %}
+                                <div class="text-slate-600">
+                                    {% if row.deposit_weekly != None %}${{ row.deposit_weekly }}/wk{% endif %}
+                                    {% if row.deposit_weeks != None %}&times; {{ row.deposit_weeks }} wks{% endif %}
+                                </div>
+                            {% endif %}
+                            {% if row.deposit_notes %}
+                                <div class="text-[11px] text-slate-500 mt-0.5 whitespace-normal max-w-[200px]">{{ row.deposit_notes }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-700 min-w-[170px]">
+                            {% if row.discount_amount != None or row.discount_term %}
+                                <div class="font-semibold text-indigo-800">
+                                    {% if row.discount_amount != None %}-${{ row.discount_amount }}{% endif %}
+                                    {% if row.discount_term %}({{ row.discount_term }}){% endif %}
+                                </div>
+                            {% endif %}
+                            {% if row.starting_days_free != None %}
+                                <div class="text-slate-700">{{ row.starting_days_free }} starting day{{ row.starting_days_free|pluralize }} free</div>
+                            {% endif %}
+                            {% if row.starting_discount != None %}
+                                <div class="text-slate-700">Starting Disc: ${{ row.starting_discount }}</div>
+                            {% endif %}
+                            {% if row.discount_notes %}
+                                <div class="text-[11px] text-slate-500 mt-0.5 whitespace-normal max-w-[200px]">{{ row.discount_notes }}</div>
+                            {% endif %}
+                            {% if row.discount_amount == None and not row.discount_term and not row.discount_notes and row.starting_days_free == None and row.starting_discount == None %}
+                                <span class="text-slate-400">None</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-600 min-w-[160px] max-w-xs">
+                            {% if row.note %}
+                                <div class="whitespace-pre-line break-words">{{ row.note }}</div>
+                            {% else %}
+                                <span class="text-slate-400">&mdash;</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
+                            {% if row.validated %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Validated
+                                </span>
+                                {% if row.validated_by %}
+                                    <div class="text-[11px] text-slate-500">by {{ row.validated_by }}</div>
+                                {% endif %}
+                                {% if row.validated_at %}
+                                    <div class="text-[10px] text-slate-400">{{ row.validated_at|date:"m/d/Y g:i A T" }}</div>
+                                {% endif %}
+                            {% else %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                    Needs Validation
+                                </span>
+                            {% endif %}
+                            <div class="text-[11px]">
+                                <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.insurance_validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    Ins: {% if row.insurance_validated %}OK{% else %}Pending{% endif %}
+                                </span>
+                            </div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-right whitespace-nowrap">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if can_edit %}
+                                    <form method="post" action="{% url 'crm:opportunity_toggle_validated' row.id %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_tab" value="price_management">
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded text-xs font-medium transition {% if row.validated %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% else %}bg-emerald-700 text-white hover:bg-emerald-800{% endif %}">
+                                            {% if row.validated %}Undo Validate{% else %}Validate{% endif %}
+                                        </button>
+                                    </form>
+                                    <a href="{% url 'crm:opportunity_edit' row.id %}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        Edit
+                                    </a>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="9" class="px-4 py-8 text-center text-sm text-slate-500">
+                            No Closed Won transactions match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% include "includes/_pagination_bar.html" with pg=price_pg label="closed won deals" %}
+</section>

@@ -245,15 +245,7 @@
             </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
-            <div>
-                {% if is_edit and opp_obj.is_closed_won %}
-                    <a href="{% url 'driver_requests:new' %}?prefill_action=ADD&medallion={{ opp_obj.medallion_no|urlencode }}&hack={{ opp_obj.driver_hack|urlencode }}&driver_name={{ opp_obj.driver_name|urlencode }}&is_primary=1&crm_opp_id={{ opp_obj.pk }}&source=crm"
-                       class="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100">
-                        + Add Primary Driver Request &rarr;
-                    </a>
-                {% endif %}
-            </div>
+        <div class="flex flex-wrap items-center justify-end gap-3 pt-4 border-t border-slate-200">
             <div class="flex items-center gap-2">
                 <a href="{% url 'crm:dashboard' %}?tab=opportunities"
                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">

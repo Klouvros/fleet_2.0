@@ -11,7 +11,6 @@ CRM Services:
 from __future__ import annotations
 
 from datetime import date, datetime
-from urllib.parse import urlencode
 
 import requests
 from django.core.cache import cache
@@ -47,39 +46,6 @@ def _parse_iso_date_prefix(raw: str | None) -> date | None:
         return date.fromisoformat(text[:10])
     except ValueError:
         return None
-
-
-def build_driver_request_handoff_url(
-    action: str,
-    *,
-    medallion: str = "",
-    hack: str = "",
-    driver_name: str = "",
-    is_primary: bool = False,
-    crm_opp_id: int | None = None,
-    crm_case_id: int | None = None,
-) -> str:
-    """Build a pre-filled link to Add / Remove Drivers without auto-submitting."""
-    params: dict[str, str] = {
-        "prefill_action": (action or "ADD").strip().upper(),
-        "source": "crm",
-    }
-    med_clean = normalize_crm_medallion(medallion)
-    hack_clean = normalize_crm_hack(hack)
-    name_clean = (driver_name or "").strip()
-    if med_clean:
-        params["medallion"] = med_clean
-    if hack_clean:
-        params["hack"] = hack_clean
-    if name_clean:
-        params["driver_name"] = name_clean
-    if is_primary:
-        params["is_primary"] = "1"
-    if crm_opp_id:
-        params["crm_opp_id"] = str(crm_opp_id)
-    if crm_case_id:
-        params["crm_case_id"] = str(crm_case_id)
-    return f"{reverse('driver_requests:new')}?{urlencode(params)}"
 
 
 # ============================================================================
@@ -520,27 +486,6 @@ def _build_cases_board_base(today: date) -> dict:
                 "is_scheduled": is_sched,
                 "is_available": is_avail,
                 "is_reserved": is_res,
-                "remove_driver_url": (
-                    build_driver_request_handoff_url(
-                        "REMOVE",
-                        medallion=c.medallion_no,
-                        hack=c.driver_hack,
-                        driver_name=c.contact_name,
-                        is_primary=True,
-                        crm_case_id=c.pk,
-                    )
-                    if c.driver_hack
-                    else ""
-                ),
-                "add_upcoming_url": (
-                    build_driver_request_handoff_url(
-                        "ADD",
-                        medallion=c.medallion_no,
-                        hack=c.upcoming_hack,
-                    )
-                    if c.upcoming_hack
-                    else ""
-                ),
             }
         )
 
@@ -661,18 +606,6 @@ def _build_opportunities_board_base(today: date) -> dict:
                 "is_closed_won": is_won,
                 "is_closed_lost": is_lost,
                 "is_follow_up_due": is_fu_due,
-                "add_driver_url": (
-                    build_driver_request_handoff_url(
-                        "ADD",
-                        medallion=o.medallion_no,
-                        hack=o.driver_hack,
-                        driver_name=o.driver_name,
-                        is_primary=True,
-                        crm_opp_id=o.pk,
-                    )
-                    if is_won
-                    else ""
-                ),
             }
         )
     return {"rows": rows, "kpis": kpis}
@@ -727,55 +660,7 @@ def build_opportunities_board(
     }
 
 
-def _dr_handoff_meta(
-    dr,
-    *,
-    kind: str,
-    obj_id: int,
-    med: str,
-    hack: str,
-    ins_validated: bool,
-) -> dict:
-    if dr is None:
-        dr_status = "none"
-    elif dr.is_cancelled:
-        dr_status = "cancelled"
-    elif dr.is_completed:
-        dr_status = "completed"
-    else:
-        dr_status = "open"
-
-    dr_url = ""
-    if dr is not None:
-        tab_name = (
-            "cancelled"
-            if dr_status == "cancelled"
-            else ("completed" if dr_status == "completed" else "open")
-        )
-        dr_url = f"{reverse('driver_requests:dashboard')}?{urlencode({'tab': tab_name, 'q': dr.medallion_no})}"
-
-    missing_req = not (bool((med or "").strip()) and bool((hack or "").strip()))
-    can_queue = bool(not missing_req and not ins_validated and dr_status in ("none", "cancelled"))
-    return {
-        "dr_id": dr.pk if dr else None,
-        "dr_status": dr_status,
-        "dr_bekmans_done": bool(dr and dr.bekmans_done),
-        "dr_curb_done": bool(dr and dr.curb_done),
-        "dr_charged_done": bool(dr and dr.charged_done),
-        "dr_ins_done": bool(dr and dr.ins_done),
-        "dr_url": dr_url,
-        "missing_req_fields": missing_req,
-        "can_queue_request": can_queue,
-        "queue_url": reverse(
-            "crm:insurance_handoff_queue_request",
-            kwargs={"kind": kind, "pk": obj_id},
-        ),
-    }
-
-
 def _build_insurance_handoff_base() -> dict:
-    from apps.driver_requests.models import DriverChangeRequest
-
     won_opps = list(
         CrmOpportunity.objects.filter(stage__iexact="Closed Won").select_related(
             "validated_by", "insurance_validated_by"
@@ -790,32 +675,6 @@ def _build_insurance_handoff_base() -> dict:
         ).select_related("validated_by", "insurance_validated_by")
     )
 
-    dr_by_opp: dict[int, DriverChangeRequest] = {}
-    dr_by_case: dict[int, DriverChangeRequest] = {}
-    for dr in (
-        DriverChangeRequest.objects.filter(
-            Q(crm_opportunity_id__isnull=False) | Q(crm_case_id__isnull=False)
-        )
-        .only(
-            "id",
-            "medallion_no",
-            "crm_opportunity_id",
-            "crm_case_id",
-            "is_cancelled",
-            "bekmans_done",
-            "curb_done",
-            "charged_done",
-            "ins_done",
-            "completed_at",
-            "created_at",
-        )
-        .order_by("is_cancelled", "-created_at", "-id")
-    ):
-        if dr.crm_opportunity_id and dr.crm_opportunity_id not in dr_by_opp:
-            dr_by_opp[dr.crm_opportunity_id] = dr
-        if dr.crm_case_id and dr.crm_case_id not in dr_by_case:
-            dr_by_case[dr.crm_case_id] = dr
-
     items: list[dict] = []
     pending_opps = 0
     pending_cases = 0
@@ -829,14 +688,6 @@ def _build_insurance_handoff_base() -> dict:
             validated_count += 1
         else:
             pending_opps += 1
-        dr_meta = _dr_handoff_meta(
-            dr_by_opp.get(o.pk),
-            kind="opportunity",
-            obj_id=o.pk,
-            med=o.medallion_no,
-            hack=o.driver_hack,
-            ins_validated=o.insurance_validated,
-        )
         items.append(
             {
                 "kind": "opportunity",
@@ -859,16 +710,7 @@ def _build_insurance_handoff_base() -> dict:
                 "insurance_validated_by": (
                     o.insurance_validated_by.username if o.insurance_validated_by else ""
                 ),
-                "handoff_url": build_driver_request_handoff_url(
-                    "ADD",
-                    medallion=o.medallion_no,
-                    hack=o.driver_hack,
-                    driver_name=o.driver_name,
-                    is_primary=True,
-                    crm_opp_id=o.pk,
-                ),
                 "edit_url": reverse("crm:opportunity_edit", kwargs={"pk": o.pk}),
-                **dr_meta,
             }
         )
 
@@ -878,14 +720,6 @@ def _build_insurance_handoff_base() -> dict:
             validated_count += 1
         else:
             pending_cases += 1
-        dr_meta = _dr_handoff_meta(
-            dr_by_case.get(c.pk),
-            kind="case",
-            obj_id=c.pk,
-            med=c.medallion_no,
-            hack=c.driver_hack,
-            ins_validated=c.insurance_validated,
-        )
         items.append(
             {
                 "kind": "case",
@@ -908,20 +742,7 @@ def _build_insurance_handoff_base() -> dict:
                 "insurance_validated_by": (
                     c.insurance_validated_by.username if c.insurance_validated_by else ""
                 ),
-                "handoff_url": (
-                    build_driver_request_handoff_url(
-                        "REMOVE",
-                        medallion=c.medallion_no,
-                        hack=c.driver_hack,
-                        driver_name=c.contact_name,
-                        is_primary=True,
-                        crm_case_id=c.pk,
-                    )
-                    if c.driver_hack
-                    else ""
-                ),
                 "edit_url": reverse("crm:case_edit", kwargs={"pk": c.pk}),
-                **dr_meta,
             }
         )
 
@@ -966,6 +787,266 @@ def build_insurance_handoff_board(*, filter_mode: str = "pending", query: str = 
             or q_low in r["driver_name"].lower()
             or q_low in r["action_label"].lower()
             or q_low in r["owner"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+    }
+
+
+def _build_price_management_base() -> dict:
+    """
+    Build Closed Won transaction ledger for manager price/terms validation.
+    Cached under CACHE_NS_CRM (600s TTL).
+    """
+    opps = list(
+        CrmOpportunity.objects.filter(stage__iexact="Closed Won")
+        .select_related("validated_by", "insurance_validated_by")
+        .order_by("-close_date", "-created_datetime", "-id")
+    )
+    rows: list[dict] = []
+    pending_count = 0
+    validated_count = 0
+    with_concessions_count = 0
+
+    for o in opps:
+        has_concession = bool(
+            (o.discount_amount is not None and o.discount_amount > 0)
+            or (o.discount_term or "").strip()
+            or (o.discount_notes or "").strip()
+            or (o.starting_days_free is not None and o.starting_days_free > 0)
+            or (o.starting_discount is not None and o.starting_discount > 0)
+        )
+        if o.validated:
+            validated_count += 1
+        else:
+            pending_count += 1
+        if has_concession:
+            with_concessions_count += 1
+
+        vehicle_label = " ".join(
+            p for p in (str(o.vehicle_year or "").strip(), o.vehicle_model) if p
+        ).strip()
+        rows.append(
+            {
+                "id": o.pk,
+                "close_date": o.close_date,
+                "created_datetime": o.created_datetime,
+                "driver_hack": o.driver_hack,
+                "driver_name": o.driver_name,
+                "phone": o.phone,
+                "email": o.email,
+                "source": o.source,
+                "owner": o.owner,
+                "medallion_no": o.medallion_no,
+                "lease_type": o.lease_type,
+                "vehicle_year": o.vehicle_year,
+                "vehicle_model": o.vehicle_model,
+                "vehicle_label": vehicle_label,
+                "quoted_amount": o.quoted_amount,
+                "lease_amount": o.lease_amount,
+                "deposit": o.deposit,
+                "deposit_weekly": o.deposit_weekly,
+                "deposit_weeks": o.deposit_weeks,
+                "deposit_notes": o.deposit_notes,
+                "discount_amount": o.discount_amount,
+                "discount_term": o.discount_term,
+                "discount_notes": o.discount_notes,
+                "starting_days_free": o.starting_days_free,
+                "starting_discount": o.starting_discount,
+                "note": o.note,
+                "has_concession": has_concession,
+                "validated": o.validated,
+                "validated_at": o.validated_at,
+                "validated_by": o.validated_by.username if o.validated_by else "",
+                "insurance_validated": o.insurance_validated,
+                "insurance_validated_at": o.insurance_validated_at,
+                "insurance_validated_by": (
+                    o.insurance_validated_by.username if o.insurance_validated_by else ""
+                ),
+            }
+        )
+
+    return {
+        "rows": rows,
+        "kpis": {
+            "total_count": len(rows),
+            "pending_count": pending_count,
+            "validated_count": validated_count,
+            "with_concessions_count": with_concessions_count,
+        },
+    }
+
+
+def build_price_management_board(*, filter_mode: str = "pending", query: str = "") -> dict:
+    base = cached_call(
+        CACHE_NS_CRM,
+        "price_management_board",
+        _build_price_management_base,
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "pending").strip().lower()
+    if mode == "pending":
+        filtered = [r for r in rows if not r["validated"]]
+    elif mode == "validated":
+        filtered = [r for r in rows if r["validated"]]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["medallion_no"].lower()
+            or q_low in r["driver_name"].lower()
+            or q_low in r["driver_hack"].lower()
+            or q_low in r["phone"].lower()
+            or q_low in r["email"].lower()
+            or q_low in r["lease_type"].lower()
+            or q_low in r["vehicle_model"].lower()
+            or q_low in r["source"].lower()
+            or q_low in r["owner"].lower()
+            or q_low in r["deposit_notes"].lower()
+            or q_low in r["discount_term"].lower()
+            or q_low in r["discount_notes"].lower()
+            or q_low in r["note"].lower()
+        ]
+
+    return {
+        "rows": filtered,
+        "kpis": base["kpis"],
+        "filter_mode": mode,
+    }
+
+
+def _build_return_history_base(today: date) -> dict:
+    """
+    Build confirmed vehicle return ledger for manager return validation.
+    Cached under CACHE_NS_CRM (600s TTL).
+    """
+    cfg = CrmSettings.get_solo()
+    alert_days = int(cfg.inventory_alert_days or 14)
+    cases = list(
+        CrmCase.objects.filter(
+            Q(return_date__isnull=False)
+            | Q(marked__iexact="Inventory")
+            | Q(marked__iexact="Medallion Returned")
+            | Q(marked__iexact="Medallion Returned to Owner")
+        )
+        .select_related("validated_by", "insurance_validated_by")
+        .order_by("-return_date", "-date_added", "-id")
+    )
+
+    rows: list[dict] = []
+    pending_count = 0
+    validated_count = 0
+    inv_days_list: list[int] = []
+
+    for c in cases:
+        days_inv = (
+            max(0, ((c.lease_date or today) - c.return_date).days)
+            if c.return_date is not None
+            else None
+        )
+        in_inv = c.is_in_inventory
+        is_stale = bool(in_inv and days_inv is not None and days_inv >= alert_days)
+        if days_inv is not None:
+            inv_days_list.append(days_inv)
+        if c.validated:
+            validated_count += 1
+        else:
+            pending_count += 1
+
+        vehicle_label = " ".join(
+            p for p in (str(c.vehicle_year or "").strip(), c.vehicle_model) if p
+        ).strip()
+        rows.append(
+            {
+                "id": c.pk,
+                "date_added": c.date_added,
+                "medallion_no": c.medallion_no,
+                "vehicle_year": c.vehicle_year,
+                "vehicle_model": c.vehicle_model,
+                "vehicle_label": vehicle_label,
+                "driver_hack": c.driver_hack,
+                "contact_name": c.contact_name,
+                "scheduled_return_date": c.scheduled_return_date,
+                "return_date": c.return_date,
+                "return_datetime": c.return_datetime,
+                "return_reason": c.return_reason,
+                "marked": c.marked,
+                "days_in_inventory": days_inv,
+                "is_in_inventory": in_inv,
+                "is_stale_inventory": is_stale,
+                "upcoming_status": c.upcoming_status,
+                "upcoming_hack": c.upcoming_hack,
+                "lease_date": c.lease_date,
+                "owner": c.owner,
+                "note": c.note,
+                "validated": c.validated,
+                "validated_at": c.validated_at,
+                "validated_by": c.validated_by.username if c.validated_by else "",
+                "insurance_validated": c.insurance_validated,
+                "insurance_validated_at": c.insurance_validated_at,
+                "insurance_validated_by": (
+                    c.insurance_validated_by.username if c.insurance_validated_by else ""
+                ),
+            }
+        )
+
+    avg_days = round(sum(inv_days_list) / len(inv_days_list)) if inv_days_list else 0
+    return {
+        "rows": rows,
+        "kpis": {
+            "total_count": len(rows),
+            "pending_count": pending_count,
+            "validated_count": validated_count,
+            "avg_days_in_inventory": avg_days,
+            "inventory_alert_days": alert_days,
+        },
+    }
+
+
+def build_return_history_board(
+    *, filter_mode: str = "pending", query: str = "", as_of: date | None = None
+) -> dict:
+    today = as_of or eastern_today()
+    base = cached_call(
+        CACHE_NS_CRM,
+        f"return_history_board:{today.isoformat()}",
+        lambda: _build_return_history_base(today),
+        timeout=CRM_BOARD_CACHE_TTL,
+    )
+    rows = base["rows"]
+    mode = (filter_mode or "pending").strip().lower()
+    if mode == "pending":
+        filtered = [r for r in rows if not r["validated"]]
+    elif mode == "validated":
+        filtered = [r for r in rows if r["validated"]]
+    else:
+        mode = "all"
+        filtered = rows
+
+    q_low = (query or "").strip().lower()
+    if q_low:
+        filtered = [
+            r
+            for r in filtered
+            if q_low in r["medallion_no"].lower()
+            or q_low in r["contact_name"].lower()
+            or q_low in r["driver_hack"].lower()
+            or q_low in r["upcoming_hack"].lower()
+            or q_low in r["vehicle_model"].lower()
+            or q_low in r["return_reason"].lower()
+            or q_low in r["marked"].lower()
+            or q_low in r["upcoming_status"].lower()
+            or q_low in r["owner"].lower()
+            or q_low in r["note"].lower()
         ]
 
     return {

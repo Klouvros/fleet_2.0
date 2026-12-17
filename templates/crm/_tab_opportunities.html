@@ -26,7 +26,7 @@
     <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
         <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Unvalidated</div>
         <div class="mt-1.5 text-2xl font-bold text-amber-700">{{ opps_board.kpis.unvalidated_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Closed Won pending Admin</div>
+        <div class="mt-1 text-xs text-slate-500">Closed Won pending validation</div>
     </div>
 </div>
 
@@ -152,9 +152,10 @@
                         <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
                             {% if row.is_closed_won %}
                                 <div>
-                                    {% if is_admin %}
+                                    {% if can_edit %}
                                         <form method="post" action="{% url 'crm:opportunity_toggle_validated' row.id %}" class="inline">
                                             {% csrf_token %}
+                                            <input type="hidden" name="next_tab" value="opportunities">
                                             <input type="hidden" name="next_filter" value="{{ filter_mode }}">
                                             <input type="hidden" name="next_q" value="{{ query }}">
                                             <button type="submit"
@@ -164,7 +165,7 @@
                                         </form>
                                     {% else %}
                                         <span class="px-2 py-0.5 rounded text-[11px] font-semibold border {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-500 border-slate-200{% endif %}">
-                                            {% if row.validated %}Validated{% else %}Pending Admin{% endif %}
+                                            {% if row.validated %}Validated{% else %}Unvalidated{% endif %}
                                         </span>
                                     {% endif %}
                                 </div>
@@ -186,14 +187,6 @@
                                     </a>
                                 {% endif %}
                             </div>
-                            {% if row.add_driver_url %}
-                                <div>
-                                    <a href="{{ row.add_driver_url }}"
-                                       class="inline-flex px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium hover:bg-emerald-100">
-                                        + Add Driver Request
-                                    </a>
-                                </div>
-                            {% endif %}
                         </td>
                     </tr>
                 {% empty %}

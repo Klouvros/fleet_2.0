@@ -16,10 +16,10 @@
 4. `hack_ups` (`apps/hack_ups/`, `/ops/hack-ups/`) — Vehicle hack-ups, milestones & workbook preloader
 5. `balances` (`apps/balances/`, `/ops/balances/`) — Weekly driver balances & collections
 6. `check_ins` (`apps/check_ins/`, `/ops/check-ins/`) — Driver check-ins & declined-driver alerts
-7. `driver_requests` (`apps/driver_requests/`, `/ops/driver-requests/`) — Add/Remove Drivers (including CRM-linked `Add Primary` / `Remove Primary` & bidirectional `INS` sync), Bekman's Rate Card & Curb SOAP (`Read_CabDrivers`) fleet reconciliation (`CURB_IGNORED_DRIVER_IDS = {"111333"}`)
+7. `driver_requests` (`apps/driver_requests/`, `/ops/driver-requests/`) — Add/Remove Drivers, Bekman's Rate Card & Curb SOAP (`Read_CabDrivers`) fleet reconciliation (`CURB_IGNORED_DRIVER_IDS = {"111333"}`)
 8. `sms` (`apps/sms/`, `/ops/sms/`) — JustCall SMS dispatch, MMS (`media_url`), scheduled send-time fleet refresh, daily automation rules, and Driver Email (`drive@qmltaxi.com`, MIME CID inline images)
 9. `insurance_ops` (`apps/insurance/`, `/ops/insurance/`) — Surcharges, WC MOD 1-driver exemptions (`EXEMPTION_VIOLATION` on `>=2` active drivers), DDC List, Not Approved Drivers, Bekman's Accidents (`pos_accidents`), and Peter's Watch List
-10. `crm` (`apps/crm/`, `/ops/crm/`) — Returns & Inventory, stage-gated Opportunities, Admin-only validation (Closed Won & Confirmed Returns), Insurance Handoff (auto-synced with `driver_requests` Primary requests), Contacts, and TLC Open Data (`jb3k-j3gp`)
+10. `crm` (`apps/crm/`, `/ops/crm/`) — 6-tab CRM (`Returns & Inventory`, `Return History`, `Opportunities`, `Price Management`, `Insurance Handoff`, `Contacts`), stage-gated Opportunities, manager validation queues, and TLC Open Data (`jb3k-j3gp`)
 
 ### Finance Gate (`category = "finance"` — Superuser or `has_finance_access=True` only)
 11. `tif` (`apps/tif/`, `/ops/finance/tif/` or `/ops/tif/`) — WAV TIF hack-up & quarterly tracking, Curb `GET_TRIPS_LOG11` (`IMPTAX > 0`), `Owner Direct TIF`, Bank ACH posting, and C-Suite-linked annual forecast

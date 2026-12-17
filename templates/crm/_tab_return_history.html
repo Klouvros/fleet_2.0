@@ -1,0 +1,202 @@
+{% load fleet_tables %}
+<!-- Return History KPIs -->
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Needs Validation</div>
+        <div class="mt-1.5 text-2xl font-bold {% if ret_hist_board.kpis.pending_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+            {{ ret_hist_board.kpis.pending_count }}
+        </div>
+        <div class="mt-1 text-xs text-slate-500">Confirmed returns pending manager validation</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Validated</div>
+        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ ret_hist_board.kpis.validated_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">Return details verified</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Confirmed Returns</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ ret_hist_board.kpis.total_count }}</div>
+        <div class="mt-1 text-xs text-slate-500">All returned &amp; inventory vehicles</div>
+    </div>
+    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avg Days in Inventory</div>
+        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ ret_hist_board.kpis.avg_days_in_inventory }}d</div>
+        <div class="mt-1 text-xs text-slate-500">Alert threshold: &ge; {{ ret_hist_board.kpis.inventory_alert_days }}d</div>
+    </div>
+</div>
+
+<!-- Filter Pills + Search -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}?tab=return_history&filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'pending' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Needs Validation ({{ ret_hist_board.kpis.pending_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=return_history&filter=validated{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'validated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Validated ({{ ret_hist_board.kpis.validated_count }})
+            </a>
+            <a href="{% url 'crm:dashboard' %}?tab=return_history&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All Returns ({{ ret_hist_board.kpis.total_count }})
+            </a>
+        </div>
+
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+            <input type="hidden" name="tab" value="return_history">
+            <input type="hidden" name="filter" value="{{ filter_mode }}">
+            <input type="search"
+                   name="q"
+                   value="{{ query }}"
+                   placeholder="Search medallion, hack, name, reason..."
+                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="w-full overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    {% sort_th "Return & Added Dates" "return_date" th_class="px-3 py-3" %}
+                    {% sort_th "Medallion & Vehicle" "medallion" th_class="px-3 py-3" %}
+                    {% sort_th "Returning Driver" "driver" th_class="px-3 py-3" %}
+                    {% sort_th "Reason & Status" "status" th_class="px-3 py-3" %}
+                    {% sort_th "Inventory & Re-Lease" "inventory_days" th_class="px-3 py-3" %}
+                    <th class="px-3 py-3">Notes</th>
+                    {% sort_th "Validation" "validation" th_class="px-3 py-3" %}
+                    <th class="px-3 py-3 text-right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+                {% for row in ret_hist_pg.items %}
+                    <tr class="hover:bg-slate-50 {% if row.is_stale_inventory %}bg-red-50/40{% elif not row.validated %}bg-amber-50/20{% endif %}">
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <div class="font-semibold text-slate-900">
+                                {% if row.return_date %}Ret: {{ row.return_date|date:"M j, Y" }}{% else %}No Return Date{% endif %}
+                            </div>
+                            {% if row.return_datetime %}
+                                <div class="text-[11px] text-slate-500">{{ row.return_datetime|date:"g:i A T" }}</div>
+                            {% endif %}
+                            {% if row.scheduled_return_date %}
+                                <div class="text-[11px] text-slate-500">Sched: {{ row.scheduled_return_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                            <div class="text-[11px] text-slate-400">Added: {{ row.date_added|date:"m/d/Y" }}</div>
+                            {% if row.owner %}
+                                <div class="text-[11px] text-slate-400 truncate max-w-[140px]" title="{{ row.owner }}">{{ row.owner }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <div class="font-bold text-slate-900">{{ row.medallion_no }}</div>
+                            <div class="text-slate-600 mt-0.5">{{ row.vehicle_label|default:"-" }}</div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <div class="font-semibold text-slate-900">{{ row.contact_name|default:"-" }}</div>
+                            {% if row.driver_hack %}
+                                <div class="font-mono text-slate-600">Hack: {{ row.driver_hack }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border
+                                {% if row.marked == 'Inventory' %}bg-amber-50 text-amber-800 border-amber-200
+                                {% elif row.marked == 'Unavailable' %}bg-red-50 text-red-700 border-red-200
+                                {% else %}bg-slate-100 text-slate-700 border-slate-200{% endif %}">
+                                {{ row.marked }}
+                            </span>
+                            <div class="mt-1">
+                                <span class="inline-flex px-2 py-0.5 rounded text-[10px] font-semibold border
+                                    {% if row.upcoming_status == 'Available' %}bg-emerald-50 text-emerald-700 border-emerald-200
+                                    {% elif row.upcoming_status == 'Reserved' %}bg-indigo-50 text-indigo-700 border-indigo-200
+                                    {% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    {{ row.upcoming_status }}
+                                </span>
+                            </div>
+                            {% if row.return_reason %}
+                                <div class="text-[11px] text-slate-600 mt-0.5">Reason: {{ row.return_reason }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            {% if row.days_in_inventory != None %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-bold border
+                                    {% if row.is_stale_inventory %}bg-red-100 text-red-800 border-red-300
+                                    {% elif row.days_in_inventory >= 7 %}bg-amber-50 text-amber-800 border-amber-200
+                                    {% else %}bg-emerald-50 text-emerald-700 border-emerald-200{% endif %}">
+                                    {{ row.days_in_inventory }}d in inv
+                                </span>
+                            {% else %}
+                                <span class="text-slate-400">-</span>
+                            {% endif %}
+                            {% if row.lease_date %}
+                                <div class="text-emerald-700 font-medium mt-1">Re-Leased: {{ row.lease_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                            {% if row.upcoming_hack %}
+                                <div class="text-[11px] font-mono text-indigo-700 mt-0.5">Next Hack: {{ row.upcoming_hack }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-xs text-slate-600 min-w-[170px] max-w-xs">
+                            {% if row.note %}
+                                <div class="whitespace-pre-line break-words">{{ row.note }}</div>
+                            {% else %}
+                                <span class="text-slate-400">&mdash;</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
+                            {% if row.validated %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Validated
+                                </span>
+                                {% if row.validated_by %}
+                                    <div class="text-[11px] text-slate-500">by {{ row.validated_by }}</div>
+                                {% endif %}
+                                {% if row.validated_at %}
+                                    <div class="text-[10px] text-slate-400">{{ row.validated_at|date:"m/d/Y g:i A T" }}</div>
+                                {% endif %}
+                            {% else %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                    Needs Validation
+                                </span>
+                            {% endif %}
+                            <div class="text-[11px]">
+                                <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.insurance_validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    Ins: {% if row.insurance_validated %}OK{% else %}Pending{% endif %}
+                                </span>
+                            </div>
+                        </td>
+                        <td class="px-3 py-2.5 align-top text-right whitespace-nowrap">
+                            <div class="flex flex-wrap justify-end gap-1.5">
+                                {% if can_edit %}
+                                    <form method="post" action="{% url 'crm:case_toggle_validated' row.id %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_tab" value="return_history">
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded text-xs font-medium transition {% if row.validated %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% else %}bg-emerald-700 text-white hover:bg-emerald-800{% endif %}">
+                                            {% if row.validated %}Undo Validate{% else %}Validate{% endif %}
+                                        </button>
+                                    </form>
+                                    <a href="{% url 'crm:case_edit' row.id %}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        Edit
+                                    </a>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="px-4 py-8 text-center text-sm text-slate-500">
+                            No confirmed returns match this filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% include "includes/_pagination_bar.html" with pg=ret_hist_pg label="returns" %}
+</section>

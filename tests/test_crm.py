@@ -28,6 +28,8 @@ from apps.crm.services import (
     build_cases_board,
     build_insurance_handoff_board,
     build_opportunities_board,
+    build_price_management_board,
+    build_return_history_board,
     lookup_tlc_license,
 )
 from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
@@ -94,16 +96,24 @@ def test_crm_rbac_readonly_edit_unauthorized_settings_and_import(client, seeded_
     ):
         assert client.get(url).status_code == 403
 
-    # READ_ONLY user can GET all 4 tabs, lookup APIs, and CSV export, sees zero edit actions, gets 403 on POST
+    # READ_ONLY user can GET all 6 tabs, lookup APIs, and CSV export, sees zero edit actions, gets 403 on POST
     client.force_login(ro_user)
-    for tab in ("cases", "opportunities", "insurance_handoff", "contacts"):
+    for tab in (
+        "cases",
+        "return_history",
+        "opportunities",
+        "price_management",
+        "insurance_handoff",
+        "contacts",
+    ):
         resp = client.get(reverse("crm:dashboard"), {"tab": tab})
         assert resp.status_code == 200
         html = resp.content.decode("utf-8")
         assert "+ New Return Case" not in html
         assert "Validate Insurance" not in html
+        assert "Undo Validate" not in html
         assert "Read-Only Access" in html
-    assert client.get(reverse("crm:export"), {"tab": "cases"}).status_code == 200
+        assert client.get(reverse("crm:export"), {"tab": tab}).status_code == 200
     assert client.get(reverse("crm:api_lookup_medallion"), {"medallion": "1A32"}).status_code == 200
     assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 403
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp.pk})).status_code == 403
@@ -111,23 +121,10 @@ def test_crm_rbac_readonly_edit_unauthorized_settings_and_import(client, seeded_
     assert client.get(reverse("crm:case_create")).status_code == 403
     assert client.get(reverse("crm_settings:crm_settings")).status_code == 403
 
-    # Operations with CRM=EDIT can create/edit and toggle Insurance Validate,
-    # but is BLOCKED (403) from Admin-only Validated toggle, Settings & Workbook Import
+    # Operations with CRM=EDIT can create/edit, toggle Insurance Validate, and validate eligible Confirmed Returns / Closed Won Opps,
+    # while remaining BLOCKED (403) from Admin-only Settings & Superuser Workbook Import
     client.force_login(edit_user)
     assert client.get(reverse("crm:dashboard")).status_code == 200
-    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 403
-    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp.pk})).status_code == 403
-    assert client.post(reverse("crm:opportunity_toggle_insurance_validated", kwargs={"pk": opp.pk})).status_code == 302
-    opp.refresh_from_db()
-    assert opp.insurance_validated is True
-    assert opp.insurance_validated_by == edit_user
-    assert client.get(reverse("crm_settings:crm_settings")).status_code == 403
-    assert client.get(reverse("crm:import_workbook")).status_code == 403
-
-    # Non-superuser Admin can validate ONLY eligible Confirmed Returns & Closed Won Opps + manage CRM Settings
-    client.force_login(admin_user)
-    assert client.get(reverse("crm_settings:crm_settings")).status_code == 200
-    assert client.get(reverse("crm:import_workbook")).status_code == 403
     assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": case.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": open_opp.pk})).status_code == 400
     assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 302
@@ -135,11 +132,23 @@ def test_crm_rbac_readonly_edit_unauthorized_settings_and_import(client, seeded_
     confirmed_case.refresh_from_db()
     opp.refresh_from_db()
     assert confirmed_case.validated is True
-    assert confirmed_case.validated_by == admin_user
+    assert confirmed_case.validated_by == edit_user
     assert confirmed_case.validated_at is not None
     assert opp.validated is True
-    assert opp.validated_by == admin_user
+    assert opp.validated_by == edit_user
     assert opp.validated_at is not None
+
+    assert client.post(reverse("crm:opportunity_toggle_insurance_validated", kwargs={"pk": opp.pk})).status_code == 302
+    opp.refresh_from_db()
+    assert opp.insurance_validated is True
+    assert opp.insurance_validated_by == edit_user
+    assert client.get(reverse("crm_settings:crm_settings")).status_code == 403
+    assert client.get(reverse("crm:import_workbook")).status_code == 403
+
+    # Non-superuser Admin can manage CRM Settings (and cannot access Superuser Workbook Import)
+    client.force_login(admin_user)
+    assert client.get(reverse("crm_settings:crm_settings")).status_code == 200
+    assert client.get(reverse("crm:import_workbook")).status_code == 403
 
     # Superuser can access Workbook Import
     client.force_login(super_user)
@@ -185,15 +194,15 @@ def test_admin_dropdown_customization_updates_crm_forms_live(client):
 
 
 # ============================================================================
-# 3. Days In Inventory Math, Unified Insurance Handoff & Add/Remove Pre-Fill
+# 3. Days In Inventory Math & Standalone Insurance Handoff
 # ============================================================================
 
 @pytest.mark.django_db
-def test_days_in_inventory_insurance_handoff_and_driver_requests_prefill(client, seeded_pos_mirror):
+def test_days_in_inventory_and_standalone_insurance_handoff(client, seeded_pos_mirror):
     edit_user = _make_crm_user(
         "crm_ops_handoff",
         "Operations",
-        modules={"crm": ACCESS_EDIT, "driver_requests": ACCESS_EDIT},
+        modules={"crm": ACCESS_EDIT},
     )
     client.force_login(edit_user)
     today = eastern_today()
@@ -257,7 +266,7 @@ def test_days_in_inventory_insurance_handoff_and_driver_requests_prefill(client,
     assert ("case", c_inv.pk) in keys
     assert ("case", c_sched.pk) not in keys
 
-    # 1-click Validate Insurance on Insurance Handoff tab stamps user + timestamp
+    # 1-click Validate Insurance on Insurance Handoff tab stamps user + timestamp without touching DriverChangeRequest
     r_val = client.post(
         reverse("crm:case_toggle_insurance_validated", kwargs={"pk": c_inv.pk}),
         {"next_tab": "insurance_handoff", "next_filter": "pending"},
@@ -267,42 +276,7 @@ def test_days_in_inventory_insurance_handoff_and_driver_requests_prefill(client,
     assert c_inv.insurance_validated is True
     assert c_inv.insurance_validated_by == edit_user
     assert c_inv.insurance_validated_at is not None
-
-    # Add / Remove Drivers handoff links pre-fill the form cleanly without creating any DB row
-    before_req_count = DriverChangeRequest.objects.count()
-    r_add_prefill = client.get(
-        reverse("driver_requests:new"),
-        {
-            "prefill_action": "ADD",
-            "medallion": "2B14",
-            "hack": "5410007",
-            "driver_name": "Carlos Mendoza",
-            "source": "crm",
-        },
-    )
-    assert r_add_prefill.status_code == 200
-    add_html = r_add_prefill.content.decode("utf-8")
-    assert 'value="2B14"' in add_html
-    assert 'value="5410007"' in add_html
-    assert "Carlos Mendoza" in add_html
-    assert "Handoff from CRM" in add_html
-    assert DriverChangeRequest.objects.count() == before_req_count
-
-    # Visiting /ops/driver-requests/?prefill_action=REMOVE redirects cleanly with prefill intact
-    r_rem_redir = client.get(
-        "/ops/driver-requests/",
-        {
-            "prefill_action": "REMOVE",
-            "medallion": "2B14",
-            "hack": "5410002",
-            "driver_name": "Priya Patel",
-            "source": "crm",
-        },
-        follow=True,
-    )
-    assert r_rem_redir.status_code == 200
-    assert 'value="5410002"' in r_rem_redir.content.decode("utf-8")
-    assert DriverChangeRequest.objects.count() == before_req_count
+    assert DriverChangeRequest.objects.count() == 0
 
 
 # ============================================================================
@@ -651,8 +625,8 @@ def test_opportunity_form_conditional_sections_and_clean(client):
 
 
 @pytest.mark.django_db
-def test_admin_validation_scope_and_confirmed_return_definition(client):
-    admin_user = _make_crm_user("crm_val_admin", "Admin", modules={"crm": ACCESS_EDIT})
+def test_validation_scope_and_confirmed_return_definition(client):
+    ro_user = _make_crm_user("crm_val_ro", "Read-Only", modules={"crm": ACCESS_READ_ONLY})
     edit_user = _make_crm_user("crm_val_ops", "Operations", modules={"crm": ACCESS_EDIT})
     today = eastern_today()
 
@@ -689,20 +663,26 @@ def test_admin_validation_scope_and_confirmed_return_definition(client):
     assert c_sched.pk not in handoff_case_ids
     assert handoff_case_ids == {c_inv.pk, c_ret_owner.pk, c_unavail_dated.pk}
 
-    # Operations user sees Read-Only "Pending Admin" instead of Validate button
+    # READ_ONLY user sees Unvalidated pill and no Validate button
+    client.force_login(ro_user)
+    resp_ro_opp = client.get(reverse("crm:dashboard"), {"tab": "opportunities", "filter": "all"})
+    assert "Unvalidated" in resp_ro_opp.content.decode("utf-8")
+    assert reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}) not in resp_ro_opp.content.decode("utf-8")
+
+    # CRM EDIT user sees inline Validate button on Opportunities/Cases and can toggle eligible rows
     client.force_login(edit_user)
     resp_ops_opp = client.get(reverse("crm:dashboard"), {"tab": "opportunities", "filter": "all"})
-    assert "Pending Admin" in resp_ops_opp.content.decode("utf-8")
-    assert reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}) not in resp_ops_opp.content.decode("utf-8")
+    assert reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}) in resp_ops_opp.content.decode("utf-8")
+    resp_ops_case = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "all"})
+    assert reverse("crm:case_toggle_validated", kwargs={"pk": c_inv.pk}) in resp_ops_case.content.decode("utf-8")
 
-    # Admin gets 400 on ineligible rows and 302 on eligible rows
-    client.force_login(admin_user)
     assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": c_unavail.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_open.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_lost.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk})).status_code == 302
     opp_won.refresh_from_db()
     assert opp_won.validated is True
+    assert opp_won.validated_by == edit_user
 
     # Moving Closed Won back to Open / Quoted clears validated
     resp_edit = client.post(
@@ -721,156 +701,287 @@ def test_admin_validation_scope_and_confirmed_return_definition(client):
 
 
 @pytest.mark.django_db
-def test_crm_primary_driver_request_auto_queue_and_bidirectional_ins_sync(client, seeded_pos_mirror):
+def test_crm_and_driver_requests_are_completely_decoupled(client, seeded_pos_mirror):
     ops_user = _make_crm_user(
-        "crm_dr_sync_ops",
+        "crm_decoupled_ops",
         "Operations",
         modules={"crm": ACCESS_EDIT, "driver_requests": ACCESS_EDIT},
     )
     client.force_login(ops_user)
 
-    # 1. Creating an Open opp does NOT create a DriverChangeRequest
-    resp_open = client.post(
+    # 1. Creating & editing a Closed Won opportunity creates ZERO DriverChangeRequests
+    resp_won = client.post(
         reverse("crm:opportunity_create"),
         {
             "driver_hack": "5410007",
             "driver_name": "Carlos Mendoza",
-            "stage": "Open / Quoted",
-            "medallion_no": "",
-        },
-    )
-    assert resp_open.status_code == 302
-    opp = CrmOpportunity.objects.get(driver_hack="5410007")
-    assert DriverChangeRequest.objects.count() == 0
-
-    # 2. Moving to Closed Won WITHOUT medallion_no skips gracefully (no crash)
-    resp_won_no_med = client.post(
-        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
-        {
-            "driver_hack": "5410007",
-            "driver_name": "Carlos Mendoza",
-            "stage": "Closed Won",
-            "medallion_no": "",
-        },
-    )
-    assert resp_won_no_med.status_code == 302
-    assert DriverChangeRequest.objects.count() == 0
-
-    # 3. Filling medallion_no on Closed Won auto-creates Add Primary request
-    resp_won = client.post(
-        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
-        {
-            "driver_hack": "5410007",
-            "driver_name": "Carlos Mendoza",
             "stage": "Closed Won",
             "medallion_no": "2B14",
+            "lease_type": "DOV",
+            "lease_amount": "850.00",
         },
     )
     assert resp_won.status_code == 302
-    dr_add = DriverChangeRequest.objects.get(crm_opportunity=opp)
-    assert dr_add.is_primary_driver is True
-    assert dr_add.request_type == DriverChangeRequest.RequestType.ADD
-    assert dr_add.display_request_type == "Add Primary"
-    assert dr_add.add_timing == DriverChangeRequest.AddTiming.EARLIEST
-    assert dr_add.mvr_payment_status == ""
-    assert dr_add.medallion_no == "2B14"
-    add_item = dr_add.items.get()
-    assert add_item.action == DriverChangeItem.Action.ADD
-    assert add_item.hack_license == "5410007"
+    opp = CrmOpportunity.objects.get(driver_hack="5410007")
+    assert DriverChangeRequest.objects.count() == 0
 
-    # Re-saving Closed Won opp is idempotent (no duplicate request)
-    client.post(
-        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
-        {
-            "driver_hack": "5410007",
-            "driver_name": "Carlos Mendoza",
-            "stage": "Closed Won",
-            "medallion_no": "2B14",
-        },
-    )
-    assert DriverChangeRequest.objects.filter(crm_opportunity=opp).count() == 1
-
-    # 4. Toggling INS in Add/Remove Drivers syncs insurance_validated on CrmOpportunity & invalidates CRM cache
-    handoff_before = build_insurance_handoff_board(filter_mode="pending")
-    assert any(r["kind"] == "opportunity" and r["id"] == opp.pk for r in handoff_before["rows"])
-
-    resp_ins_on = client.post(
-        reverse("driver_requests:toggle_step", kwargs={"pk": dr_add.pk, "step": "ins"}),
-        {"value": "1", "tab": "open"},
-    )
-    assert resp_ins_on.status_code == 302
-    opp.refresh_from_db()
-    dr_add.refresh_from_db()
-    assert dr_add.ins_done is True
-    assert opp.insurance_validated is True
-    assert opp.insurance_validated_by == ops_user
-
-    handoff_after = build_insurance_handoff_board(filter_mode="pending")
-    assert not any(r["kind"] == "opportunity" and r["id"] == opp.pk for r in handoff_after["rows"])
-
-    # 5. Scheduled case -> Mark Returned auto-creates Remove Primary request
+    # 2. Creating a case and marking it returned creates ZERO DriverChangeRequests
     case_sched = CrmCase.objects.create(
         medallion_no="2B14",
         driver_hack="5410002",
         contact_name="Priya Patel",
         marked="Scheduled",
+        upcoming_hack="5410007",
     )
-    assert DriverChangeRequest.objects.filter(crm_case=case_sched).count() == 0
-
     resp_ret = client.post(
         reverse("crm:case_mark_returned", kwargs={"pk": case_sched.pk}),
         {"next_filter": "inventory"},
     )
     assert resp_ret.status_code == 302
-    dr_rem = DriverChangeRequest.objects.get(crm_case=case_sched)
-    assert dr_rem.is_primary_driver is True
-    assert dr_rem.request_type == DriverChangeRequest.RequestType.REMOVE
-    assert dr_rem.display_request_type == "Remove Primary"
-    assert dr_rem.remove_timing == DriverChangeRequest.RemoveTiming.IMMEDIATE
-    assert dr_rem.mvr_payment_status == DriverChangeRequest.MvrPaymentStatus.NO_CHARGE
-    rem_item = dr_rem.items.get()
-    assert rem_item.action == DriverChangeItem.Action.REMOVE
-    assert rem_item.hack_license == "5410002"
+    assert DriverChangeRequest.objects.count() == 0
 
-    # 6. Toggling Validate Insurance in CRM syncs ins_done on linked DriverChangeRequest
-    resp_crm_ins = client.post(
+    # 3. Toggling insurance_validated in CRM creates ZERO DriverChangeRequests
+    client.post(
+        reverse("crm:opportunity_toggle_insurance_validated", kwargs={"pk": opp.pk}),
+        {"next_tab": "insurance_handoff", "next_filter": "pending"},
+    )
+    client.post(
         reverse("crm:case_toggle_insurance_validated", kwargs={"pk": case_sched.pk}),
         {"next_tab": "insurance_handoff", "next_filter": "pending"},
     )
-    assert resp_crm_ins.status_code == 302
-    case_sched.refresh_from_db()
-    dr_rem.refresh_from_db()
-    assert case_sched.insurance_validated is True
-    assert dr_rem.ins_done is True
-    assert dr_rem.ins_done_by == ops_user
+    assert DriverChangeRequest.objects.count() == 0
 
-    # Undo in CRM clears ins_done on linked DriverChangeRequest
-    client.post(
-        reverse("crm:case_toggle_insurance_validated", kwargs={"pk": case_sched.pk}),
-        {"next_tab": "insurance_handoff", "next_filter": "validated"},
+    # 4. No handoff links to Add/Remove Drivers appear in CRM dashboard tabs or forms
+    dr_new_url = reverse("driver_requests:new")
+    for tab, flt in (
+        ("cases", "all"),
+        ("return_history", "all"),
+        ("opportunities", "all"),
+        ("price_management", "all"),
+        ("insurance_handoff", "all"),
+    ):
+        resp_tab = client.get(reverse("crm:dashboard"), {"tab": tab, "filter": flt})
+        assert resp_tab.status_code == 200
+        html_tab = resp_tab.content.decode("utf-8")
+        assert dr_new_url not in html_tab
+        assert "Queue Add Primary" not in html_tab
+        assert "Queue Remove Primary" not in html_tab
+
+    resp_case_form = client.get(reverse("crm:case_edit", kwargs={"pk": case_sched.pk}))
+    assert dr_new_url not in resp_case_form.content.decode("utf-8")
+    resp_opp_form = client.get(reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}))
+    assert dr_new_url not in resp_opp_form.content.decode("utf-8")
+
+
+@pytest.mark.django_db
+def test_crm_price_management_tab_details_validation_and_csv(client):
+    ro_user = _make_crm_user("pm_ro", "Read-Only", modules={"crm": ACCESS_READ_ONLY})
+    edit_user = _make_crm_user("pm_ops", "Operations", modules={"crm": ACCESS_EDIT})
+    today = eastern_today()
+
+    opp_won = CrmOpportunity.objects.create(
+        driver_hack="5410007",
+        driver_name="Carlos Mendoza",
+        phone="917-555-0207",
+        email="carlos@example.com",
+        source="Referral",
+        owner="tommy@qmltaxi.com",
+        stage="Closed Won",
+        close_date=today,
+        medallion_no="1E60",
+        lease_type="DOV",
+        vehicle_year=2025,
+        vehicle_model="Toyota Sienna",
+        quoted_amount=Decimal("900.00"),
+        lease_amount=Decimal("850.00"),
+        deposit=Decimal("1000.00"),
+        deposit_weekly=Decimal("100.00"),
+        deposit_weeks=10,
+        deposit_notes="Split over 10 weeks",
+        discount_amount=Decimal("50.00"),
+        discount_term="4 weeks",
+        discount_notes="Intro promo discount",
+        starting_days_free=3,
+        starting_discount=Decimal("150.00"),
+        note="Manager check promo terms",
     )
-    dr_rem.refresh_from_db()
-    assert dr_rem.ins_done is False
+    opp_open = CrmOpportunity.objects.create(
+        driver_hack="5410099",
+        driver_name="Open Prospect",
+        stage="Open / Quoted",
+        quoted_amount=Decimal("825.00"),
+    )
 
-    # 7. Historical / unlinked Confirmed Return can be queued manually with 1 click on Insurance Handoff
-    legacy_case = CrmCase.objects.create(
-        medallion_no="1A32",
-        driver_hack="5410001",
-        contact_name="Marcus Alvarez",
+    board = build_price_management_board(filter_mode="pending")
+    assert board["kpis"]["total_count"] == 1
+    assert board["kpis"]["pending_count"] == 1
+    assert board["kpis"]["validated_count"] == 0
+    assert board["kpis"]["with_concessions_count"] == 1
+    assert [r["id"] for r in board["rows"]] == [opp_won.pk]
+
+    # CRM EDIT user sees full Closed Won deal details and can Validate & Undo from Price Management tab
+    client.force_login(edit_user)
+    resp = client.get(reverse("crm:dashboard"), {"tab": "price_management", "filter": "pending"})
+    assert resp.status_code == 200
+    html = resp.content.decode("utf-8")
+    assert "Carlos Mendoza" in html
+    assert "Open Prospect" not in html
+    assert "1E60" in html
+    assert "$850.00/wk" in html
+    assert "Quoted: $900.00" in html
+    assert "Deposit: $1000.00" in html
+    assert "$100.00/wk" in html
+    assert "10 wks" in html
+    assert "Split over 10 weeks" in html
+    assert "-$50.00" in html
+    assert "(4 weeks)" in html
+    assert "Intro promo discount" in html
+    assert "3 starting days free" in html
+    assert "Starting Disc: $150.00" in html
+    assert "Manager check promo terms" in html
+
+    # Validate redirects back to price_management tab with filter & q preserved
+    resp_val = client.post(
+        reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}),
+        {"next_tab": "price_management", "next_filter": "pending", "next_q": "1E60"},
+    )
+    assert resp_val.status_code == 302
+    assert "tab=price_management" in resp_val.url
+    assert "filter=pending" in resp_val.url
+    assert "q=1E60" in resp_val.url
+
+    opp_won.refresh_from_db()
+    assert opp_won.validated is True
+    assert opp_won.validated_by == edit_user
+    assert opp_won.validated_at is not None
+
+    # Validated filter shows validated stamp
+    resp_v = client.get(reverse("crm:dashboard"), {"tab": "price_management", "filter": "validated"})
+    assert resp_v.status_code == 200
+    html_v = resp_v.content.decode("utf-8")
+    assert "Carlos Mendoza" in html_v
+    assert "by pm_ops" in html_v
+    assert "Undo Validate" in html_v
+
+    # Search & sort work cleanly
+    resp_search = client.get(
+        reverse("crm:dashboard"),
+        {"tab": "price_management", "filter": "all", "q": "Intro promo", "sort": "lease_amount", "dir": "desc"},
+    )
+    assert resp_search.status_code == 200
+    assert "Carlos Mendoza" in resp_search.content.decode("utf-8")
+
+    # CSV export includes all Price Management fields
+    resp_csv = client.get(reverse("crm:export"), {"tab": "price_management", "filter": "all"})
+    assert resp_csv.status_code == 200
+    csv_text = resp_csv.content.decode("utf-8")
+    assert "Security Deposit" in csv_text
+    assert "Starting Days Free" in csv_text
+    assert "Split over 10 weeks" in csv_text
+    assert "Intro promo discount" in csv_text
+    assert "pm_ops" in csv_text
+
+    # READ_ONLY user cannot toggle validation
+    client.force_login(ro_user)
+    assert client.post(
+        reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}),
+        {"next_tab": "price_management"},
+    ).status_code == 403
+
+
+@pytest.mark.django_db
+def test_crm_return_history_tab_details_validation_and_csv(client):
+    ro_user = _make_crm_user("rh_ro", "Read-Only", modules={"crm": ACCESS_READ_ONLY})
+    edit_user = _make_crm_user("rh_ops", "Operations", modules={"crm": ACCESS_EDIT})
+    today = eastern_today()
+
+    # Pure Scheduled case with no return_date must NOT appear in Return History
+    CrmCase.objects.create(
+        medallion_no="9Z99",
+        driver_hack="5499999",
+        contact_name="Scheduled Only Driver",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=3),
+    )
+
+    ret_case = CrmCase.objects.create(
+        medallion_no="3C47",
+        driver_hack="5410003",
+        contact_name="David Mensah",
+        scheduled_return_date=today - timedelta(days=6),
+        return_date=today - timedelta(days=5),
+        return_reason="Switch",
+        vehicle_year=2024,
+        vehicle_model="Toyota RAV4",
         marked="Inventory",
-        return_date=eastern_today(),
+        upcoming_status="Reserved",
+        upcoming_hack="5410077",
+        lease_date=today - timedelta(days=1),
+        owner="renu@qmltaxi.com",
+        note="Returned clean with spare key",
     )
-    assert DriverChangeRequest.objects.filter(crm_case=legacy_case).count() == 0
 
-    resp_queue = client.post(
-        reverse("crm:insurance_handoff_queue_request", kwargs={"kind": "case", "pk": legacy_case.pk}),
-        {"next_filter": "pending"},
+    board = build_return_history_board(filter_mode="pending", as_of=today)
+    assert board["kpis"]["total_count"] == 1
+    assert board["kpis"]["pending_count"] == 1
+    assert board["kpis"]["validated_count"] == 0
+    assert board["kpis"]["avg_days_in_inventory"] == 4
+    assert [r["id"] for r in board["rows"]] == [ret_case.pk]
+
+    client.force_login(edit_user)
+    resp = client.get(reverse("crm:dashboard"), {"tab": "return_history", "filter": "pending"})
+    assert resp.status_code == 200
+    html = resp.content.decode("utf-8")
+    assert "David Mensah" in html
+    assert "Scheduled Only Driver" not in html
+    assert "3C47" in html
+    assert "2024 Toyota RAV4" in html
+    assert "Switch" in html
+    assert "4d in inv" in html
+    assert "Next Hack: 5410077" in html
+    assert "Returned clean with spare key" in html
+
+    # Validate redirects back to return_history tab with filter & q preserved
+    resp_val = client.post(
+        reverse("crm:case_toggle_validated", kwargs={"pk": ret_case.pk}),
+        {"next_tab": "return_history", "next_filter": "pending", "next_q": "3C47"},
     )
-    assert resp_queue.status_code == 302
-    assert DriverChangeRequest.objects.filter(crm_case=legacy_case, is_primary_driver=True).count() == 1
-    # Re-posting does not create a duplicate
-    client.post(
-        reverse("crm:insurance_handoff_queue_request", kwargs={"kind": "case", "pk": legacy_case.pk}),
-        {"next_filter": "pending"},
+    assert resp_val.status_code == 302
+    assert "tab=return_history" in resp_val.url
+    assert "filter=pending" in resp_val.url
+    assert "q=3C47" in resp_val.url
+
+    ret_case.refresh_from_db()
+    assert ret_case.validated is True
+    assert ret_case.validated_by == edit_user
+    assert ret_case.validated_at is not None
+
+    resp_v = client.get(reverse("crm:dashboard"), {"tab": "return_history", "filter": "validated"})
+    assert resp_v.status_code == 200
+    html_v = resp_v.content.decode("utf-8")
+    assert "David Mensah" in html_v
+    assert "by rh_ops" in html_v
+    assert "Undo Validate" in html_v
+
+    # Search & sort work cleanly
+    resp_search = client.get(
+        reverse("crm:dashboard"),
+        {"tab": "return_history", "filter": "all", "q": "spare key", "sort": "return_date", "dir": "desc"},
     )
-    assert DriverChangeRequest.objects.filter(crm_case=legacy_case).count() == 1
+    assert resp_search.status_code == 200
+    assert "David Mensah" in resp_search.content.decode("utf-8")
+
+    # CSV export includes Return History details & audit trail
+    resp_csv = client.get(reverse("crm:export"), {"tab": "return_history", "filter": "all"})
+    assert resp_csv.status_code == 200
+    csv_text = resp_csv.content.decode("utf-8")
+    assert "Actual Return Date" in csv_text
+    assert "Returned clean with spare key" in csv_text
+    assert "rh_ops" in csv_text
+
+    # READ_ONLY user cannot toggle validation
+    client.force_login(ro_user)
+    assert client.post(
+        reverse("crm:case_toggle_validated", kwargs={"pk": ret_case.pk}),
+        {"next_tab": "return_history"},
+    ).status_code == 403

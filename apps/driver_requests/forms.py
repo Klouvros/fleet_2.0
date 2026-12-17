@@ -124,7 +124,6 @@ def parse_and_validate_driver_request(
         mvr_payment_status = DriverChangeRequest.MvrPaymentStatus.NO_CHARGE
 
     notes = (post_data.get("notes") or "").strip()
-    is_primary_driver = bool(post_data.get("is_primary_driver"))
 
     cleaned: dict = {
         "medallion_no": medallion_no,
@@ -134,7 +133,6 @@ def parse_and_validate_driver_request(
         "remove_timing": remove_timing,
         "mvr_payment_status": mvr_payment_status,
         "notes": notes,
-        "is_primary_driver": is_primary_driver,
     }
 
     if allow_admin_overrides:

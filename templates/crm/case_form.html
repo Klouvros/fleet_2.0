@@ -158,21 +158,7 @@
             {{ form.note }}
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
-            <div class="flex gap-2">
-                {% if is_edit and case_obj.driver_hack %}
-                    <a href="{% url 'driver_requests:new' %}?prefill_action=REMOVE&medallion={{ case_obj.medallion_no|urlencode }}&hack={{ case_obj.driver_hack|urlencode }}&driver_name={{ case_obj.contact_name|urlencode }}&is_primary=1&crm_case_id={{ case_obj.pk }}&source=crm"
-                       class="px-3 py-2 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100">
-                        Remove Returning Driver &rarr;
-                    </a>
-                {% endif %}
-                {% if is_edit and case_obj.upcoming_hack %}
-                    <a href="{% url 'driver_requests:new' %}?prefill_action=ADD&medallion={{ case_obj.medallion_no|urlencode }}&hack={{ case_obj.upcoming_hack|urlencode }}&source=crm"
-                       class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100">
-                        Add Upcoming Driver &rarr;
-                    </a>
-                {% endif %}
-            </div>
+        <div class="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200">
             <div class="flex items-center gap-2">
                 <a href="{% url 'crm:dashboard' %}?tab=cases"
                    class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100">

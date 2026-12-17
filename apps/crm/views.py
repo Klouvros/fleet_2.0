@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
@@ -41,16 +42,20 @@ from apps.crm.services import (
     build_contacts_board,
     build_insurance_handoff_board,
     build_opportunities_board,
+    build_price_management_board,
+    build_return_history_board,
     lookup_driver_combined,
     lookup_medallion_details,
 )
-from apps.driver_requests.services import (
-    ensure_crm_primary_driver_request,
-    safe_reconcile_open_driver_requests,
-    sync_driver_request_ins_from_crm,
-)
 
-VALID_TABS = ("cases", "opportunities", "insurance_handoff", "contacts")
+VALID_TABS = (
+    "cases",
+    "return_history",
+    "opportunities",
+    "price_management",
+    "insurance_handoff",
+    "contacts",
+)
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -71,8 +76,16 @@ def _default_owner_for_user(user) -> str:
     return (getattr(user, "email", "") or "").strip() or getattr(user, "username", "")
 
 
+def _crm_dashboard_redirect(tab: str, filter_mode: str, query: str = ""):
+    safe_tab = tab if tab in VALID_TABS else "cases"
+    params = {"tab": safe_tab, "filter": filter_mode}
+    if query:
+        params["q"] = query
+    return redirect(f"{reverse('crm:dashboard')}?{urlencode(params)}")
+
+
 # ============================================================================
-# 1. Unified 4-Tab CRM Dashboard (/ops/crm/)
+# 1. Unified 6-Tab CRM Dashboard (/ops/crm/)
 # ============================================================================
 
 @crm_access_required
@@ -120,6 +133,30 @@ def dashboard(request):
                 "sort_state": sort_state,
             }
         )
+    elif tab == "return_history":
+        filter_mode = (request.GET.get("filter") or "pending").strip().lower()
+        board = build_return_history_board(filter_mode=filter_mode, query=query)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "return_date": ("return_date", "date_added"),
+                "medallion": ("medallion_no", "vehicle_year", "vehicle_model"),
+                "driver": ("contact_name", "driver_hack"),
+                "status": ("marked", "return_reason", "upcoming_status"),
+                "inventory_days": ("days_in_inventory", "lease_date"),
+                "validation": ("validated", "insurance_validated"),
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
+        context.update(
+            {
+                "filter_mode": board["filter_mode"],
+                "ret_hist_board": board,
+                "ret_hist_pg": pg,
+                "sort_state": sort_state,
+            }
+        )
     elif tab == "opportunities":
         filter_mode = (request.GET.get("filter") or "open").strip().lower()
         board = build_opportunities_board(filter_mode=filter_mode, query=query)
@@ -140,6 +177,30 @@ def dashboard(request):
                 "filter_mode": board["filter_mode"],
                 "opps_board": board,
                 "opps_pg": pg,
+                "sort_state": sort_state,
+            }
+        )
+    elif tab == "price_management":
+        filter_mode = (request.GET.get("filter") or "pending").strip().lower()
+        board = build_price_management_board(filter_mode=filter_mode, query=query)
+        sorted_rows, sort_state = apply_table_sort(
+            board["rows"],
+            request,
+            {
+                "close_date": ("close_date", "created_datetime"),
+                "medallion": ("medallion_no", "lease_type"),
+                "driver": ("driver_name", "driver_hack"),
+                "lease_amount": ("lease_amount", "quoted_amount"),
+                "deposit": ("deposit", "deposit_weekly"),
+                "validation": ("validated", "insurance_validated"),
+            },
+        )
+        pg = paginate_items(sorted_rows, request, per_page=50)
+        context.update(
+            {
+                "filter_mode": board["filter_mode"],
+                "price_board": board,
+                "price_pg": pg,
                 "sort_state": sort_state,
             }
         )
@@ -235,13 +296,7 @@ def case_create(request):
                 },
             )
         invalidate_crm_cache()
-        dr_created = False
-        if obj.is_confirmed_return:
-            _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
-        msg = f"Created CRM return case for medallion {obj.medallion_no}."
-        if dr_created:
-            msg += " Queued Remove Primary in Add / Remove Drivers."
-        messages.success(request, msg)
+        messages.success(request, f"Created CRM return case for medallion {obj.medallion_no}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
 
     return render(
@@ -290,13 +345,7 @@ def case_edit(request, pk: int):
                 },
             )
         invalidate_crm_cache()
-        dr_created = False
-        if obj.is_confirmed_return:
-            _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
-        msg = f"Updated CRM case for medallion {obj.medallion_no}."
-        if dr_created:
-            msg += " Queued Remove Primary in Add / Remove Drivers."
-        messages.success(request, msg)
+        messages.success(request, f"Updated CRM case for medallion {obj.medallion_no}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
 
     return render(
@@ -341,25 +390,19 @@ def case_mark_returned(request, pk: int):
             diff_json={"medallion_no": obj.medallion_no, "return_date": obj.return_date.isoformat()},
         )
     invalidate_crm_cache()
-    _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
-    msg = f"Marked {obj.medallion_no} returned into Inventory."
-    if dr_created:
-        msg += " Queued Remove Primary in Add / Remove Drivers."
-    messages.success(request, msg)
+    messages.success(request, f"Marked {obj.medallion_no} returned into Inventory.")
     next_filter = (request.POST.get("next_filter") or "inventory").strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
-    return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter={next_filter}&q={next_q}")
+    return _crm_dashboard_redirect("cases", next_filter, next_q)
 
 
-@crm_access_required
+@crm_edit_required
 @require_POST
 def case_toggle_validated(request, pk: int):
-    if not user_is_crm_admin(request.user):
-        return render(request, "403.html", status=403)
     with transaction.atomic():
         obj = get_object_or_404(CrmCase.objects.select_for_update(), pk=pk)
         if not obj.is_confirmed_return:
-            return HttpResponse("Only confirmed returns can be validated by Admin.", status=400)
+            return HttpResponse("Only confirmed returns can be validated.", status=400)
         obj.validated = not obj.validated
         if obj.validated:
             obj.validated_at = timezone.now()
@@ -389,9 +432,13 @@ def case_toggle_validated(request, pk: int):
         request,
         f"Medallion {obj.medallion_no} marked {'Validated' if obj.validated else 'Unvalidated'}.",
     )
-    next_filter = (request.POST.get("next_filter") or "inventory").strip().lower()
+    next_tab = (request.POST.get("next_tab") or "cases").strip().lower()
+    if next_tab not in VALID_TABS:
+        next_tab = "cases"
+    default_filter = "pending" if next_tab == "return_history" else "inventory"
+    next_filter = (request.POST.get("next_filter") or default_filter).strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
-    return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter={next_filter}&q={next_q}")
+    return _crm_dashboard_redirect(next_tab, next_filter, next_q)
 
 
 @crm_edit_required
@@ -426,13 +473,6 @@ def case_toggle_insurance_validated(request, pk: int):
                 "insurance_validated": obj.insurance_validated,
             },
         )
-        dr_obj, dr_reopened = sync_driver_request_ins_from_crm(
-            case=obj,
-            ins_done=obj.insurance_validated,
-            actor=request.user,
-        )
-    if dr_obj is not None and (dr_reopened or not dr_obj.is_completed):
-        safe_reconcile_open_driver_requests([dr_obj.pk])
     invalidate_crm_cache()
     messages.success(
         request,
@@ -442,7 +482,7 @@ def case_toggle_insurance_validated(request, pk: int):
     next_tab = (request.POST.get("next_tab") or "insurance_handoff").strip().lower()
     next_filter = (request.POST.get("next_filter") or "pending").strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
-    return redirect(f"{reverse('crm:dashboard')}?tab={next_tab}&filter={next_filter}&q={next_q}")
+    return _crm_dashboard_redirect(next_tab, next_filter, next_q)
 
 
 @crm_edit_required
@@ -520,13 +560,7 @@ def opportunity_create(request):
                 },
             )
         invalidate_crm_cache()
-        dr_created = False
-        if obj.is_closed_won:
-            _, dr_created = ensure_crm_primary_driver_request(opportunity=obj, actor=request.user)
-        msg = f"Created opportunity for {obj.driver_name or obj.driver_hack or 'driver'}."
-        if dr_created:
-            msg += " Queued Add Primary in Add / Remove Drivers."
-        messages.success(request, msg)
+        messages.success(request, f"Created opportunity for {obj.driver_name or obj.driver_hack or 'driver'}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
 
     return render(
@@ -584,13 +618,7 @@ def opportunity_edit(request, pk: int):
                 },
             )
         invalidate_crm_cache()
-        dr_created = False
-        if obj.is_closed_won:
-            _, dr_created = ensure_crm_primary_driver_request(opportunity=obj, actor=request.user)
-        msg = f"Updated opportunity for {obj.driver_name or obj.driver_hack or 'driver'}."
-        if dr_created:
-            msg += " Queued Add Primary in Add / Remove Drivers."
-        messages.success(request, msg)
+        messages.success(request, f"Updated opportunity for {obj.driver_name or obj.driver_hack or 'driver'}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
 
     return render(
@@ -607,16 +635,14 @@ def opportunity_edit(request, pk: int):
     )
 
 
-@crm_access_required
+@crm_edit_required
 @require_POST
 def opportunity_toggle_validated(request, pk: int):
-    if not user_is_crm_admin(request.user):
-        return render(request, "403.html", status=403)
     with transaction.atomic():
         obj = get_object_or_404(CrmOpportunity.objects.select_for_update(), pk=pk)
         if not obj.is_closed_won:
             return HttpResponse(
-                "Only Closed Won opportunities can be validated by Admin.",
+                "Only Closed Won opportunities can be validated.",
                 status=400,
             )
         obj.validated = not obj.validated
@@ -648,9 +674,13 @@ def opportunity_toggle_validated(request, pk: int):
         request,
         f"Opportunity marked {'Validated' if obj.validated else 'Unvalidated'}.",
     )
-    next_filter = (request.POST.get("next_filter") or "open").strip().lower()
+    next_tab = (request.POST.get("next_tab") or "opportunities").strip().lower()
+    if next_tab not in VALID_TABS:
+        next_tab = "opportunities"
+    default_filter = "pending" if next_tab == "price_management" else "open"
+    next_filter = (request.POST.get("next_filter") or default_filter).strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
-    return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter={next_filter}&q={next_q}")
+    return _crm_dashboard_redirect(next_tab, next_filter, next_q)
 
 
 @crm_edit_required
@@ -686,13 +716,6 @@ def opportunity_toggle_insurance_validated(request, pk: int):
                 "insurance_validated": obj.insurance_validated,
             },
         )
-        dr_obj, dr_reopened = sync_driver_request_ins_from_crm(
-            opportunity=obj,
-            ins_done=obj.insurance_validated,
-            actor=request.user,
-        )
-    if dr_obj is not None and (dr_reopened or not dr_obj.is_completed):
-        safe_reconcile_open_driver_requests([dr_obj.pk])
     invalidate_crm_cache()
     messages.success(
         request,
@@ -702,7 +725,7 @@ def opportunity_toggle_insurance_validated(request, pk: int):
     next_tab = (request.POST.get("next_tab") or "insurance_handoff").strip().lower()
     next_filter = (request.POST.get("next_filter") or "pending").strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
-    return redirect(f"{reverse('crm:dashboard')}?tab={next_tab}&filter={next_filter}&q={next_q}")
+    return _crm_dashboard_redirect(next_tab, next_filter, next_q)
 
 
 @crm_edit_required
@@ -725,78 +748,6 @@ def opportunity_delete(request, pk: int):
     invalidate_crm_cache()
     messages.success(request, f"Deleted CRM opportunity for {who}.")
     return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
-
-
-@crm_edit_required
-@require_POST
-def insurance_handoff_queue_request(request, kind: str, pk: int):
-    """1-click POST action from Insurance Handoff to queue a Primary DriverChangeRequest."""
-    kind_low = (kind or "").strip().lower()
-    next_filter = (request.POST.get("next_filter") or "pending").strip().lower()
-    next_q = (request.POST.get("next_q") or "").strip()
-
-    if kind_low == "opportunity":
-        obj = get_object_or_404(CrmOpportunity, pk=pk)
-        if not obj.is_closed_won or not obj.medallion_no or not obj.driver_hack:
-            messages.error(
-                request,
-                "Medallion # and Hack License # are required on a Closed Won deal before queueing Add Primary.",
-            )
-        else:
-            dr_obj, created = ensure_crm_primary_driver_request(
-                opportunity=obj,
-                actor=request.user,
-                force_even_if_validated=False,
-            )
-            if created and dr_obj is not None:
-                messages.success(
-                    request,
-                    f"Queued Add Primary request #{dr_obj.pk} for medallion {obj.medallion_no}.",
-                )
-            elif dr_obj is not None:
-                messages.info(
-                    request,
-                    f"Add Primary request #{dr_obj.pk} is already active for medallion {obj.medallion_no}.",
-                )
-            else:
-                messages.info(
-                    request,
-                    f"Medallion {obj.medallion_no} is already insurance validated.",
-                )
-    elif kind_low == "case":
-        obj = get_object_or_404(CrmCase, pk=pk)
-        if not obj.is_confirmed_return or not obj.medallion_no or not obj.driver_hack:
-            messages.error(
-                request,
-                "Medallion # and Returning Driver Hack # are required on a confirmed return before queueing Remove Primary.",
-            )
-        else:
-            dr_obj, created = ensure_crm_primary_driver_request(
-                case=obj,
-                actor=request.user,
-                force_even_if_validated=False,
-            )
-            if created and dr_obj is not None:
-                messages.success(
-                    request,
-                    f"Queued Remove Primary request #{dr_obj.pk} for medallion {obj.medallion_no}.",
-                )
-            elif dr_obj is not None:
-                messages.info(
-                    request,
-                    f"Remove Primary request #{dr_obj.pk} is already active for medallion {obj.medallion_no}.",
-                )
-            else:
-                messages.info(
-                    request,
-                    f"Medallion {obj.medallion_no} is already insurance validated.",
-                )
-    else:
-        return HttpResponse("Invalid handoff kind.", status=400)
-
-    return redirect(
-        f"{reverse('crm:dashboard')}?tab=insurance_handoff&filter={next_filter}&q={next_q}"
-    )
 
 
 # ============================================================================
@@ -960,6 +911,122 @@ def export_csv(request):
                     _sanitize_csv(r["upcoming_hack"]),
                     r["lease_date"].isoformat() if r["lease_date"] else "",
                     "Yes" if r["validated"] else "No",
+                    "Yes" if r["insurance_validated"] else "No",
+                    _sanitize_csv(r["owner"]),
+                    _sanitize_csv(r["note"]),
+                ]
+            )
+    elif tab == "return_history":
+        board = build_return_history_board(filter_mode=filter_mode or "all", query=query)
+        writer.writerow(
+            [
+                "Date Added",
+                "Medallion",
+                "Vehicle Year",
+                "Vehicle Model",
+                "Returning Driver",
+                "Driver Hack",
+                "Scheduled Return",
+                "Actual Return Date",
+                "Return Reason",
+                "Marked",
+                "Days In Inventory",
+                "Upcoming Status",
+                "Upcoming Hack",
+                "Re-Leased Date",
+                "Validated",
+                "Validated By",
+                "Validated At (ET)",
+                "Insurance Validated",
+                "Owner",
+                "Note",
+            ]
+        )
+        for r in board["rows"]:
+            writer.writerow(
+                [
+                    r["date_added"].isoformat() if r["date_added"] else "",
+                    _sanitize_csv(r["medallion_no"]),
+                    r["vehicle_year"] or "",
+                    _sanitize_csv(r["vehicle_model"]),
+                    _sanitize_csv(r["contact_name"]),
+                    _sanitize_csv(r["driver_hack"]),
+                    r["scheduled_return_date"].isoformat() if r["scheduled_return_date"] else "",
+                    r["return_date"].isoformat() if r["return_date"] else "",
+                    _sanitize_csv(r["return_reason"]),
+                    _sanitize_csv(r["marked"]),
+                    "" if r["days_in_inventory"] is None else r["days_in_inventory"],
+                    _sanitize_csv(r["upcoming_status"]),
+                    _sanitize_csv(r["upcoming_hack"]),
+                    r["lease_date"].isoformat() if r["lease_date"] else "",
+                    "Yes" if r["validated"] else "No",
+                    _sanitize_csv(r["validated_by"]),
+                    format_est_csv_datetime(r["validated_at"]) if r["validated_at"] else "",
+                    "Yes" if r["insurance_validated"] else "No",
+                    _sanitize_csv(r["owner"]),
+                    _sanitize_csv(r["note"]),
+                ]
+            )
+    elif tab == "price_management":
+        board = build_price_management_board(filter_mode=filter_mode or "all", query=query)
+        writer.writerow(
+            [
+                "Close Date",
+                "Medallion",
+                "Lease Type",
+                "Vehicle Year",
+                "Vehicle Model",
+                "Driver Name",
+                "Driver Hack",
+                "Phone",
+                "Email",
+                "Source",
+                "Quoted Amount",
+                "Weekly Lease Amount",
+                "Security Deposit",
+                "Deposit Weekly",
+                "Deposit Weeks",
+                "Deposit Notes",
+                "Discount Amount",
+                "Discount Term",
+                "Discount Notes",
+                "Starting Days Free",
+                "Starting Discount",
+                "Validated",
+                "Validated By",
+                "Validated At (ET)",
+                "Insurance Validated",
+                "Owner",
+                "Note",
+            ]
+        )
+        for r in board["rows"]:
+            writer.writerow(
+                [
+                    r["close_date"].isoformat() if r["close_date"] else "",
+                    _sanitize_csv(r["medallion_no"]),
+                    _sanitize_csv(r["lease_type"]),
+                    r["vehicle_year"] or "",
+                    _sanitize_csv(r["vehicle_model"]),
+                    _sanitize_csv(r["driver_name"]),
+                    _sanitize_csv(r["driver_hack"]),
+                    _sanitize_csv(r["phone"]),
+                    _sanitize_csv(r["email"]),
+                    _sanitize_csv(r["source"]),
+                    f"{r['quoted_amount']:.2f}" if r["quoted_amount"] is not None else "",
+                    f"{r['lease_amount']:.2f}" if r["lease_amount"] is not None else "",
+                    f"{r['deposit']:.2f}" if r["deposit"] is not None else "",
+                    f"{r['deposit_weekly']:.2f}" if r["deposit_weekly"] is not None else "",
+                    r["deposit_weeks"] if r["deposit_weeks"] is not None else "",
+                    _sanitize_csv(r["deposit_notes"]),
+                    f"{r['discount_amount']:.2f}" if r["discount_amount"] is not None else "",
+                    _sanitize_csv(r["discount_term"]),
+                    _sanitize_csv(r["discount_notes"]),
+                    r["starting_days_free"] if r["starting_days_free"] is not None else "",
+                    f"{r['starting_discount']:.2f}" if r["starting_discount"] is not None else "",
+                    "Yes" if r["validated"] else "No",
+                    _sanitize_csv(r["validated_by"]),
+                    format_est_csv_datetime(r["validated_at"]) if r["validated_at"] else "",
                     "Yes" if r["insurance_validated"] else "No",
                     _sanitize_csv(r["owner"]),
                     _sanitize_csv(r["note"]),

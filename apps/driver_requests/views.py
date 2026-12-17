@@ -11,7 +11,6 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from apps.core.cache_utils import invalidate_crm_cache
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
@@ -54,7 +53,6 @@ from apps.driver_requests.services import (
     reconcile_fleet_curb,
     safe_reconcile_open_driver_requests,
     sanitize_csv_cell,
-    sync_crm_insurance_from_driver_request,
 )
 
 VALID_RECON_FILTERS = (
@@ -202,8 +200,6 @@ def _build_filtered_queryset(filters: dict):
             "charged_done_by",
             "ins_done_by",
             "cancelled_by",
-            "crm_opportunity",
-            "crm_case",
         )
         .prefetch_related("items")
     )
@@ -368,12 +364,6 @@ def _apply_admin_overrides(
 @require_GET
 def dashboard(request):
     """Main Add / Remove Drivers board with Live Queue, Curb vs. Bekman's, Completed, and Cancelled tabs."""
-    prefill_action = (request.GET.get("prefill_action") or "").strip().upper()
-    if prefill_action in ("ADD", "REMOVE"):
-        qs_encoded = request.GET.urlencode()
-        target = reverse("driver_requests:new")
-        return redirect(f"{target}?{qs_encoded}" if qs_encoded else target)
-
     safe_reconcile_open_driver_requests()
 
     filters = _parse_board_filters(request)
@@ -535,32 +525,14 @@ def new_request(request):
     is_admin = user_is_driver_requests_admin(request.user)
     if request.method == "GET":
         initial_med = (request.GET.get("medallion") or "").strip().upper()
-        prefill_action = (request.GET.get("prefill_action") or "").strip().upper()
-        initial_hack = (request.GET.get("hack") or "").strip().upper()
-        initial_name = (request.GET.get("driver_name") or "").strip()
-        source = (request.GET.get("source") or "").strip().lower()
-        is_primary = (request.GET.get("is_primary") or "").strip().lower() in ("1", "true", "yes")
-        crm_opp_id = (request.GET.get("crm_opp_id") or "").strip()
-        crm_case_id = (request.GET.get("crm_case_id") or "").strip()
-
-        adds_init = [("", "")]
-        removes_init = [("", "")]
-        if prefill_action == "ADD" and (initial_hack or initial_name):
-            adds_init = [(initial_hack, initial_name)]
-        elif prefill_action == "REMOVE" and (initial_hack or initial_name):
-            removes_init = [(initial_hack, initial_name)]
-
         form_values = {
             "medallion_no": initial_med,
-            "adds": adds_init,
-            "removes": removes_init,
+            "adds": [("", "")],
+            "removes": [("", "")],
             "add_timing": "",
             "remove_timing": "",
             "mvr_payment_status": "",
-            "notes": "Handoff from CRM" if source == "crm" else "",
-            "is_primary_driver": is_primary,
-            "crm_opp_id": crm_opp_id,
-            "crm_case_id": crm_case_id,
+            "notes": "",
         }
         return render(
             request,
@@ -602,9 +574,6 @@ def new_request(request):
             "remove_timing": (request.POST.get("remove_timing") or "").strip(),
             "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
             "notes": (request.POST.get("notes") or "").strip(),
-            "is_primary_driver": bool(request.POST.get("is_primary_driver")),
-            "crm_opp_id": (request.POST.get("crm_opp_id") or "").strip(),
-            "crm_case_id": (request.POST.get("crm_case_id") or "").strip(),
         }
         return render(
             request,
@@ -638,18 +607,6 @@ def new_request(request):
         for idx, (hack, name) in enumerate(cleaned["removes"])
     ]
 
-    crm_opp_id_raw = (request.POST.get("crm_opp_id") or "").strip()
-    crm_case_id_raw = (request.POST.get("crm_case_id") or "").strip()
-    crm_opp = None
-    crm_case = None
-    if crm_opp_id_raw.isdigit() or crm_case_id_raw.isdigit():
-        from apps.crm.models import CrmCase, CrmOpportunity
-
-        if crm_opp_id_raw.isdigit():
-            crm_opp = CrmOpportunity.objects.filter(pk=int(crm_opp_id_raw)).first()
-        if crm_case_id_raw.isdigit():
-            crm_case = CrmCase.objects.filter(pk=int(crm_case_id_raw)).first()
-
     with transaction.atomic():
         req_obj = DriverChangeRequest.objects.create(
             medallion_no=cleaned["medallion_no"],
@@ -657,9 +614,6 @@ def new_request(request):
             remove_timing=cleaned["remove_timing"],
             mvr_payment_status=cleaned["mvr_payment_status"],
             notes=cleaned["notes"],
-            is_primary_driver=cleaned["is_primary_driver"],
-            crm_opportunity=crm_opp,
-            crm_case=crm_case,
             submitted_by=request.user,
         )
         for item_kwargs in add_snapshots + remove_snapshots:
@@ -675,9 +629,6 @@ def new_request(request):
             diff_json={
                 "medallion_no": req_obj.medallion_no,
                 "request_type": req_obj.request_type,
-                "is_primary_driver": req_obj.is_primary_driver,
-                "crm_opportunity_id": req_obj.crm_opportunity_id,
-                "crm_case_id": req_obj.crm_case_id,
                 "auto_net_change": req_obj.auto_net_change,
                 "adds": [i["hack_license"] for i in add_snapshots],
                 "removes": [i["hack_license"] for i in remove_snapshots],
@@ -686,8 +637,6 @@ def new_request(request):
 
     # Immediately reconcile against Bekman's Rate Card so already-reflected requests show Auto-Synced
     safe_reconcile_open_driver_requests([req_obj.pk])
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
 
     messages.success(
         request,
@@ -701,7 +650,7 @@ def edit_request(request, pk: int):
     """Edit request items/timing/MVR/notes; Admin-only panel for Rate Card, Curb & Net +/- overrides."""
     req_obj = get_object_or_404(
         DriverChangeRequest.objects.prefetch_related("items").select_related(
-            "overridden_by", "crm_opportunity", "crm_case"
+            "overridden_by"
         ),
         pk=pk,
     )
@@ -726,9 +675,6 @@ def edit_request(request, pk: int):
             "remove_timing": req_obj.remove_timing,
             "mvr_payment_status": req_obj.mvr_payment_status,
             "notes": req_obj.notes,
-            "is_primary_driver": req_obj.is_primary_driver,
-            "crm_opp_id": str(req_obj.crm_opportunity_id or ""),
-            "crm_case_id": str(req_obj.crm_case_id or ""),
             "bekmans_override": _override_bool_form_value(req_obj.bekmans_override),
             "curb_override": _override_bool_form_value(req_obj.curb_override),
             "net_change_override": (
@@ -780,9 +726,6 @@ def edit_request(request, pk: int):
             "remove_timing": (request.POST.get("remove_timing") or "").strip(),
             "mvr_payment_status": (request.POST.get("mvr_payment_status") or "").strip(),
             "notes": (request.POST.get("notes") or "").strip(),
-            "is_primary_driver": bool(request.POST.get("is_primary_driver")),
-            "crm_opp_id": str(req_obj.crm_opportunity_id or ""),
-            "crm_case_id": str(req_obj.crm_case_id or ""),
             "bekmans_override": (request.POST.get("bekmans_override") or "auto").strip(),
             "curb_override": (request.POST.get("curb_override") or "auto").strip(),
             "net_change_override": (request.POST.get("net_change_override") or "").strip(),
@@ -826,7 +769,6 @@ def edit_request(request, pk: int):
         req_obj.remove_timing = cleaned["remove_timing"]
         req_obj.mvr_payment_status = cleaned["mvr_payment_status"]
         req_obj.notes = cleaned["notes"]
-        req_obj.is_primary_driver = cleaned["is_primary_driver"]
 
         override_changed = False
         if is_admin:
@@ -877,8 +819,6 @@ def edit_request(request, pk: int):
 
     safe_reconcile_open_driver_requests([req_obj.pk])
     req_obj.refresh_from_db()
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
 
     messages.success(request, f"Updated request for medallion {req_obj.medallion_no}.")
     target_tab = (
@@ -918,8 +858,6 @@ def toggle_step(request, pk: int, step: str):
             "curb_done_by",
             "charged_done_by",
             "ins_done_by",
-            "crm_opportunity",
-            "crm_case",
         ),
         pk=pk,
     )
@@ -973,15 +911,9 @@ def toggle_step(request, pk: int, step: str):
             },
         )
 
-        if step_key == "ins":
-            sync_crm_insurance_from_driver_request(req_obj, actor=request.user)
-
     if reopened or (was_completed and not req_obj.is_completed):
         safe_reconcile_open_driver_requests([req_obj.pk])
         req_obj.refresh_from_db()
-
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
 
     if request.headers.get("HX-Request"):
         kpis = get_driver_requests_kpis()
@@ -1054,16 +986,12 @@ def sync_curb_row(request, pk: int):
             "curb_done_by",
             "charged_done_by",
             "ins_done_by",
-            "crm_opportunity",
-            "crm_case",
         ),
         pk=pk,
     )
     tab = (request.POST.get("tab") or "open").strip().lower()
     res = reconcile_curb_for_open_requests(request_ids=[req_obj.pk], actor=request.user)
     req_obj.refresh_from_db()
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
 
     if request.headers.get("HX-Request"):
         kpis = get_driver_requests_kpis()
@@ -1111,8 +1039,6 @@ def update_mvr(request, pk: int):
             "curb_done_by",
             "charged_done_by",
             "ins_done_by",
-            "crm_opportunity",
-            "crm_case",
         ),
         pk=pk,
     )
@@ -1190,13 +1116,9 @@ def cancel_request(request, pk: int):
 
     if reopen:
         safe_reconcile_open_driver_requests([req_obj.pk])
-        if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-            invalidate_crm_cache()
         messages.success(request, f"Reopened request for medallion {req_obj.medallion_no}.")
         return redirect(reverse("driver_requests:dashboard") + "?tab=open")
 
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
     messages.success(request, f"Cancelled request for medallion {req_obj.medallion_no}.")
     return redirect(reverse("driver_requests:dashboard") + "?tab=open")
 
@@ -1272,8 +1194,6 @@ def override_request(request, pk: int):
         )
 
     safe_reconcile_open_driver_requests([req_obj.pk])
-    if req_obj.crm_opportunity_id or req_obj.crm_case_id:
-        invalidate_crm_cache()
 
     messages.success(request, f"Updated Admin overrides for medallion {req_obj.medallion_no}.")
     return redirect("driver_requests:edit", pk=req_obj.pk)
@@ -1291,7 +1211,6 @@ def delete_request(request, pk: int):
         )
 
     med = req_obj.medallion_no
-    has_crm_link = bool(req_obj.crm_opportunity_id or req_obj.crm_case_id)
     target_tab = "cancelled" if req_obj.is_cancelled else "completed"
     snapshot = {
         "record_id": req_obj.pk,
@@ -1317,9 +1236,6 @@ def delete_request(request, pk: int):
             diff_json=snapshot,
         )
         req_obj.delete()
-
-    if has_crm_link:
-        invalidate_crm_cache()
 
     if request.headers.get("HX-Request"):
         return HttpResponse("")
@@ -1447,7 +1363,7 @@ def export_csv(request):
                 sanitize_csv_cell(format_est_csv_datetime(req.created_at)),
                 sanitize_csv_cell(req.submitted_by.username if req.submitted_by else ""),
                 sanitize_csv_cell(req.medallion_no),
-                sanitize_csv_cell(req.display_request_type),
+                sanitize_csv_cell(req.get_request_type_display()),
                 sanitize_csv_cell(adds_str),
                 sanitize_csv_cell(removes_str),
                 sanitize_csv_cell(req.effective_net_change_display),
