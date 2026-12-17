@@ -18,12 +18,12 @@
     <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
         <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Handoffs</div>
         <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ ins_board.kpis.total_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Closed Won + Returned/Unavailable</div>
+        <div class="mt-1 text-xs text-slate-500">Closed Won + Confirmed Returns</div>
     </div>
     <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
         <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Workflow</div>
-        <div class="mt-1.5 text-sm font-semibold text-slate-800">1-Click Validation</div>
-        <div class="mt-1 text-xs text-slate-500">Audit-logged with user &amp; time</div>
+        <div class="mt-1.5 text-sm font-semibold text-slate-800">Add / Remove Primary Sync</div>
+        <div class="mt-1 text-xs text-slate-500">Auto-linked with INS checkoff</div>
     </div>
 </div>
 
@@ -68,6 +68,7 @@
                     {% sort_th "Medallion & Vehicle" "medallion" th_class="px-3 py-3" %}
                     {% sort_th "Driver" "driver" th_class="px-3 py-3" %}
                     {% sort_th "Lease / Reason" "lease" th_class="px-3 py-3" %}
+                    <th class="px-3 py-3">Add / Remove Drivers</th>
                     {% sort_th "Insurance Status" "status" th_class="px-3 py-3" %}
                     <th class="px-3 py-3 text-right">Actions</th>
                 </tr>
@@ -98,7 +99,37 @@
                                 <div class="text-[11px] text-slate-400">Owner: {{ row.owner }}</div>
                             {% endif %}
                         </td>
-                        <td class="px-3 py-2.5 align-top whitespace-nowrap">
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap text-xs">
+                            {% if row.dr_id %}
+                                <div class="flex items-center gap-1.5">
+                                    <a href="{{ row.dr_url }}"
+                                       class="font-mono font-semibold text-slate-800 hover:underline">
+                                        DR #{{ row.dr_id }}
+                                    </a>
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold border
+                                        {% if row.dr_status == 'completed' %}bg-emerald-50 text-emerald-700 border-emerald-200
+                                        {% elif row.dr_status == 'cancelled' %}bg-slate-100 text-slate-500 border-slate-200
+                                        {% else %}bg-blue-50 text-blue-700 border-blue-200{% endif %}">
+                                        {{ row.dr_status|title }}
+                                    </span>
+                                </div>
+                                <div class="mt-1 flex items-center gap-1 text-[10px] font-mono">
+                                    <span class="px-1 rounded border {% if row.dr_bekmans_done %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-50 text-slate-400 border-slate-200{% endif %}" title="Bekman's Rate Card">B</span>
+                                    <span class="px-1 rounded border {% if row.dr_curb_done %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-50 text-slate-400 border-slate-200{% endif %}" title="Curb">C</span>
+                                    <span class="px-1 rounded border {% if row.dr_charged_done %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-50 text-slate-400 border-slate-200{% endif %}" title="Charged">$</span>
+                                    <span class="px-1 rounded border {% if row.dr_ins_done %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-50 text-slate-400 border-slate-200{% endif %}" title="Insurance">INS</span>
+                                </div>
+                            {% elif row.missing_req_fields %}
+                                <a href="{{ row.edit_url }}" class="text-amber-700 font-medium hover:underline">
+                                    Missing Med / Hack
+                                </a>
+                            {% else %}
+                                <span class="inline-flex px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[11px] font-medium border border-slate-200">
+                                    Not Queued
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 align-top whitespace-nowrap space-y-1">
                             {% if row.insurance_validated %}
                                 <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                     Validated
@@ -113,6 +144,11 @@
                                     Needs Validation
                                 </span>
                             {% endif %}
+                            <div class="text-[11px]">
+                                <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    Admin: {% if row.validated %}OK{% else %}Pending{% endif %}
+                                </span>
+                            </div>
                         </td>
                         <td class="px-3 py-2.5 align-top text-right whitespace-nowrap">
                             <div class="flex flex-wrap justify-end gap-1.5">
@@ -132,10 +168,25 @@
                                         </button>
                                     </form>
                                 {% endif %}
-                                {% if row.handoff_url %}
+                                {% if can_edit and row.can_queue_request %}
+                                    <form method="post" action="{{ row.queue_url }}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next_filter" value="{{ filter_mode }}">
+                                        <input type="hidden" name="next_q" value="{{ query }}">
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded border border-sky-300 bg-sky-50 text-sky-800 text-xs font-semibold hover:bg-sky-100">
+                                            {% if row.kind == 'opportunity' %}Queue Add Primary{% else %}Queue Remove Primary{% endif %}
+                                        </button>
+                                    </form>
+                                {% elif row.dr_url %}
+                                    <a href="{{ row.dr_url }}"
+                                       class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
+                                        View DR
+                                    </a>
+                                {% elif row.handoff_url %}
                                     <a href="{{ row.handoff_url }}"
                                        class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100">
-                                        {% if row.kind == 'opportunity' %}+ Add Driver{% else %}Remove Driver{% endif %}
+                                        {% if row.kind == 'opportunity' %}+ Add Primary{% else %}Remove Primary{% endif %}
                                     </a>
                                 {% endif %}
                             </div>
@@ -143,7 +194,7 @@
                     </tr>
                 {% empty %}
                     <tr>
-                        <td colspan="6" class="px-4 py-8 text-center text-sm text-slate-500">
+                        <td colspan="7" class="px-4 py-8 text-center text-sm text-slate-500">
                             No insurance handoff items match this filter.
                         </td>
                     </tr>

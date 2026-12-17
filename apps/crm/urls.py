@@ -29,6 +29,11 @@ urlpatterns = [
         name="opportunity_toggle_insurance_validated",
     ),
     path("opportunities/<int:pk>/delete/", views.opportunity_delete, name="opportunity_delete"),
+    path(
+        "insurance-handoff/<str:kind>/<int:pk>/queue-request/",
+        views.insurance_handoff_queue_request,
+        name="insurance_handoff_queue_request",
+    ),
     path("contacts/new/", views.contact_create, name="contact_create"),
     path("contacts/<int:pk>/edit/", views.contact_edit, name="contact_edit"),
     path("api/lookup-driver/", views.api_lookup_driver, name="api_lookup_driver"),

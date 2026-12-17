@@ -100,6 +100,10 @@ SEED_DROPDOWN_OPTIONS: dict[str, list[str]] = {
     ],
 }
 
+CONFIRMED_RETURN_MARKED_LOWER = frozenset(
+    {"inventory", "medallion returned", "medallion returned to owner"}
+)
+
 
 class CrmSettings(models.Model):
     """Singleton (pk=1) CRM operational & TLC API settings."""
@@ -230,6 +234,14 @@ class CrmOpportunity(models.Model):
     follow_up_notes = models.TextField(blank=True, default="")
     owner = models.CharField(max_length=120, blank=True, default="", db_index=True)
     validated = models.BooleanField(default=False, db_index=True)
+    validated_at = models.DateTimeField(null=True, blank=True)
+    validated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
     insurance_validated = models.BooleanField(default=False, db_index=True)
     insurance_validated_at = models.DateTimeField(null=True, blank=True)
     insurance_validated_by = models.ForeignKey(
@@ -321,6 +333,14 @@ class CrmCase(models.Model):
     return_datetime = models.DateTimeField(null=True, blank=True)
     return_date = models.DateField(null=True, blank=True, db_index=True)
     validated = models.BooleanField(default=False, db_index=True)
+    validated_at = models.DateTimeField(null=True, blank=True)
+    validated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
     insurance_validated = models.BooleanField(default=False, db_index=True)
     insurance_validated_at = models.DateTimeField(null=True, blank=True)
     insurance_validated_by = models.ForeignKey(
@@ -382,12 +402,16 @@ class CrmCase(models.Model):
         )
 
     @property
-    def is_insurance_handoff_candidate(self) -> bool:
+    def is_confirmed_return(self) -> bool:
         marked_low = (self.marked or "").strip().lower()
         return bool(
             self.return_date is not None
-            or marked_low in ("inventory", "unavailable", "medallion returned", "medallion returned to owner")
+            or marked_low in CONFIRMED_RETURN_MARKED_LOWER
         )
+
+    @property
+    def is_insurance_handoff_candidate(self) -> bool:
+        return self.is_confirmed_return
 
     def __str__(self) -> str:
         return f"{self.medallion_no} ({self.marked} / {self.upcoming_status})"

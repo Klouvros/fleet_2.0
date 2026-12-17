@@ -118,9 +118,9 @@
                     </label>
                     {{ form.follow_up_date }}
                 </div>
-                <div>
+                <div id="opp-lost-reason-group" class="{% if stage_lower != 'closed lost' %}hidden{% endif %}">
                     <label for="id_lost_reason" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
-                        Lost Reason (if Closed Lost)
+                        Lost Reason
                     </label>
                     {{ form.lost_reason }}
                 </div>
@@ -142,7 +142,7 @@
         </div>
 
         <!-- Closed Won Deal Terms -->
-        <div class="pt-4 border-t border-slate-200">
+        <div id="opp-closed-won-section" class="pt-4 border-t border-slate-200 {% if stage_lower != 'closed won' %}hidden{% endif %}">
             <h2 class="text-sm font-bold uppercase tracking-wider text-emerald-800 mb-3">Closed Won Deal Terms</h2>
             <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
                 <div>
@@ -248,9 +248,9 @@
         <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
             <div>
                 {% if is_edit and opp_obj.is_closed_won %}
-                    <a href="{% url 'driver_requests:new' %}?prefill_action=ADD&medallion={{ opp_obj.medallion_no|urlencode }}&hack={{ opp_obj.driver_hack|urlencode }}&driver_name={{ opp_obj.driver_name|urlencode }}&source=crm"
+                    <a href="{% url 'driver_requests:new' %}?prefill_action=ADD&medallion={{ opp_obj.medallion_no|urlencode }}&hack={{ opp_obj.driver_hack|urlencode }}&driver_name={{ opp_obj.driver_name|urlencode }}&is_primary=1&crm_opp_id={{ opp_obj.pk }}&source=crm"
                        class="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-semibold hover:bg-emerald-100">
-                        + Add Driver Request &rarr;
+                        + Add Primary Driver Request &rarr;
                     </a>
                 {% endif %}
             </div>
@@ -422,6 +422,24 @@
                 medTimer = setTimeout(function () { doMedLookup(false); }, 400);
             });
             medEl.addEventListener("blur", function () { doMedLookup(false); });
+        }
+
+        const stageEl = document.getElementById("id_stage");
+        const closedWonSection = document.getElementById("opp-closed-won-section");
+        const lostReasonGroup = document.getElementById("opp-lost-reason-group");
+        function syncStageSections() {
+            if (!stageEl) return;
+            const stageVal = (stageEl.value || "").trim().toLowerCase();
+            if (closedWonSection) {
+                closedWonSection.classList.toggle("hidden", stageVal !== "closed won");
+            }
+            if (lostReasonGroup) {
+                lostReasonGroup.classList.toggle("hidden", stageVal !== "closed lost");
+            }
+        }
+        if (stageEl) {
+            stageEl.addEventListener("change", syncStageSections);
+            syncStageSections();
         }
     })();
 </script>

@@ -43,6 +43,10 @@
 
     <form method="post" id="driver-request-form" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {% csrf_token %}
+        {% if not is_edit %}
+            <input type="hidden" name="crm_opp_id" value="{{ form_values.crm_opp_id|default:'' }}">
+            <input type="hidden" name="crm_case_id" value="{{ form_values.crm_case_id|default:'' }}">
+        {% endif %}
 
         <!-- Left Main Column -->
         <div class="lg:col-span-8 space-y-5">
@@ -224,6 +228,17 @@
                     <p class="mt-1 text-[11px] text-slate-500">
                         Remove-only requests default to <strong>No Charge</strong> if left blank; Adds default to <strong>Pending</strong>.
                     </p>
+                </div>
+
+                <div class="flex items-center gap-2">
+                    <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                        <input type="checkbox"
+                               name="is_primary_driver"
+                               value="1"
+                               {% if form_values.is_primary_driver %}checked{% endif %}
+                               class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                        <span>Primary Driver (Lease Start / Return)</span>
+                    </label>
                 </div>
 
                 <div>

@@ -135,6 +135,23 @@ class DriverChangeRequest(models.Model):
         related_name="+",
     )
 
+    # CRM Handoff & Primary driver linkage
+    is_primary_driver = models.BooleanField(default=False, db_index=True)
+    crm_opportunity = models.ForeignKey(
+        "crm.CrmOpportunity",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="driver_requests",
+    )
+    crm_case = models.ForeignKey(
+        "crm.CrmCase",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="driver_requests",
+    )
+
     # Lifecycle & audit
     completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     is_cancelled = models.BooleanField(default=False, db_index=True)
@@ -303,6 +320,17 @@ class DriverChangeRequest(models.Model):
             )
         return rows
 
+    @property
+    def display_request_type(self) -> str:
+        if self.is_primary_driver:
+            if self.request_type == self.RequestType.ADD:
+                return "Add Primary"
+            if self.request_type == self.RequestType.REMOVE:
+                return "Remove Primary"
+            if self.request_type == self.RequestType.ADD_REMOVE:
+                return "Add & Remove Primary"
+        return self.get_request_type_display()
+
     def __str__(self) -> str:
         return f"{self.medallion_no} ({self.get_request_type_display()})"
 
@@ -340,6 +368,17 @@ class DriverChangeItem(models.Model):
         self.driver_name_snapshot = (self.driver_name_snapshot or "").strip()
         self.current_medallion_snapshot = (self.current_medallion_snapshot or "").strip().upper()
         super().save(*args, **kwargs)
+
+    @property
+    def display_request_type(self) -> str:
+        if self.is_primary_driver:
+            if self.request_type == self.RequestType.ADD:
+                return "Add Primary"
+            if self.request_type == self.RequestType.REMOVE:
+                return "Remove Primary"
+            if self.request_type == self.RequestType.ADD_REMOVE:
+                return "Add & Remove Primary"
+        return self.get_request_type_display()
 
     def __str__(self) -> str:
         return f"{self.action} {self.hack_license} ({self.driver_name_snapshot or 'Unknown'})"
@@ -404,6 +443,17 @@ class CurbApiSettings(models.Model):
             and (self.merchant or "").strip()
             and (self.endpoint_url or "").strip()
         )
+
+    @property
+    def display_request_type(self) -> str:
+        if self.is_primary_driver:
+            if self.request_type == self.RequestType.ADD:
+                return "Add Primary"
+            if self.request_type == self.RequestType.REMOVE:
+                return "Remove Primary"
+            if self.request_type == self.RequestType.ADD_REMOVE:
+                return "Add & Remove Primary"
+        return self.get_request_type_display()
 
     def __str__(self) -> str:
         return f"Curb API Settings ({self.merchant or 'Not Configured'})"
@@ -486,6 +536,17 @@ class CurbFleetReconciliation(models.Model):
         minutes = max(1, total_seconds // 60)
         return f"{minutes}m"
 
+    @property
+    def display_request_type(self) -> str:
+        if self.is_primary_driver:
+            if self.request_type == self.RequestType.ADD:
+                return "Add Primary"
+            if self.request_type == self.RequestType.REMOVE:
+                return "Remove Primary"
+            if self.request_type == self.RequestType.ADD_REMOVE:
+                return "Add & Remove Primary"
+        return self.get_request_type_display()
+
     def __str__(self) -> str:
         return f"{self.medallion_no} ({self.status})"
 
@@ -526,6 +587,17 @@ class CurbFleetSyncRun(models.Model):
         ordering = ["-started_at"]
         verbose_name = "Curb Fleet Sync Run"
         verbose_name_plural = "Curb Fleet Sync Runs"
+
+    @property
+    def display_request_type(self) -> str:
+        if self.is_primary_driver:
+            if self.request_type == self.RequestType.ADD:
+                return "Add Primary"
+            if self.request_type == self.RequestType.REMOVE:
+                return "Remove Primary"
+            if self.request_type == self.RequestType.ADD_REMOVE:
+                return "Add & Remove Primary"
+        return self.get_request_type_display()
 
     def __str__(self) -> str:
         return f"{self.run_scope} ({self.status}) @ {self.started_at}"

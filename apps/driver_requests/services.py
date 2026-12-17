@@ -7,6 +7,7 @@ from django.db import DatabaseError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from apps.core.cache_utils import invalidate_crm_cache
 from apps.core.models import AuditLog
 from apps.driver_requests.curb import fetch_cab_drivers_from_curb, normalize_curb_hack
 from apps.driver_requests.models import (
@@ -309,6 +310,7 @@ def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict
     synced_count = 0
     reverted_count = 0
     auto_completed_count = 0
+    crm_dirty = False
 
     for req in open_requests:
         med_key = (req.medallion_no or "").strip().upper()
@@ -383,6 +385,8 @@ def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict
             dirty_fields.append("updated_at")
             req.save(update_fields=list(dict.fromkeys(dirty_fields)))
             updated_count += 1
+            if req.crm_opportunity_id or req.crm_case_id:
+                crm_dirty = True
             for action_name, diff_payload in audit_entries:
                 AuditLog.objects.create(
                     actor=None,
@@ -391,6 +395,9 @@ def reconcile_open_driver_requests(request_ids: list[int] | None = None) -> dict
                     action=action_name,
                     diff_json=diff_payload,
                 )
+
+    if crm_dirty:
+        invalidate_crm_cache()
 
     return {
         "skipped": False,
@@ -492,6 +499,7 @@ def reconcile_curb_for_open_requests(
     reverted_count = 0
     error_count = 0
     auto_completed_count = 0
+    crm_dirty = False
     now = timezone.now()
 
     for req in open_requests:
@@ -578,6 +586,8 @@ def reconcile_curb_for_open_requests(
 
         dirty_fields.append("updated_at")
         req.save(update_fields=list(dict.fromkeys(dirty_fields)))
+        if audit_entries and (req.crm_opportunity_id or req.crm_case_id):
+            crm_dirty = True
         for action_name, diff_payload in audit_entries:
             AuditLog.objects.create(
                 actor=actor,
@@ -586,6 +596,9 @@ def reconcile_curb_for_open_requests(
                 action=action_name,
                 diff_json=diff_payload,
             )
+
+    if crm_dirty:
+        invalidate_crm_cache()
 
     return {
         "skipped": False,
@@ -1129,3 +1142,284 @@ def get_curb_reconciliation_summary() -> dict:
         "open_request_medallions": open_request_medallions,
         "latest_full_run": latest_full_run,
     }
+
+
+# ============================================================================
+# CRM Handoff Integration (Primary Driver Add/Remove & Insurance Sync)
+# ============================================================================
+
+def get_active_crm_driver_request(
+    *,
+    opportunity=None,
+    case=None,
+) -> DriverChangeRequest | None:
+    """Return latest non-cancelled DriverChangeRequest linked to a CRM opportunity or case."""
+    if opportunity is not None:
+        return (
+            DriverChangeRequest.objects.filter(
+                crm_opportunity=opportunity,
+                is_cancelled=False,
+            )
+            .order_by("-created_at", "-id")
+            .first()
+        )
+    if case is not None:
+        return (
+            DriverChangeRequest.objects.filter(
+                crm_case=case,
+                is_cancelled=False,
+            )
+            .order_by("-created_at", "-id")
+            .first()
+        )
+    return None
+
+
+def ensure_crm_primary_driver_request(
+    *,
+    opportunity=None,
+    case=None,
+    actor=None,
+    force_even_if_validated: bool = False,
+) -> tuple[DriverChangeRequest | None, bool]:
+    """
+    Idempotently create a Primary DriverChangeRequest for a CRM Closed Won opportunity
+    (Add Primary) or Confirmed Return case (Remove Primary).
+    Returns (request_obj, created_bool).
+    """
+    if opportunity is not None and case is not None:
+        raise ValueError("Pass either opportunity or case, not both.")
+
+    if opportunity is not None:
+        med = (opportunity.medallion_no or "").strip().upper()
+        hack = (opportunity.driver_hack or "").strip().upper()
+        if not opportunity.is_closed_won or not med or not hack:
+            return None, False
+        if not force_even_if_validated and opportunity.insurance_validated:
+            return None, False
+        existing = get_active_crm_driver_request(opportunity=opportunity)
+        if existing is not None:
+            return existing, False
+
+        item_kwargs = build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.ADD,
+            hack_license=hack,
+            sort_order=0,
+            fallback_name=opportunity.driver_name,
+        )
+        with transaction.atomic():
+            req_obj = DriverChangeRequest.objects.create(
+                medallion_no=med,
+                is_primary_driver=True,
+                crm_opportunity=opportunity,
+                add_timing=DriverChangeRequest.AddTiming.EARLIEST,
+                mvr_payment_status="",
+                notes=f"CRM Closed Won (Primary) — Opp #{opportunity.pk}",
+                submitted_by=actor if (actor and getattr(actor, "is_authenticated", False)) else None,
+            )
+            DriverChangeItem.objects.create(request=req_obj, **item_kwargs)
+            req_obj.recalculate_auto_counts(save=True)
+            AuditLog.objects.create(
+                actor=actor if (actor and getattr(actor, "is_authenticated", False)) else None,
+                module="driver_requests",
+                record_id=str(req_obj.pk),
+                action="DRIVER_REQUEST_CREATED_FROM_CRM",
+                diff_json={
+                    "kind": "opportunity",
+                    "crm_id": opportunity.pk,
+                    "medallion_no": req_obj.medallion_no,
+                    "hack_license": item_kwargs["hack_license"],
+                    "is_primary_driver": True,
+                },
+            )
+        safe_reconcile_open_driver_requests([req_obj.pk])
+        req_obj.refresh_from_db()
+        invalidate_crm_cache()
+        return req_obj, True
+
+    if case is not None:
+        med = (case.medallion_no or "").strip().upper()
+        hack = (case.driver_hack or "").strip().upper()
+        if not case.is_confirmed_return or not med or not hack:
+            return None, False
+        if not force_even_if_validated and case.insurance_validated:
+            return None, False
+        existing = get_active_crm_driver_request(case=case)
+        if existing is not None:
+            return existing, False
+
+        item_kwargs = build_item_snapshot_kwargs(
+            action=DriverChangeItem.Action.REMOVE,
+            hack_license=hack,
+            sort_order=0,
+            fallback_name=case.contact_name,
+        )
+        with transaction.atomic():
+            req_obj = DriverChangeRequest.objects.create(
+                medallion_no=med,
+                is_primary_driver=True,
+                crm_case=case,
+                remove_timing=DriverChangeRequest.RemoveTiming.IMMEDIATE,
+                mvr_payment_status=DriverChangeRequest.MvrPaymentStatus.NO_CHARGE,
+                notes=f"CRM Return (Primary) — Case #{case.pk}",
+                submitted_by=actor if (actor and getattr(actor, "is_authenticated", False)) else None,
+            )
+            DriverChangeItem.objects.create(request=req_obj, **item_kwargs)
+            req_obj.recalculate_auto_counts(save=True)
+            AuditLog.objects.create(
+                actor=actor if (actor and getattr(actor, "is_authenticated", False)) else None,
+                module="driver_requests",
+                record_id=str(req_obj.pk),
+                action="DRIVER_REQUEST_CREATED_FROM_CRM",
+                diff_json={
+                    "kind": "case",
+                    "crm_id": case.pk,
+                    "medallion_no": req_obj.medallion_no,
+                    "hack_license": item_kwargs["hack_license"],
+                    "is_primary_driver": True,
+                },
+            )
+        safe_reconcile_open_driver_requests([req_obj.pk])
+        req_obj.refresh_from_db()
+        invalidate_crm_cache()
+        return req_obj, True
+
+    return None, False
+
+
+def sync_crm_insurance_from_driver_request(req_obj: DriverChangeRequest, *, actor=None) -> None:
+    """
+    Propagate DriverChangeRequest.ins_done state onto its linked CrmOpportunity or CrmCase.
+    """
+    if not req_obj.crm_opportunity_id and not req_obj.crm_case_id:
+        return
+
+    from apps.crm.models import CrmCase, CrmOpportunity
+
+    actor_user = actor if (actor and getattr(actor, "is_authenticated", False)) else None
+    if req_obj.crm_opportunity_id:
+        opp = (
+            CrmOpportunity.objects.select_for_update()
+            .filter(pk=req_obj.crm_opportunity_id)
+            .first()
+        )
+        if opp is not None and opp.insurance_validated != req_obj.ins_done:
+            opp.insurance_validated = bool(req_obj.ins_done)
+            opp.insurance_validated_at = req_obj.ins_done_at if req_obj.ins_done else None
+            opp.insurance_validated_by = (
+                (req_obj.ins_done_by or actor_user) if req_obj.ins_done else None
+            )
+            opp.updated_by = actor_user
+            opp.save(
+                update_fields=[
+                    "insurance_validated",
+                    "insurance_validated_at",
+                    "insurance_validated_by",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            AuditLog.objects.create(
+                actor=actor_user,
+                module="crm",
+                record_id=str(opp.pk),
+                action="CRM_OPPORTUNITY_INSURANCE_SYNCED_FROM_DR",
+                diff_json={
+                    "driver_request_id": req_obj.pk,
+                    "medallion_no": opp.medallion_no,
+                    "insurance_validated": opp.insurance_validated,
+                },
+            )
+
+    if req_obj.crm_case_id:
+        case = (
+            CrmCase.objects.select_for_update()
+            .filter(pk=req_obj.crm_case_id)
+            .first()
+        )
+        if case is not None and case.insurance_validated != req_obj.ins_done:
+            case.insurance_validated = bool(req_obj.ins_done)
+            case.insurance_validated_at = req_obj.ins_done_at if req_obj.ins_done else None
+            case.insurance_validated_by = (
+                (req_obj.ins_done_by or actor_user) if req_obj.ins_done else None
+            )
+            case.updated_by = actor_user
+            case.save(
+                update_fields=[
+                    "insurance_validated",
+                    "insurance_validated_at",
+                    "insurance_validated_by",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
+            AuditLog.objects.create(
+                actor=actor_user,
+                module="crm",
+                record_id=str(case.pk),
+                action="CRM_CASE_INSURANCE_SYNCED_FROM_DR",
+                diff_json={
+                    "driver_request_id": req_obj.pk,
+                    "medallion_no": case.medallion_no,
+                    "insurance_validated": case.insurance_validated,
+                },
+            )
+
+    invalidate_crm_cache()
+
+
+def sync_driver_request_ins_from_crm(
+    *,
+    opportunity=None,
+    case=None,
+    ins_done: bool,
+    actor=None,
+) -> tuple[DriverChangeRequest | None, bool]:
+    """
+    Propagate CRM insurance_validated state onto an active linked DriverChangeRequest.
+    Returns (req_obj_or_none, reopened_bool).
+    """
+    req_obj = get_active_crm_driver_request(opportunity=opportunity, case=case)
+    if req_obj is None:
+        return None, False
+
+    if req_obj.ins_done == bool(ins_done):
+        return req_obj, False
+
+    actor_user = actor if (actor and getattr(actor, "is_authenticated", False)) else None
+    now = timezone.now()
+    req_obj.ins_done = bool(ins_done)
+    req_obj.ins_done_at = now if ins_done else None
+    req_obj.ins_done_by = actor_user if ins_done else None
+
+    reopened = False
+    if req_obj.is_completed:
+        if req_obj.completed_at is None:
+            req_obj.completed_at = now
+    else:
+        if req_obj.completed_at is not None:
+            req_obj.completed_at = None
+            reopened = True
+
+    req_obj.save(
+        update_fields=[
+            "ins_done",
+            "ins_done_at",
+            "ins_done_by",
+            "completed_at",
+            "updated_at",
+        ]
+    )
+    AuditLog.objects.create(
+        actor=actor_user,
+        module="driver_requests",
+        record_id=str(req_obj.pk),
+        action="DRIVER_REQUEST_INS_SYNCED_FROM_CRM",
+        diff_json={
+            "medallion_no": req_obj.medallion_no,
+            "ins_done": req_obj.ins_done,
+            "is_completed": req_obj.is_completed,
+            "reopened": reopened,
+        },
+    )
+    return req_obj, reopened

@@ -22,6 +22,7 @@ from django.urls import reverse
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.crm.models import (
+    CONFIRMED_RETURN_MARKED_LOWER,
     CrmCase,
     CrmContact,
     CrmDropdownOption,
@@ -54,6 +55,9 @@ def build_driver_request_handoff_url(
     medallion: str = "",
     hack: str = "",
     driver_name: str = "",
+    is_primary: bool = False,
+    crm_opp_id: int | None = None,
+    crm_case_id: int | None = None,
 ) -> str:
     """Build a pre-filled link to Add / Remove Drivers without auto-submitting."""
     params: dict[str, str] = {
@@ -69,6 +73,12 @@ def build_driver_request_handoff_url(
         params["hack"] = hack_clean
     if name_clean:
         params["driver_name"] = name_clean
+    if is_primary:
+        params["is_primary"] = "1"
+    if crm_opp_id:
+        params["crm_opp_id"] = str(crm_opp_id)
+    if crm_case_id:
+        params["crm_case_id"] = str(crm_case_id)
     return f"{reverse('driver_requests:new')}?{urlencode(params)}"
 
 
@@ -430,7 +440,11 @@ def get_dropdown_choices(category: str, *, include_current: str = "") -> list[tu
 def _build_cases_board_base(today: date) -> dict:
     cfg = CrmSettings.get_solo()
     alert_days = int(cfg.inventory_alert_days or 14)
-    cases = list(CrmCase.objects.all().order_by("-date_added", "-id"))
+    cases = list(
+        CrmCase.objects.select_related("validated_by", "insurance_validated_by").order_by(
+            "-date_added", "-id"
+        )
+    )
 
     kpis = {
         "total_count": len(cases),
@@ -450,6 +464,7 @@ def _build_cases_board_base(today: date) -> dict:
         marked_low = (c.marked or "").strip().lower()
         up_low = (c.upcoming_status or "").strip().lower()
         in_inv = c.is_in_inventory
+        is_confirmed_ret = c.is_confirmed_return
         days_inv = (
             max(0, ((c.lease_date or today) - c.return_date).days)
             if c.return_date is not None
@@ -472,7 +487,7 @@ def _build_cases_board_base(today: date) -> dict:
             kpis["available_count"] += 1
         if is_res:
             kpis["reserved_count"] += 1
-        if not c.validated:
+        if is_confirmed_ret and not c.validated:
             kpis["unvalidated_count"] += 1
 
         rows.append(
@@ -491,7 +506,10 @@ def _build_cases_board_base(today: date) -> dict:
                 "return_date": c.return_date,
                 "return_datetime": c.return_datetime,
                 "validated": c.validated,
+                "validated_at": c.validated_at,
+                "validated_by": c.validated_by.username if c.validated_by else "",
                 "insurance_validated": c.insurance_validated,
+                "is_confirmed_return": is_confirmed_ret,
                 "upcoming_status": c.upcoming_status,
                 "lease_date": c.lease_date,
                 "upcoming_hack": c.upcoming_hack,
@@ -508,6 +526,8 @@ def _build_cases_board_base(today: date) -> dict:
                         medallion=c.medallion_no,
                         hack=c.driver_hack,
                         driver_name=c.contact_name,
+                        is_primary=True,
+                        crm_case_id=c.pk,
                     )
                     if c.driver_hack
                     else ""
@@ -549,7 +569,7 @@ def build_cases_board(*, filter_mode: str = "inventory", query: str = "", as_of:
     elif mode == "reserved":
         filtered = [r for r in rows if r["is_reserved"]]
     elif mode == "unvalidated":
-        filtered = [r for r in rows if not r["validated"]]
+        filtered = [r for r in rows if r["is_confirmed_return"] and not r["validated"]]
     else:
         mode = "all"
         filtered = rows
@@ -578,7 +598,11 @@ def build_cases_board(*, filter_mode: str = "inventory", query: str = "", as_of:
 
 
 def _build_opportunities_board_base(today: date) -> dict:
-    opps = list(CrmOpportunity.objects.all().order_by("-created_datetime", "-id"))
+    opps = list(
+        CrmOpportunity.objects.select_related(
+            "validated_by", "insurance_validated_by"
+        ).order_by("-created_datetime", "-id")
+    )
     kpis = {
         "total_count": len(opps),
         "open_count": 0,
@@ -602,7 +626,7 @@ def _build_opportunities_board_base(today: date) -> dict:
             kpis["closed_won_count"] += 1
         if is_lost:
             kpis["closed_lost_count"] += 1
-        if not o.validated:
+        if is_won and not o.validated:
             kpis["unvalidated_count"] += 1
 
         rows.append(
@@ -624,6 +648,8 @@ def _build_opportunities_board_base(today: date) -> dict:
                 "follow_up_notes": o.follow_up_notes,
                 "owner": o.owner,
                 "validated": o.validated,
+                "validated_at": o.validated_at,
+                "validated_by": o.validated_by.username if o.validated_by else "",
                 "insurance_validated": o.insurance_validated,
                 "close_date": o.close_date,
                 "medallion_no": o.medallion_no,
@@ -641,6 +667,8 @@ def _build_opportunities_board_base(today: date) -> dict:
                         medallion=o.medallion_no,
                         hack=o.driver_hack,
                         driver_name=o.driver_name,
+                        is_primary=True,
+                        crm_opp_id=o.pk,
                     )
                     if is_won
                     else ""
@@ -671,7 +699,7 @@ def build_opportunities_board(
     elif mode == "closed_lost":
         filtered = [r for r in rows if r["is_closed_lost"]]
     elif mode == "unvalidated":
-        filtered = [r for r in rows if not r["validated"]]
+        filtered = [r for r in rows if r["is_closed_won"] and not r["validated"]]
     else:
         mode = "all"
         filtered = rows
@@ -699,21 +727,94 @@ def build_opportunities_board(
     }
 
 
+def _dr_handoff_meta(
+    dr,
+    *,
+    kind: str,
+    obj_id: int,
+    med: str,
+    hack: str,
+    ins_validated: bool,
+) -> dict:
+    if dr is None:
+        dr_status = "none"
+    elif dr.is_cancelled:
+        dr_status = "cancelled"
+    elif dr.is_completed:
+        dr_status = "completed"
+    else:
+        dr_status = "open"
+
+    dr_url = ""
+    if dr is not None:
+        tab_name = (
+            "cancelled"
+            if dr_status == "cancelled"
+            else ("completed" if dr_status == "completed" else "open")
+        )
+        dr_url = f"{reverse('driver_requests:dashboard')}?{urlencode({'tab': tab_name, 'q': dr.medallion_no})}"
+
+    missing_req = not (bool((med or "").strip()) and bool((hack or "").strip()))
+    can_queue = bool(not missing_req and not ins_validated and dr_status in ("none", "cancelled"))
+    return {
+        "dr_id": dr.pk if dr else None,
+        "dr_status": dr_status,
+        "dr_bekmans_done": bool(dr and dr.bekmans_done),
+        "dr_curb_done": bool(dr and dr.curb_done),
+        "dr_charged_done": bool(dr and dr.charged_done),
+        "dr_ins_done": bool(dr and dr.ins_done),
+        "dr_url": dr_url,
+        "missing_req_fields": missing_req,
+        "can_queue_request": can_queue,
+        "queue_url": reverse(
+            "crm:insurance_handoff_queue_request",
+            kwargs={"kind": kind, "pk": obj_id},
+        ),
+    }
+
+
 def _build_insurance_handoff_base() -> dict:
+    from apps.driver_requests.models import DriverChangeRequest
+
     won_opps = list(
         CrmOpportunity.objects.filter(stage__iexact="Closed Won").select_related(
-            "insurance_validated_by"
+            "validated_by", "insurance_validated_by"
         )
     )
     handoff_cases = list(
         CrmCase.objects.filter(
             Q(return_date__isnull=False)
             | Q(marked__iexact="Inventory")
-            | Q(marked__iexact="Unavailable")
             | Q(marked__iexact="Medallion Returned")
             | Q(marked__iexact="Medallion Returned to Owner")
-        ).select_related("insurance_validated_by")
+        ).select_related("validated_by", "insurance_validated_by")
     )
+
+    dr_by_opp: dict[int, DriverChangeRequest] = {}
+    dr_by_case: dict[int, DriverChangeRequest] = {}
+    for dr in (
+        DriverChangeRequest.objects.filter(
+            Q(crm_opportunity_id__isnull=False) | Q(crm_case_id__isnull=False)
+        )
+        .only(
+            "id",
+            "medallion_no",
+            "crm_opportunity_id",
+            "crm_case_id",
+            "is_cancelled",
+            "bekmans_done",
+            "curb_done",
+            "charged_done",
+            "ins_done",
+            "completed_at",
+            "created_at",
+        )
+        .order_by("is_cancelled", "-created_at", "-id")
+    ):
+        if dr.crm_opportunity_id and dr.crm_opportunity_id not in dr_by_opp:
+            dr_by_opp[dr.crm_opportunity_id] = dr
+        if dr.crm_case_id and dr.crm_case_id not in dr_by_case:
+            dr_by_case[dr.crm_case_id] = dr
 
     items: list[dict] = []
     pending_opps = 0
@@ -728,11 +829,19 @@ def _build_insurance_handoff_base() -> dict:
             validated_count += 1
         else:
             pending_opps += 1
+        dr_meta = _dr_handoff_meta(
+            dr_by_opp.get(o.pk),
+            kind="opportunity",
+            obj_id=o.pk,
+            med=o.medallion_no,
+            hack=o.driver_hack,
+            ins_validated=o.insurance_validated,
+        )
         items.append(
             {
                 "kind": "opportunity",
                 "id": o.pk,
-                "action_label": "Add / Closed Won",
+                "action_label": "Add Primary (Closed Won)",
                 "event_date": ev_date,
                 "medallion_no": o.medallion_no,
                 "driver_hack": o.driver_hack,
@@ -743,6 +852,8 @@ def _build_insurance_handoff_base() -> dict:
                 "lease_or_reason": o.lease_type or o.lease_looking_for or "",
                 "status_detail": o.stage,
                 "owner": o.owner,
+                "validated": o.validated,
+                "validated_by": o.validated_by.username if o.validated_by else "",
                 "insurance_validated": o.insurance_validated,
                 "insurance_validated_at": o.insurance_validated_at,
                 "insurance_validated_by": (
@@ -753,8 +864,11 @@ def _build_insurance_handoff_base() -> dict:
                     medallion=o.medallion_no,
                     hack=o.driver_hack,
                     driver_name=o.driver_name,
+                    is_primary=True,
+                    crm_opp_id=o.pk,
                 ),
                 "edit_url": reverse("crm:opportunity_edit", kwargs={"pk": o.pk}),
+                **dr_meta,
             }
         )
 
@@ -764,11 +878,19 @@ def _build_insurance_handoff_base() -> dict:
             validated_count += 1
         else:
             pending_cases += 1
+        dr_meta = _dr_handoff_meta(
+            dr_by_case.get(c.pk),
+            kind="case",
+            obj_id=c.pk,
+            med=c.medallion_no,
+            hack=c.driver_hack,
+            ins_validated=c.insurance_validated,
+        )
         items.append(
             {
                 "kind": "case",
                 "id": c.pk,
-                "action_label": f"Return ({c.marked})",
+                "action_label": f"Remove Primary ({c.marked})",
                 "event_date": ev_date,
                 "medallion_no": c.medallion_no,
                 "driver_hack": c.driver_hack,
@@ -779,6 +901,8 @@ def _build_insurance_handoff_base() -> dict:
                 "lease_or_reason": c.return_reason,
                 "status_detail": f"{c.marked} · {c.upcoming_status}",
                 "owner": c.owner,
+                "validated": c.validated,
+                "validated_by": c.validated_by.username if c.validated_by else "",
                 "insurance_validated": c.insurance_validated,
                 "insurance_validated_at": c.insurance_validated_at,
                 "insurance_validated_by": (
@@ -790,11 +914,14 @@ def _build_insurance_handoff_base() -> dict:
                         medallion=c.medallion_no,
                         hack=c.driver_hack,
                         driver_name=c.contact_name,
+                        is_primary=True,
+                        crm_case_id=c.pk,
                     )
                     if c.driver_hack
                     else ""
                 ),
                 "edit_url": reverse("crm:case_edit", kwargs={"pk": c.pk}),
+                **dr_meta,
             }
         )
 
@@ -1074,8 +1201,7 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
                 scheduled_returns += 1
             is_handoff = bool(
                 ret_dt is not None
-                or m_low
-                in ("inventory", "unavailable", "medallion returned", "medallion returned to owner")
+                or m_low in CONFIRMED_RETURN_MARKED_LOWER
             )
             if is_handoff and not ins_val:
                 pending_case_ins += 1

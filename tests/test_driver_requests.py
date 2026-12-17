@@ -1396,3 +1396,72 @@ def test_curb_ignores_test_driver_id_111333_in_fleet_and_open_request_reconcilia
         assert req_rem.curb_last_error == ""
     finally:
         _cleanup_fleet_recon_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_primary_driver_request_prefill_creation_and_csv_display(client, seeded_pos_mirror):
+    from apps.crm.models import CrmOpportunity
+
+    _seed_driver_requests_mirror(seeded_pos_mirror)
+    try:
+        ops_user = _make_user("dr_primary_ops", "Operations", modules=["driver_requests", "crm"])
+        client.force_login(ops_user)
+
+        opp = CrmOpportunity.objects.create(
+            driver_hack="6016706",
+            driver_name="John Switch",
+            stage="Closed Won",
+            medallion_no="4D97",
+        )
+
+        # GET prefill shows Primary Driver checked and hidden crm_opp_id
+        resp_get = client.get(
+            reverse("driver_requests:new"),
+            {
+                "prefill_action": "ADD",
+                "medallion": "4D97",
+                "hack": "6016706",
+                "driver_name": "John Switch",
+                "is_primary": "1",
+                "crm_opp_id": str(opp.pk),
+                "source": "crm",
+            },
+        )
+        assert resp_get.status_code == 200
+        html_get = resp_get.content.decode("utf-8")
+        assert f'name="crm_opp_id" value="{opp.pk}"' in html_get
+        assert 'name="is_primary_driver"' in html_get
+
+        # POST creates linked Primary DriverChangeRequest
+        resp_post = client.post(
+            reverse("driver_requests:new"),
+            {
+                "medallion_no": "4D97",
+                "add_hack_license": ["6016706"],
+                "add_driver_name": ["John Switch"],
+                "remove_hack_license": [""],
+                "remove_driver_name": [""],
+                "add_timing": DriverChangeRequest.AddTiming.EARLIEST,
+                "remove_timing": "",
+                "mvr_payment_status": "",
+                "is_primary_driver": "1",
+                "crm_opp_id": str(opp.pk),
+                "notes": "Handoff from CRM",
+            },
+        )
+        assert resp_post.status_code == 302
+        req = DriverChangeRequest.objects.get(crm_opportunity=opp)
+        assert req.is_primary_driver is True
+        assert req.display_request_type == "Add Primary"
+
+        resp_dash = client.get(reverse("driver_requests:dashboard"), {"tab": "open"})
+        assert resp_dash.status_code == 200
+        dash_html = resp_dash.content.decode("utf-8")
+        assert "Add Primary" in dash_html
+        assert "CRM Deal" in dash_html
+
+        resp_csv = client.get(reverse("driver_requests:export"), {"tab": "open"})
+        assert resp_csv.status_code == 200
+        assert "Add Primary" in resp_csv.content.decode("utf-8")
+    finally:
+        _cleanup_driver_requests_mirror(seeded_pos_mirror)

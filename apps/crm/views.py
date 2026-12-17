@@ -44,6 +44,11 @@ from apps.crm.services import (
     lookup_driver_combined,
     lookup_medallion_details,
 )
+from apps.driver_requests.services import (
+    ensure_crm_primary_driver_request,
+    safe_reconcile_open_driver_requests,
+    sync_driver_request_ins_from_crm,
+)
 
 VALID_TABS = ("cases", "opportunities", "insurance_handoff", "contacts")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -230,7 +235,13 @@ def case_create(request):
                 },
             )
         invalidate_crm_cache()
-        messages.success(request, f"Created CRM return case for medallion {obj.medallion_no}.")
+        dr_created = False
+        if obj.is_confirmed_return:
+            _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
+        msg = f"Created CRM return case for medallion {obj.medallion_no}."
+        if dr_created:
+            msg += " Queued Remove Primary in Add / Remove Drivers."
+        messages.success(request, msg)
         return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
 
     return render(
@@ -261,6 +272,10 @@ def case_edit(request, pk: int):
     if form.is_valid():
         with transaction.atomic():
             obj = form.save(commit=False)
+            if not obj.is_confirmed_return:
+                obj.validated = False
+                obj.validated_at = None
+                obj.validated_by = None
             obj.updated_by = request.user
             obj.save()
             AuditLog.objects.create(
@@ -275,7 +290,13 @@ def case_edit(request, pk: int):
                 },
             )
         invalidate_crm_cache()
-        messages.success(request, f"Updated CRM case for medallion {obj.medallion_no}.")
+        dr_created = False
+        if obj.is_confirmed_return:
+            _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
+        msg = f"Updated CRM case for medallion {obj.medallion_no}."
+        if dr_created:
+            msg += " Queued Remove Primary in Add / Remove Drivers."
+        messages.success(request, msg)
         return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
 
     return render(
@@ -320,20 +341,42 @@ def case_mark_returned(request, pk: int):
             diff_json={"medallion_no": obj.medallion_no, "return_date": obj.return_date.isoformat()},
         )
     invalidate_crm_cache()
-    messages.success(request, f"Marked {obj.medallion_no} returned into Inventory.")
+    _, dr_created = ensure_crm_primary_driver_request(case=obj, actor=request.user)
+    msg = f"Marked {obj.medallion_no} returned into Inventory."
+    if dr_created:
+        msg += " Queued Remove Primary in Add / Remove Drivers."
+    messages.success(request, msg)
     next_filter = (request.POST.get("next_filter") or "inventory").strip().lower()
     next_q = (request.POST.get("next_q") or "").strip()
     return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter={next_filter}&q={next_q}")
 
 
-@crm_edit_required
+@crm_access_required
 @require_POST
 def case_toggle_validated(request, pk: int):
+    if not user_is_crm_admin(request.user):
+        return render(request, "403.html", status=403)
     with transaction.atomic():
         obj = get_object_or_404(CrmCase.objects.select_for_update(), pk=pk)
+        if not obj.is_confirmed_return:
+            return HttpResponse("Only confirmed returns can be validated by Admin.", status=400)
         obj.validated = not obj.validated
+        if obj.validated:
+            obj.validated_at = timezone.now()
+            obj.validated_by = request.user
+        else:
+            obj.validated_at = None
+            obj.validated_by = None
         obj.updated_by = request.user
-        obj.save(update_fields=["validated", "updated_by", "updated_at"])
+        obj.save(
+            update_fields=[
+                "validated",
+                "validated_at",
+                "validated_by",
+                "updated_by",
+                "updated_at",
+            ]
+        )
         AuditLog.objects.create(
             actor=request.user,
             module="crm",
@@ -383,6 +426,13 @@ def case_toggle_insurance_validated(request, pk: int):
                 "insurance_validated": obj.insurance_validated,
             },
         )
+        dr_obj, dr_reopened = sync_driver_request_ins_from_crm(
+            case=obj,
+            ins_done=obj.insurance_validated,
+            actor=request.user,
+        )
+    if dr_obj is not None and (dr_reopened or not dr_obj.is_completed):
+        safe_reconcile_open_driver_requests([dr_obj.pk])
     invalidate_crm_cache()
     messages.success(
         request,
@@ -437,7 +487,13 @@ def opportunity_create(request):
         return render(
             request,
             "crm/opportunity_form.html",
-            {"form": form, "is_edit": False, "opp_obj": None, "is_admin": user_is_crm_admin(request.user)},
+            {
+                "form": form,
+                "is_edit": False,
+                "opp_obj": None,
+                "is_admin": user_is_crm_admin(request.user),
+                "stage_lower": (form["stage"].value() or "").strip().lower(),
+            },
         )
 
     form = CrmOpportunityForm(request.POST)
@@ -464,13 +520,25 @@ def opportunity_create(request):
                 },
             )
         invalidate_crm_cache()
-        messages.success(request, f"Created opportunity for {obj.driver_name or obj.driver_hack or 'driver'}.")
+        dr_created = False
+        if obj.is_closed_won:
+            _, dr_created = ensure_crm_primary_driver_request(opportunity=obj, actor=request.user)
+        msg = f"Created opportunity for {obj.driver_name or obj.driver_hack or 'driver'}."
+        if dr_created:
+            msg += " Queued Add Primary in Add / Remove Drivers."
+        messages.success(request, msg)
         return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
 
     return render(
         request,
         "crm/opportunity_form.html",
-        {"form": form, "is_edit": False, "opp_obj": None, "is_admin": user_is_crm_admin(request.user)},
+        {
+            "form": form,
+            "is_edit": False,
+            "opp_obj": None,
+            "is_admin": user_is_crm_admin(request.user),
+            "stage_lower": (form["stage"].value() or "").strip().lower(),
+        },
         status=400,
     )
 
@@ -488,6 +556,7 @@ def opportunity_edit(request, pk: int):
                 "is_edit": True,
                 "opp_obj": opp_obj,
                 "is_admin": user_is_crm_admin(request.user),
+                "stage_lower": (form["stage"].value() or "").strip().lower(),
             },
         )
 
@@ -498,6 +567,10 @@ def opportunity_edit(request, pk: int):
             obj.updated_by = request.user
             if obj.is_closed_won and obj.close_date is None:
                 obj.close_date = eastern_today()
+            if not obj.is_closed_won:
+                obj.validated = False
+                obj.validated_at = None
+                obj.validated_by = None
             obj.save()
             AuditLog.objects.create(
                 actor=request.user,
@@ -511,7 +584,13 @@ def opportunity_edit(request, pk: int):
                 },
             )
         invalidate_crm_cache()
-        messages.success(request, f"Updated opportunity for {obj.driver_name or obj.driver_hack or 'driver'}.")
+        dr_created = False
+        if obj.is_closed_won:
+            _, dr_created = ensure_crm_primary_driver_request(opportunity=obj, actor=request.user)
+        msg = f"Updated opportunity for {obj.driver_name or obj.driver_hack or 'driver'}."
+        if dr_created:
+            msg += " Queued Add Primary in Add / Remove Drivers."
+        messages.success(request, msg)
         return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
 
     return render(
@@ -522,19 +601,41 @@ def opportunity_edit(request, pk: int):
             "is_edit": True,
             "opp_obj": opp_obj,
             "is_admin": user_is_crm_admin(request.user),
+            "stage_lower": (form["stage"].value() or "").strip().lower(),
         },
         status=400,
     )
 
 
-@crm_edit_required
+@crm_access_required
 @require_POST
 def opportunity_toggle_validated(request, pk: int):
+    if not user_is_crm_admin(request.user):
+        return render(request, "403.html", status=403)
     with transaction.atomic():
         obj = get_object_or_404(CrmOpportunity.objects.select_for_update(), pk=pk)
+        if not obj.is_closed_won:
+            return HttpResponse(
+                "Only Closed Won opportunities can be validated by Admin.",
+                status=400,
+            )
         obj.validated = not obj.validated
+        if obj.validated:
+            obj.validated_at = timezone.now()
+            obj.validated_by = request.user
+        else:
+            obj.validated_at = None
+            obj.validated_by = None
         obj.updated_by = request.user
-        obj.save(update_fields=["validated", "updated_by", "updated_at"])
+        obj.save(
+            update_fields=[
+                "validated",
+                "validated_at",
+                "validated_by",
+                "updated_by",
+                "updated_at",
+            ]
+        )
         AuditLog.objects.create(
             actor=request.user,
             module="crm",
@@ -585,6 +686,13 @@ def opportunity_toggle_insurance_validated(request, pk: int):
                 "insurance_validated": obj.insurance_validated,
             },
         )
+        dr_obj, dr_reopened = sync_driver_request_ins_from_crm(
+            opportunity=obj,
+            ins_done=obj.insurance_validated,
+            actor=request.user,
+        )
+    if dr_obj is not None and (dr_reopened or not dr_obj.is_completed):
+        safe_reconcile_open_driver_requests([dr_obj.pk])
     invalidate_crm_cache()
     messages.success(
         request,
@@ -617,6 +725,78 @@ def opportunity_delete(request, pk: int):
     invalidate_crm_cache()
     messages.success(request, f"Deleted CRM opportunity for {who}.")
     return redirect(f"{reverse('crm:dashboard')}?tab=opportunities&filter=all")
+
+
+@crm_edit_required
+@require_POST
+def insurance_handoff_queue_request(request, kind: str, pk: int):
+    """1-click POST action from Insurance Handoff to queue a Primary DriverChangeRequest."""
+    kind_low = (kind or "").strip().lower()
+    next_filter = (request.POST.get("next_filter") or "pending").strip().lower()
+    next_q = (request.POST.get("next_q") or "").strip()
+
+    if kind_low == "opportunity":
+        obj = get_object_or_404(CrmOpportunity, pk=pk)
+        if not obj.is_closed_won or not obj.medallion_no or not obj.driver_hack:
+            messages.error(
+                request,
+                "Medallion # and Hack License # are required on a Closed Won deal before queueing Add Primary.",
+            )
+        else:
+            dr_obj, created = ensure_crm_primary_driver_request(
+                opportunity=obj,
+                actor=request.user,
+                force_even_if_validated=False,
+            )
+            if created and dr_obj is not None:
+                messages.success(
+                    request,
+                    f"Queued Add Primary request #{dr_obj.pk} for medallion {obj.medallion_no}.",
+                )
+            elif dr_obj is not None:
+                messages.info(
+                    request,
+                    f"Add Primary request #{dr_obj.pk} is already active for medallion {obj.medallion_no}.",
+                )
+            else:
+                messages.info(
+                    request,
+                    f"Medallion {obj.medallion_no} is already insurance validated.",
+                )
+    elif kind_low == "case":
+        obj = get_object_or_404(CrmCase, pk=pk)
+        if not obj.is_confirmed_return or not obj.medallion_no or not obj.driver_hack:
+            messages.error(
+                request,
+                "Medallion # and Returning Driver Hack # are required on a confirmed return before queueing Remove Primary.",
+            )
+        else:
+            dr_obj, created = ensure_crm_primary_driver_request(
+                case=obj,
+                actor=request.user,
+                force_even_if_validated=False,
+            )
+            if created and dr_obj is not None:
+                messages.success(
+                    request,
+                    f"Queued Remove Primary request #{dr_obj.pk} for medallion {obj.medallion_no}.",
+                )
+            elif dr_obj is not None:
+                messages.info(
+                    request,
+                    f"Remove Primary request #{dr_obj.pk} is already active for medallion {obj.medallion_no}.",
+                )
+            else:
+                messages.info(
+                    request,
+                    f"Medallion {obj.medallion_no} is already insurance validated.",
+                )
+    else:
+        return HttpResponse("Invalid handoff kind.", status=400)
+
+    return redirect(
+        f"{reverse('crm:dashboard')}?tab=insurance_handoff&filter={next_filter}&q={next_q}"
+    )
 
 
 # ============================================================================

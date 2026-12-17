@@ -32,8 +32,19 @@
     <td class="px-3 py-2.5 align-top min-w-[240px]">
         <div class="flex items-center gap-1.5 flex-wrap mb-1.5">
             <span class="inline-flex px-2 py-0.5 rounded text-[11px] font-semibold border {% if req.request_type == 'ADD' %}bg-emerald-50 text-emerald-800 border-emerald-200{% elif req.request_type == 'REMOVE' %}bg-red-50 text-red-800 border-red-200{% else %}bg-indigo-50 text-indigo-800 border-indigo-200{% endif %}">
-                {{ req.get_request_type_display }}
+                {{ req.display_request_type }}
             </span>
+            {% if req.crm_opportunity_id %}
+                <a href="{% url 'crm:opportunity_edit' req.crm_opportunity_id %}"
+                   class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100">
+                    CRM Deal
+                </a>
+            {% elif req.crm_case_id %}
+                <a href="{% url 'crm:case_edit' req.crm_case_id %}"
+                   class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100">
+                    CRM Return
+                </a>
+            {% endif %}
             {% if req.all_items_synced_in_bekmans %}
                 <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
                     <span class="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>

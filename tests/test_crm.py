@@ -24,8 +24,13 @@ from apps.crm.models import (
     normalize_crm_hack,
     normalize_crm_medallion,
 )
-from apps.crm.services import build_insurance_handoff_board, lookup_tlc_license
-from apps.driver_requests.models import DriverChangeRequest
+from apps.crm.services import (
+    build_cases_board,
+    build_insurance_handoff_board,
+    build_opportunities_board,
+    lookup_tlc_license,
+)
+from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
 from apps.insurance.models import NotApprovedDriver
 
 
@@ -70,7 +75,15 @@ def test_crm_rbac_readonly_edit_unauthorized_settings_and_import(client, seeded_
     super_user = _make_crm_user("crm_super", "Admin", is_superuser=True)
 
     case = CrmCase.objects.create(medallion_no="1A32", driver_hack="5410001", contact_name="Marcus Alvarez")
+    confirmed_case = CrmCase.objects.create(
+        medallion_no="3C47",
+        driver_hack="5410003",
+        contact_name="David Mensah",
+        marked="Inventory",
+        return_date=eastern_today(),
+    )
     opp = CrmOpportunity.objects.create(driver_hack="5410002", driver_name="Priya Patel", stage="Closed Won", medallion_no="2B14")
+    open_opp = CrmOpportunity.objects.create(driver_hack="5410088", driver_name="Open Lead", stage="Open / Quoted")
 
     # Unauthorized user gets 403 across all CRM tabs, APIs, and CSV
     client.force_login(no_access)
@@ -92,28 +105,41 @@ def test_crm_rbac_readonly_edit_unauthorized_settings_and_import(client, seeded_
         assert "Read-Only Access" in html
     assert client.get(reverse("crm:export"), {"tab": "cases"}).status_code == 200
     assert client.get(reverse("crm:api_lookup_medallion"), {"medallion": "1A32"}).status_code == 200
-    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": case.pk})).status_code == 403
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 403
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp.pk})).status_code == 403
     assert client.post(reverse("crm:opportunity_toggle_insurance_validated", kwargs={"pk": opp.pk})).status_code == 403
     assert client.get(reverse("crm:case_create")).status_code == 403
     assert client.get(reverse("crm_settings:crm_settings")).status_code == 403
 
-    # Operations with CRM=EDIT can create/edit and toggle Validated + Insurance Validate, but blocked from Settings & Workbook Import
+    # Operations with CRM=EDIT can create/edit and toggle Insurance Validate,
+    # but is BLOCKED (403) from Admin-only Validated toggle, Settings & Workbook Import
     client.force_login(edit_user)
     assert client.get(reverse("crm:dashboard")).status_code == 200
-    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": case.pk})).status_code == 302
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 403
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp.pk})).status_code == 403
     assert client.post(reverse("crm:opportunity_toggle_insurance_validated", kwargs={"pk": opp.pk})).status_code == 302
-    case.refresh_from_db()
     opp.refresh_from_db()
-    assert case.validated is True
     assert opp.insurance_validated is True
     assert opp.insurance_validated_by == edit_user
     assert client.get(reverse("crm_settings:crm_settings")).status_code == 403
     assert client.get(reverse("crm:import_workbook")).status_code == 403
 
-    # Non-superuser Admin can manage CRM Settings, but Workbook Import stays Superuser-only
+    # Non-superuser Admin can validate ONLY eligible Confirmed Returns & Closed Won Opps + manage CRM Settings
     client.force_login(admin_user)
     assert client.get(reverse("crm_settings:crm_settings")).status_code == 200
     assert client.get(reverse("crm:import_workbook")).status_code == 403
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": case.pk})).status_code == 400
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": open_opp.pk})).status_code == 400
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": confirmed_case.pk})).status_code == 302
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp.pk})).status_code == 302
+    confirmed_case.refresh_from_db()
+    opp.refresh_from_db()
+    assert confirmed_case.validated is True
+    assert confirmed_case.validated_by == admin_user
+    assert confirmed_case.validated_at is not None
+    assert opp.validated is True
+    assert opp.validated_by == admin_user
+    assert opp.validated_at is not None
 
     # Superuser can access Workbook Import
     client.force_login(super_user)
@@ -513,6 +539,8 @@ def test_streaming_crm_workbook_importer_normalization_and_idempotency(tmp_path,
     assert CrmOpportunity.objects.count() == 2
     assert CrmCase.objects.count() == 1
     assert CrmContact.objects.count() == 1
+    # Workbook preloaders must never auto-generate DriverChangeRequests
+    assert DriverChangeRequest.objects.count() == 0
 
 
 # ============================================================================
@@ -558,3 +586,291 @@ def test_crm_normalization_helpers():
     assert normalize_crm_hack("nan") == ""
     assert normalize_crm_medallion("1.0E60") == "1E60"
     assert normalize_crm_medallion(" 2b14 ") == "2B14"
+
+
+@pytest.mark.django_db
+def test_opportunity_form_conditional_sections_and_clean(client):
+    edit_user = _make_crm_user("crm_stage_ui", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+
+    # New opportunity defaults to Open / Quoted -> both Closed Won Terms and Lost Reason are hidden
+    resp_new = client.get(reverse("crm:opportunity_create"))
+    assert resp_new.status_code == 200
+    html_new = resp_new.content.decode("utf-8")
+    assert 'id="opp-closed-won-section" class="pt-4 border-t border-slate-200 hidden"' in html_new
+    assert 'id="opp-lost-reason-group" class="hidden"' in html_new
+
+    opp_won = CrmOpportunity.objects.create(
+        driver_hack="5410010",
+        driver_name="Won Driver",
+        stage="Closed Won",
+        medallion_no="1A32",
+        close_date=eastern_today(),
+    )
+    resp_won = client.get(reverse("crm:opportunity_edit", kwargs={"pk": opp_won.pk}))
+    assert resp_won.status_code == 200
+    html_won = resp_won.content.decode("utf-8")
+    assert 'id="opp-closed-won-section" class="pt-4 border-t border-slate-200 "' in html_won
+    assert 'id="opp-lost-reason-group" class="hidden"' in html_won
+
+    opp_lost = CrmOpportunity.objects.create(
+        driver_hack="5410011",
+        driver_name="Lost Driver",
+        stage="Closed Lost",
+        lost_reason="Price",
+        close_date=eastern_today(),
+    )
+    resp_lost = client.get(reverse("crm:opportunity_edit", kwargs={"pk": opp_lost.pk}))
+    assert resp_lost.status_code == 200
+    html_lost = resp_lost.content.decode("utf-8")
+    assert 'id="opp-closed-won-section" class="pt-4 border-t border-slate-200 hidden"' in html_lost
+    assert 'id="opp-lost-reason-group" class=""' in html_lost
+
+    # Form clean() clears lost_reason when stage is not Closed Lost
+    form_open = CrmOpportunityForm(
+        data={
+            "driver_hack": "5410012",
+            "driver_name": "Quoted Lead",
+            "stage": "Open / Quoted",
+            "lost_reason": "Price",
+        }
+    )
+    assert form_open.is_valid(), form_open.errors
+    assert form_open.cleaned_data["lost_reason"] == ""
+
+    form_lost = CrmOpportunityForm(
+        data={
+            "driver_hack": "5410013",
+            "driver_name": "Lost Lead",
+            "stage": "Closed Lost",
+            "lost_reason": "Price",
+        }
+    )
+    assert form_lost.is_valid(), form_lost.errors
+    assert form_lost.cleaned_data["lost_reason"] == "Price"
+
+
+@pytest.mark.django_db
+def test_admin_validation_scope_and_confirmed_return_definition(client):
+    admin_user = _make_crm_user("crm_val_admin", "Admin", modules={"crm": ACCESS_EDIT})
+    edit_user = _make_crm_user("crm_val_ops", "Operations", modules={"crm": ACCESS_EDIT})
+    today = eastern_today()
+
+    # Cases: Scheduled & Unavailable (no return_date) are NOT confirmed returns
+    c_sched = CrmCase.objects.create(medallion_no="1A32", marked="Scheduled")
+    c_unavail = CrmCase.objects.create(medallion_no="2B14", marked="Unavailable", return_date=None)
+    c_inv = CrmCase.objects.create(medallion_no="3C47", marked="Inventory", return_date=today)
+    c_ret_owner = CrmCase.objects.create(medallion_no="4D97", marked="Medallion Returned to Owner")
+    c_unavail_dated = CrmCase.objects.create(medallion_no="5E10", marked="Unavailable", return_date=today)
+
+    assert c_sched.is_confirmed_return is False
+    assert c_unavail.is_confirmed_return is False
+    assert c_inv.is_confirmed_return is True
+    assert c_ret_owner.is_confirmed_return is True
+    assert c_unavail_dated.is_confirmed_return is True
+
+    # Opportunities: only Closed Won counts in unvalidated KPI/filter
+    opp_open = CrmOpportunity.objects.create(driver_name="Open", stage="Open / Quoted")
+    opp_lost = CrmOpportunity.objects.create(driver_name="Lost", stage="Closed Lost", lost_reason="Price")
+    opp_won = CrmOpportunity.objects.create(driver_name="Won", stage="Closed Won", medallion_no="3C47", driver_hack="5410001")
+
+    cases_board = build_cases_board(filter_mode="unvalidated")
+    assert cases_board["kpis"]["unvalidated_count"] == 3
+    case_ids = {r["id"] for r in cases_board["rows"]}
+    assert case_ids == {c_inv.pk, c_ret_owner.pk, c_unavail_dated.pk}
+
+    opps_board = build_opportunities_board(filter_mode="unvalidated")
+    assert opps_board["kpis"]["unvalidated_count"] == 1
+    assert [r["id"] for r in opps_board["rows"]] == [opp_won.pk]
+
+    handoff = build_insurance_handoff_board(filter_mode="all")
+    handoff_case_ids = {r["id"] for r in handoff["rows"] if r["kind"] == "case"}
+    assert c_unavail.pk not in handoff_case_ids
+    assert c_sched.pk not in handoff_case_ids
+    assert handoff_case_ids == {c_inv.pk, c_ret_owner.pk, c_unavail_dated.pk}
+
+    # Operations user sees Read-Only "Pending Admin" instead of Validate button
+    client.force_login(edit_user)
+    resp_ops_opp = client.get(reverse("crm:dashboard"), {"tab": "opportunities", "filter": "all"})
+    assert "Pending Admin" in resp_ops_opp.content.decode("utf-8")
+    assert reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}) not in resp_ops_opp.content.decode("utf-8")
+
+    # Admin gets 400 on ineligible rows and 302 on eligible rows
+    client.force_login(admin_user)
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": c_unavail.pk})).status_code == 400
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_open.pk})).status_code == 400
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_lost.pk})).status_code == 400
+    assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk})).status_code == 302
+    opp_won.refresh_from_db()
+    assert opp_won.validated is True
+
+    # Moving Closed Won back to Open / Quoted clears validated
+    resp_edit = client.post(
+        reverse("crm:opportunity_edit", kwargs={"pk": opp_won.pk}),
+        {
+            "driver_hack": "5410001",
+            "driver_name": "Won",
+            "stage": "Open / Quoted",
+            "medallion_no": "3C47",
+        },
+    )
+    assert resp_edit.status_code == 302
+    opp_won.refresh_from_db()
+    assert opp_won.validated is False
+    assert opp_won.validated_by is None
+
+
+@pytest.mark.django_db
+def test_crm_primary_driver_request_auto_queue_and_bidirectional_ins_sync(client, seeded_pos_mirror):
+    ops_user = _make_crm_user(
+        "crm_dr_sync_ops",
+        "Operations",
+        modules={"crm": ACCESS_EDIT, "driver_requests": ACCESS_EDIT},
+    )
+    client.force_login(ops_user)
+
+    # 1. Creating an Open opp does NOT create a DriverChangeRequest
+    resp_open = client.post(
+        reverse("crm:opportunity_create"),
+        {
+            "driver_hack": "5410007",
+            "driver_name": "Carlos Mendoza",
+            "stage": "Open / Quoted",
+            "medallion_no": "",
+        },
+    )
+    assert resp_open.status_code == 302
+    opp = CrmOpportunity.objects.get(driver_hack="5410007")
+    assert DriverChangeRequest.objects.count() == 0
+
+    # 2. Moving to Closed Won WITHOUT medallion_no skips gracefully (no crash)
+    resp_won_no_med = client.post(
+        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
+        {
+            "driver_hack": "5410007",
+            "driver_name": "Carlos Mendoza",
+            "stage": "Closed Won",
+            "medallion_no": "",
+        },
+    )
+    assert resp_won_no_med.status_code == 302
+    assert DriverChangeRequest.objects.count() == 0
+
+    # 3. Filling medallion_no on Closed Won auto-creates Add Primary request
+    resp_won = client.post(
+        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
+        {
+            "driver_hack": "5410007",
+            "driver_name": "Carlos Mendoza",
+            "stage": "Closed Won",
+            "medallion_no": "2B14",
+        },
+    )
+    assert resp_won.status_code == 302
+    dr_add = DriverChangeRequest.objects.get(crm_opportunity=opp)
+    assert dr_add.is_primary_driver is True
+    assert dr_add.request_type == DriverChangeRequest.RequestType.ADD
+    assert dr_add.display_request_type == "Add Primary"
+    assert dr_add.add_timing == DriverChangeRequest.AddTiming.EARLIEST
+    assert dr_add.mvr_payment_status == ""
+    assert dr_add.medallion_no == "2B14"
+    add_item = dr_add.items.get()
+    assert add_item.action == DriverChangeItem.Action.ADD
+    assert add_item.hack_license == "5410007"
+
+    # Re-saving Closed Won opp is idempotent (no duplicate request)
+    client.post(
+        reverse("crm:opportunity_edit", kwargs={"pk": opp.pk}),
+        {
+            "driver_hack": "5410007",
+            "driver_name": "Carlos Mendoza",
+            "stage": "Closed Won",
+            "medallion_no": "2B14",
+        },
+    )
+    assert DriverChangeRequest.objects.filter(crm_opportunity=opp).count() == 1
+
+    # 4. Toggling INS in Add/Remove Drivers syncs insurance_validated on CrmOpportunity & invalidates CRM cache
+    handoff_before = build_insurance_handoff_board(filter_mode="pending")
+    assert any(r["kind"] == "opportunity" and r["id"] == opp.pk for r in handoff_before["rows"])
+
+    resp_ins_on = client.post(
+        reverse("driver_requests:toggle_step", kwargs={"pk": dr_add.pk, "step": "ins"}),
+        {"value": "1", "tab": "open"},
+    )
+    assert resp_ins_on.status_code == 302
+    opp.refresh_from_db()
+    dr_add.refresh_from_db()
+    assert dr_add.ins_done is True
+    assert opp.insurance_validated is True
+    assert opp.insurance_validated_by == ops_user
+
+    handoff_after = build_insurance_handoff_board(filter_mode="pending")
+    assert not any(r["kind"] == "opportunity" and r["id"] == opp.pk for r in handoff_after["rows"])
+
+    # 5. Scheduled case -> Mark Returned auto-creates Remove Primary request
+    case_sched = CrmCase.objects.create(
+        medallion_no="2B14",
+        driver_hack="5410002",
+        contact_name="Priya Patel",
+        marked="Scheduled",
+    )
+    assert DriverChangeRequest.objects.filter(crm_case=case_sched).count() == 0
+
+    resp_ret = client.post(
+        reverse("crm:case_mark_returned", kwargs={"pk": case_sched.pk}),
+        {"next_filter": "inventory"},
+    )
+    assert resp_ret.status_code == 302
+    dr_rem = DriverChangeRequest.objects.get(crm_case=case_sched)
+    assert dr_rem.is_primary_driver is True
+    assert dr_rem.request_type == DriverChangeRequest.RequestType.REMOVE
+    assert dr_rem.display_request_type == "Remove Primary"
+    assert dr_rem.remove_timing == DriverChangeRequest.RemoveTiming.IMMEDIATE
+    assert dr_rem.mvr_payment_status == DriverChangeRequest.MvrPaymentStatus.NO_CHARGE
+    rem_item = dr_rem.items.get()
+    assert rem_item.action == DriverChangeItem.Action.REMOVE
+    assert rem_item.hack_license == "5410002"
+
+    # 6. Toggling Validate Insurance in CRM syncs ins_done on linked DriverChangeRequest
+    resp_crm_ins = client.post(
+        reverse("crm:case_toggle_insurance_validated", kwargs={"pk": case_sched.pk}),
+        {"next_tab": "insurance_handoff", "next_filter": "pending"},
+    )
+    assert resp_crm_ins.status_code == 302
+    case_sched.refresh_from_db()
+    dr_rem.refresh_from_db()
+    assert case_sched.insurance_validated is True
+    assert dr_rem.ins_done is True
+    assert dr_rem.ins_done_by == ops_user
+
+    # Undo in CRM clears ins_done on linked DriverChangeRequest
+    client.post(
+        reverse("crm:case_toggle_insurance_validated", kwargs={"pk": case_sched.pk}),
+        {"next_tab": "insurance_handoff", "next_filter": "validated"},
+    )
+    dr_rem.refresh_from_db()
+    assert dr_rem.ins_done is False
+
+    # 7. Historical / unlinked Confirmed Return can be queued manually with 1 click on Insurance Handoff
+    legacy_case = CrmCase.objects.create(
+        medallion_no="1A32",
+        driver_hack="5410001",
+        contact_name="Marcus Alvarez",
+        marked="Inventory",
+        return_date=eastern_today(),
+    )
+    assert DriverChangeRequest.objects.filter(crm_case=legacy_case).count() == 0
+
+    resp_queue = client.post(
+        reverse("crm:insurance_handoff_queue_request", kwargs={"kind": "case", "pk": legacy_case.pk}),
+        {"next_filter": "pending"},
+    )
+    assert resp_queue.status_code == 302
+    assert DriverChangeRequest.objects.filter(crm_case=legacy_case, is_primary_driver=True).count() == 1
+    # Re-posting does not create a duplicate
+    client.post(
+        reverse("crm:insurance_handoff_queue_request", kwargs={"kind": "case", "pk": legacy_case.pk}),
+        {"next_filter": "pending"},
+    )
+    assert DriverChangeRequest.objects.filter(crm_case=legacy_case).count() == 1

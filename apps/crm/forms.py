@@ -195,6 +195,13 @@ class CrmOpportunityForm(forms.ModelForm):
             "data-autofield-group": "crm-opp-med",
         })
 
+    def clean(self):
+        cleaned_data = super().clean()
+        stage_low = (cleaned_data.get("stage") or "").strip().lower()
+        if stage_low != "closed lost":
+            cleaned_data["lost_reason"] = ""
+        return cleaned_data
+
 
 class CrmContactForm(forms.ModelForm):
     lead_source = forms.ChoiceField(required=False, widget=forms.Select(attrs={"class": SELECT_CLS}))
