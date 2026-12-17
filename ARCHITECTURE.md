@@ -17,7 +17,7 @@
 5. `balances` (`apps/balances/`, `/ops/balances/`) — Weekly driver balances & collections
 6. `check_ins` (`apps/check_ins/`, `/ops/check-ins/`) — Driver check-ins & declined-driver alerts
 7. `driver_requests` (`apps/driver_requests/`, `/ops/driver-requests/`) — Add/Remove Drivers, Bekman's Rate Card & Curb SOAP (`Read_CabDrivers`) fleet reconciliation (`CURB_IGNORED_DRIVER_IDS = {"111333"}`)
-8. `sms` (`apps/sms/`, `/ops/sms/`) — JustCall SMS dispatch, MMS (`media_url`), scheduled send-time fleet refresh, daily automation rules, and Driver Email (`drive@qmltaxi.com`, MIME CID inline images)
+8. `sms` (`apps/sms/`, `/ops/sms/`) — JustCall SMS dispatch, MMS (`media_url`, `3` seg-equiv), atomic `select_for_update(skip_locked=True)` `SENDING` queue claiming, default phone deduplication + 24h `(phone, body_hash)` duplicate guard, GSM-7 sanitization + `max_segments_per_job`/`daily_segment_cap` caps, Admin stuck-`SENDING` recovery (`/ops/sms/batch/<pk>/resolve-stuck/`), scheduled send-time fleet refresh, daily automation rules, and Driver Email (`drive@qmltaxi.com`, MIME CID inline images)
 9. `insurance_ops` (`apps/insurance/`, `/ops/insurance/`) — Surcharges, WC MOD 1-driver exemptions (`EXEMPTION_VIOLATION` on `>=2` active drivers), DDC List, Not Approved Drivers, Bekman's Accidents (`pos_accidents`), and Peter's Watch List
 10. `crm` (`apps/crm/`, `/ops/crm/`) — 6-tab CRM (`Returns & Inventory`, `Return History`, `Opportunities`, `Price Management`, `Insurance Handoff`, `Contacts`), stage-gated Opportunities, manager validation queues, and TLC Open Data (`jb3k-j3gp`)
 
@@ -39,6 +39,6 @@
 
 ## 5. Key Management Commands
 - **Sync & Cache:** `sync_mirror_downstream`, `init_roles`
-- **Workers & Alerts:** `process_sms_queue`, `process_email_queue`, `run_daily_sms_automations`, `check_notifications`, `run_contract_alerts`, `create_weekly_balances`
+- **Workers & Alerts:** `process_sms_queue`, `process_email_queue`, `run_daily_sms_automations`, `check_notifications`, `run_contract_alerts`, `create_weekly_balances` (`deploy/` tracks `fleet2-sms-worker.{service,timer}` via `/tmp/fleet2_sms_worker.lock` and `fleet2-email-worker.{service,timer}` via `/tmp/fleet2_email_worker.lock`, every `30s` with `flock -n` as the sole queue drainers — no Gunicorn background subprocess spawning)
 - **Curb & Bekman's:** `sync_curb_driver_requests`, `reconcile_fleet_curb`, `sync_tif_trips`, `sync_csuite_curb_payments`, `lock_csuite_weeks`, `sync_bekmans_accidents`
 - **Workbook Preloaders (Superuser/CLI):** `import_csuite_workbook`, `import_tif_workbook`, `import_insurance_workbook`, `import_wc_workbook`, `import_hack_ups_workbook`, `import_crm_workbook`

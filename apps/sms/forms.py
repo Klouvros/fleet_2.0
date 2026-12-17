@@ -1,7 +1,7 @@
 from django import forms
 
 from apps.sms.models import MAX_SMS_LENGTH, InlineImagePosition, SmsAutomationRule
-from apps.sms.services import clean_email, clean_phone
+from apps.sms.services import clean_email, clean_phone, sanitize_sms_gsm7
 
 
 def _hour_choices() -> list[tuple[int, str]]:
@@ -32,6 +32,12 @@ class JustCallSettingsForm(forms.Form):
     )
     from_number = forms.CharField(max_length=25, required=False)
     pacing_ms = forms.IntegerField(min_value=500, max_value=5000, initial=1100)
+    max_segments_per_job = forms.IntegerField(
+        min_value=1, max_value=50000, required=False, initial=1200
+    )
+    daily_segment_cap = forms.IntegerField(
+        min_value=1, max_value=100000, required=False, initial=1500
+    )
     daily_automation_enabled = forms.BooleanField(required=False)
     daily_trigger_hour = forms.TypedChoiceField(
         choices=_hour_choices(),
@@ -59,7 +65,7 @@ class SmsTemplateForm(forms.Form):
         return (self.cleaned_data.get("title") or "").strip()
 
     def clean_body(self) -> str:
-        body = (self.cleaned_data.get("body") or "").strip()
+        body = sanitize_sms_gsm7(self.cleaned_data.get("body")).strip()
         if not body:
             raise forms.ValidationError("Message body is required.")
         return body
@@ -76,7 +82,7 @@ class SmsAutomationRuleForm(forms.Form):
         return (self.cleaned_data.get("title") or "").strip()
 
     def clean_template_body(self) -> str:
-        body = (self.cleaned_data.get("template_body") or "").strip()
+        body = sanitize_sms_gsm7(self.cleaned_data.get("template_body")).strip()
         if not body:
             raise forms.ValidationError("Message template body is required.")
         return body
@@ -93,7 +99,7 @@ class DirectSmsForm(forms.Form):
         return cleaned
 
     def clean_message(self) -> str:
-        msg = (self.cleaned_data.get("message") or "").strip()
+        msg = sanitize_sms_gsm7(self.cleaned_data.get("message")).strip()
         if not msg:
             raise forms.ValidationError("Message text is required.")
         return msg

@@ -1,9 +1,5 @@
 import csv
 import json
-import os
-import shutil
-import subprocess
-import sys
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
@@ -11,7 +7,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Count, F, Q
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -42,6 +38,7 @@ from apps.sms.forms import (
 )
 from apps.sms.models import (
     MAX_SMS_LENGTH,
+    STUCK_SENDING_MINUTES,
     DriverEmailSettings,
     EmailCampaign,
     EmailRecipientLog,
@@ -65,8 +62,12 @@ from apps.sms.services import (
     call_justcall_api,
     clean_email,
     clean_phone,
+    compute_sms_body_hash,
+    estimate_sms_segments,
     get_active_fleet_sms_drivers,
+    get_sms_segments_sent_today,
     get_upcoming_due_drivers,
+    has_recent_duplicate_sms,
     parse_eastern_schedule_datetime,
     parse_pasted_tokens,
     preview_daily_automations,
@@ -74,6 +75,7 @@ from apps.sms.services import (
     resolve_sms_template,
     run_daily_automations,
     sanitize_csv_cell,
+    sanitize_sms_gsm7,
     save_uploaded_mms_files,
 )
 
@@ -134,64 +136,6 @@ def sms_media_public_view(request, token):
     response["Cache-Control"] = "public, max-age=86400"
     response["X-Content-Type-Options"] = "nosniff"
     return response
-
-
-def _spawn_background_sms_worker() -> None:
-    """
-    Spawn a detached process_sms_queue runner so Gunicorn returns immediately.
-    Skipped automatically during pytest (IS_TESTING=True).
-    """
-    if getattr(settings, "IS_TESTING", False):
-        return
-    manage_py = str(settings.BASE_DIR / "manage.py")
-    cmd = [sys.executable, manage_py, "process_sms_queue"]
-    try:
-        if os.name != "nt" and shutil.which("flock"):
-            full_cmd = ["flock", "-n", "/tmp/fleet2_sms_queue.lock"] + cmd
-            subprocess.Popen(
-                full_cmd,
-                cwd=str(settings.BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        else:
-            subprocess.Popen(
-                cmd,
-                cwd=str(settings.BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    except OSError:
-        # Scheduled process_sms_queue timer will still pick up the queued job safely
-        pass
-
-
-def _spawn_background_email_worker() -> None:
-    """Spawn a detached process_email_queue runner so Gunicorn returns immediately."""
-    if getattr(settings, "IS_TESTING", False):
-        return
-    manage_py = str(settings.BASE_DIR / "manage.py")
-    cmd = [sys.executable, manage_py, "process_email_queue"]
-    try:
-        if os.name != "nt" and shutil.which("flock"):
-            full_cmd = ["flock", "-n", "/tmp/fleet2_email_queue.lock"] + cmd
-            subprocess.Popen(
-                full_cmd,
-                cwd=str(settings.BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        else:
-            subprocess.Popen(
-                cmd,
-                cwd=str(settings.BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    except OSError:
-        pass
 
 
 def _describe_audience_spec(spec: dict | None) -> str:
@@ -343,6 +287,22 @@ def _recent_batch_jobs_context():
     jobs = list(
         SmsBatchJob.objects.select_related("created_by").order_by("-created_at", "-id")[:15]
     )
+    stuck_by_job: dict[int, int] = {}
+    if jobs:
+        cutoff = timezone.now() - timedelta(minutes=STUCK_SENDING_MINUTES)
+        job_ids = [j.pk for j in jobs]
+        for row in (
+            SmsBatchRecipient.objects.filter(
+                job_id__in=job_ids,
+                status=SmsBatchRecipient.Status.SENDING,
+            )
+            .filter(Q(claimed_at__lte=cutoff) | Q(claimed_at__isnull=True))
+            .values("job_id")
+            .annotate(cnt=Count("id"))
+        ):
+            stuck_by_job[row["job_id"]] = int(row["cnt"] or 0)
+    for j in jobs:
+        j.stuck_sending_count = stuck_by_job.get(j.pk, 0)
     has_active_jobs = any(j.is_active for j in jobs)
     return {"batch_jobs": jobs, "has_active_jobs": has_active_jobs}
 
@@ -393,6 +353,7 @@ def dashboard(request):
         "inline_image_positions": InlineImagePosition.choices,
         "default_preview_email": (request.user.email or "").strip(),
         "max_sms_length": MAX_SMS_LENGTH,
+        "sms_segments_today": get_sms_segments_sent_today(),
         "active_jobs_count": active_sms_count + active_email_count,
         "scheduled_count": scheduled_sms_count + scheduled_email_count,
         "lease_type_choices": ("DOV", "WKLY", "MANAGER", "MOD"),
@@ -728,12 +689,18 @@ def resolve_recipients(request):
     raw_mode = (
         request.GET.get("audience_mode") or request.GET.get("mode") or "lookup"
     ).strip().lower()
+    allow_duplicate_phones = (
+        request.GET.get("allow_duplicate_phones") or ""
+    ).strip().lower() in ("1", "true", "on", "yes")
+    dedupe_by_phone = not allow_duplicate_phones
     is_all_fleet = raw_mode in ("all_fleet", "fleet", "entire_fleet")
 
     if is_all_fleet:
-        audience_spec = {"mode": "entire_fleet"}
+        audience_spec = {"mode": "entire_fleet", "dedupe_by_phone": dedupe_by_phone}
         resolved_mode = "all_fleet"
-        res = resolve_audience_recipients(audience_spec, channel=channel)
+        res = resolve_audience_recipients(
+            audience_spec, channel=channel, dedupe_by_phone=dedupe_by_phone
+        )
     else:
         resolved_mode = raw_mode if raw_mode in ("lease_type", "wav_only", "medallions", "drivers", "inspection_filter") else "lookup"
         raw_tokens = (
@@ -807,6 +774,7 @@ def resolve_recipients(request):
             "due_filter": due_filter,
             "unpaid_only": unpaid_only,
             "wav_only": wav_only,
+            "dedupe_by_phone": dedupe_by_phone,
         }
         if raw_mode == "medallions":
             audience_spec["medallions"] = tokens
@@ -815,7 +783,9 @@ def resolve_recipients(request):
         elif tokens:
             audience_spec["tokens"] = tokens
 
-        res = resolve_audience_recipients(audience_spec, channel=channel)
+        res = resolve_audience_recipients(
+            audience_spec, channel=channel, dedupe_by_phone=dedupe_by_phone
+        )
 
     def _serialize(row: dict) -> dict:
         return {
@@ -847,6 +817,8 @@ def resolve_recipients(request):
             "missing_email": missing_serialized if channel == "email" else [],
             "audience_spec": audience_spec,
             "live_count": res["total_matched"],
+            "dedupe_by_phone": dedupe_by_phone,
+            "collapsed_duplicate_phones": res.get("collapsed_duplicate_phones", 0),
         }
     )
 
@@ -855,7 +827,9 @@ def resolve_recipients(request):
 @require_POST
 def batch_create(request):
     """Queue (or schedule) a new SmsBatchJob + SmsBatchRecipients."""
-    message_template = (request.POST.get("message_template") or "").strip()
+    message_template = sanitize_sms_gsm7(
+        request.POST.get("message_template") or ""
+    ).strip()
     label = (request.POST.get("label") or "").strip()[:150] or "Custom Batch"
     raw_recipients_json = (request.POST.get("recipients_json") or "").strip()
     raw_audience_spec_json = (request.POST.get("audience_spec_json") or "").strip()
@@ -866,6 +840,10 @@ def batch_create(request):
         "on",
         "yes",
     )
+    allow_duplicate_phones = (
+        request.POST.get("allow_duplicate_phones") or ""
+    ).strip().lower() in ("1", "true", "on", "yes")
+    dedupe_by_phone = not allow_duplicate_phones
 
     if not message_template:
         messages.error(request, "SMS message text is required.")
@@ -892,6 +870,8 @@ def batch_create(request):
                 audience_spec = parsed_spec
         except json.JSONDecodeError:
             audience_spec = {}
+    if audience_spec:
+        audience_spec["dedupe_by_phone"] = dedupe_by_phone
 
     try:
         parsed_recipients = json.loads(raw_recipients_json) if raw_recipients_json else []
@@ -905,9 +885,9 @@ def batch_create(request):
         and refresh_at_send
         and audience_spec
     ):
-        parsed_recipients = resolve_audience_recipients(audience_spec, channel="sms")[
-            "recipients"
-        ]
+        parsed_recipients = resolve_audience_recipients(
+            audience_spec, channel="sms", dedupe_by_phone=dedupe_by_phone
+        )["recipients"]
 
     if not isinstance(parsed_recipients, list) or not parsed_recipients:
         if not (scheduled_dt is not None and refresh_at_send and audience_spec):
@@ -927,8 +907,10 @@ def batch_create(request):
         messages.error(request, str(exc))
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
+    has_mms = bool(media_urls)
     recipient_objs: list[SmsBatchRecipient] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_keys: set = set()
+    estimated_segments = 0
     for item in parsed_recipients:
         if not isinstance(item, dict):
             continue
@@ -936,12 +918,14 @@ def batch_create(request):
         if not phone:
             continue
         med = (item.get("medallion") or item.get("medallion_no") or "").strip().upper()[:20]
-        pair_key = (med, phone)
-        if pair_key in seen_pairs:
+        dedup_token = phone if dedupe_by_phone else (med, phone)
+        if dedup_token in seen_keys:
             continue
-        seen_pairs.add(pair_key)
+        seen_keys.add(dedup_token)
 
-        rendered = resolve_sms_template(message_template, item)[:MAX_SMS_LENGTH]
+        rendered = sanitize_sms_gsm7(resolve_sms_template(message_template, item)).strip()[:MAX_SMS_LENGTH]
+        seg_cnt = estimate_sms_segments(rendered, has_mms=has_mms)["segments"] or 1
+        estimated_segments += seg_cnt
         recipient_objs.append(
             SmsBatchRecipient(
                 medallion_no=med,
@@ -949,6 +933,8 @@ def batch_create(request):
                 driver_name=(item.get("full_name") or item.get("name") or "").strip()[:150],
                 phone=phone,
                 rendered_body=rendered,
+                body_hash=compute_sms_body_hash(rendered),
+                segment_count=seg_cnt,
                 media_urls=media_urls,
             )
         )
@@ -957,6 +943,28 @@ def batch_create(request):
     if not recipient_objs and not (is_scheduled and refresh_at_send and audience_spec):
         messages.error(request, "No recipients with valid phone numbers were selected.")
         return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+    config = JustCallSettings.get_solo()
+    max_per_job = int(config.max_segments_per_job or 1200)
+    daily_cap = int(config.daily_segment_cap or 1500)
+    if estimated_segments > max_per_job:
+        messages.error(
+            request,
+            f"Blocked: batch requires ~{estimated_segments} segments, exceeding the "
+            f"per-job cap of {max_per_job} segments (configurable in JustCall Settings).",
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+    if not is_scheduled:
+        used_today = get_sms_segments_sent_today()
+        if used_today + estimated_segments > daily_cap:
+            remaining = max(0, daily_cap - used_today)
+            messages.error(
+                request,
+                f"Blocked: batch requires ~{estimated_segments} segments, exceeding the "
+                f"daily segment cap ({used_today}/{daily_cap} used today, {remaining} remaining).",
+            )
+            return redirect(reverse("sms:dashboard") + "?tab=batch")
 
     with transaction.atomic():
         job = SmsBatchJob.objects.create(
@@ -967,8 +975,10 @@ def batch_create(request):
             status=SmsBatchJob.Status.SCHEDULED if is_scheduled else SmsBatchJob.Status.QUEUED,
             scheduled_for=scheduled_dt,
             refresh_recipients_at_send=bool(refresh_at_send),
+            dedupe_by_phone=dedupe_by_phone,
             audience_spec=audience_spec,
             total_count=len(recipient_objs),
+            estimated_segments=estimated_segments,
             created_by=request.user,
         )
         for rec in recipient_objs:
@@ -984,6 +994,8 @@ def batch_create(request):
             diff_json={
                 "label": job.label,
                 "total_count": job.total_count,
+                "estimated_segments": job.estimated_segments,
+                "dedupe_by_phone": job.dedupe_by_phone,
                 "has_mms": bool(media_urls),
                 "scheduled_for": job.scheduled_for.isoformat() if job.scheduled_for else None,
                 "refresh_recipients_at_send": job.refresh_recipients_at_send,
@@ -999,12 +1011,11 @@ def batch_create(request):
         )
         return redirect(reverse("sms:dashboard") + "?tab=scheduled")
 
-    _spawn_background_sms_worker()
-
     messages.success(
         request,
         f"Queued SMS batch #{job.pk} ({job.label}) for {job.total_count} recipient"
-        f"{'s' if job.total_count != 1 else ''}.",
+        f"{'s' if job.total_count != 1 else ''} (~{job.estimated_segments} est. segments). "
+        "The background worker will dispatch shortly.",
     )
     return redirect(reverse("sms:dashboard") + "?tab=batch")
 
@@ -1015,6 +1026,7 @@ def batch_jobs_partial(request):
     """HTMX polling partial for the Live Batch Jobs panel."""
     ctx = _recent_batch_jobs_context()
     ctx["can_write"] = user_can_write_sms(request.user)
+    ctx["is_admin"] = user_is_sms_admin(request.user)
     return render(request, "sms/_batch_jobs_panel.html", ctx)
 
 
@@ -1118,6 +1130,31 @@ def batch_retry_failed(request, pk: int):
         messages.error(request, f"Batch #{orig_job.pk} has no failed recipients to retry.")
         return redirect(reverse("sms:dashboard") + "?tab=batch")
 
+    est_segs = 0
+    retry_rows: list[tuple[SmsBatchRecipient, str, str, int]] = []
+    for r in failed_recipients:
+        clean_body = sanitize_sms_gsm7(r.rendered_body).strip()[:MAX_SMS_LENGTH]
+        seg_cnt = estimate_sms_segments(clean_body, has_mms=bool(r.media_urls))["segments"] or 1
+        est_segs += seg_cnt
+        retry_rows.append((r, clean_body, compute_sms_body_hash(clean_body), seg_cnt))
+
+    config = JustCallSettings.get_solo()
+    max_per_job = int(config.max_segments_per_job or 1200)
+    daily_cap = int(config.daily_segment_cap or 1500)
+    if est_segs > max_per_job:
+        messages.error(
+            request,
+            f"Blocked: retry batch requires ~{est_segs} segments, exceeding per-job cap ({max_per_job}).",
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+    used_today = get_sms_segments_sent_today()
+    if used_today + est_segs > daily_cap:
+        messages.error(
+            request,
+            f"Blocked: retry batch requires ~{est_segs} segments, exceeding daily cap ({used_today}/{daily_cap}).",
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=batch")
+
     retry_label = f"Retry: {orig_job.label}"[:150]
     with transaction.atomic():
         new_job = SmsBatchJob.objects.create(
@@ -1125,8 +1162,10 @@ def batch_retry_failed(request, pk: int):
             source=orig_job.source,
             message_template=orig_job.message_template,
             media_urls=orig_job.media_urls,
+            dedupe_by_phone=orig_job.dedupe_by_phone,
             status=SmsBatchJob.Status.QUEUED,
             total_count=len(failed_recipients),
+            estimated_segments=est_segs,
             created_by=request.user,
         )
         SmsBatchRecipient.objects.bulk_create(
@@ -1137,11 +1176,13 @@ def batch_retry_failed(request, pk: int):
                     hack_license=r.hack_license,
                     driver_name=r.driver_name,
                     phone=r.phone,
-                    rendered_body=r.rendered_body,
+                    rendered_body=clean_body,
+                    body_hash=bhash,
+                    segment_count=seg_cnt,
                     media_urls=r.media_urls,
                     dedup_key=r.dedup_key,
                 )
-                for r in failed_recipients
+                for r, clean_body, bhash, seg_cnt in retry_rows
             ]
         )
         AuditLog.objects.create(
@@ -1152,15 +1193,109 @@ def batch_retry_failed(request, pk: int):
             diff_json={
                 "original_job_id": orig_job.pk,
                 "retry_count": new_job.total_count,
+                "estimated_segments": est_segs,
             },
         )
-
-    _spawn_background_sms_worker()
 
     messages.success(
         request,
         f"Queued retry batch #{new_job.pk} for {new_job.total_count} failed recipient"
-        f"{'s' if new_job.total_count != 1 else ''}.",
+        f"{'s' if new_job.total_count != 1 else ''} (~{est_segs} est. segments).",
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+
+@sms_admin_required
+@require_POST
+def batch_resolve_stuck(request, pk: int):
+    """
+    Admin-only recovery for recipients stuck in SENDING > 5 minutes after a worker crash.
+    Marks them FAILED (never auto-retries) and completes/cancels the parent job if nothing remains.
+    """
+    job = get_object_or_404(SmsBatchJob, pk=pk)
+    now = timezone.now()
+    cutoff = now - timedelta(minutes=STUCK_SENDING_MINUTES)
+
+    with transaction.atomic():
+        locked_job = SmsBatchJob.objects.select_for_update().get(pk=job.pk)
+        stuck_rows = list(
+            locked_job.recipients.select_for_update()
+            .filter(status=SmsBatchRecipient.Status.SENDING)
+            .filter(Q(claimed_at__lte=cutoff) | Q(claimed_at__isnull=True))
+        )
+        if not stuck_rows:
+            messages.info(request, f"No stuck SENDING recipients (>5m) found on batch #{job.pk}.")
+            return redirect(reverse("sms:dashboard") + "?tab=batch")
+
+        log_source = (
+            SmsMessageLog.Source.AUTO
+            if locked_job.source == SmsBatchJob.Source.AUTO
+            else SmsMessageLog.Source.BATCH
+        )
+        err_msg = "Interrupted while sending (>5m) - marked failed by Admin; verify in JustCall."
+        for rec in stuck_rows:
+            clean_body = sanitize_sms_gsm7(rec.rendered_body).strip()[:MAX_SMS_LENGTH]
+            bhash = rec.body_hash or compute_sms_body_hash(clean_body)
+            rec.status = SmsBatchRecipient.Status.FAILED
+            rec.error_message = err_msg
+            rec.processed_at = now
+            rec.save(update_fields=["status", "error_message", "processed_at"])
+
+            SmsMessageLog.objects.create(
+                source=log_source,
+                label=locked_job.label,
+                batch_job=locked_job,
+                medallion_no=rec.medallion_no,
+                hack_license=rec.hack_license,
+                driver_name=rec.driver_name,
+                phone=rec.phone,
+                status=SmsMessageLog.Status.FAILED,
+                error_details=err_msg,
+                dedup_key=rec.dedup_key,
+                body_hash=bhash,
+                segment_count=0,
+                message_body=clean_body,
+                media_urls=rec.media_urls,
+                sent_by=request.user,
+            )
+
+        resolved_cnt = len(stuck_rows)
+        SmsBatchJob.objects.filter(pk=locked_job.pk).update(
+            failed_count=F("failed_count") + resolved_cnt
+        )
+        still_active = SmsBatchRecipient.objects.filter(
+            job=locked_job,
+            status__in=[
+                SmsBatchRecipient.Status.PENDING,
+                SmsBatchRecipient.Status.SENDING,
+            ],
+        ).exists()
+        if not still_active and locked_job.status in (
+            SmsBatchJob.Status.QUEUED,
+            SmsBatchJob.Status.RUNNING,
+        ):
+            final_status = (
+                SmsBatchJob.Status.CANCELLED
+                if locked_job.cancel_requested
+                else SmsBatchJob.Status.COMPLETED
+            )
+            SmsBatchJob.objects.filter(pk=locked_job.pk).update(
+                status=final_status,
+                finished_at=now,
+            )
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id=str(locked_job.pk),
+            action="SMS_BATCH_STUCK_MARKED_FAILED",
+            diff_json={"resolved_count": resolved_cnt},
+        )
+
+    messages.success(
+        request,
+        f"Marked {resolved_cnt} interrupted SENDING recipient(s) as Failed on batch #{job.pk}. "
+        "Verify delivery in JustCall before retrying.",
     )
     return redirect(reverse("sms:dashboard") + "?tab=batch")
 
@@ -1188,7 +1323,34 @@ def send_direct_sms(request):
         messages.error(request, str(exc))
         return redirect(reverse("sms:dashboard") + "?tab=direct")
 
-    res = call_justcall_api(to_phone, body, media_urls=media_urls)
+    config = JustCallSettings.get_solo()
+    seg_info = estimate_sms_segments(body, has_mms=bool(media_urls))
+    rec_segs = seg_info["segments"] or 1
+    bhash = compute_sms_body_hash(body)
+
+    daily_cap = int(config.daily_segment_cap or 1500)
+    used_today = get_sms_segments_sent_today()
+    if used_today + rec_segs > daily_cap:
+        messages.error(
+            request,
+            f"Blocked: daily SMS segment cap reached ({used_today}/{daily_cap} used today).",
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=direct")
+
+    allow_override = user_is_sms_admin(request.user) and (
+        (request.POST.get("allow_duplicate_override") or "").strip().lower()
+        in ("1", "true", "on", "yes")
+    )
+    is_dup_24h = has_recent_duplicate_sms(to_phone, body)
+    if is_dup_24h and not allow_override:
+        messages.error(
+            request,
+            f"Blocked duplicate: an identical message was already sent to {to_phone} within the last 24 hours."
+            + (" Check Admin override to resend." if user_is_sms_admin(request.user) else ""),
+        )
+        return redirect(reverse("sms:dashboard") + "?tab=direct")
+
+    res = call_justcall_api(to_phone, body, settings_obj=config, media_urls=media_urls)
     status = SmsMessageLog.Status.SENT if res["success"] else SmsMessageLog.Status.FAILED
     log = SmsMessageLog.objects.create(
         source=SmsMessageLog.Source.DIRECT,
@@ -1197,6 +1359,8 @@ def send_direct_sms(request):
         status=status,
         provider_message_id=res["id"],
         error_details=res["error"][:350],
+        body_hash=bhash,
+        segment_count=rec_segs if res["success"] else 0,
         message_body=body,
         media_urls=media_urls,
         sent_by=request.user,
@@ -1206,7 +1370,13 @@ def send_direct_sms(request):
         module="sms",
         record_id=str(log.pk),
         action="SMS_DIRECT_SENT" if res["success"] else "SMS_DIRECT_FAILED",
-        diff_json={"phone": to_phone, "status": status, "has_mms": bool(media_urls)},
+        diff_json={
+            "phone": to_phone,
+            "status": status,
+            "has_mms": bool(media_urls),
+            "segment_count": rec_segs,
+            "duplicate_override": bool(is_dup_24h and allow_override),
+        },
     )
 
     if res["success"]:
@@ -1626,11 +1796,18 @@ def justcall_settings(request):
             key_updated = bool(raw_key)
             secret_updated = bool(raw_secret)
 
+            if data.get("max_segments_per_job") is None:
+                data["max_segments_per_job"] = config.max_segments_per_job
+            if data.get("daily_segment_cap") is None:
+                data["daily_segment_cap"] = config.daily_segment_cap
+
             diff: dict = {}
             for field_name in (
                 "is_enabled",
                 "from_number",
                 "pacing_ms",
+                "max_segments_per_job",
+                "daily_segment_cap",
                 "daily_automation_enabled",
                 "daily_trigger_hour",
             ):
@@ -1643,6 +1820,8 @@ def justcall_settings(request):
                 config.is_enabled = bool(data["is_enabled"])
                 config.from_number = data["from_number"]
                 config.pacing_ms = int(data["pacing_ms"])
+                config.max_segments_per_job = int(data["max_segments_per_job"])
+                config.daily_segment_cap = int(data["daily_segment_cap"])
                 config.daily_automation_enabled = bool(data["daily_automation_enabled"])
                 config.daily_trigger_hour = int(data["daily_trigger_hour"])
                 if key_updated:
@@ -1678,6 +1857,8 @@ def justcall_settings(request):
                 "is_enabled": config.is_enabled,
                 "from_number": config.from_number,
                 "pacing_ms": config.pacing_ms,
+                "max_segments_per_job": config.max_segments_per_job,
+                "daily_segment_cap": config.daily_segment_cap,
                 "daily_automation_enabled": config.daily_automation_enabled,
                 "daily_trigger_hour": config.daily_trigger_hour,
             }
@@ -1689,6 +1870,7 @@ def justcall_settings(request):
         {
             "config": config,
             "form": form,
+            "sms_segments_today": get_sms_segments_sent_today(),
         },
     )
 
@@ -1696,7 +1878,7 @@ def justcall_settings(request):
 @admin_required
 @require_POST
 def justcall_settings_test(request):
-    """Admin-only Send Test SMS button inside /ops/settings/justcall/."""
+    """Admin-only Send Test SMS button inside /ops/settings/justcall/ (bypasses 24h dup guard)."""
     form = DirectSmsForm(request.POST)
     if not form.is_valid():
         messages.error(request, next(iter(form.errors.values()))[0])
@@ -1704,6 +1886,8 @@ def justcall_settings_test(request):
 
     to_phone = form.cleaned_data["to_phone"]
     body = form.cleaned_data["message"]
+    seg_info = estimate_sms_segments(body)
+    bhash = compute_sms_body_hash(body)
     res = call_justcall_api(to_phone, body)
     status = SmsMessageLog.Status.SENT if res["success"] else SmsMessageLog.Status.FAILED
 
@@ -1714,6 +1898,8 @@ def justcall_settings_test(request):
         status=status,
         provider_message_id=res["id"],
         error_details=res["error"][:350],
+        body_hash=bhash,
+        segment_count=(seg_info["segments"] or 1) if res["success"] else 0,
         message_body=body,
         sent_by=request.user,
     )
@@ -1952,7 +2138,6 @@ def email_campaign_create(request):
         )
         return redirect(reverse("sms:dashboard") + "?tab=scheduled")
 
-    _spawn_background_email_worker()
     messages.success(
         request,
         f"Queued Email campaign #{campaign.pk} ({campaign.label}) for "

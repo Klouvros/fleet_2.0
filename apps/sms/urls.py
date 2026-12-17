@@ -12,6 +12,7 @@ urlpatterns = [
     path("batch/<int:pk>/cancel/", views.batch_cancel, name="batch_cancel"),
     path("batch/<int:pk>/reschedule/", views.batch_reschedule, name="batch_reschedule"),
     path("batch/<int:pk>/retry/", views.batch_retry_failed, name="batch_retry_failed"),
+    path("batch/<int:pk>/resolve-stuck/", views.batch_resolve_stuck, name="batch_resolve_stuck"),
     path("email/create/", views.email_campaign_create, name="email_campaign_create"),
     path("email/preview-send/", views.email_preview_send, name="email_preview_send"),
     path("email/image/<str:kind>/<int:pk>/", views.email_inline_image_view, name="email_inline_image"),

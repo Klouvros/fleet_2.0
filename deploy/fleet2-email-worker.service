@@ -1,0 +1,14 @@
+[Unit]
+Description=Fleet 2.0 Driver Email Background Queue Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=fleet2
+Group=fleet2
+WorkingDirectory=/opt/fleet_2_0
+EnvironmentFile=/opt/fleet_2_0/.env
+ExecStart=/usr/bin/flock -n /tmp/fleet2_email_worker.lock /opt/fleet_2_0/.venv/bin/python /opt/fleet_2_0/manage.py process_email_queue
+StandardOutput=journal
+StandardError=journal

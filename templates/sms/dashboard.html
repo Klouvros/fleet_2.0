@@ -31,6 +31,10 @@
                 </span>
             {% endif %}
 
+            <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold {% if sms_segments_today >= config.daily_segment_cap %}bg-red-50 text-red-700 border border-red-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                SMS Segments Today: {{ sms_segments_today }} / {{ config.daily_segment_cap }}
+            </span>
+
             {% if driver_email_config.is_delivery_ready and driver_email_config.is_enabled %}
                 <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                     <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
@@ -225,6 +229,13 @@
                         </div>
                     </div>
 
+                    <div class="pt-1 border-t border-slate-100">
+                        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                            <input type="checkbox" id="sms-allow-dup-phones" class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                            <span>Allow multiple texts to the same phone (1 per medallion &mdash; only for <code class="font-mono">{MEDALLION}</code> messages)</span>
+                        </label>
+                    </div>
+
                     <div id="sms-lookup-validation" class="hidden rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900"></div>
                 </div>
 
@@ -261,7 +272,10 @@
                                 Matched Drivers (<span id="sms-selected-count">0</span> / <span id="sms-matched-count">0</span> selected)
                             </span>
                         </div>
-                        <span id="sms-lookup-status" class="text-xs text-slate-500">Click Find Recipients or Message Entire Fleet</span>
+                        <div class="flex items-center gap-2">
+                            <span id="sms-collapsed-dup-badge" class="hidden px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"></span>
+                            <span id="sms-lookup-status" class="text-xs text-slate-500">Click Find Recipients or Message Entire Fleet</span>
+                        </div>
                     </div>
                     <div id="sms-matched-list" class="divide-y divide-slate-100 max-h-96 overflow-y-auto">
                         <div class="px-5 py-8 text-center text-xs text-slate-400">
@@ -279,6 +293,7 @@
                     {% csrf_token %}
                     <input type="hidden" name="recipients_json" id="sms-recipients-json" value="[]">
                     <input type="hidden" name="audience_spec_json" id="sms-audience-spec-json" value="{}">
+                    <input type="hidden" name="allow_duplicate_phones" id="sms-allow-dup-phones-hidden" value="0">
 
                     <div class="flex flex-wrap items-center justify-between gap-2">
                         <h2 class="text-base font-semibold text-slate-900">2. Compose &amp; Queue Batch SMS</h2>
@@ -327,7 +342,7 @@
                     <div>
                         <div class="flex items-center justify-between mb-1">
                             <label for="sms-batch-message" class="text-xs font-semibold text-slate-700">Message Text</label>
-                            <span id="sms-batch-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars · 0 segments (GSM-7)</span>
+                            <span id="sms-batch-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars &middot; 0 segments (GSM-7)</span>
                         </div>
                         <textarea name="message_template"
                                   id="sms-batch-message"
@@ -336,6 +351,12 @@
                                   required
                                   placeholder="Hi {NAME}, ..."
                                   class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                        <div id="sms-segment-summary" class="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                            <span id="sms-encoding-badge" class="inline-flex items-center px-2 py-0.5 rounded font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">GSM-7 (160/153)</span>
+                            <span id="sms-total-segments-label" class="font-mono font-semibold text-slate-900">Est. Total Segments: 0</span>
+                        </div>
+                        <div id="sms-unicode-warning" class="hidden mt-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800"></div>
+                        <div id="sms-cap-warning" class="hidden mt-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800"></div>
                     </div>
 
                     <!-- Attach Picture(s) (Optional MMS) -->
@@ -438,6 +459,9 @@
             const RESOLVE_URL = "{% url 'sms:resolve_recipients' %}";
             const PACING_MS = {{ config.pacing_ms|default:1100 }};
             const MAX_LEN = {{ max_sms_length|default:1600 }};
+            const MAX_SEGS_PER_JOB = {{ config.max_segments_per_job|default:1200 }};
+            const DAILY_SEG_CAP = {{ config.daily_segment_cap|default:1500 }};
+            const USED_SEGS_TODAY = {{ sms_segments_today|default:0 }};
             const templates = JSON.parse(document.getElementById("sms-templates-data").textContent || "[]");
             const templateById = {};
             templates.forEach(t => { templateById[String(t.id)] = t; });
@@ -446,6 +470,7 @@
             let selectedIndices = new Set();
             let currentUnmatched = [];
             let currentAudienceSpec = {};
+            let lastLookupMode = "";
 
             const tokensInput = document.getElementById("sms-tokens-input");
             const roleSel = document.getElementById("sms-filter-role");
@@ -453,6 +478,9 @@
             const dueSel = document.getElementById("sms-filter-due");
             const wavChk = document.getElementById("sms-filter-wav");
             const unpaidChk = document.getElementById("sms-filter-unpaid");
+            const allowDupChk = document.getElementById("sms-allow-dup-phones");
+            const allowDupHidden = document.getElementById("sms-allow-dup-phones-hidden");
+            const collapsedDupBadge = document.getElementById("sms-collapsed-dup-badge");
             const validationBox = document.getElementById("sms-lookup-validation");
             const matchedListEl = document.getElementById("sms-matched-list");
             const selectAllChk = document.getElementById("sms-select-all");
@@ -469,8 +497,13 @@
             const templateSel = document.getElementById("sms-template-select");
             const labelInput = document.getElementById("sms-batch-label");
             const msgInput = document.getElementById("sms-batch-message");
+            const batchMediaFilesInput = document.getElementById("sms-batch-media-files");
             const batchMediaUrlsInput = document.getElementById("sms-batch-media-urls");
             const counterEl = document.getElementById("sms-batch-counter");
+            const encodingBadgeEl = document.getElementById("sms-encoding-badge");
+            const totalSegsLabelEl = document.getElementById("sms-total-segments-label");
+            const unicodeWarnEl = document.getElementById("sms-unicode-warning");
+            const capWarnEl = document.getElementById("sms-cap-warning");
             const previewDriverEl = document.getElementById("sms-preview-driver");
             const previewBodyEl = document.getElementById("sms-preview-body");
             const noDateWarnEl = document.getElementById("sms-nodate-warning");
@@ -540,12 +573,71 @@
                 updatePreview();
             }
 
+            function hasMmsAttached() {
+                const hasFiles = Boolean(batchMediaFilesInput && batchMediaFilesInput.files && batchMediaFilesInput.files.length > 0);
+                const hasUrls = Boolean(batchMediaUrlsInput && (batchMediaUrlsInput.value || "").trim().length > 0);
+                return hasFiles || hasUrls;
+            }
+
+            function computeBatchSegmentEstimate(selected, text) {
+                const sampleText = selected.length ? resolveTemplateClient(text, selected[0]) : text;
+                const info = window.analyzeSmsText
+                    ? window.analyzeSmsText(sampleText)
+                    : { chars: sampleText.length, segments: sampleText ? 1 : 0, isUnicode: false, nonGsmChars: [] };
+                const mms = hasMmsAttached();
+                const segsPerMsg = mms ? 3 : info.segments;
+                const totalSegs = selected.length * segsPerMsg;
+                return { info, mms, segsPerMsg, totalSegs };
+            }
+
             function updatePreview() {
                 const text = msgInput.value || "";
-                if (window.updateSmsCounter) {
-                    window.updateSmsCounter(text, counterEl, MAX_LEN);
-                }
+                const rawInfo = window.updateSmsCounter
+                    ? window.updateSmsCounter(text, counterEl, MAX_LEN)
+                    : { chars: text.length, segments: 0, isUnicode: false, nonGsmChars: [] };
                 const selected = getSelectedDrivers();
+                const est = computeBatchSegmentEstimate(selected, text);
+
+                if (encodingBadgeEl) {
+                    if (est.mms) {
+                        encodingBadgeEl.className = "inline-flex items-center px-2 py-0.5 rounded font-semibold bg-blue-50 text-blue-700 border border-blue-200";
+                        encodingBadgeEl.textContent = "MMS (3 seg-equiv/msg)";
+                    } else if (est.info.isUnicode || rawInfo.isUnicode) {
+                        encodingBadgeEl.className = "inline-flex items-center px-2 py-0.5 rounded font-semibold bg-red-50 text-red-700 border border-red-200";
+                        encodingBadgeEl.textContent = "UNICODE WARNING (70/67)";
+                    } else {
+                        encodingBadgeEl.className = "inline-flex items-center px-2 py-0.5 rounded font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200";
+                        encodingBadgeEl.textContent = "GSM-7 (160/153)";
+                    }
+                }
+                if (totalSegsLabelEl) {
+                    totalSegsLabelEl.textContent = "Est. Total Segments: " + selected.length + " x " + est.segsPerMsg + " = " + est.totalSegs;
+                }
+                if (unicodeWarnEl) {
+                    const badChars = (est.info.nonGsmChars && est.info.nonGsmChars.length) ? est.info.nonGsmChars : (rawInfo.nonGsmChars || []);
+                    if (badChars.length && !est.mms) {
+                        unicodeWarnEl.textContent = "UNICODE WARNING: Contains non-GSM-7 character(s) [" + badChars.join(" ") + "] which reduce segment size to 70/67 chars.";
+                        unicodeWarnEl.classList.remove("hidden");
+                    } else {
+                        unicodeWarnEl.classList.add("hidden");
+                        unicodeWarnEl.textContent = "";
+                    }
+                }
+                if (capWarnEl) {
+                    const isSched = Boolean(schedInput && schedInput.value);
+                    if (est.totalSegs > MAX_SEGS_PER_JOB) {
+                        capWarnEl.textContent = "Cap Warning: Est. " + est.totalSegs + " segments exceeds per-job limit (" + MAX_SEGS_PER_JOB + ").";
+                        capWarnEl.classList.remove("hidden");
+                    } else if (!isSched && (USED_SEGS_TODAY + est.totalSegs) > DAILY_SEG_CAP) {
+                        const rem = Math.max(0, DAILY_SEG_CAP - USED_SEGS_TODAY);
+                        capWarnEl.textContent = "Daily Cap Warning: Est. " + est.totalSegs + " segments exceeds remaining daily cap (" + rem + " of " + DAILY_SEG_CAP + " remaining today).";
+                        capWarnEl.classList.remove("hidden");
+                    } else {
+                        capWarnEl.classList.add("hidden");
+                        capWarnEl.textContent = "";
+                    }
+                }
+
                 if (!selected.length || !text.trim()) {
                     previewDriverEl.textContent = selected.length ? (selected[0].full_name + " (" + selected[0].medallion + ")") : "No driver selected";
                     previewBodyEl.textContent = "Select a recipient and type a message to preview merge tags...";
@@ -554,7 +646,7 @@
                     return;
                 }
                 const first = selected[0];
-                const rendered = resolveTemplateClient(text, first);
+                const rendered = window.sanitizeSmsGsm7 ? window.sanitizeSmsGsm7(resolveTemplateClient(text, first)) : resolveTemplateClient(text, first);
                 previewDriverEl.textContent = first.full_name + " · Med " + first.medallion + " (" + first.phone + ")";
                 previewBodyEl.textContent = rendered;
                 previewBodyEl.classList.remove("italic", "text-slate-400");
@@ -605,6 +697,7 @@
             }
 
             async function runLookup(mode) {
+                lastLookupMode = mode;
                 const params = new URLSearchParams();
                 if (mode === "all_fleet") {
                     // Explicitly clear medallion text & reset segment filters so server returns entire active fleet
@@ -624,6 +717,9 @@
                     if (wavChk && wavChk.checked) params.set("wav_only", "1");
                     if (unpaidChk.checked) params.set("unpaid_only", "1");
                 }
+                const allowDup = Boolean(allowDupChk && allowDupChk.checked);
+                if (allowDup) params.set("allow_duplicate_phones", "1");
+                if (allowDupHidden) allowDupHidden.value = allowDup ? "1" : "0";
 
                 validationBox.classList.add("hidden");
                 validationBox.textContent = "";
@@ -680,6 +776,17 @@
                     if (anyWarn) warningsWrap.classList.remove("hidden");
                     else warningsWrap.classList.add("hidden");
 
+                    if (collapsedDupBadge) {
+                        const collapsed = Number(data.collapsed_duplicate_phones || 0);
+                        if (collapsed > 0) {
+                            collapsedDupBadge.textContent = collapsed + " duplicate phone" + (collapsed === 1 ? "" : "s") + " collapsed";
+                            collapsedDupBadge.classList.remove("hidden");
+                        } else {
+                            collapsedDupBadge.classList.add("hidden");
+                            collapsedDupBadge.textContent = "";
+                        }
+                    }
+
                     lookupStatusEl.textContent = mode === "all_fleet" ? "Entire Active Fleet Loaded" : "Recipients Resolved";
                     renderMatchedList();
                 } catch (err) {
@@ -689,6 +796,14 @@
 
             document.getElementById("btn-find-recipients").addEventListener("click", () => runLookup("lookup"));
             document.getElementById("btn-entire-fleet").addEventListener("click", () => runLookup("all_fleet"));
+            if (allowDupChk) {
+                allowDupChk.addEventListener("change", () => {
+                    if (allowDupHidden) allowDupHidden.value = allowDupChk.checked ? "1" : "0";
+                    if (lastLookupMode) runLookup(lastLookupMode);
+                });
+            }
+            if (batchMediaFilesInput) batchMediaFilesInput.addEventListener("change", updatePreview);
+            if (batchMediaUrlsInput) batchMediaUrlsInput.addEventListener("input", updatePreview);
 
             document.querySelectorAll(".sms-preset-btn").forEach(btn => {
                 btn.addEventListener("click", function() {
@@ -778,9 +893,15 @@
                     return;
                 }
                 const estMins = ((selected.length * PACING_MS) / 60000).toFixed(1);
-                const sample = resolveTemplateClient(text, selected[0]);
+                const est = computeBatchSegmentEstimate(selected, text);
+                const remDaily = Math.max(0, DAILY_SEG_CAP - USED_SEGS_TODAY);
+                const sample = window.sanitizeSmsGsm7
+                    ? window.sanitizeSmsGsm7(resolveTemplateClient(text, selected[0]))
+                    : resolveTemplateClient(text, selected[0]);
                 const confirmMsg =
-                    "Queue SMS batch to " + selected.length + " driver(s)?\n" +
+                    "Queue SMS batch to " + selected.length + " recipient(s)?\n" +
+                    "Est. Total Segments: " + est.totalSegs + " (" + est.segsPerMsg + "/msg · " + (est.mms ? "MMS" : est.info.encoding) + ")\n" +
+                    "Daily Cap Remaining: " + remDaily + " / " + DAILY_SEG_CAP + "\n" +
                     "Estimated dispatch time: ~" + estMins + " min (at " + PACING_MS + "ms/msg)\n\n" +
                     "Sample (" + selected[0].full_name + " / " + selected[0].medallion + "):\n" + sample;
                 if (!window.confirm(confirmMsg)) {
@@ -857,6 +978,13 @@
                             Optional MMS: JPG, PNG, or GIF up to 5 MB total. MMS uses additional JustCall credits.
                         </p>
                     </div>
+
+                    {% if is_admin %}
+                        <label class="flex items-center gap-2 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 cursor-pointer">
+                            <input type="checkbox" name="allow_duplicate_override" value="1" class="h-4 w-4 rounded border-amber-400 text-slate-900">
+                            <span>Admin override: allow resending identical message within 24 hours</span>
+                        </label>
+                    {% endif %}
 
                     {% if can_write %}
                         <button type="submit"
@@ -1588,24 +1716,45 @@
 (function() {
     const GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
     const GSM7_EXT = "^{}\\[~]|€";
+    const GSM7_REPLACEMENTS = {
+        "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "`": "'",
+        "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+        "\u2014": "-", "\u2013": "-", "\u2212": "-", "\u2012": "-", "\u2015": "-",
+        "\u2026": "...",
+        "\u00a0": " ", "\u202f": " ", "\u2000": " ", "\u2001": " ", "\u2002": " ",
+        "\u2003": " ", "\u2004": " ", "\u2005": " ", "\u2006": " ", "\u2007": " ",
+        "\u2008": " ", "\u2009": " ", "\u200a": " ", "\u3000": " ", "\t": " ",
+        "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "",
+        "\u2022": "-", "\u00b7": "-"
+    };
 
-    window.updateSmsCounter = function(text, targetEl, maxLen) {
-        if (!targetEl) return;
-        const limit = maxLen || 1600;
-        let isUnicode = false;
+    window.sanitizeSmsGsm7 = function(text) {
+        const s = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        let out = "";
+        for (const ch of s) {
+            out += Object.prototype.hasOwnProperty.call(GSM7_REPLACEMENTS, ch) ? GSM7_REPLACEMENTS[ch] : ch;
+        }
+        return out;
+    };
+
+    window.analyzeSmsText = function(text) {
+        const sanitized = window.sanitizeSmsGsm7(text);
         let gsmLen = 0;
-        for (const ch of (text || "")) {
+        const nonGsmChars = [];
+        const seenBad = new Set();
+        for (const ch of sanitized) {
             if (GSM7_BASIC.indexOf(ch) !== -1) {
                 gsmLen += 1;
             } else if (GSM7_EXT.indexOf(ch) !== -1) {
                 gsmLen += 2;
-            } else {
-                isUnicode = true;
-                break;
+            } else if (!seenBad.has(ch)) {
+                seenBad.add(ch);
+                nonGsmChars.push(ch);
             }
         }
-        const rawLen = (text || "").length;
-        const effectiveLen = isUnicode ? rawLen : gsmLen;
+        const isUnicode = nonGsmChars.length > 0;
+        const chars = sanitized.length;
+        const effectiveLen = isUnicode ? chars : gsmLen;
         let segments = 0;
         if (effectiveLen > 0) {
             if (isUnicode) {
@@ -1614,8 +1763,17 @@
                 segments = effectiveLen <= 160 ? 1 : Math.ceil(effectiveLen / 153);
             }
         }
-        const enc = isUnicode ? "Unicode 70/67" : "GSM-7 160/153";
-        targetEl.textContent = rawLen + " / " + limit + " chars · " + segments + " segment" + (segments === 1 ? "" : "s") + " (" + enc + ")";
+        return { sanitized, chars, septets: gsmLen, isUnicode, encoding: isUnicode ? "UCS-2" : "GSM-7", segments, nonGsmChars };
+    };
+
+    window.updateSmsCounter = function(text, targetEl, maxLen) {
+        const info = window.analyzeSmsText(text);
+        if (!targetEl) return info;
+        const limit = maxLen || 1600;
+        const enc = info.isUnicode ? "UNICODE WARNING 70/67" : "GSM-7 160/153";
+        targetEl.textContent = info.chars + " / " + limit + " chars · " + info.segments + " segment" + (info.segments === 1 ? "" : "s") + " (" + enc + ")";
+        targetEl.className = info.isUnicode ? "text-[11px] font-mono font-semibold text-red-700" : "text-[11px] font-mono text-slate-500";
+        return info;
     };
 
     document.querySelectorAll("[data-sms-counter-target]").forEach(el => {

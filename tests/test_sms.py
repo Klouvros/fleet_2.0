@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from io import StringIO
 from unittest.mock import MagicMock, patch
@@ -8,6 +10,7 @@ import pytest
 from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.db import connections
 from django.urls import reverse
 from django.utils import timezone
 
@@ -26,13 +29,18 @@ from apps.sms.services import (
     JUSTCALL_SEND_URL,
     call_justcall_api,
     clean_phone,
+    compute_sms_body_hash,
+    estimate_sms_segments,
     format_inspection_display,
     get_active_fleet_sms_drivers,
+    get_sms_segments_sent_today,
     get_upcoming_due_drivers,
+    has_recent_duplicate_sms,
     preview_daily_automations,
     process_sms_queue,
     resolve_sms_template,
     run_daily_automations,
+    sanitize_sms_gsm7,
     save_uploaded_mms_files,
 )
 from sync_worker.sync_pos import (
@@ -972,4 +980,508 @@ def test_automations_inline_schedule_rbac_and_persistence(client):
     assert resp_disable.status_code == 200
     cfg.refresh_from_db()
     assert cfg.daily_automation_enabled is False
+
+
+# ============================================================================
+# 12. Billing Leak Guards: Atomic Claiming, Phone Dedup, 24h Guard, GSM-7, Caps
+# ============================================================================
+
+@pytest.mark.django_db
+def test_concurrent_sms_queue_workers_atomic_claim_never_double_send():
+    """
+    Use worker threads with independent Postgres connections so select_for_update(skip_locked=True)
+    races against real committed rows without triggering pytest-django transaction=True flush.
+    """
+    state: dict = {}
+
+    def _setup():
+        try:
+            cfg = JustCallSettings.get_solo()
+            state["prev_cfg"] = {
+                "is_enabled": cfg.is_enabled,
+                "encrypted_api_key": cfg.encrypted_api_key,
+                "encrypted_api_secret": cfg.encrypted_api_secret,
+                "from_number": cfg.from_number,
+                "pacing_ms": cfg.pacing_ms,
+                "max_segments_per_job": cfg.max_segments_per_job,
+                "daily_segment_cap": cfg.daily_segment_cap,
+                "daily_automation_enabled": cfg.daily_automation_enabled,
+                "daily_trigger_hour": cfg.daily_trigger_hour,
+            }
+            _configure_justcall(
+                pacing_ms=500,
+                daily_automation_enabled=cfg.daily_automation_enabled,
+                daily_trigger_hour=cfg.daily_trigger_hour,
+            )
+            job = SmsBatchJob.objects.create(
+                label="Concurrent Race Test",
+                source=SmsBatchJob.Source.BATCH,
+                message_template="Hello driver!",
+                total_count=6,
+                estimated_segments=6,
+            )
+            SmsBatchRecipient.objects.bulk_create(
+                [
+                    SmsBatchRecipient(
+                        job=job,
+                        medallion_no=f"9C0{i}",
+                        driver_name=f"Driver {i}",
+                        phone=f"+1212555990{i}",
+                        rendered_body=f"Hello driver {i}!",
+                        body_hash=compute_sms_body_hash(f"Hello driver {i}!"),
+                        segment_count=1,
+                    )
+                    for i in range(1, 7)
+                ]
+            )
+            state["job_id"] = job.pk
+        finally:
+            connections.close_all()
+
+    def _cleanup():
+        try:
+            job_id = state.get("job_id")
+            if job_id:
+                SmsMessageLog.objects.filter(batch_job_id=job_id).delete()
+                AuditLog.objects.filter(module="sms", record_id=str(job_id)).delete()
+                SmsBatchJob.objects.filter(pk=job_id).delete()
+            prev = state.get("prev_cfg")
+            if prev:
+                JustCallSettings.objects.filter(pk=1).update(**prev)
+        finally:
+            connections.close_all()
+
+    t_setup = threading.Thread(target=_setup)
+    t_setup.start()
+    t_setup.join(timeout=10)
+    job_id = state["job_id"]
+
+    sent_phones: list[str] = []
+    send_lock = threading.Lock()
+    first_overlap = threading.Barrier(2, timeout=5)
+    barrier_done = {"flag": False}
+
+    def _mock_post(url, json=None, headers=None, timeout=15):
+        if not barrier_done["flag"]:
+            try:
+                first_overlap.wait()
+            except threading.BrokenBarrierError:
+                pass
+            barrier_done["flag"] = True
+        time.sleep(0.02)
+        with send_lock:
+            sent_phones.append(json["contact_number"])
+            msg_id = f"jc_conc_{len(sent_phones)}"
+        return _mock_http_response(status_code=200, json_body={"data": {"id": msg_id}})
+
+    errors: list[BaseException] = []
+
+    def _worker():
+        try:
+            process_sms_queue(job_id=job_id, sleep_fn=lambda _: None)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    try:
+        with patch("apps.sms.services.requests.post", side_effect=_mock_post):
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+
+        assert errors == []
+        assert len(sent_phones) == 6
+        assert len(set(sent_phones)) == 6
+        job = SmsBatchJob.objects.get(pk=job_id)
+        assert job.status == SmsBatchJob.Status.COMPLETED
+        assert job.sent_count == 6
+        assert job.sent_segments == 6
+        assert SmsMessageLog.objects.filter(batch_job_id=job_id, status=SmsMessageLog.Status.SENT).count() == 6
+    finally:
+        t_clean = threading.Thread(target=_cleanup)
+        t_clean.start()
+        t_clean.join(timeout=10)
+
+
+@pytest.mark.django_db
+def test_phone_dedup_collapses_multi_medallion_by_default_and_allows_explicit_opt_out(
+    sync_writer_conn, client
+):
+    _configure_justcall()
+    ops = _make_user("sms_dedup_ops", "Operations", modules=["sms"])
+    client.force_login(ops)
+
+    with sync_writer_conn.cursor() as cur:
+        ensure_pos_medallions_inspection_columns(cur)
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9821 AND 9829;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9821 AND 9829;")
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, status_id, status, owner_id, owner_name, synced_at
+            ) VALUES (%s, %s, 0, 'ACTIVE', 98020, 'Multi Cab LLC', NOW());
+            """,
+            [(9821, "9D01"), (9822, "9D02"), (9823, "9D03"), (9824, "9D04")],
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, date_hire,
+                cell_phone, status_id, medallion_no, lease_type_txt, synced_at
+            ) VALUES (%s, %s, %s, %s, NOW(), %s, 0, %s, 'DOV', NOW());
+            """,
+            [
+                (9821, "Collins", "Manager", "7821001", "(646) 379-0951", "9D01"),
+                (9822, "Collins", "Manager", "7821001", "1-646-379-0951", "9D02"),
+                (9823, "Collins", "Manager", "7821001", "6463790951", "9D03"),
+                (9824, "Solo", "Driver", "7821002", "(212) 555-7777", "9D04"),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    try:
+        resolve_url = reverse("sms:resolve_recipients")
+        # Default lookup collapses 3 cabs sharing +16463790951 into 1 row (+ 1 solo = 2)
+        r_default = client.get(
+            resolve_url, {"mode": "medallions", "medallions": "9D01,9D02,9D03,9D04"}
+        ).json()
+        assert len(r_default["matched"]) == 2
+        assert r_default["collapsed_duplicate_phones"] == 2
+        assert r_default["dedupe_by_phone"] is True
+
+        # Explicit opt-out keeps all 4 medallion rows
+        r_multi = client.get(
+            resolve_url,
+            {
+                "mode": "medallions",
+                "medallions": "9D01,9D02,9D03,9D04",
+                "allow_duplicate_phones": "1",
+            },
+        ).json()
+        assert len(r_multi["matched"]) == 4
+        assert r_multi["collapsed_duplicate_phones"] == 0
+        assert r_multi["dedupe_by_phone"] is False
+
+        # batch_create also enforces phone dedup by default even if all rows are posted
+        resp_dedup = client.post(
+            reverse("sms:batch_create"),
+            {
+                "label": "Dedup Default Blast",
+                "message_template": "QML closes at 4pm today.",
+                "recipients_json": json.dumps(r_multi["matched"]),
+            },
+        )
+        assert resp_dedup.status_code == 302
+        job_dedup = SmsBatchJob.objects.get(label="Dedup Default Blast")
+        assert job_dedup.dedupe_by_phone is True
+        assert job_dedup.total_count == 2
+
+        # With allow_duplicate_phones=1 -> queues all 4
+        resp_multi = client.post(
+            reverse("sms:batch_create"),
+            {
+                "label": "Per-Medallion Blast",
+                "message_template": "Med {MEDALLION} inspection due.",
+                "allow_duplicate_phones": "1",
+                "recipients_json": json.dumps(r_multi["matched"]),
+            },
+        )
+        assert resp_multi.status_code == 302
+        job_multi = SmsBatchJob.objects.get(label="Per-Medallion Blast")
+        assert job_multi.dedupe_by_phone is False
+        assert job_multi.total_count == 4
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9821 AND 9829;")
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9821 AND 9829;")
+        sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+def test_24h_duplicate_guard_batch_direct_override_and_settings_test(client):
+    _configure_justcall()
+    ops = _make_user("sms_dup24_ops", "Operations", modules=["sms"])
+    admin = _make_user("sms_dup24_admin", "Admin", modules=["sms"])
+
+    # 1. Direct SMS sends once, blocks duplicate within 24h for Ops & Admin without override
+    client.force_login(ops)
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "d_1"}})
+        r1 = client.post(
+            reverse("sms:send_direct"),
+            {"to_phone": "(212) 555-8888", "message": "Garage closes at 4pm"},
+        )
+        assert r1.status_code == 302
+        assert mock_post.call_count == 1
+
+        # Second identical send within 24h is blocked before calling JustCall
+        r2 = client.post(
+            reverse("sms:send_direct"),
+            {"to_phone": "2125558888", "message": "Garage closes at 4pm"},
+        )
+        assert r2.status_code == 302
+        assert mock_post.call_count == 1
+
+        # Ops passing allow_duplicate_override=1 is still blocked (Admin-only override)
+        r_ops_override = client.post(
+            reverse("sms:send_direct"),
+            {
+                "to_phone": "2125558888",
+                "message": "Garage closes at 4pm",
+                "allow_duplicate_override": "1",
+            },
+        )
+        assert r_ops_override.status_code == 302
+        assert mock_post.call_count == 1
+
+    assert has_recent_duplicate_sms("+12125558888", "Garage closes at 4pm") is True
+
+    # Admin without override blocked, Admin WITH override allowed
+    client.force_login(admin)
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "d_2"}})
+        client.post(
+            reverse("sms:send_direct"),
+            {"to_phone": "2125558888", "message": "Garage closes at 4pm"},
+        )
+        assert mock_post.call_count == 0
+
+        client.post(
+            reverse("sms:send_direct"),
+            {
+                "to_phone": "2125558888",
+                "message": "Garage closes at 4pm",
+                "allow_duplicate_override": "1",
+            },
+        )
+        assert mock_post.call_count == 1
+
+    # Admin Settings Test SMS automatically bypasses 24h duplicate guard
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "t_1"}})
+        for _ in range(2):
+            client.post(
+                reverse("sms_settings:justcall_settings_test"),
+                {"to_phone": "2125558888", "message": "Fleet 2.0 Test"},
+            )
+        assert mock_post.call_count == 2
+
+    # 2. Batch worker skips (phone, body) sent <24h ago, allows if log is >25h old
+    job_dup = SmsBatchJob.objects.create(
+        label="Dup Batch Guard",
+        source=SmsBatchJob.Source.BATCH,
+        message_template="Garage closes at 4pm",
+        total_count=1,
+        estimated_segments=1,
+        created_by=ops,
+    )
+    SmsBatchRecipient.objects.create(
+        job=job_dup,
+        medallion_no="7S01",
+        driver_name="Alice",
+        phone="+12125558888",
+        rendered_body="Garage closes at 4pm",
+    )
+    with patch("apps.sms.services.requests.post") as mock_post:
+        res_skip = process_sms_queue(job_id=job_dup.pk, sleep_fn=lambda _: None)
+    assert res_skip["skipped"] == 1
+    assert res_skip["sent"] == 0
+    assert mock_post.call_count == 0
+    assert SmsMessageLog.objects.filter(
+        batch_job=job_dup, status=SmsMessageLog.Status.SKIPPED_DUPLICATE
+    ).exists()
+
+    # Age prior SENT logs for +12125558888 >24h -> next batch sends normally
+    SmsMessageLog.objects.filter(
+        phone="+12125558888", status=SmsMessageLog.Status.SENT
+    ).update(created_at=timezone.now() - timedelta(hours=26))
+    job_ok = SmsBatchJob.objects.create(
+        label="After 24h Batch",
+        source=SmsBatchJob.Source.BATCH,
+        message_template="Garage closes at 4pm",
+        total_count=1,
+        estimated_segments=1,
+        created_by=ops,
+    )
+    SmsBatchRecipient.objects.create(
+        job=job_ok,
+        medallion_no="7S01",
+        driver_name="Alice",
+        phone="+12125558888",
+        rendered_body="Garage closes at 4pm",
+    )
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "ok_26h"}})
+        res_ok = process_sms_queue(job_id=job_ok.pk, sleep_fn=lambda _: None)
+    assert res_ok["sent"] == 1
+    assert mock_post.call_count == 1
+
+
+@pytest.mark.django_db
+def test_gsm7_sanitizer_segment_estimator_and_mms_flat_3_segments():
+    _configure_justcall()
+
+    dirty = "Hi\u00a0Driver\t\u2014\u00a0\u201cQML\u201d\u2019s\u00a0lot\u200b `check`\u2026 " + ("A" * 115)
+    cleaned = sanitize_sms_gsm7(dirty)
+    assert cleaned.startswith("Hi Driver - \"QML\"'s lot 'check'... ")
+    assert "\u200b" not in cleaned
+    assert "\t" not in cleaned
+
+    est = estimate_sms_segments(dirty)
+    assert est["encoding"] == "GSM-7"
+    assert est["chars"] <= 160
+    assert est["segments"] == 1
+    assert est["non_gsm_chars"] == []
+
+    # Real emoji stays UCS-2
+    est_uni = estimate_sms_segments("Hi driver \U0001f695")
+    assert est_uni["encoding"] == "UCS-2"
+    assert est_uni["non_gsm_chars"] == ["\U0001f695"]
+    assert est_uni["segments"] == 1
+
+    # MMS counts as flat 3 segment-equivalents
+    est_mms = estimate_sms_segments("Short MMS", has_mms=True)
+    assert est_mms["segments"] == 3
+
+    # Wire call sends sanitized GSM-7 ASCII
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "gsm_1"}})
+        call_justcall_api("+12125551111", "Don\u2019t miss\u2014\tQML \u201c4pm\u201d")
+        assert mock_post.call_args.kwargs["json"]["body"] == 'Don\'t miss- QML "4pm"'
+
+
+@pytest.mark.django_db
+def test_hard_segment_caps_and_stuck_sending_admin_recovery(client):
+    _configure_justcall()
+    admin = _make_user("sms_cap_admin", "Admin", modules=["sms"])
+    ops = _make_user("sms_cap_ops", "Operations", modules=["sms"])
+
+    # Admin configures caps via JustCall Settings
+    client.force_login(admin)
+    resp_cfg = client.post(
+        reverse("sms_settings:justcall_settings"),
+        {
+            "is_enabled": "on",
+            "from_number": "+12125550100",
+            "pacing_ms": "500",
+            "max_segments_per_job": "4",
+            "daily_segment_cap": "5",
+            "daily_trigger_hour": "8",
+        },
+        follow=True,
+    )
+    assert resp_cfg.status_code == 200
+    cfg = JustCallSettings.get_solo()
+    assert cfg.max_segments_per_job == 4
+    assert cfg.daily_segment_cap == 5
+
+    # 1. batch_create rejects a 5-recipient batch (> max_segments_per_job=4)
+    client.force_login(ops)
+    recipients_5 = [
+        {"medallion": f"8A0{i}", "full_name": f"D{i}", "phone": f"+1212555660{i}"}
+        for i in range(1, 6)
+    ]
+    resp_over = client.post(
+        reverse("sms:batch_create"),
+        {
+            "label": "Over Cap Batch",
+            "message_template": "Short alert",
+            "recipients_json": json.dumps(recipients_5),
+        },
+        follow=True,
+    )
+    assert resp_over.status_code == 200
+    assert not SmsBatchJob.objects.filter(label="Over Cap Batch").exists()
+    assert "exceeding the per-job cap" in resp_over.content.decode("utf-8")
+
+    # 2. Runtime cap enforcement halts mid-job when daily_segment_cap is reached
+    cfg.max_segments_per_job = 20
+    cfg.daily_segment_cap = 5
+    cfg.save()
+    long_msg = "X" * 170  # 2 segments per recipient in GSM-7
+    job_cap = SmsBatchJob.objects.create(
+        label="Runtime Daily Cap Job",
+        source=SmsBatchJob.Source.BATCH,
+        message_template=long_msg,
+        total_count=4,
+        estimated_segments=8,
+        created_by=ops,
+    )
+    SmsBatchRecipient.objects.bulk_create(
+        [
+            SmsBatchRecipient(
+                job=job_cap,
+                medallion_no=f"8B0{i}",
+                driver_name=f"D{i}",
+                phone=f"+1212555770{i}",
+                rendered_body=long_msg,
+                segment_count=2,
+            )
+            for i in range(1, 5)
+        ]
+    )
+    with patch("apps.sms.services.requests.post") as mock_post:
+        mock_post.return_value = _mock_http_response(status_code=200, json_body={"data": {"id": "cap_ok"}})
+        res_cap = process_sms_queue(job_id=job_cap.pk, sleep_fn=lambda _: None)
+
+    assert res_cap["sent"] == 2  # 2 * 2 = 4 segments sent; 3rd (4 + 2 > 5) halts job
+    assert res_cap["skipped"] == 1
+    assert res_cap["cancelled"] == 1
+    assert mock_post.call_count == 2
+    assert get_sms_segments_sent_today() == 4
+    job_cap.refresh_from_db()
+    assert job_cap.status == SmsBatchJob.Status.CANCELLED
+    assert job_cap.sent_segments == 4
+    assert SmsMessageLog.objects.filter(
+        batch_job=job_cap, status=SmsMessageLog.Status.SKIPPED_CAP
+    ).count() == 1
+    assert AuditLog.objects.filter(
+        module="sms", record_id=str(job_cap.pk), action="SMS_BATCH_HALTED_CAP"
+    ).exists()
+
+    # 3. Stuck SENDING (>5m) recovery: flagged on panel, 403 for Ops, Admin resolves to FAILED
+    stuck_job = SmsBatchJob.objects.create(
+        label="Interrupted Crash Job",
+        source=SmsBatchJob.Source.BATCH,
+        message_template="Crash test",
+        status=SmsBatchJob.Status.RUNNING,
+        total_count=1,
+        estimated_segments=1,
+        created_by=ops,
+    )
+    SmsBatchRecipient.objects.create(
+        job=stuck_job,
+        medallion_no="8C99",
+        driver_name="Stuck Driver",
+        phone="+12125559999",
+        rendered_body="Crash test",
+        status=SmsBatchRecipient.Status.SENDING,
+        claimed_at=timezone.now() - timedelta(minutes=10),
+    )
+
+    # Ops sees warning badge, does NOT see Admin button, and gets 403 on POST
+    client.force_login(ops)
+    ops_panel = client.get(reverse("sms:batch_jobs_partial")).content.decode("utf-8")
+    assert "1 Interrupted" in ops_panel
+    assert "Mark Stuck Failed" not in ops_panel
+    assert client.post(reverse("sms:batch_resolve_stuck", args=[stuck_job.pk])).status_code == 403
+
+    # Admin sees button and resolves stuck SENDING -> FAILED + COMPLETED
+    client.force_login(admin)
+    adm_panel = client.get(reverse("sms:batch_jobs_partial")).content.decode("utf-8")
+    assert "Mark Stuck Failed (1)" in adm_panel
+    resp_resolve = client.post(reverse("sms:batch_resolve_stuck", args=[stuck_job.pk]))
+    assert resp_resolve.status_code == 302
+    stuck_job.refresh_from_db()
+    assert stuck_job.status == SmsBatchJob.Status.COMPLETED
+    assert stuck_job.failed_count == 1
+    assert stuck_job.recipients.first().status == SmsBatchRecipient.Status.FAILED
+    assert AuditLog.objects.filter(
+        module="sms", record_id=str(stuck_job.pk), action="SMS_BATCH_STUCK_MARKED_FAILED"
+    ).exists()
+
 

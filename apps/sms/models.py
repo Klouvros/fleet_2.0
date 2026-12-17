@@ -8,6 +8,8 @@ from django.db import models
 from apps.notifications.crypto import decrypt_secret, encrypt_secret
 
 MAX_SMS_LENGTH = 1600
+MMS_SEGMENT_EQUIVALENT = 3
+STUCK_SENDING_MINUTES = 5
 ALLOWED_MMS_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/gif"})
 
 
@@ -59,6 +61,14 @@ class JustCallSettings(models.Model):
     pacing_ms = models.PositiveIntegerField(
         default=1100,
         validators=[MinValueValidator(500), MaxValueValidator(5000)],
+    )
+    max_segments_per_job = models.PositiveIntegerField(
+        default=1200,
+        validators=[MinValueValidator(1), MaxValueValidator(50000)],
+    )
+    daily_segment_cap = models.PositiveIntegerField(
+        default=1500,
+        validators=[MinValueValidator(1), MaxValueValidator(100000)],
     )
     daily_automation_enabled = models.BooleanField(default=False)
     daily_trigger_hour = models.PositiveSmallIntegerField(
@@ -278,11 +288,14 @@ class SmsBatchJob(models.Model):
     )
     scheduled_for = models.DateTimeField(null=True, blank=True, db_index=True)
     refresh_recipients_at_send = models.BooleanField(default=True)
+    dedupe_by_phone = models.BooleanField(default=True)
     audience_spec = models.JSONField(default=dict, blank=True)
     recipients_refreshed_at = models.DateTimeField(null=True, blank=True)
     cancel_requested = models.BooleanField(default=False)
     total_count = models.PositiveIntegerField(default=0)
+    estimated_segments = models.PositiveIntegerField(default=0)
     sent_count = models.PositiveIntegerField(default=0)
+    sent_segments = models.PositiveIntegerField(default=0)
     failed_count = models.PositiveIntegerField(default=0)
     skipped_count = models.PositiveIntegerField(default=0)
     created_by = models.ForeignKey(
@@ -340,6 +353,7 @@ class SmsBatchRecipient(models.Model):
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"
+        SENDING = "SENDING", "Sending"
         SENT = "SENT", "Sent"
         FAILED = "FAILED", "Failed"
         SKIPPED = "SKIPPED", "Skipped"
@@ -357,12 +371,15 @@ class SmsBatchRecipient(models.Model):
     rendered_body = models.TextField()
     media_urls = models.TextField(blank=True, default="")
     dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    body_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    segment_count = models.PositiveSmallIntegerField(default=1)
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
         default=Status.PENDING,
         db_index=True,
     )
+    claimed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     provider_message_id = models.CharField(max_length=80, blank=True, default="")
     error_message = models.CharField(max_length=350, blank=True, default="")
     processed_at = models.DateTimeField(null=True, blank=True)
@@ -389,6 +406,7 @@ class SmsMessageLog(models.Model):
         FAILED = "FAILED", "Failed"
         SKIPPED_DUPLICATE = "SKIPPED_DUPLICATE", "Skipped (Duplicate)"
         SKIPPED_DISABLED = "SKIPPED_DISABLED", "Skipped (Disabled)"
+        SKIPPED_CAP = "SKIPPED_CAP", "Skipped (Segment Cap)"
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     source = models.CharField(
@@ -416,6 +434,8 @@ class SmsMessageLog(models.Model):
     provider_message_id = models.CharField(max_length=80, blank=True, default="")
     error_details = models.CharField(max_length=350, blank=True, default="")
     dedup_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    body_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    segment_count = models.PositiveSmallIntegerField(default=1)
     message_body = models.TextField(blank=True, default="")
     media_urls = models.TextField(blank=True, default="")
     sent_by = models.ForeignKey(
@@ -430,6 +450,12 @@ class SmsMessageLog(models.Model):
         ordering = ["-created_at"]
         verbose_name = "SMS Message Log"
         verbose_name_plural = "SMS Message Logs"
+        indexes = [
+            models.Index(
+                fields=["phone", "body_hash", "status", "created_at"],
+                name="sms_log_dup24h_idx",
+            ),
+        ]
 
     @property
     def media_url_list(self) -> list[str]:
@@ -760,6 +786,7 @@ class EmailRecipientLog(models.Model):
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"
+        SENDING = "SENDING", "Sending"
         SENT = "SENT", "Sent"
         FAILED = "FAILED", "Failed"
         SKIPPED = "SKIPPED", "Skipped"
