@@ -1,51 +1,43 @@
 # Fleet 2.0 Architecture Specification (Source of Truth)
 
-## 1. Core Stack
-- Backend: Python 3.12+, Django 5.2 LTS
-- Frontend: Server-rendered Django Templates + HTMX + Tailwind CSS (no separate SPA/React repo)
-- Database: PostgreSQL 16 (two-schema separation)
-- Testing: pytest + pytest-django
-- File Storage: Local media folder in dev; S3-compatible DigitalOcean Spaces via django-storages in prod
+## 1. System Overview & Infrastructure
+- **Framework:** Django + HTMX (`static/js/htmx.min.js`) + pre-compiled Tailwind CSS v3.4 (`static/css/tailwind.min.css` via `scripts/build_tailwind.py`). No Node.js required in production.
+- **Database:** PostgreSQL with two isolated schemas (`search_path = ops, pos_mirror, public`):
+  - `ops`: Django-managed tables, migrations, RBAC, workflows, financials, and audit logs.
+  - `pos_mirror`: Read-only mirror populated from Bekman's MS SQL (`WEBTAXI_QM`) by `sync_worker/sync_pos.py` (running on Office Windows Server). Every ORM model in `apps/pos_mirror/models.py` has `managed = False`.
+- **Caching:** Cross-worker `FileBasedCache` (`/tmp/fleet2_django_cache` in prod, `LocMemCache` in pytest) keyed with O(1) namespace versions in `apps/core/cache_utils.py` (`CACHE_NS_CSUITE`, `CACHE_NS_INSURANCE`, `CACHE_NS_TIF`, `CACHE_NS_CRM`, `CACHE_NS_OPS_DASHBOARD`).
+- **Timekeeping:** `USE_TZ = True` (UTC in DB), `TIME_ZONE = "America/New_York"`. Use `apps/core/time_utils.py` (`eastern_today`, `to_eastern`, `format_est_datetime`, `format_est_csv_datetime`) everywhere.
 
-## 2. Database Schema & Security Boundary (Non-Negotiable)
-PostgreSQL MUST enforce two schemas and two database roles:
-1. `pos_mirror` schema:
-   - Owned/written ONLY by the `sync_writer` PostgreSQL role (used by the 5-minute POS sync worker).
-   - Django's `web_app` role has strictly `USAGE` on schema and `SELECT` on all tables (including default privileges for future tables).
-   - All Django models mapping to `pos_mirror` MUST set `managed = False`.
-   - Django views/forms MUST NEVER attempt to write to `pos_mirror`.
-2. `ops` schema:
-   - Owned/written by the `web_app` PostgreSQL role.
-   - `web_app` default search_path is `ops, pos_mirror`.
-   - All `pos_mirror` table names start with `pos_` (`pos_medallions`, `pos_drivers`, `pos_sync_heartbeat`).
-   - All Django-managed tables live in `ops`.
+## 2. Live Module Registry (`apps/core/modules.py`)
+### Operations (`category = "operations"`)
+1. `contracts` (`apps/contracts/`, `/ops/contracts/`) — Lease contracts & e-sign tracking
+2. `driver_audit` (`apps/driver_audit/`, `/ops/driver-audit/`) — Driver compliance & license audits
+3. `savings` (`apps/savings/`, `/ops/savings/`) — Driver savings ledger & payouts
+4. `hack_ups` (`apps/hack_ups/`, `/ops/hack-ups/`) — Vehicle hack-ups, milestones & workbook preloader
+5. `balances` (`apps/balances/`, `/ops/balances/`) — Weekly driver balances & collections
+6. `check_ins` (`apps/check_ins/`, `/ops/check-ins/`) — Driver check-ins & declined-driver alerts
+7. `driver_requests` (`apps/driver_requests/`, `/ops/driver-requests/`) — Add/Remove Drivers, Bekman's Rate Card & Curb SOAP (`Read_CabDrivers`) fleet reconciliation (`CURB_IGNORED_DRIVER_IDS = {"111333"}`)
+8. `sms` (`apps/sms/`, `/ops/sms/`) — JustCall SMS dispatch, MMS (`media_url`), scheduled send-time fleet refresh, daily automation rules, and Driver Email (`drive@qmltaxi.com`, MIME CID inline images)
+9. `insurance_ops` (`apps/insurance/`, `/ops/insurance/`) — Surcharges, WC MOD 1-driver exemptions (`EXEMPTION_VIOLATION` on `>=2` active drivers), DDC List, Not Approved Drivers, Bekman's Accidents (`pos_accidents`), and Peter's Watch List
+10. `crm` (`apps/crm/`, `/ops/crm/`) — Returns & Inventory, Opportunities, Insurance Handoff, Contacts, TLC Open Data (`jb3k-j3gp`), and handoff to `driver_requests`
 
-## 3. Authentication & Future Portal Isolation
-- Custom User model (`apps.core.models.User`, extending `AbstractUser`) MUST be configured in `AUTH_USER_MODEL` before the first migration.
-- Required User fields:
-  - `user_type`: TextChoices (`STAFF`, `DRIVER`, `OWNER`), default `STAFF`, indexed.
-  - `pos_driver_id`: CharField(max_length=50, null=True, blank=True, db_index=True).
-  - `pos_owner_id`: CharField(max_length=50, null=True, blank=True, db_index=True).
-- URL isolation:
-  - All internal back-office views live under `/ops/` and enforce `user.is_authenticated and user.user_type == "STAFF"`.
-  - Self-registration is disabled.
-  - External `/portal/` routes are reserved for future phases and must remain unused in Phase 0.
+### Finance Gate (`category = "finance"` — Superuser or `has_finance_access=True` only)
+11. `tif` (`apps/tif/`, `/ops/finance/tif/` or `/ops/tif/`) — WAV TIF hack-up & quarterly tracking, Curb `GET_TRIPS_LOG11` (`IMPTAX > 0`), `Owner Direct TIF`, Bank ACH posting, and C-Suite-linked annual forecast
+12. `csuite` (`apps/csuite/`, `/ops/finance/csuite/`) — Balance sheet, Medallion/Vehicle/SBA loans with live autofill, distributions & ownership, run-rate P&L, Weekly Report/P&L, Curb Daily CC Settlements (`Get_Payments` / `Get_Manual_Payments`), and `Fleet Medallions` matrix
+13. `insurance_finance` (`apps/insurance/`, `/ops/finance/insurance/`) — Liability & WC policies, Hereford statements, commission/rate settings, and C-Suite P&L feeds
 
-## 4. Staff Role Groups (Seeded Idempotently)
-- `Admin`: Full access, user/role management, override controls.
-- `Operations`: Contracts, onboarding, JustCall comms, CRM.
-- `Customer Service`: Check-in, CRM notes, single-driver comms, read-only contracts/balances.
-- `Executive`: Read-only across all modules and insights dashboards.
+## 3. Core Platform Services (`apps/core/`, `apps/notifications/`)
+- **RBAC:** Per-module `NONE` / `READ_ONLY` / `EDIT` permissions enforced via `@require_module_access("<key>")`; `Finance` access and destructive workbook preloaders gated to authorized users / Superusers.
+- **Dashboard & Alerts (`/ops/`):** Combined overdue/due-soon inspections (`TLC_INSPECTION`, `MILERUN`, `STATEINSPDT` at `/ops/inspections/`), active drivers missing phone/email (`/ops/missing-contacts/`), Curb mismatches, and Finance scorecards.
+- **Admin Navigation & Settings:** Unified `/ops/settings/` hub and `/ops/settings/navigation/` (`DashboardSettings.sidebar_module_order`, cached via `get_ordered_modules()`).
+- **Email Transport (HTTPS 443):** `apps/notifications/services.py` sends base64url MIME payloads via Gmail API (`users/me/messages/send`) using encrypted Service Account JSON (`apps/notifications/crypto.py`), separating `SmtpSettings` (`kosta@qmltaxi.com`) from `DriverEmailSettings` (`drive@qmltaxi.com`).
+- **Sorting & Pagination:** Reusable `apps/core/sorting.py::apply_table_sort`, `{% sort_th %}`, and `apps/core/pagination.py` (50 rows/page).
 
-## 5. Audit & Freshness Standards
-- `apps.core.models.AuditLog` records every create/update/delete across ops modules (`actor`, `timestamp`, `module`, `record_id`, `action`, `diff_json`).
-- Global base template displays a live navbar badge reading `pos_mirror.pos_sync_heartbeat`:
-  - Green if last successful sync is within 15 minutes.
-  - Red warning banner if older than 15 minutes or missing.
+## 4. `pos_mirror` Tables (`apps/pos_mirror/models.py`)
+`pos_owners`, `pos_medallions` (with `tlc_inspection`, `mile_run`, `state_inspection`, `ins_policy`, `wcomp_policy`, `lease_type`), `pos_drivers`, `pos_driver_presets`, `pos_sync_heartbeat`, `pos_savings_transactions`, `pos_driver_balances`, `pos_driver_live_metrics`, `pos_driver_lease_cards` (active `DRIVER_LEASE_CARD` only), `pos_receipt_summaries` (chunked `RECEIPTID` fetch, native negative payout sign), `pos_weekly_fares`, `pos_accidents`.
 
-## 6. Modular Layout
-- `config/` — settings, root urls, wsgi/asgi
-- `apps/core/` — Custom User, role middleware/decorators, AuditLog, auth views, dashboard home
-- `apps/pos_mirror/` — read-only unmanaged models (`managed = False`)
-- `apps/contracts/` — Phase 1 (do not build in Phase 0)
-- `sync_worker/` — standalone Python script (mock local seeder in Phase 0; live POS connector later)
+## 5. Key Management Commands
+- **Sync & Cache:** `sync_mirror_downstream`, `init_roles`
+- **Workers & Alerts:** `process_sms_queue`, `process_email_queue`, `run_daily_sms_automations`, `check_notifications`, `run_contract_alerts`, `create_weekly_balances`
+- **Curb & Bekman's:** `sync_curb_driver_requests`, `reconcile_fleet_curb`, `sync_tif_trips`, `sync_csuite_curb_payments`, `sync_bekmans_accidents`
+- **Workbook Preloaders (Superuser/CLI):** `import_csuite_workbook`, `import_tif_workbook`, `import_insurance_workbook`, `import_wc_workbook`, `import_hack_ups_workbook`, `import_crm_workbook`
