@@ -3,6 +3,7 @@ module.exports = {
   content: [
     "./templates/**/*.html",
     "./apps/**/*.py",
+    "./static/js/**/*.js",
   ],
   safelist: [
     {

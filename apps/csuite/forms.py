@@ -164,6 +164,18 @@ class MedallionLoanForm(_StyledModelForm):
         super().__init__(*args, **kwargs)
         self.fields["monthly_payment"].help_text = "Stored as cash outflow (-). Positive entries auto-convert to negative."
         self.fields["maturity_date"].help_text = "Leave blank to auto-calculate via EDATE(Origination, Term)."
+        self.fields["medallion_no"].widget.attrs.update({
+            "data-autofield-trigger": "Bekman's Lookup",
+        })
+        self.fields["company"].widget.attrs.update({
+            "data-autofield": "lookup",
+            "data-autofield-source": "Medallion",
+            "data-autofield-group": "csuite-med",
+        })
+        self.fields["maturity_date"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "EDATE(Orig, Term)",
+        })
         for opt_field in ("note_b", "fee_collected", "note_b_balloon", "accrued_interest", "principal_transfer"):
             self.fields[opt_field].required = False
         if not self.is_bound and self.instance and self.instance.pk:
@@ -278,6 +290,28 @@ class VehicleLoanForm(_StyledModelForm):
         self.fields["down_payment"].help_text = "Auto-computed as Purchase Price − Loan Amount."
         self.fields["manual_payment_override"].help_text = "Optional override; stored as cash outflow (-)."
 
+        self.fields["vin"].widget.attrs.update({
+            "data-autofield-trigger": "Bekman's Lookup",
+        })
+        for vin_field in ("vehicle_year", "make", "model", "is_wav", "holding_corp"):
+            self.fields[vin_field].widget.attrs.update({
+                "data-autofield": "lookup",
+                "data-autofield-source": "VIN",
+                "data-autofield-group": "csuite-vin",
+            })
+        self.fields["maturity_date"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "EDATE(Orig, Term)",
+        })
+        self.fields["loan_amount"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "LTV × Price + Fee",
+        })
+        self.fields["down_payment"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "Price − Loan",
+        })
+
         if not self.is_bound:
             if self.instance and self.instance.pk:
                 self.initial["interest_rate"] = _decimal_rate_to_pct(self.instance.interest_rate)
@@ -293,6 +327,8 @@ class VehicleLoanForm(_StyledModelForm):
                     and abs(self.instance.loan_amount - expected_amt) > Decimal("0.05")
                 ):
                     self.initial["custom_loan_amount"] = True
+                    self.fields["loan_amount"].widget.attrs["data-autofield-start-unlocked"] = "true"
+                    self.fields["down_payment"].widget.attrs["data-autofield-start-unlocked"] = "true"
             else:
                 self.initial.setdefault("fee_collected", Decimal("55.00"))
                 self.initial.setdefault("term_length", cfg.car_loan_term_months or 36)
@@ -401,6 +437,10 @@ class SbaLoanForm(_StyledModelForm):
         super().__init__(*args, **kwargs)
         self.fields["monthly_payment"].help_text = "Stored as cash outflow (-). Positive entries auto-convert to negative."
         self.fields["maturity_date"].help_text = "Leave blank to auto-calculate via EDATE(Origination, Term)."
+        self.fields["maturity_date"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "EDATE(Orig, Term)",
+        })
         self.fields["balloon"].required = False
         if not self.is_bound and self.instance and self.instance.pk:
             self.initial["interest_rate"] = _decimal_rate_to_pct(self.instance.interest_rate)

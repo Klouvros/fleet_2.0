@@ -19,6 +19,7 @@
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
         <form method="post" class="space-y-4">
             {% csrf_token %}
+            {% if "derived_policy" in form.fields %}{% include "includes/_autofield_legend.html" %}{% endif %}
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {% for field in form %}
                     <div class="{% if field.name == 'notes' %}sm:col-span-2{% endif %}">

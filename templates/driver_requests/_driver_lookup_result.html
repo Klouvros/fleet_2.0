@@ -1,4 +1,7 @@
 {% if query %}
+    <div data-driver-lookup-result="true"
+         data-found="{% if data.has_bekmans_profile %}true{% else %}false{% endif %}"
+         data-full-name="{{ data.full_name|default:'' }}">
     {% if not_approved_alert %}
         <div class="mt-1.5 rounded-lg border-2 border-red-400 bg-red-50 px-3 py-2 text-xs text-red-900 font-semibold" data-not-approved-warning="true">
             CARRIER NOT APPROVED: {{ not_approved_alert.driver_name }} ({{ not_approved_alert.driver_hack }}) &mdash; {{ not_approved_alert.reason }}
@@ -18,4 +21,5 @@
             New Driver &mdash; Not in Bekman's Yet
         </div>
     {% endif %}
+    </div>
 {% endif %}

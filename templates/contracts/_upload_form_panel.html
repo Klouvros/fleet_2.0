@@ -74,6 +74,9 @@
                    name="counterparty_name"
                    id="id_counterparty_name"
                    value="{{ form.counterparty_name.value|default:'' }}"
+                   data-autofield="lookup"
+                   data-autofield-source="{% if existing_contract %}Prior Contract{% else %}Bekman's{% endif %}"
+                   {% if pos_owner or existing_contract %}{% if form.counterparty_name.value %}data-autofield-filled="true"{% else %}data-autofield-start-unlocked="true"{% endif %}{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             {% for err in form.counterparty_name.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -88,6 +91,9 @@
                    name="officer_name"
                    id="id_officer_name"
                    value="{{ form.officer_name.value|default:'' }}"
+                   data-autofield="lookup"
+                   data-autofield-source="{% if existing_contract %}Prior Contract{% else %}Bekman's{% endif %}"
+                   {% if pos_owner or existing_contract %}{% if form.officer_name.value %}data-autofield-filled="true"{% else %}data-autofield-start-unlocked="true"{% endif %}{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
         </div>
 
@@ -99,6 +105,9 @@
                    name="counterparty_email"
                    id="id_counterparty_email"
                    value="{{ form.counterparty_email.value|default:'' }}"
+                   data-autofield="lookup"
+                   data-autofield-source="{% if existing_contract %}Prior Contract{% else %}Bekman's{% endif %}"
+                   {% if pos_owner or existing_contract %}{% if form.counterparty_email.value %}data-autofield-filled="true"{% else %}data-autofield-start-unlocked="true"{% endif %}{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             {% for err in form.counterparty_email.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -113,6 +122,9 @@
                    name="counterparty_phone"
                    id="id_counterparty_phone"
                    value="{{ form.counterparty_phone.value|default:'' }}"
+                   data-autofield="lookup"
+                   data-autofield-source="{% if existing_contract %}Prior Contract{% else %}Bekman's{% endif %}"
+                   {% if pos_owner or existing_contract %}{% if form.counterparty_phone.value %}data-autofield-filled="true"{% else %}data-autofield-start-unlocked="true"{% endif %}{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
         </div>
     </div>
@@ -126,6 +138,7 @@
                    name="effective_date"
                    id="id_effective_date"
                    value="{{ form.effective_date.value|date:'Y-m-d'|default:form.effective_date.value|default:'' }}"
+                   {% if existing_contract %}data-autofield="lookup" data-autofield-source="Prior Contract" data-autofield-filled="true"{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             {% for err in form.effective_date.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -140,6 +153,7 @@
                    name="expiration_date"
                    id="id_expiration_date"
                    value="{{ form.expiration_date.value|date:'Y-m-d'|default:form.expiration_date.value|default:'' }}"
+                   {% if existing_contract %}data-autofield="lookup" data-autofield-source="Prior Contract" data-autofield-filled="true"{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             {% for err in form.expiration_date.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -156,6 +170,7 @@
                    min="0"
                    max="365"
                    value="{{ form.notice_days.value|default:'60' }}"
+                   {% if existing_contract %}data-autofield="lookup" data-autofield-source="Prior Contract" data-autofield-filled="true"{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             {% for err in form.notice_days.errors %}
                 <p class="text-xs text-red-600 mt-1">{{ err }}</p>
@@ -164,7 +179,10 @@
     </div>
 
     <div class="rounded-lg bg-slate-900 text-white px-4 py-2.5 flex items-center justify-between text-xs">
-        <span class="text-slate-300">Computed Notice Cutoff Date (Preview)</span>
+        <span class="text-slate-300 inline-flex items-center gap-1.5">
+            Computed Notice Cutoff Date (Preview)
+            <span class="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/30 text-[10px] font-semibold">ƒ Auto-Calc</span>
+        </span>
         <span id="notice-cutoff-preview" class="font-mono font-semibold text-emerald-300">—</span>
     </div>
 
@@ -179,6 +197,7 @@
                    min="1"
                    max="120"
                    value="{{ form.renewal_term_months.value|default:'12' }}"
+                   {% if existing_contract %}data-autofield="lookup" data-autofield-source="Prior Contract" data-autofield-filled="true"{% endif %}
                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
         </div>
 

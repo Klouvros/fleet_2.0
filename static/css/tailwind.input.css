@@ -1,3 +1,55 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer components {
+  .af-trigger {
+    @apply border-sky-300 bg-sky-50/30 ring-1 ring-sky-200/70 focus:bg-white focus:border-sky-600 focus:ring-sky-500;
+  }
+  .af-locked-lookup {
+    @apply bg-slate-100/90 border-dashed border-sky-300 text-slate-700 cursor-pointer hover:bg-sky-50/60 hover:border-sky-400;
+  }
+  .af-locked-calc {
+    @apply bg-slate-100/90 border-dashed border-violet-300 text-slate-700 cursor-pointer hover:bg-violet-50/60 hover:border-violet-400;
+  }
+  .af-override {
+    @apply bg-white border-solid border-amber-400 text-slate-900;
+  }
+  .af-pill {
+    @apply inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-normal normal-case leading-none align-middle select-none;
+  }
+  .af-pill-trigger {
+    @apply bg-sky-100 text-sky-800 border border-sky-200;
+  }
+  .af-pill-lookup {
+    @apply bg-slate-100 text-slate-600 border border-slate-300;
+  }
+  .af-pill-filled {
+    @apply bg-emerald-50 text-emerald-800 border border-emerald-200;
+  }
+  .af-pill-calc {
+    @apply bg-violet-50 text-violet-800 border border-violet-200;
+  }
+  .af-pill-override {
+    @apply bg-amber-50 text-amber-800 border border-amber-300;
+  }
+  .af-pill-manual {
+    @apply bg-slate-100 text-slate-600 border border-slate-200;
+  }
+  .af-reset-btn {
+    @apply ml-1 text-[10px] font-semibold text-sky-700 hover:text-sky-900 underline normal-case tracking-normal cursor-pointer;
+  }
+}
+
+@keyframes afFlashPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  }
+  100% {
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+  }
+}
+
+.af-flash {
+  animation: afFlashPulse 650ms ease-out;
+}

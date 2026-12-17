@@ -42,6 +42,7 @@
 
         <!-- Right Pane: Structured Entry Form -->
         <section class="lg:col-span-5 xl:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+            {% include "includes/_autofield_legend.html" %}
             <form method="post" enctype="multipart/form-data" class="space-y-4" id="contract-upload-form">
                 {% csrf_token %}
 
@@ -62,6 +63,7 @@
                         <select name="pos_owner_id"
                                 id="id_pos_owner_id"
                                 required
+                                data-autofield-trigger="Owner Prefill"
                                 hx-get="{% url 'contracts_htmx_prefill' %}"
                                 hx-trigger="change"
                                 hx-target="#prefill-fields-container"

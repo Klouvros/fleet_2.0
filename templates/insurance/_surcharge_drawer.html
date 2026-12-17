@@ -145,9 +145,10 @@
 
             <div class="grid grid-cols-2 gap-3">
                 <div>
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Weekly Amount ($)</label>
-                    <input type="number" step="0.01" min="0" name="weekly_amount" required
+                    <label for="drawer-weekly-amount" class="block text-xs font-semibold text-slate-700 mb-1">Weekly Amount ($)</label>
+                    <input type="number" step="0.01" min="0" name="weekly_amount" id="drawer-weekly-amount" required
                            value="{% if row.carrier_surcharge_weekly > 0 %}{{ row.carrier_surcharge_weekly|floatformat:2 }}{% else %}50.00{% endif %}"
+                           {% if row.carrier_surcharge_weekly > 0 %}data-autofield="lookup" data-autofield-source="Carrier Statement" data-autofield-filled="true"{% endif %}
                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono">
                     {% if row.carrier_surcharge_weekly > 0 %}
                         <p class="text-[11px] text-amber-700 mt-0.5">Carrier implied: ${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</p>

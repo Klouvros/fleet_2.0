@@ -30,6 +30,7 @@
 
     <form method="post" class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
         {% csrf_token %}
+        {% include "includes/_autofield_legend.html" %}
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
                 <label for="id_hack_license" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
@@ -111,16 +112,31 @@
         const btn = document.getElementById("btn-contact-check-tlc");
         const hackEl = document.getElementById("id_hack_license");
         const banner = document.getElementById("contact-tlc-banner");
-        if (!btn || !hackEl) return;
-        btn.addEventListener("click", function () {
-            if (!hackEl.value.trim()) return;
-            fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hackEl.value.trim()) + "&refresh=1")
+        if (!hackEl) return;
+        let lastHack = "";
+        let timer = null;
+
+        function runTlcLookup(forceRefresh) {
+            const hack = hackEl.value.trim().toUpperCase();
+            if (hack.length < 4) return;
+            if (!forceRefresh && hack === lastHack) return;
+            lastHack = hack;
+            const url = "{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hack) + (forceRefresh ? "&refresh=1" : "");
+            fetch(url)
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
                     const tlc = data.tlc || {};
                     const na = data.not_approved;
                     const expEl = document.getElementById("id_tlc_expiration_date");
-                    if (expEl && tlc.expiration_date) expEl.value = tlc.expiration_date;
+                    if (window.FleetAutoField) {
+                        if (expEl && tlc.expiration_date) {
+                            window.FleetAutoField.fill(expEl, tlc.expiration_date, { sourceLabel: "NYC TLC" });
+                        } else if (expEl && !window.FleetAutoField.isManual(expEl)) {
+                            window.FleetAutoField.unlock(expEl, { asOverride: false });
+                        }
+                    } else if (expEl && tlc.expiration_date) {
+                        expEl.value = tlc.expiration_date;
+                    }
                     if (banner) {
                         let msgs = [];
                         if (na) {
@@ -138,7 +154,16 @@
                         banner.classList.remove("hidden");
                     }
                 });
+        }
+
+        if (btn) {
+            btn.addEventListener("click", function () { runTlcLookup(true); });
+        }
+        hackEl.addEventListener("input", function () {
+            clearTimeout(timer);
+            timer = setTimeout(function () { runTlcLookup(false); }, 450);
         });
+        hackEl.addEventListener("blur", function () { runTlcLookup(false); });
     })();
 </script>
 {% endblock %}

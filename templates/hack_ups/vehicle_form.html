@@ -167,9 +167,10 @@
             <div class="border-b border-slate-200 pb-3">
                 <h2 class="text-base font-semibold text-slate-900">Workflow Milestones &amp; Dates</h2>
                 <p class="text-xs text-slate-500 mt-0.5">
-                    Checking a milestone stamps today's date automatically if blank. You may override or backdate any milestone date directly.
+                    Checking a milestone stamps today's date automatically if blank. Click any date field to override or backdate it directly.
                 </p>
             </div>
+            {% include "includes/_autofield_legend.html" %}
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {% for pair in form.milestone_field_pairs %}
@@ -188,6 +189,10 @@
                                name="{{ pair.date_field.html_name }}"
                                id="{{ pair.date_field.id_for_label }}"
                                value="{{ pair.date_field.value|date:'Y-m-d'|default:pair.date_field.value|default:'' }}"
+                               data-autofield="calc"
+                               data-autofield-source="Milestone"
+                               data-autofield-formula="Today when checked"
+                               {% if pair.date_field.value %}data-autofield-filled="true"{% endif %}
                                class="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
                     </div>
                 {% endfor %}
@@ -244,9 +249,17 @@
             const dateInput = document.getElementById(cb.getAttribute("data-milestone-date"));
             if (!dateInput) return;
             if (cb.checked && !dateInput.value) {
-                dateInput.value = todayISO();
+                if (window.FleetAutoField) {
+                    window.FleetAutoField.fill(dateInput, todayISO(), { sourceLabel: "Auto-stamped", force: true });
+                } else {
+                    dateInput.value = todayISO();
+                }
             } else if (!cb.checked) {
-                dateInput.value = "";
+                if (window.FleetAutoField) {
+                    window.FleetAutoField.lock(dateInput, { value: "" });
+                } else {
+                    dateInput.value = "";
+                }
             }
         });
     });

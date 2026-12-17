@@ -46,6 +46,7 @@
 
         <!-- Left Main Column -->
         <div class="lg:col-span-8 space-y-5">
+            {% include "includes/_autofield_legend.html" %}
             <!-- 1. Medallion + Live Bekman's Rate Card Drivers -->
             <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                 <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-700">
@@ -59,6 +60,7 @@
                            value="{{ form_values.medallion_no }}"
                            placeholder="e.g. 4D97"
                            autocomplete="off"
+                           data-autofield-trigger="Rate Card Lookup"
                            hx-get="{% url 'driver_requests:lookup_medallion' %}"
                            hx-trigger="input changed delay:350ms"
                            hx-target="#medallion-lookup-result"
@@ -104,6 +106,7 @@
                                        value="{{ hack }}"
                                        placeholder="Hack License to ADD (e.g. 6016706)"
                                        autocomplete="off"
+                                       data-autofield-trigger="Bekman's Lookup"
                                        hx-get="{% url 'driver_requests:lookup_driver' %}"
                                        hx-trigger="input changed delay:350ms"
                                        hx-target="next .driver-lookup-slot"
@@ -112,6 +115,8 @@
                                        name="add_driver_name"
                                        value="{{ name }}"
                                        placeholder="Driver Name (optional if new)"
+                                       data-autofield="lookup"
+                                       data-autofield-source="Bekman's"
                                        class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
                                 <button type="button"
                                         onclick="window.removeDriverRow(this)"
@@ -148,6 +153,7 @@
                                        value="{{ hack }}"
                                        placeholder="Hack License to REMOVE (e.g. 5261583)"
                                        autocomplete="off"
+                                       data-autofield-trigger="Bekman's Lookup"
                                        hx-get="{% url 'driver_requests:lookup_driver' %}"
                                        hx-trigger="input changed delay:350ms"
                                        hx-target="next .driver-lookup-slot"
@@ -156,6 +162,8 @@
                                        name="remove_driver_name"
                                        value="{{ name }}"
                                        placeholder="Driver Name (optional)"
+                                       data-autofield="lookup"
+                                       data-autofield-source="Bekman's"
                                        class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
                                 <button type="button"
                                         onclick="window.removeDriverRow(this)"
@@ -207,6 +215,7 @@
                     </label>
                     <select name="mvr_payment_status"
                             id="id_mvr_payment_status"
+                            {% if not is_edit and not form_values.mvr_payment_status %}data-autofield="calc" data-autofield-formula="Auto default on save"{% endif %}
                             class="w-full max-w-sm rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
                         {% for val, label in mvr_choices %}
                             <option value="{{ val }}" {% if form_values.mvr_payment_status == val %}selected{% endif %}>{{ label }}</option>
@@ -404,6 +413,7 @@
                            'name="' + (isAdd ? "add_hack_license" : "remove_hack_license") + '" ' +
                            'placeholder="' + (isAdd ? "Hack License to ADD" : "Hack License to REMOVE") + '" ' +
                            'autocomplete="off" ' +
+                           'data-autofield-trigger="Bekman\'s Lookup" ' +
                            'hx-get="' + lookupDriverUrl + '" ' +
                            'hx-trigger="input changed delay:350ms" ' +
                            'hx-target="next .driver-lookup-slot" ' +
@@ -411,6 +421,8 @@
                     '<input type="text" ' +
                            'name="' + (isAdd ? "add_driver_name" : "remove_driver_name") + '" ' +
                            'placeholder="Driver Name (optional)" ' +
+                           'data-autofield="lookup" ' +
+                           'data-autofield-source="Bekman\'s" ' +
                            'class="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">' +
                     '<button type="button" onclick="window.removeDriverRow(this)" class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-600 hover:bg-slate-100">Clear</button>' +
                 '</div>' +
@@ -421,6 +433,7 @@
             if (hackInput && hackVal) hackInput.value = hackVal;
             if (nameInput && nameVal) nameInput.value = nameVal;
             if (window.htmx) window.htmx.process(row);
+            if (window.FleetAutoField) window.FleetAutoField.init(row);
             return row;
         }
 
@@ -456,12 +469,41 @@
             if (emptyInput) {
                 emptyInput.value = normalized;
                 const nameInp = emptyInput.parentElement.querySelector('input[name="remove_driver_name"]');
-                if (nameInp && fullName) nameInp.value = fullName;
+                if (nameInp && fullName) {
+                    if (window.FleetAutoField) {
+                        window.FleetAutoField.fill(nameInp, fullName, { sourceLabel: "Rate Card" });
+                    } else {
+                        nameInp.value = fullName;
+                    }
+                }
             } else {
-                container.appendChild(createDriverRow("REMOVE", normalized, fullName || ""));
+                const newRow = createDriverRow("REMOVE", normalized, fullName || "");
+                container.appendChild(newRow);
+                const nameInp = newRow.querySelector('input[name="remove_driver_name"]');
+                if (nameInp && fullName && window.FleetAutoField) {
+                    window.FleetAutoField.fill(nameInp, fullName, { sourceLabel: "Rate Card" });
+                }
             }
             updateRequestSummary();
         };
+
+        document.body.addEventListener("htmx:afterSwap", function (evt) {
+            const target = evt && evt.detail && evt.detail.target;
+            if (!target || !target.classList || !target.classList.contains("driver-lookup-slot")) return;
+            const row = target.closest(".driver-item-row");
+            if (!row) return;
+            const nameInp = row.querySelector('input[name="add_driver_name"], input[name="remove_driver_name"]');
+            if (!nameInp || !window.FleetAutoField) return;
+            const resultEl = target.querySelector("[data-driver-lookup-result]");
+            if (!resultEl) return;
+            const found = resultEl.dataset.found === "true";
+            const fullName = resultEl.dataset.fullName || "";
+            if (found && fullName) {
+                window.FleetAutoField.fill(nameInp, fullName, { sourceLabel: "Bekman's" });
+            } else if (!found && !window.FleetAutoField.isManual(nameInp)) {
+                window.FleetAutoField.unlock(nameInp, { asOverride: false });
+            }
+        });
 
         const addMoreBtn = document.getElementById("btn-add-more-add");
         if (addMoreBtn) {

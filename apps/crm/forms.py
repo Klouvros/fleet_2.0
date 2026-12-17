@@ -52,15 +52,15 @@ class CrmCaseForm(forms.ModelForm):
         ]
         widgets = {
             "date_added": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
-            "medallion_no": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 1A32"}),
-            "driver_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001"}),
-            "contact_name": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Driver name"}),
+            "medallion_no": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 1A32", "data-autofield-trigger": "Bekman's Lookup"}),
+            "driver_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001", "data-autofield": "lookup", "data-autofield-source": "Medallion", "data-autofield-group": "crm-med"}),
+            "contact_name": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Driver name", "data-autofield": "lookup", "data-autofield-source": "Medallion / Hack", "data-autofield-group": "crm-med"}),
             "scheduled_return_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
             "note": forms.Textarea(attrs={"rows": 3, "class": TEXTAREA_CLS}),
-            "vehicle_year": forms.NumberInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 2024"}),
+            "vehicle_year": forms.NumberInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 2024", "data-autofield": "lookup", "data-autofield-source": "Medallion", "data-autofield-group": "crm-med"}),
             "return_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
             "lease_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
-            "upcoming_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Upcoming driver hack"}),
+            "upcoming_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Upcoming driver hack", "data-autofield-trigger": "TLC Check"}),
             "owner": forms.TextInput(attrs={"class": INPUT_CLS}),
         }
 
@@ -75,6 +75,11 @@ class CrmCaseForm(forms.ModelForm):
             CrmDropdownOption.Category.VEHICLE_MODEL,
             include_current=inst.vehicle_model if inst else "",
         )
+        self.fields["vehicle_model"].widget.attrs.update({
+            "data-autofield": "lookup",
+            "data-autofield-source": "Medallion",
+            "data-autofield-group": "crm-med",
+        })
         self.fields["marked"].choices = get_dropdown_choices(
             CrmDropdownOption.Category.CASE_MARKED,
             include_current=inst.marked if inst else "",
@@ -129,18 +134,18 @@ class CrmOpportunityForm(forms.ModelForm):
             "starting_discount",
         ]
         widgets = {
-            "driver_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001"}),
-            "driver_name": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Driver full name"}),
-            "phone": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 917-555-0199"}),
-            "email": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "driver@example.com"}),
+            "driver_hack": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001", "data-autofield-trigger": "Bekman's + TLC"}),
+            "driver_name": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "Driver full name", "data-autofield": "lookup", "data-autofield-source": "Hack #", "data-autofield-group": "crm-opp-driver"}),
+            "phone": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 917-555-0199", "data-autofield": "lookup", "data-autofield-source": "Hack #", "data-autofield-group": "crm-opp-driver"}),
+            "email": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "driver@example.com", "data-autofield": "lookup", "data-autofield-source": "Hack #", "data-autofield-group": "crm-opp-driver"}),
             "quoted_amount": forms.NumberInput(attrs={"step": "0.01", "class": INPUT_CLS}),
             "follow_up_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
             "follow_up_notes": forms.Textarea(attrs={"rows": 2, "class": TEXTAREA_CLS}),
             "note": forms.Textarea(attrs={"rows": 3, "class": TEXTAREA_CLS}),
             "owner": forms.TextInput(attrs={"class": INPUT_CLS}),
             "close_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
-            "medallion_no": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 1A32"}),
-            "vehicle_year": forms.NumberInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 2024"}),
+            "medallion_no": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 1A32", "data-autofield-trigger": "Medallion Fill"}),
+            "vehicle_year": forms.NumberInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 2024", "data-autofield": "lookup", "data-autofield-source": "Medallion", "data-autofield-group": "crm-opp-med"}),
             "lease_amount": forms.NumberInput(attrs={"step": "0.01", "class": INPUT_CLS}),
             "deposit": forms.NumberInput(attrs={"step": "0.01", "class": INPUT_CLS}),
             "deposit_weekly": forms.NumberInput(attrs={"step": "0.01", "class": INPUT_CLS}),
@@ -184,6 +189,11 @@ class CrmOpportunityForm(forms.ModelForm):
             CrmDropdownOption.Category.VEHICLE_MODEL,
             include_current=inst.vehicle_model if inst else "",
         )
+        self.fields["vehicle_model"].widget.attrs.update({
+            "data-autofield": "lookup",
+            "data-autofield-source": "Medallion",
+            "data-autofield-group": "crm-opp-med",
+        })
 
 
 class CrmContactForm(forms.ModelForm):
@@ -203,13 +213,13 @@ class CrmContactForm(forms.ModelForm):
             "notes",
         ]
         widgets = {
-            "hack_license": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001"}),
+            "hack_license": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "e.g. 5410001", "data-autofield-trigger": "NYC TLC Lookup"}),
             "first_name": forms.TextInput(attrs={"class": INPUT_CLS}),
             "last_name": forms.TextInput(attrs={"class": INPUT_CLS}),
             "phone": forms.TextInput(attrs={"class": INPUT_CLS}),
             "email": forms.TextInput(attrs={"class": INPUT_CLS}),
             "contact_owner": forms.TextInput(attrs={"class": INPUT_CLS}),
-            "tlc_expiration_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS}),
+            "tlc_expiration_date": forms.DateInput(attrs={"type": "date", "class": INPUT_CLS, "data-autofield": "lookup", "data-autofield-source": "NYC TLC", "data-autofield-group": "crm-contact-tlc"}),
             "notes": forms.Textarea(attrs={"rows": 3, "class": TEXTAREA_CLS}),
         }
 

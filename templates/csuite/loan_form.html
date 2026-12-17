@@ -26,6 +26,7 @@
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
         <!-- Left 2 Columns: Loan Input Form -->
         <section class="lg:col-span-2 bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+            {% include "includes/_autofield_legend.html" %}
             {% if loan_type == 'vehicle' or loan_type == 'medallion' %}
                 <div id="bekmans-lookup-badge"
                      class="hidden mb-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium flex items-center justify-between gap-3">
@@ -313,25 +314,22 @@
         previewTimer = setTimeout(refreshPreview, 160);
     }
 
-    // Track user-edited fields so Bekman's lookup doesn't overwrite explicit user edits
-    const userTouched = new Set();
-    form.addEventListener("input", function (e) {
-        if (e.target && e.target.name) {
-            userTouched.add(e.target.name);
-        }
-        schedulePreview();
-    });
+    form.addEventListener("input", schedulePreview);
     form.addEventListener("change", schedulePreview);
 
-    function setIfEmptyOrAuto(name, value) {
+    function setIfEmptyOrAuto(name, value, sourceLabel) {
         if (value === null || value === undefined || value === "") return;
         const el = form.querySelector('[name="' + name + '"]');
         if (!el) return;
-        if (el.type === "checkbox") {
-            if (!userTouched.has(name)) el.checked = Boolean(value);
+        if (window.FleetAutoField) {
+            window.FleetAutoField.fill(el, value, { sourceLabel: sourceLabel || "Bekman's" });
             return;
         }
-        if (!el.value || !userTouched.has(name)) {
+        if (el.type === "checkbox") {
+            el.checked = Boolean(value);
+            return;
+        }
+        if (!el.value) {
             el.value = String(value);
         }
     }
@@ -363,11 +361,11 @@
                     if (!resp.ok) return;
                     const data = await resp.json();
                     if (data.found) {
-                        setIfEmptyOrAuto("vehicle_year", data.vehicle_year);
-                        setIfEmptyOrAuto("make", data.make);
-                        setIfEmptyOrAuto("model", data.model);
-                        setIfEmptyOrAuto("is_wav", data.is_wav);
-                        setIfEmptyOrAuto("holding_corp", data.company || data.owner_name);
+                        setIfEmptyOrAuto("vehicle_year", data.vehicle_year, "Bekman's");
+                        setIfEmptyOrAuto("make", data.make, "Bekman's");
+                        setIfEmptyOrAuto("model", data.model, "Bekman's");
+                        setIfEmptyOrAuto("is_wav", data.is_wav, "Bekman's");
+                        setIfEmptyOrAuto("holding_corp", data.company || data.owner_name, "Bekman's");
                         const vehLabel = [data.vehicle_year, data.make, data.model].filter(Boolean).join(" ");
                         const wavTag = data.is_wav ? " (WAV)" : "";
                         showLookupBadge(
@@ -379,6 +377,9 @@
                         );
                         schedulePreview();
                     } else {
+                        if (window.FleetAutoField) {
+                            window.FleetAutoField.unlockGroup("csuite-vin", { asOverride: false });
+                        }
                         showLookupBadge(false, "VIN not found in Bekman's mirror — manual vehicle entry enabled.", "Manual");
                     }
                 } catch (_e) {}
@@ -400,7 +401,7 @@
                     if (!resp.ok) return;
                     const data = await resp.json();
                     if (data.found) {
-                        setIfEmptyOrAuto("company", data.company || data.owner_name);
+                        setIfEmptyOrAuto("company", data.company || data.owner_name, "Bekman's");
                         const distNote = data.monthly_distribution ? " · Dist $" + data.monthly_distribution + "/mo" : "";
                         const lenderNote = data.existing_lender ? " · Current Lender: " + data.existing_lender : "";
                         showLookupBadge(
@@ -410,6 +411,9 @@
                             data.status || "Matched"
                         );
                     } else {
+                        if (window.FleetAutoField) {
+                            window.FleetAutoField.unlockGroup("csuite-med", { asOverride: false });
+                        }
                         showLookupBadge(false, "Medallion not found in Bekman's mirror — manual entry enabled.", "Manual");
                     }
                 } catch (_e) {}

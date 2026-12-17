@@ -42,4 +42,11 @@
          class="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
         No Bekman's driver record found for Hack <span class="font-mono font-semibold">{{ query }}</span>. You can enter visitor details manually below.
     </div>
+    <script>
+        (function () {
+            if (window.FleetAutoField) {
+                window.FleetAutoField.unlockGroup("checkin-hack", { asOverride: false });
+            }
+        })();
+    </script>
 {% endif %}

@@ -32,6 +32,7 @@
 
     <form method="post" class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-6">
         {% csrf_token %}
+        {% include "includes/_autofield_legend.html" %}
 
         <!-- Driver & Lead Details -->
         <div>
@@ -285,18 +286,42 @@
         const hackEl = document.getElementById("id_driver_hack");
         const banner = document.getElementById("opp-driver-lookup-banner");
 
-        function doDriverLookup() {
-            if (!hackEl || !hackEl.value.trim()) return;
-            fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hackEl.value.trim()))
+        let lastHack = "";
+        let hackTimer = null;
+        function doDriverLookup(force) {
+            if (!hackEl) return;
+            const hack = hackEl.value.trim().toUpperCase();
+            if (hack.length < 4) return;
+            if (!force && hack === lastHack) return;
+            lastHack = hack;
+            fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hack))
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
                     const res = data.resolved || {};
                     const nameEl = document.getElementById("id_driver_name");
                     const phoneEl = document.getElementById("id_phone");
                     const emailEl = document.getElementById("id_email");
-                    if (nameEl && res.driver_name && !nameEl.value.trim()) nameEl.value = res.driver_name;
-                    if (phoneEl && res.phone && !phoneEl.value.trim()) phoneEl.value = res.phone;
-                    if (emailEl && res.email && !emailEl.value.trim()) emailEl.value = res.email;
+                    if (window.FleetAutoField) {
+                        if (nameEl && res.driver_name) {
+                            window.FleetAutoField.fill(nameEl, res.driver_name, { sourceLabel: "TLC / Bekman's" });
+                        } else if (nameEl && !window.FleetAutoField.isManual(nameEl)) {
+                            window.FleetAutoField.unlock(nameEl, { asOverride: false });
+                        }
+                        if (phoneEl && res.phone) {
+                            window.FleetAutoField.fill(phoneEl, res.phone, { sourceLabel: "Bekman's" });
+                        } else if (phoneEl && !window.FleetAutoField.isManual(phoneEl)) {
+                            window.FleetAutoField.unlock(phoneEl, { asOverride: false });
+                        }
+                        if (emailEl && res.email) {
+                            window.FleetAutoField.fill(emailEl, res.email, { sourceLabel: "Bekman's" });
+                        } else if (emailEl && !window.FleetAutoField.isManual(emailEl)) {
+                            window.FleetAutoField.unlock(emailEl, { asOverride: false });
+                        }
+                    } else {
+                        if (nameEl && res.driver_name && !nameEl.value.trim()) nameEl.value = res.driver_name;
+                        if (phoneEl && res.phone && !phoneEl.value.trim()) phoneEl.value = res.phone;
+                        if (emailEl && res.email && !emailEl.value.trim()) emailEl.value = res.email;
+                    }
 
                     if (banner) {
                         const tlc = data.tlc || {};
@@ -326,20 +351,55 @@
                     }
                 });
         }
-        if (drvBtn) drvBtn.addEventListener("click", doDriverLookup);
+        if (drvBtn) drvBtn.addEventListener("click", function () { doDriverLookup(true); });
+        if (hackEl) {
+            hackEl.addEventListener("input", function () {
+                clearTimeout(hackTimer);
+                hackTimer = setTimeout(function () { doDriverLookup(false); }, 400);
+            });
+            hackEl.addEventListener("blur", function () { doDriverLookup(false); });
+        }
 
         const medBtn = document.getElementById("btn-opp-lookup-medallion");
         const medEl = document.getElementById("id_medallion_no");
-        if (medBtn && medEl) {
-            medBtn.addEventListener("click", function () {
-                if (!medEl.value.trim()) return;
-                fetch("{% url 'crm:api_lookup_medallion' %}?medallion=" + encodeURIComponent(medEl.value.trim()))
-                    .then(function (r) { return r.json(); })
-                    .then(function (data) {
-                        if (!data.found) return;
-                        const yr = document.getElementById("id_vehicle_year");
+        let lastMed = "";
+        let medTimer = null;
+        function doMedLookup(force) {
+            if (!medEl) return;
+            const med = medEl.value.trim().toUpperCase();
+            if (med.length < 2) return;
+            if (!force && med === lastMed) return;
+            lastMed = med;
+            fetch("{% url 'crm:api_lookup_medallion' %}?medallion=" + encodeURIComponent(med))
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (!data.found) {
+                        if (window.FleetAutoField) {
+                            window.FleetAutoField.unlockGroup("crm-opp-med", { asOverride: false });
+                        }
+                        return;
+                    }
+                    const yr = document.getElementById("id_vehicle_year");
+                    const modSel = document.getElementById("id_vehicle_model");
+                    if (window.FleetAutoField) {
+                        if (yr && data.vehicle_year) {
+                            window.FleetAutoField.fill(yr, data.vehicle_year, { sourceLabel: "Bekman's" });
+                        } else if (yr && !window.FleetAutoField.isManual(yr)) {
+                            window.FleetAutoField.unlock(yr, { asOverride: false });
+                        }
+                        if (modSel && data.vehicle_model) {
+                            const matched = window.FleetAutoField.fill(modSel, data.vehicle_model, {
+                                sourceLabel: "Bekman's",
+                                matchSelectFuzzy: true
+                            });
+                            if (!matched && !window.FleetAutoField.isManual(modSel)) {
+                                window.FleetAutoField.unlock(modSel, { asOverride: false });
+                            }
+                        } else if (modSel && !window.FleetAutoField.isManual(modSel)) {
+                            window.FleetAutoField.unlock(modSel, { asOverride: false });
+                        }
+                    } else {
                         if (yr && data.vehicle_year && !yr.value) yr.value = data.vehicle_year;
-                        const modSel = document.getElementById("id_vehicle_model");
                         if (modSel && data.vehicle_model && !modSel.value) {
                             const target = data.vehicle_model.toLowerCase();
                             for (let i = 0; i < modSel.options.length; i++) {
@@ -350,8 +410,18 @@
                                 }
                             }
                         }
-                    });
+                    }
+                });
+        }
+        if (medBtn && medEl) {
+            medBtn.addEventListener("click", function () { doMedLookup(true); });
+        }
+        if (medEl) {
+            medEl.addEventListener("input", function () {
+                clearTimeout(medTimer);
+                medTimer = setTimeout(function () { doMedLookup(false); }, 400);
             });
+            medEl.addEventListener("blur", function () { doMedLookup(false); });
         }
     })();
 </script>

@@ -32,6 +32,7 @@
 
     <form method="post" class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-6">
         {% csrf_token %}
+        {% include "includes/_autofield_legend.html" %}
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
@@ -235,9 +236,17 @@
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 crmRenderDriverBanner(data);
-                if (nameFieldId && data.resolved && data.resolved.driver_name) {
+                if (nameFieldId) {
                     const nameEl = document.getElementById(nameFieldId);
-                    if (nameEl && !nameEl.value.trim()) nameEl.value = data.resolved.driver_name;
+                    if (data.resolved && data.resolved.driver_name) {
+                        if (window.FleetAutoField) {
+                            window.FleetAutoField.fill(nameEl, data.resolved.driver_name, { sourceLabel: "TLC / Bekman's" });
+                        } else if (nameEl && !nameEl.value.trim()) {
+                            nameEl.value = data.resolved.driver_name;
+                        }
+                    } else if (nameEl && window.FleetAutoField && !window.FleetAutoField.isManual(nameEl)) {
+                        window.FleetAutoField.unlock(nameEl, { asOverride: false });
+                    }
                 }
             });
     }
@@ -245,32 +254,108 @@
     (function () {
         const medBtn = document.getElementById("btn-lookup-medallion");
         const medEl = document.getElementById("id_medallion_no");
-        function doMedLookup() {
-            if (!medEl || !medEl.value.trim()) return;
-            fetch("{% url 'crm:api_lookup_medallion' %}?medallion=" + encodeURIComponent(medEl.value.trim()))
+        const banner = document.getElementById("crm-driver-lookup-banner");
+        let lastMed = "";
+        let medTimer = null;
+
+        function doMedLookup(force) {
+            if (!medEl) return;
+            const med = medEl.value.trim().toUpperCase();
+            if (med.length < 2) return;
+            if (!force && med === lastMed) return;
+            lastMed = med;
+            fetch("{% url 'crm:api_lookup_medallion' %}?medallion=" + encodeURIComponent(med))
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
-                    if (!data.found) return;
+                    if (!data.found) {
+                        if (window.FleetAutoField) {
+                            window.FleetAutoField.unlockGroup("crm-med", { asOverride: false });
+                        }
+                        if (banner) {
+                            banner.className = "rounded-xl border border-amber-200 bg-amber-50 text-amber-900 p-4 text-sm";
+                            banner.innerHTML = "Medallion <strong>" + med + "</strong> not found in Bekman's mirror &mdash; manual entry enabled.";
+                            banner.classList.remove("hidden");
+                        }
+                        return;
+                    }
                     const yr = document.getElementById("id_vehicle_year");
                     const hack = document.getElementById("id_driver_hack");
                     const name = document.getElementById("id_contact_name");
-                    if (yr && data.vehicle_year && !yr.value) yr.value = data.vehicle_year;
-                    if (hack && data.current_driver_hack && !hack.value) hack.value = data.current_driver_hack;
-                    if (name && data.current_driver_name && !name.value) name.value = data.current_driver_name;
                     const modSel = document.getElementById("id_vehicle_model");
-                    if (modSel && data.vehicle_model && !modSel.value) {
-                        const target = data.vehicle_model.toLowerCase();
-                        for (let i = 0; i < modSel.options.length; i++) {
-                            const txt = modSel.options[i].value.toLowerCase();
-                            if (txt && (target.indexOf(txt) !== -1 || txt.indexOf(target) !== -1)) {
-                                modSel.value = modSel.options[i].value;
-                                break;
+
+                    if (window.FleetAutoField) {
+                        if (yr && data.vehicle_year) {
+                            window.FleetAutoField.fill(yr, data.vehicle_year, { sourceLabel: "Bekman's" });
+                        } else if (yr && !window.FleetAutoField.isManual(yr)) {
+                            window.FleetAutoField.unlock(yr, { asOverride: false });
+                        }
+                        if (hack && data.current_driver_hack) {
+                            window.FleetAutoField.fill(hack, data.current_driver_hack, { sourceLabel: "Bekman's" });
+                        } else if (hack && !window.FleetAutoField.isManual(hack)) {
+                            window.FleetAutoField.unlock(hack, { asOverride: false });
+                        }
+                        if (name && data.current_driver_name) {
+                            window.FleetAutoField.fill(name, data.current_driver_name, { sourceLabel: "Bekman's" });
+                        } else if (name && !window.FleetAutoField.isManual(name)) {
+                            window.FleetAutoField.unlock(name, { asOverride: false });
+                        }
+                        if (modSel && data.vehicle_model) {
+                            const matched = window.FleetAutoField.fill(modSel, data.vehicle_model, {
+                                sourceLabel: "Bekman's",
+                                matchSelectFuzzy: true
+                            });
+                            if (!matched && !window.FleetAutoField.isManual(modSel)) {
+                                window.FleetAutoField.unlock(modSel, { asOverride: false });
+                            }
+                        } else if (modSel && !window.FleetAutoField.isManual(modSel)) {
+                            window.FleetAutoField.unlock(modSel, { asOverride: false });
+                        }
+                    } else {
+                        if (yr && data.vehicle_year && !yr.value) yr.value = data.vehicle_year;
+                        if (hack && data.current_driver_hack && !hack.value) hack.value = data.current_driver_hack;
+                        if (name && data.current_driver_name && !name.value) name.value = data.current_driver_name;
+                        if (modSel && data.vehicle_model && !modSel.value) {
+                            const target = data.vehicle_model.toLowerCase();
+                            for (let i = 0; i < modSel.options.length; i++) {
+                                const txt = modSel.options[i].value.toLowerCase();
+                                if (txt && (target.indexOf(txt) !== -1 || txt.indexOf(target) !== -1)) {
+                                    modSel.value = modSel.options[i].value;
+                                    break;
+                                }
                             }
                         }
                     }
                 });
         }
-        if (medBtn) medBtn.addEventListener("click", doMedLookup);
+        if (medBtn) medBtn.addEventListener("click", function () { doMedLookup(true); });
+        if (medEl) {
+            medEl.addEventListener("input", function () {
+                clearTimeout(medTimer);
+                medTimer = setTimeout(function () { doMedLookup(false); }, 400);
+            });
+            medEl.addEventListener("blur", function () { doMedLookup(false); });
+        }
+
+        function bindDriverAutoLookup(hackFieldId, nameFieldId) {
+            const el = document.getElementById(hackFieldId);
+            if (!el) return;
+            let lastVal = "";
+            let timer = null;
+            function run() {
+                if (el.dataset.afProgrammatic === "1") return;
+                const val = el.value.trim().toUpperCase();
+                if (val.length < 4 || val === lastVal) return;
+                lastVal = val;
+                crmLookupDriverField(hackFieldId, nameFieldId);
+            }
+            el.addEventListener("input", function () {
+                clearTimeout(timer);
+                timer = setTimeout(run, 400);
+            });
+            el.addEventListener("blur", run);
+        }
+        bindDriverAutoLookup("id_driver_hack", "id_contact_name");
+        bindDriverAutoLookup("id_upcoming_hack", null);
     })();
 </script>
 {% endblock %}

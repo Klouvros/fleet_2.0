@@ -122,6 +122,17 @@ class LiabilityPolicyForm(_StyledModelForm):
         self.fields["derived_policy"].required = False
         self.fields["derived_policy"].help_text = "Auto-filled from first 10 chars of Policy Number if left blank."
         self.fields["regular_rate_override"].help_text = "Optional override; leave blank to resolve dynamically from Lease Type base rate."
+        self.fields["policy_number"].widget.attrs.update({
+            "data-autofield-trigger": "Derives Policy",
+        })
+        self.fields["derived_policy"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "First 10 chars",
+        })
+        self.fields["regular_rate_override"].widget.attrs.update({
+            "data-autofield": "calc",
+            "data-autofield-formula": "From Lease Type",
+        })
 
 
 class WorkersCompPolicyForm(_StyledModelForm):
