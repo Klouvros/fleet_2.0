@@ -84,6 +84,20 @@ def _crm_dashboard_redirect(tab: str, filter_mode: str, query: str = ""):
     return redirect(f"{reverse('crm:dashboard')}?{urlencode(params)}")
 
 
+def _case_post_save_redirect(obj: CrmCase):
+    if obj.is_in_inventory:
+        return _crm_dashboard_redirect("cases", "inventory")
+    if (
+        (obj.marked or "").strip().lower() == "scheduled"
+        and obj.return_date is None
+        and obj.lease_date is None
+    ):
+        return _crm_dashboard_redirect("cases", "scheduled")
+    if obj.is_confirmed_return:
+        return _crm_dashboard_redirect("return_history", "all")
+    return _crm_dashboard_redirect("cases", "inventory")
+
+
 # ============================================================================
 # 1. Unified 6-Tab CRM Dashboard (/ops/crm/)
 # ============================================================================
@@ -111,6 +125,12 @@ def dashboard(request):
     if tab == "cases":
         filter_mode = (request.GET.get("filter") or "inventory").strip().lower()
         board = build_cases_board(filter_mode=filter_mode, query=query)
+        if board["filter_mode"] == "inventory":
+            default_sort = "inventory_days"
+        elif board["filter_mode"] == "scheduled":
+            default_sort = "return_date"
+        else:
+            default_sort = ""
         sorted_rows, sort_state = apply_table_sort(
             board["rows"],
             request,
@@ -119,10 +139,12 @@ def dashboard(request):
                 "vehicle": ("vehicle_year", "vehicle_model"),
                 "driver": "contact_name",
                 "status": ("marked", "upcoming_status"),
-                "return_date": "return_date",
+                "return_date": lambda r: r["return_date"] or r["scheduled_return_date"],
                 "inventory_days": "days_in_inventory",
-                "validation": ("validated", "insurance_validated"),
+                "validation": "validated",
             },
+            default_sort=default_sort,
+            default_dir="asc",
         )
         pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
@@ -145,7 +167,7 @@ def dashboard(request):
                 "driver": ("contact_name", "driver_hack"),
                 "status": ("marked", "return_reason", "upcoming_status"),
                 "inventory_days": ("days_in_inventory", "lease_date"),
-                "validation": ("validated", "insurance_validated"),
+                "validation": "validated",
             },
         )
         pg = paginate_items(sorted_rows, request, per_page=50)
@@ -168,7 +190,7 @@ def dashboard(request):
                 "source": "source",
                 "deal": ("medallion_no", "model_looking_for"),
                 "stage": ("stage", "follow_up_date"),
-                "validation": ("validated", "insurance_validated"),
+                "validation": "validated",
             },
         )
         pg = paginate_items(sorted_rows, request, per_page=50)
@@ -192,7 +214,7 @@ def dashboard(request):
                 "driver": ("driver_name", "driver_hack"),
                 "lease_amount": ("lease_amount", "quoted_amount"),
                 "deposit": ("deposit", "deposit_weekly"),
-                "validation": ("validated", "insurance_validated"),
+                "validation": "validated",
             },
         )
         pg = paginate_items(sorted_rows, request, per_page=50)
@@ -213,6 +235,7 @@ def dashboard(request):
             {
                 "date": ("event_date", "action_label"),
                 "medallion": ("medallion_no", "vehicle_label"),
+                "policy": "policy_number",
                 "driver": "driver_name",
                 "lease": "lease_or_reason",
                 "status": ("insurance_validated", "status_detail"),
@@ -297,7 +320,7 @@ def case_create(request):
             )
         invalidate_crm_cache()
         messages.success(request, f"Created CRM return case for medallion {obj.medallion_no}.")
-        return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
+        return _case_post_save_redirect(obj)
 
     return render(
         request,
@@ -346,7 +369,7 @@ def case_edit(request, pk: int):
             )
         invalidate_crm_cache()
         messages.success(request, f"Updated CRM case for medallion {obj.medallion_no}.")
-        return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
+        return _case_post_save_redirect(obj)
 
     return render(
         request,
@@ -504,7 +527,7 @@ def case_delete(request, pk: int):
         obj.delete()
     invalidate_crm_cache()
     messages.success(request, f"Deleted CRM case for medallion {med}.")
-    return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
+    return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=inventory")
 
 
 # ============================================================================
@@ -874,7 +897,7 @@ def export_csv(request):
     writer = csv.writer(response)
 
     if tab == "cases":
-        board = build_cases_board(filter_mode=filter_mode or "all", query=query)
+        board = build_cases_board(filter_mode=filter_mode or "inventory", query=query)
         writer.writerow(
             [
                 "Date Added",
@@ -1085,6 +1108,7 @@ def export_csv(request):
                 "Action",
                 "Event Date",
                 "Medallion",
+                "Policy #",
                 "Driver Hack",
                 "Driver Name",
                 "Vehicle",
@@ -1101,6 +1125,7 @@ def export_csv(request):
                     _sanitize_csv(r["action_label"]),
                     r["event_date"].isoformat() if r["event_date"] else "",
                     _sanitize_csv(r["medallion_no"]),
+                    _sanitize_csv(r["policy_number"]),
                     _sanitize_csv(r["driver_hack"]),
                     _sanitize_csv(r["driver_name"]),
                     _sanitize_csv(r["vehicle_label"]),
@@ -1180,7 +1205,7 @@ def import_workbook_view(request):
                 staged_path.unlink(missing_ok=True)
                 request.session.pop("crm_import_staged_token", None)
                 request.session.pop("crm_import_staged_name", None)
-            return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=all")
+            return redirect(f"{reverse('crm:dashboard')}?tab=cases&filter=inventory")
 
         uploaded = request.FILES.get("workbook")
         if not uploaded:

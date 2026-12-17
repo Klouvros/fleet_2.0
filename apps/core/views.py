@@ -643,9 +643,15 @@ def ops_dashboard(request):
             stale_cnt = int(crm_summary.get("stale_inventory_count", 0))
             sched_cnt = int(crm_summary.get("scheduled_returns_count", 0))
             fu_cnt = int(crm_summary.get("overdue_follow_ups_count", 0))
+            price_val_cnt = int(crm_summary.get("pending_price_validation_count", 0))
+            ret_val_cnt = int(crm_summary.get("pending_return_validation_count", 0))
+            val_total = price_val_cnt + ret_val_cnt
             ins_handoff_cnt = int(crm_summary.get("pending_insurance_handoff_count", 0))
-            crm_total = inv_cnt + sched_cnt + fu_cnt + ins_handoff_cnt
-            if crm_total > 0:
+            ins_opps_cnt = int(crm_summary.get("pending_insurance_opps_count", 0))
+            ins_cases_cnt = int(crm_summary.get("pending_insurance_cases_count", 0))
+
+            crm_pipeline_total = inv_cnt + sched_cnt + fu_cnt
+            if crm_pipeline_total > 0:
                 crm_details: list[str] = []
                 if inv_cnt > 0:
                     inv_txt = f"{inv_cnt} vehicle{'s' if inv_cnt != 1 else ''} in inventory"
@@ -660,14 +666,7 @@ def ops_dashboard(request):
                     crm_details.append(
                         f"{fu_cnt} overdue follow-up{'s' if fu_cnt != 1 else ''}"
                     )
-                if ins_handoff_cnt > 0:
-                    crm_details.append(
-                        f"{ins_handoff_cnt} pending insurance validation{'s' if ins_handoff_cnt != 1 else ''}"
-                    )
-                if stale_cnt > 0 or fu_cnt > 0:
-                    severity = "red"
-                else:
-                    severity = "amber"
+                severity = "red" if (stale_cnt > 0 or fu_cnt > 0) else "amber"
                 target_url = (
                     reverse("crm:dashboard") + "?tab=opportunities&filter=follow_up_due"
                     if (fu_cnt > 0 and inv_cnt == 0 and sched_cnt == 0)
@@ -678,11 +677,69 @@ def ops_dashboard(request):
                         "key": "crm_ops_alerts",
                         "module_label": "CRM",
                         "title": "CRM Pipeline & Inventory",
-                        "count": crm_total,
+                        "count": crm_pipeline_total,
                         "severity": severity,
                         "details": crm_details,
                         "url": target_url,
                         "cta_label": "Review",
+                    }
+                )
+
+            if val_total > 0:
+                val_pills: list[dict] = []
+                if price_val_cnt > 0:
+                    val_pills.append(
+                        {
+                            "label": f"{price_val_cnt} Price Management",
+                            "url": reverse("crm:dashboard") + "?tab=price_management&filter=pending",
+                        }
+                    )
+                if ret_val_cnt > 0:
+                    val_pills.append(
+                        {
+                            "label": f"{ret_val_cnt} Return History",
+                            "url": reverse("crm:dashboard") + "?tab=return_history&filter=pending",
+                        }
+                    )
+                val_url = (
+                    reverse("crm:dashboard") + "?tab=price_management&filter=pending"
+                    if price_val_cnt > 0
+                    else reverse("crm:dashboard") + "?tab=return_history&filter=pending"
+                )
+                cards.append(
+                    {
+                        "key": "crm_pending_validations",
+                        "module_label": "CRM",
+                        "title": "CRM Validations Needed",
+                        "count": val_total,
+                        "subtext": "Price management & returns pending validation",
+                        "severity": "amber",
+                        "pills": val_pills,
+                        "url": val_url,
+                        "cta_label": "Review Validations",
+                    }
+                )
+
+            if ins_handoff_cnt > 0:
+                ins_handoff_details: list[str] = []
+                if ins_opps_cnt > 0:
+                    ins_handoff_details.append(
+                        f"{ins_opps_cnt} add{'s' if ins_opps_cnt != 1 else ''} pending validation (Closed Won)"
+                    )
+                if ins_cases_cnt > 0:
+                    ins_handoff_details.append(
+                        f"{ins_cases_cnt} return{'s' if ins_cases_cnt != 1 else ''} pending validation (Remove Primary)"
+                    )
+                cards.append(
+                    {
+                        "key": "crm_insurance_handoff",
+                        "module_label": "CRM",
+                        "title": "CRM Insurance Handoff",
+                        "count": ins_handoff_cnt,
+                        "severity": "amber",
+                        "details": ins_handoff_details,
+                        "url": reverse("crm:dashboard") + "?tab=insurance_handoff&filter=pending",
+                        "cta_label": "Review Insurance Handoff",
                     }
                 )
 

@@ -89,6 +89,15 @@ class CrmCaseForm(forms.ModelForm):
             include_current=inst.upcoming_status if inst else "",
         )
 
+    def clean(self):
+        cleaned_data = super().clean()
+        if (
+            cleaned_data.get("return_date") is not None
+            and (cleaned_data.get("marked") or "").strip().lower() == "scheduled"
+        ):
+            cleaned_data["marked"] = "Inventory"
+        return cleaned_data
+
 
 class CrmOpportunityForm(forms.ModelForm):
     source = forms.ChoiceField(required=False, widget=forms.Select(attrs={"class": SELECT_CLS}))

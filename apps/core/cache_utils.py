@@ -99,6 +99,7 @@ def invalidate_csuite_cache() -> None:
 def invalidate_insurance_cache() -> None:
     bump_cache_version(CACHE_NS_INSURANCE)
     bump_cache_version(CACHE_NS_CSUITE)
+    bump_cache_version(CACHE_NS_CRM)
     bump_cache_version(CACHE_NS_OPS_DASHBOARD)
 
 

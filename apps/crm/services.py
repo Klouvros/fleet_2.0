@@ -21,15 +21,18 @@ from django.urls import reverse
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.crm.models import (
-    CONFIRMED_RETURN_MARKED_LOWER,
     CrmCase,
     CrmContact,
     CrmDropdownOption,
     CrmOpportunity,
     CrmSettings,
+    is_case_confirmed_return,
+    is_case_in_inventory,
+    is_case_insurance_handoff,
     normalize_crm_hack,
     normalize_crm_medallion,
 )
+from apps.insurance.models import LiabilityPolicy, MedallionInsuranceLink
 from apps.insurance.services import get_not_approved_driver_alert
 from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosMedallion
 
@@ -438,8 +441,8 @@ def _build_cases_board_base(today: date) -> dict:
         )
         is_stale = bool(in_inv and days_inv is not None and days_inv >= alert_days)
         is_sched = bool(marked_low == "scheduled" and c.return_date is None and c.lease_date is None)
-        is_avail = bool(up_low == "available" and c.lease_date is None)
-        is_res = bool(up_low == "reserved" and c.lease_date is None)
+        is_avail = bool((in_inv or is_sched) and up_low == "available" and c.lease_date is None)
+        is_res = bool((in_inv or is_sched) and up_low == "reserved" and c.lease_date is None)
 
         if in_inv:
             kpis["in_inventory_count"] += 1
@@ -505,19 +508,15 @@ def build_cases_board(*, filter_mode: str = "inventory", query: str = "", as_of:
     )
     rows = base["rows"]
     mode = (filter_mode or "inventory").strip().lower()
-    if mode == "inventory":
-        filtered = [r for r in rows if r["is_in_inventory"]]
-    elif mode == "scheduled":
+    if mode == "scheduled":
         filtered = [r for r in rows if r["is_scheduled"]]
     elif mode == "available":
         filtered = [r for r in rows if r["is_available"]]
     elif mode == "reserved":
         filtered = [r for r in rows if r["is_reserved"]]
-    elif mode == "unvalidated":
-        filtered = [r for r in rows if r["is_confirmed_return"] and not r["validated"]]
     else:
-        mode = "all"
-        filtered = rows
+        mode = "inventory"
+        filtered = [r for r in rows if r["is_in_inventory"]]
 
     q_low = (query or "").strip().lower()
     if q_low:
@@ -660,20 +659,89 @@ def build_opportunities_board(
     }
 
 
+def _build_liability_policy_map(medallions: set[str]) -> dict[str, str]:
+    """
+    Bulk-resolve Liability Policy # per normalized medallion:
+      1. PosMedallion.ins_policy (live Bekman's mirror, active status_id=0 prioritized)
+      2. LiabilityPolicy.policy_number (is_active=True)
+      3. MedallionInsuranceLink.liability_policy_no
+    """
+    if not medallions:
+        return {}
+
+    policy_by_med: dict[str, str] = {}
+
+    def _fetch_pos_policies():
+        return list(
+            PosMedallion.objects.exclude(ins_policy__isnull=True)
+            .exclude(ins_policy="")
+            .order_by("status_id", "-taxi_id")
+            .values_list("medallion_no", "ins_policy")
+        )
+
+    for raw_med, raw_pol in _safe_mirror_fetch(_fetch_pos_policies, []):
+        med = normalize_crm_medallion(raw_med)
+        pol = (raw_pol or "").strip().upper()
+        if med and pol and med in medallions and med not in policy_by_med:
+            policy_by_med[med] = pol
+
+    missing = medallions - set(policy_by_med.keys())
+    if missing:
+        for raw_med, raw_pol in (
+            LiabilityPolicy.objects.filter(is_active=True)
+            .exclude(medallion_no="")
+            .exclude(policy_number="")
+            .values_list("medallion_no", "policy_number")
+        ):
+            med = normalize_crm_medallion(raw_med)
+            pol = (raw_pol or "").strip().upper()
+            if med and pol and med in missing and med not in policy_by_med:
+                policy_by_med[med] = pol
+
+    missing = medallions - set(policy_by_med.keys())
+    if missing:
+        for raw_med, raw_pol in (
+            MedallionInsuranceLink.objects.exclude(liability_policy_no="")
+            .values_list("medallion_no", "liability_policy_no")
+        ):
+            med = normalize_crm_medallion(raw_med)
+            pol = (raw_pol or "").strip().upper()
+            if med and pol and med in missing and med not in policy_by_med:
+                policy_by_med[med] = pol
+
+    return policy_by_med
+
+
 def _build_insurance_handoff_base() -> dict:
     won_opps = list(
         CrmOpportunity.objects.filter(stage__iexact="Closed Won").select_related(
             "validated_by", "insurance_validated_by"
         )
     )
-    handoff_cases = list(
+    raw_cases = list(
         CrmCase.objects.filter(
-            Q(return_date__isnull=False)
-            | Q(marked__iexact="Inventory")
+            Q(marked__iexact="Inventory")
             | Q(marked__iexact="Medallion Returned")
             | Q(marked__iexact="Medallion Returned to Owner")
+            | (
+                (Q(marked__iexact="New") | Q(marked__iexact="Unavailable"))
+                & (~Q(driver_hack="") | ~Q(contact_name=""))
+            )
+            | (
+                ~Q(marked__iexact="New")
+                & ~Q(marked__iexact="Unavailable")
+                & Q(return_date__isnull=False)
+            )
         ).select_related("validated_by", "insurance_validated_by")
     )
+    handoff_cases = [c for c in raw_cases if c.is_insurance_handoff_candidate]
+
+    medallions = {
+        m
+        for m in [*(o.medallion_no for o in won_opps), *(c.medallion_no for c in handoff_cases)]
+        if m
+    }
+    policy_by_med = _build_liability_policy_map(medallions)
 
     items: list[dict] = []
     pending_opps = 0
@@ -695,6 +763,7 @@ def _build_insurance_handoff_base() -> dict:
                 "action_label": "Add Primary (Closed Won)",
                 "event_date": ev_date,
                 "medallion_no": o.medallion_no,
+                "policy_number": policy_by_med.get(o.medallion_no, ""),
                 "driver_hack": o.driver_hack,
                 "driver_name": o.driver_name,
                 "vehicle_label": " ".join(
@@ -727,6 +796,7 @@ def _build_insurance_handoff_base() -> dict:
                 "action_label": f"Remove Primary ({c.marked})",
                 "event_date": ev_date,
                 "medallion_no": c.medallion_no,
+                "policy_number": policy_by_med.get(c.medallion_no, ""),
                 "driver_hack": c.driver_hack,
                 "driver_name": c.contact_name,
                 "vehicle_label": " ".join(
@@ -783,6 +853,7 @@ def build_insurance_handoff_board(*, filter_mode: str = "pending", query: str = 
             r
             for r in filtered
             if q_low in r["medallion_no"].lower()
+            or q_low in r["policy_number"].lower()
             or q_low in r["driver_hack"].lower()
             or q_low in r["driver_name"].lower()
             or q_low in r["action_label"].lower()
@@ -937,6 +1008,8 @@ def _build_return_history_base(today: date) -> dict:
             | Q(marked__iexact="Inventory")
             | Q(marked__iexact="Medallion Returned")
             | Q(marked__iexact="Medallion Returned to Owner")
+            | Q(marked__iexact="New")
+            | Q(marked__iexact="Unavailable")
         )
         .select_related("validated_by", "insurance_validated_by")
         .order_by("-return_date", "-date_added", "-id")
@@ -1256,35 +1329,38 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
         in_inventory = 0
         stale_inventory = 0
         scheduled_returns = 0
+        pending_return_validation = 0
         pending_case_ins = 0
-        for marked, up_status, ret_dt, lease_dt, ins_val in CrmCase.objects.values_list(
-            "marked", "upcoming_status", "return_date", "lease_date", "insurance_validated"
+        for (
+            marked,
+            up_status,
+            ret_dt,
+            lease_dt,
+            val,
+            ins_val,
+            drv_hack,
+            contact_nm,
+        ) in CrmCase.objects.values_list(
+            "marked",
+            "upcoming_status",
+            "return_date",
+            "lease_date",
+            "validated",
+            "insurance_validated",
+            "driver_hack",
+            "contact_name",
         ):
             m_low = (marked or "").strip().lower()
-            u_low = (up_status or "").strip().lower()
-            is_inv = (
-                u_low != "leased"
-                and lease_dt is None
-                and (
-                    m_low == "inventory"
-                    or (
-                        ret_dt is not None
-                        and m_low
-                        not in ("medallion returned", "medallion returned to owner", "unavailable")
-                    )
-                )
-            )
+            is_inv = is_case_in_inventory(marked, up_status, lease_dt)
             if is_inv:
                 in_inventory += 1
                 if ret_dt is not None and (today - ret_dt).days >= alert_days:
                     stale_inventory += 1
             if m_low == "scheduled" and ret_dt is None and lease_dt is None:
                 scheduled_returns += 1
-            is_handoff = bool(
-                ret_dt is not None
-                or m_low in CONFIRMED_RETURN_MARKED_LOWER
-            )
-            if is_handoff and not ins_val:
+            if is_case_confirmed_return(marked, ret_dt) and not val:
+                pending_return_validation += 1
+            if is_case_insurance_handoff(marked, ret_dt, drv_hack, contact_nm) and not ins_val:
                 pending_case_ins += 1
 
         opp_agg = CrmOpportunity.objects.aggregate(
@@ -1296,12 +1372,18 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
                     & Q(follow_up_date__isnull=False, follow_up_date__lte=today)
                 ),
             ),
+            pending_price_val=Count(
+                "id",
+                filter=Q(stage__iexact="Closed Won", validated=False),
+            ),
             pending_ins=Count(
                 "id",
                 filter=Q(stage__iexact="Closed Won", insurance_validated=False),
             ),
         )
         overdue_follow_ups = int(opp_agg.get("overdue_fu") or 0)
+        pending_price_val = int(opp_agg.get("pending_price_val") or 0)
+        pending_validations = pending_price_val + pending_return_validation
         pending_opp_ins = int(opp_agg.get("pending_ins") or 0)
         pending_ins_total = pending_opp_ins + pending_case_ins
 
@@ -1310,9 +1392,18 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
             "stale_inventory_count": stale_inventory,
             "scheduled_returns_count": scheduled_returns,
             "overdue_follow_ups_count": overdue_follow_ups,
+            "pending_price_validation_count": pending_price_val,
+            "pending_return_validation_count": pending_return_validation,
+            "pending_validations_count": pending_validations,
+            "pending_insurance_opps_count": pending_opp_ins,
+            "pending_insurance_cases_count": pending_case_ins,
             "pending_insurance_handoff_count": pending_ins_total,
             "total_attention_count": (
-                in_inventory + scheduled_returns + overdue_follow_ups + pending_ins_total
+                in_inventory
+                + scheduled_returns
+                + overdue_follow_ups
+                + pending_validations
+                + pending_ins_total
             ),
         }
     except DatabaseError:
@@ -1321,6 +1412,11 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
             "stale_inventory_count": 0,
             "scheduled_returns_count": 0,
             "overdue_follow_ups_count": 0,
+            "pending_price_validation_count": 0,
+            "pending_return_validation_count": 0,
+            "pending_validations_count": 0,
+            "pending_insurance_opps_count": 0,
+            "pending_insurance_cases_count": 0,
             "pending_insurance_handoff_count": 0,
             "total_attention_count": 0,
         }

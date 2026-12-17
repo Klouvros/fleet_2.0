@@ -54,14 +54,6 @@
                class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'reserved' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Reserved ({{ cases_board.kpis.reserved_count }})
             </a>
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=unvalidated{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'unvalidated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Unvalidated ({{ cases_board.kpis.unvalidated_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All ({{ cases_board.kpis.total_count }})
-            </a>
         </div>
 
         <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
@@ -182,11 +174,6 @@
                                             {% if row.validated %}Validated{% else %}Unvalidated{% endif %}
                                         </span>
                                     {% endif %}
-                                </div>
-                                <div class="text-[11px]">
-                                    <span class="inline-flex px-1.5 py-0.5 rounded border {% if row.insurance_validated %}bg-emerald-50 text-emerald-700 border-emerald-200{% else %}bg-amber-50 text-amber-700 border-amber-200{% endif %}">
-                                        Ins: {% if row.insurance_validated %}OK{% else %}Pending{% endif %}
-                                    </span>
                                 </div>
                             {% else %}
                                 <span class="text-xs text-slate-400">&mdash;</span>

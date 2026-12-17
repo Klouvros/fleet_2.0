@@ -100,9 +100,48 @@ SEED_DROPDOWN_OPTIONS: dict[str, list[str]] = {
     ],
 }
 
+INVENTORY_MARKED_LOWER = frozenset(
+    {"inventory", "medallion returned", "new", "unavailable"}
+)
 CONFIRMED_RETURN_MARKED_LOWER = frozenset(
+    {"inventory", "medallion returned", "medallion returned to owner", "new", "unavailable"}
+)
+ALWAYS_HANDOFF_MARKED_LOWER = frozenset(
     {"inventory", "medallion returned", "medallion returned to owner"}
 )
+DRIVER_GATED_HANDOFF_MARKED_LOWER = frozenset({"new", "unavailable"})
+
+
+def is_case_in_inventory(
+    marked: str | None, upcoming_status: str | None, lease_date
+) -> bool:
+    marked_low = (marked or "").strip().lower()
+    up_low = (upcoming_status or "").strip().lower()
+    return (
+        up_low != "leased"
+        and lease_date is None
+        and marked_low in INVENTORY_MARKED_LOWER
+    )
+
+
+def is_case_confirmed_return(marked: str | None, return_date) -> bool:
+    marked_low = (marked or "").strip().lower()
+    return bool(return_date is not None or marked_low in CONFIRMED_RETURN_MARKED_LOWER)
+
+
+def is_case_insurance_handoff(
+    marked: str | None,
+    return_date,
+    driver_hack: str | None,
+    contact_name: str | None,
+) -> bool:
+    marked_low = (marked or "").strip().lower()
+    has_driver = bool((driver_hack or "").strip() or (contact_name or "").strip())
+    if marked_low in ALWAYS_HANDOFF_MARKED_LOWER:
+        return True
+    if marked_low in DRIVER_GATED_HANDOFF_MARKED_LOWER:
+        return has_driver
+    return bool(return_date is not None)
 
 
 class CrmSettings(models.Model):
@@ -393,25 +432,17 @@ class CrmCase(models.Model):
 
     @property
     def is_in_inventory(self) -> bool:
-        marked_low = (self.marked or "").strip().lower()
-        up_low = (self.upcoming_status or "").strip().lower()
-        return (
-            up_low != "leased"
-            and self.lease_date is None
-            and (marked_low == "inventory" or (self.return_date is not None and marked_low not in ("medallion returned", "medallion returned to owner", "unavailable")))
-        )
+        return is_case_in_inventory(self.marked, self.upcoming_status, self.lease_date)
 
     @property
     def is_confirmed_return(self) -> bool:
-        marked_low = (self.marked or "").strip().lower()
-        return bool(
-            self.return_date is not None
-            or marked_low in CONFIRMED_RETURN_MARKED_LOWER
-        )
+        return is_case_confirmed_return(self.marked, self.return_date)
 
     @property
     def is_insurance_handoff_candidate(self) -> bool:
-        return self.is_confirmed_return
+        return is_case_insurance_handoff(
+            self.marked, self.return_date, self.driver_hack, self.contact_name
+        )
 
     def __str__(self) -> str:
         return f"{self.medallion_no} ({self.marked} / {self.upcoming_status})"

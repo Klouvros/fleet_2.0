@@ -33,7 +33,7 @@ from apps.crm.services import (
     lookup_tlc_license,
 )
 from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
-from apps.insurance.models import NotApprovedDriver
+from apps.insurance.models import LiabilityPolicy, MedallionInsuranceLink, NotApprovedDriver
 
 
 def _make_crm_user(
@@ -529,9 +529,13 @@ def test_ops_dashboard_crm_scorecard_visibility_and_counts(client):
 
     CrmCase.objects.create(
         medallion_no="1A32",
+        driver_hack="5410001",
+        contact_name="Marcus Alvarez",
         marked="Inventory",
         return_date=today - timedelta(days=16),
         upcoming_status="Available",
+        validated=False,
+        insurance_validated=False,
     )
     CrmOpportunity.objects.create(
         driver_hack="5410001",
@@ -539,20 +543,54 @@ def test_ops_dashboard_crm_scorecard_visibility_and_counts(client):
         stage="Open / Quoted",
         follow_up_date=today - timedelta(days=1),
     )
+    CrmOpportunity.objects.create(
+        driver_hack="5410007",
+        driver_name="Won Unvalidated",
+        stage="Closed Won",
+        medallion_no="2B14",
+        close_date=today,
+        validated=False,
+        insurance_validated=False,
+    )
 
     client.force_login(crm_user)
     resp = client.get(reverse("ops_dashboard"))
     assert resp.status_code == 200
     cards = {c["key"]: c for c in resp.context["attention_cards"]}
+
+    # 1. Pipeline & Inventory card (no longer mixes in Insurance Handoff)
     assert "crm_ops_alerts" in cards
     assert cards["crm_ops_alerts"]["severity"] == "red"
+    assert cards["crm_ops_alerts"]["count"] == 2
     details_joined = " ".join(cards["crm_ops_alerts"]["details"])
     assert "1 vehicle in inventory" in details_joined
     assert "1 overdue follow-up" in details_joined
+    assert "insurance" not in details_joined.lower()
+
+    # 2. Separate Validations Needed card (Price Management + Return History)
+    assert "crm_pending_validations" in cards
+    assert cards["crm_pending_validations"]["count"] == 2
+    pill_labels = [p["label"] for p in cards["crm_pending_validations"]["pills"]]
+    pill_urls = [p["url"] for p in cards["crm_pending_validations"]["pills"]]
+    assert "1 Price Management" in pill_labels
+    assert "1 Return History" in pill_labels
+    assert any("tab=price_management" in u for u in pill_urls)
+    assert any("tab=return_history" in u for u in pill_urls)
+
+    # 3. Separate Insurance Handoff card
+    assert "crm_insurance_handoff" in cards
+    assert cards["crm_insurance_handoff"]["count"] == 2
+    assert "tab=insurance_handoff" in cards["crm_insurance_handoff"]["url"]
+    handoff_details = " ".join(cards["crm_insurance_handoff"]["details"])
+    assert "1 add pending validation" in handoff_details
+    assert "1 return pending validation" in handoff_details
 
     client.force_login(other_user)
     resp_other = client.get(reverse("ops_dashboard"))
-    assert "crm_ops_alerts" not in {c["key"] for c in resp_other.context["attention_cards"]}
+    other_keys = {c["key"] for c in resp_other.context["attention_cards"]}
+    assert "crm_ops_alerts" not in other_keys
+    assert "crm_pending_validations" not in other_keys
+    assert "crm_insurance_handoff" not in other_keys
 
 
 def test_crm_normalization_helpers():
@@ -630,28 +668,84 @@ def test_validation_scope_and_confirmed_return_definition(client):
     edit_user = _make_crm_user("crm_val_ops", "Operations", modules={"crm": ACCESS_EDIT})
     today = eastern_today()
 
-    # Cases: Scheduled & Unavailable (no return_date) are NOT confirmed returns
+    # Scheduled is NOT in inventory, NOT confirmed return, and NOT insurance handoff
     c_sched = CrmCase.objects.create(medallion_no="1A32", marked="Scheduled")
+    # Unavailable & New without driver: IN inventory & Return History, NOT in Insurance Handoff
     c_unavail = CrmCase.objects.create(medallion_no="2B14", marked="Unavailable", return_date=None)
+    c_new_no_drv = CrmCase.objects.create(medallion_no="6F05", marked="New")
+    # Unavailable & New WITH driver: IN inventory, Return History, AND Insurance Handoff
+    c_unavail_drv = CrmCase.objects.create(
+        medallion_no="5E10", marked="Unavailable", driver_hack="5410005", return_date=today
+    )
+    c_new_drv = CrmCase.objects.create(
+        medallion_no="7G61", marked="New", contact_name="New Driver"
+    )
+    # Inventory & Medallion Returned: IN inventory, Return History, AND Insurance Handoff
     c_inv = CrmCase.objects.create(medallion_no="3C47", marked="Inventory", return_date=today)
+    c_med_ret = CrmCase.objects.create(medallion_no="8H23", marked="Medallion Returned")
+    # Medallion Returned to Owner: NOT in inventory, YES in Return History & Insurance Handoff
     c_ret_owner = CrmCase.objects.create(medallion_no="4D97", marked="Medallion Returned to Owner")
-    c_unavail_dated = CrmCase.objects.create(medallion_no="5E10", marked="Unavailable", return_date=today)
 
+    assert c_sched.is_in_inventory is False
     assert c_sched.is_confirmed_return is False
-    assert c_unavail.is_confirmed_return is False
-    assert c_inv.is_confirmed_return is True
+    assert c_sched.is_insurance_handoff_candidate is False
+
+    assert c_unavail.is_in_inventory is True
+    assert c_unavail.is_confirmed_return is True
+    assert c_unavail.is_insurance_handoff_candidate is False
+
+    assert c_new_no_drv.is_in_inventory is True
+    assert c_new_no_drv.is_confirmed_return is True
+    assert c_new_no_drv.is_insurance_handoff_candidate is False
+
+    assert c_unavail_drv.is_in_inventory is True
+    assert c_unavail_drv.is_confirmed_return is True
+    assert c_unavail_drv.is_insurance_handoff_candidate is True
+
+    assert c_new_drv.is_in_inventory is True
+    assert c_new_drv.is_confirmed_return is True
+    assert c_new_drv.is_insurance_handoff_candidate is True
+
+    assert c_inv.is_in_inventory is True
+    assert c_med_ret.is_in_inventory is True
+    assert c_med_ret.is_insurance_handoff_candidate is True
+
+    assert c_ret_owner.is_in_inventory is False
     assert c_ret_owner.is_confirmed_return is True
-    assert c_unavail_dated.is_confirmed_return is True
+    assert c_ret_owner.is_insurance_handoff_candidate is True
 
     # Opportunities: only Closed Won counts in unvalidated KPI/filter
     opp_open = CrmOpportunity.objects.create(driver_name="Open", stage="Open / Quoted")
     opp_lost = CrmOpportunity.objects.create(driver_name="Lost", stage="Closed Lost", lost_reason="Price")
     opp_won = CrmOpportunity.objects.create(driver_name="Won", stage="Closed Won", medallion_no="3C47", driver_hack="5410001")
 
-    cases_board = build_cases_board(filter_mode="unvalidated")
-    assert cases_board["kpis"]["unvalidated_count"] == 3
-    case_ids = {r["id"] for r in cases_board["rows"]}
-    assert case_ids == {c_inv.pk, c_ret_owner.pk, c_unavail_dated.pk}
+    # build_cases_board restricts to inventory/scheduled/available/reserved; all/unvalidated fallback to inventory
+    inv_board = build_cases_board(filter_mode="inventory")
+    assert {r["id"] for r in inv_board["rows"]} == {
+        c_unavail.pk,
+        c_new_no_drv.pk,
+        c_unavail_drv.pk,
+        c_new_drv.pk,
+        c_inv.pk,
+        c_med_ret.pk,
+    }
+    fallback_all = build_cases_board(filter_mode="all")
+    assert fallback_all["filter_mode"] == "inventory"
+    assert {r["id"] for r in fallback_all["rows"]} == {r["id"] for r in inv_board["rows"]}
+    fallback_unval = build_cases_board(filter_mode="unvalidated")
+    assert fallback_unval["filter_mode"] == "inventory"
+
+    # Return History includes Inventory, Medallion Returned, Medallion Returned to Owner, New, Unavailable
+    ret_board = build_return_history_board(filter_mode="pending")
+    assert {r["id"] for r in ret_board["rows"]} == {
+        c_unavail.pk,
+        c_new_no_drv.pk,
+        c_unavail_drv.pk,
+        c_new_drv.pk,
+        c_inv.pk,
+        c_med_ret.pk,
+        c_ret_owner.pk,
+    }
 
     opps_board = build_opportunities_board(filter_mode="unvalidated")
     assert opps_board["kpis"]["unvalidated_count"] == 1
@@ -660,8 +754,15 @@ def test_validation_scope_and_confirmed_return_definition(client):
     handoff = build_insurance_handoff_board(filter_mode="all")
     handoff_case_ids = {r["id"] for r in handoff["rows"] if r["kind"] == "case"}
     assert c_unavail.pk not in handoff_case_ids
+    assert c_new_no_drv.pk not in handoff_case_ids
     assert c_sched.pk not in handoff_case_ids
-    assert handoff_case_ids == {c_inv.pk, c_ret_owner.pk, c_unavail_dated.pk}
+    assert handoff_case_ids == {
+        c_unavail_drv.pk,
+        c_new_drv.pk,
+        c_inv.pk,
+        c_med_ret.pk,
+        c_ret_owner.pk,
+    }
 
     # READ_ONLY user sees Unvalidated pill and no Validate button
     client.force_login(ro_user)
@@ -673,10 +774,10 @@ def test_validation_scope_and_confirmed_return_definition(client):
     client.force_login(edit_user)
     resp_ops_opp = client.get(reverse("crm:dashboard"), {"tab": "opportunities", "filter": "all"})
     assert reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk}) in resp_ops_opp.content.decode("utf-8")
-    resp_ops_case = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "all"})
+    resp_ops_case = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "inventory"})
     assert reverse("crm:case_toggle_validated", kwargs={"pk": c_inv.pk}) in resp_ops_case.content.decode("utf-8")
 
-    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": c_unavail.pk})).status_code == 400
+    assert client.post(reverse("crm:case_toggle_validated", kwargs={"pk": c_sched.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_open.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_lost.pk})).status_code == 400
     assert client.post(reverse("crm:opportunity_toggle_validated", kwargs={"pk": opp_won.pk})).status_code == 302
@@ -754,7 +855,8 @@ def test_crm_and_driver_requests_are_completely_decoupled(client, seeded_pos_mir
     # 4. No handoff links to Add/Remove Drivers appear in CRM dashboard tabs or forms
     dr_new_url = reverse("driver_requests:new")
     for tab, flt in (
-        ("cases", "all"),
+        ("cases", "inventory"),
+        ("cases", "scheduled"),
         ("return_history", "all"),
         ("opportunities", "all"),
         ("price_management", "all"),
@@ -985,3 +1087,181 @@ def test_crm_return_history_tab_details_validation_and_csv(client):
         reverse("crm:case_toggle_validated", kwargs={"pk": ret_case.pk}),
         {"next_tab": "return_history"},
     ).status_code == 403
+
+
+@pytest.mark.django_db
+def test_crm_cases_subtabs_auto_sort_ins_badge_removal_and_form_safeguard(client):
+    edit_user = _make_crm_user("crm_subtabs", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+    today = eastern_today()
+
+    # Create In Inventory cases with varied days_in_inventory & None
+    c_inv_10 = CrmCase.objects.create(
+        medallion_no="1A32",
+        marked="Inventory",
+        return_date=today - timedelta(days=10),
+        upcoming_status="Available",
+    )
+    c_inv_2 = CrmCase.objects.create(
+        medallion_no="2B14",
+        marked="Medallion Returned",
+        return_date=today - timedelta(days=2),
+        upcoming_status="Reserved",
+    )
+    c_inv_none = CrmCase.objects.create(
+        medallion_no="3C47",
+        marked="New",
+        return_date=None,
+        upcoming_status="Available",
+    )
+    # Medallion Returned to Owner should NOT appear in In Inventory
+    CrmCase.objects.create(
+        medallion_no="4D88",
+        marked="Medallion Returned to Owner",
+        upcoming_status="Available",
+    )
+
+    # Create Scheduled cases with varied scheduled_return_date & None
+    c_sched_late = CrmCase.objects.create(
+        medallion_no="5E19",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=5),
+    )
+    c_sched_soon = CrmCase.objects.create(
+        medallion_no="6F05",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=1),
+    )
+    c_sched_none = CrmCase.objects.create(
+        medallion_no="7G61",
+        marked="Scheduled",
+        scheduled_return_date=None,
+    )
+
+    # Closed Won opp for Price Management / Opportunities Ins-badge check
+    CrmOpportunity.objects.create(
+        driver_hack="5410007",
+        driver_name="Carlos Mendoza",
+        stage="Closed Won",
+        medallion_no="1A32",
+        close_date=today,
+    )
+
+    # 1. Default In Inventory auto-sorts ascending by days_in_inventory (min first, None last)
+    resp_inv = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "inventory"})
+    assert resp_inv.status_code == 200
+    inv_ids = [r["id"] for r in resp_inv.context["cases_pg"]["items"]]
+    assert inv_ids == [c_inv_2.pk, c_inv_10.pk, c_inv_none.pk]
+    html_inv = resp_inv.content.decode("utf-8")
+    assert "In Inventory (" in html_inv
+    assert "Scheduled Returns (" in html_inv
+    assert "Available (" in html_inv
+    assert "Reserved (" in html_inv
+    assert "filter=unvalidated" not in html_inv
+    assert "filter=all" not in html_inv
+    assert "Ins: OK" not in html_inv
+    assert "Ins: Pending" not in html_inv
+
+    # 2. Scheduled Returns auto-sorts ascending by scheduled_return_date (earliest first, None last)
+    resp_sched = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "scheduled"})
+    assert resp_sched.status_code == 200
+    sched_ids = [r["id"] for r in resp_sched.context["cases_pg"]["items"]]
+    assert sched_ids == [c_sched_soon.pk, c_sched_late.pk, c_sched_none.pk]
+
+    # 3. Ins: OK / Ins: Pending badges removed from return_history, price_management, opportunities
+    for tab_name in ("return_history", "price_management", "opportunities"):
+        resp_tab = client.get(reverse("crm:dashboard"), {"tab": tab_name, "filter": "all"})
+        assert resp_tab.status_code == 200
+        tab_html = resp_tab.content.decode("utf-8")
+        assert "Ins: OK" not in tab_html
+        assert "Ins: Pending" not in tab_html
+
+    # CSV export retains Insurance Validated column
+    csv_cases = client.get(reverse("crm:export"), {"tab": "cases", "filter": "inventory"}).content.decode("utf-8")
+    assert "Insurance Validated" in csv_cases
+
+    # 4. CrmCaseForm auto-switches marked="Scheduled" -> "Inventory" when return_date is provided
+    form = CrmCaseForm(
+        data={
+            "date_added": today.isoformat(),
+            "medallion_no": "9J74",
+            "marked": "Scheduled",
+            "return_date": today.isoformat(),
+            "upcoming_status": "Available",
+        }
+    )
+    assert form.is_valid(), form.errors
+    assert form.cleaned_data["marked"] == "Inventory"
+
+
+@pytest.mark.django_db
+def test_crm_insurance_handoff_policy_number_resolution_search_sort_and_csv(client, seeded_pos_mirror):
+    edit_user = _make_crm_user("crm_ins_pol", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+    today = eastern_today()
+
+    # 1. 1A32 resolves from PosMedallion (active AT-889101 prioritized over inactive AT-889000)
+    opp_pos = CrmOpportunity.objects.create(
+        driver_hack="5410001",
+        driver_name="Marcus Alvarez",
+        stage="Closed Won",
+        medallion_no="1A32",
+        close_date=today,
+    )
+    # 2. 9Z01 resolves from LiabilityPolicy fallback
+    LiabilityPolicy.objects.create(
+        derived_policy="LP9001001",
+        policy_number="LP-9001001-A",
+        medallion_no="9Z01",
+        is_active=True,
+    )
+    case_lp = CrmCase.objects.create(
+        medallion_no="9Z01",
+        marked="Inventory",
+        return_date=today,
+    )
+    # 3. 9Z02 resolves from MedallionInsuranceLink fallback
+    MedallionInsuranceLink.objects.create(
+        medallion_no="9Z02",
+        liability_policy_no="LNK-778899",
+    )
+    case_lnk = CrmCase.objects.create(
+        medallion_no="9Z02",
+        marked="Medallion Returned to Owner",
+    )
+
+    resp = client.get(reverse("crm:dashboard"), {"tab": "insurance_handoff", "filter": "pending"})
+    assert resp.status_code == 200
+    html = resp.content.decode("utf-8")
+    assert "Policy #" in html
+    assert "AT-889101" in html
+    assert "AT-889000" not in html
+    assert "LP-9001001-A" in html
+    assert "LNK-778899" in html
+
+    # Search by policy # works
+    resp_q = client.get(
+        reverse("crm:dashboard"),
+        {"tab": "insurance_handoff", "filter": "pending", "q": "LP-9001001"},
+    )
+    assert resp_q.status_code == 200
+    assert [r["id"] for r in resp_q.context["ins_pg"]["items"]] == [case_lp.pk]
+
+    # Sort by policy ascending works
+    resp_sort = client.get(
+        reverse("crm:dashboard"),
+        {"tab": "insurance_handoff", "filter": "pending", "sort": "policy", "dir": "asc"},
+    )
+    assert resp_sort.status_code == 200
+    sorted_pols = [r["policy_number"] for r in resp_sort.context["ins_pg"]["items"]]
+    assert sorted_pols == ["AT-889101", "LNK-778899", "LP-9001001-A"]
+
+    # CSV export includes Policy #
+    resp_csv = client.get(reverse("crm:export"), {"tab": "insurance_handoff", "filter": "pending"})
+    assert resp_csv.status_code == 200
+    csv_text = resp_csv.content.decode("utf-8")
+    assert "Policy #" in csv_text
+    assert "AT-889101" in csv_text
+    assert "LP-9001001-A" in csv_text
+    assert "LNK-778899" in csv_text
+    assert opp_pos.pk > 0 and case_lnk.pk > 0

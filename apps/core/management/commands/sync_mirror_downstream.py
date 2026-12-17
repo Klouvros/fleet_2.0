@@ -26,6 +26,7 @@ from django.core.management.base import BaseCommand
 from django.db import DatabaseError
 
 from apps.core.cache_utils import (
+    invalidate_crm_cache,
     invalidate_csuite_cache,
     invalidate_insurance_cache,
     invalidate_ops_dashboard_cache,
@@ -302,6 +303,7 @@ class Command(BaseCommand):
             invalidate_insurance_cache()
             invalidate_tif_cache()
             invalidate_tolls_cache()
+            invalidate_crm_cache()
             invalidate_ops_dashboard_cache()
             parts.append("heartbeat=advanced(caches_bumped)")
         elif any_changed:
