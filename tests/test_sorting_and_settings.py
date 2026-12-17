@@ -345,4 +345,4 @@ def test_admin_sidebar_module_order_rbac_rendering_finance_boundary_and_reset(cl
     cfg.refresh_from_db()
     assert cfg.sidebar_module_order == []
     default_fin = [m["key"] for m in get_ordered_modules(FINANCE_CATEGORY)]
-    assert default_fin == ["tif", "csuite", "insurance_finance"]
+    assert default_fin == ["tif", "csuite", "insurance_finance", "tolls"]

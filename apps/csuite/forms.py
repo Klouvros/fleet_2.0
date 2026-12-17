@@ -477,3 +477,10 @@ class RecurringLineItemForm(_StyledModelForm):
             "note",
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["calc_mode"].help_text = (
+            "Use Fixed Monthly / Fixed Annual for Office Liability & Office Workers' Comp. "
+            "Live Insurance modes apply strictly to Fleet / Driver policies."
+        )
+

@@ -461,8 +461,14 @@ def toggle_live_insurance(request):
             diff_json={field_name: {"old": old_val, "new": new_val}},
         )
 
-    label = "Liability Insurance" if target == "liability" else "Workers' Comp"
-    state = "Linked to Live Insurance Financials" if new_val else "Using Static Workbook Budget"
+    invalidate_csuite_cache()
+
+    label = (
+        "Fleet Liability Insurance (Drivers)"
+        if target == "liability"
+        else "Fleet Workers' Comp (Drivers)"
+    )
+    state = "Linked to Live Driver Insurance Financials" if new_val else "Using Static Workbook Budget"
     messages.success(request, f"C-Suite {label} P&L line updated: {state}.")
     next_url = (request.POST.get("next_url") or "").strip()
     if next_url.startswith("/ops/"):

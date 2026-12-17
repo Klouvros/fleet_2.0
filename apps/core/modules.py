@@ -141,6 +141,16 @@ MODULE_REGISTRY = (
         "category": FINANCE_CATEGORY,
         "is_live": True,
     },
+    {
+        "key": "tolls",
+        "label": "Toll Transactions",
+        "description": "Reconcile unassigned E-ZPass toll crossings from Bekman's, track resolution status, and flag aged exposure.",
+        "url_name": "tolls:dashboard",
+        "active_prefix": "/ops/finance/tolls/",
+        "icon_path": "M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z",
+        "category": FINANCE_CATEGORY,
+        "is_live": True,
+    },
 )
 
 MODULE_BY_KEY = {m["key"]: m for m in MODULE_REGISTRY}
@@ -382,6 +392,23 @@ def can_manage_tif_settings(user) -> bool:
         is_admin_user(user)
         and user_has_finance_access(user)
         and can_edit_module(user, "tif")
+    )
+
+
+def can_manage_toll_settings(user) -> bool:
+    """
+    Return True if `user` can access/modify /ops/settings/tolls/ and TollSettings:
+    - Superuser always True.
+    - Non-superuser Admin ONLY if has_finance_access=True AND can_edit_module(user, "tolls").
+    """
+    if not _is_active_staff(user):
+        return False
+    if user.is_superuser:
+        return True
+    return bool(
+        is_admin_user(user)
+        and user_has_finance_access(user)
+        and can_edit_module(user, "tolls")
     )
 
 

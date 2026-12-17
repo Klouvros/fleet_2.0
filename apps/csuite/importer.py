@@ -33,7 +33,12 @@ from apps.csuite.models import (
     WeeklyFinancialHistory,
     detect_wav_vehicle,
 )
-from apps.csuite.services import _compute_csuite_snapshot_uncached, compute_csuite_snapshot
+from apps.csuite.services import (
+    _compute_csuite_snapshot_uncached,
+    compute_csuite_snapshot,
+    is_fleet_liability_account,
+    is_fleet_workers_comp_account,
+)
 
 EXCEL_EPOCH = date(1899, 12, 30)
 
@@ -654,6 +659,7 @@ def _classify_recurring_line(
     monthly_meta: dict | None,
     annual_meta: dict | None,
     known_lenders: set[str],
+    description: str = "",
 ) -> dict:
     """Classify a Recurring_Expenses row into its exact RecurringLineItem calc_mode."""
     acct_lower = account.strip().lower()
@@ -677,11 +683,9 @@ def _classify_recurring_line(
 
     if "tif" in acct_lower:
         mode = RecurringLineItem.CalcMode.LINKED_TIF
-    elif acct_lower == "insurance: liability" or ("insurance" in acct_lower and "liability" in acct_lower):
+    elif is_fleet_liability_account(account, category, description):
         mode = RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
-    elif acct_lower in ("insurance: workers comp", "insurance: workers' comp", "workers comp") or (
-        "workers comp" in acct_lower and "insurance" in acct_lower
-    ):
+    elif is_fleet_workers_comp_account(account, category, description):
         mode = RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
     elif "lease income" in acct_lower or ("weekly" in f_per_car.lower() and "inventory" not in acct_lower and "cc" not in acct_lower and "credit" not in acct_lower):
         mode = RecurringLineItem.CalcMode.LINKED_LEASE_INCOME
@@ -824,6 +828,7 @@ def _parse_recurring_expenses(
 
         category = str(_cell_val(cells, col_cat) or "Overhead").strip()[:60]
         occurrence = str(_cell_val(cells, col_occ) or "Monthly").strip()[:40]
+        description = str(_cell_val(cells, col_desc) or "").strip()[:150]
 
         classified = _classify_recurring_line(
             account=account,
@@ -833,6 +838,7 @@ def _parse_recurring_expenses(
             monthly_meta=_cell_meta(cells, col_monthly),
             annual_meta=_cell_meta(cells, col_annual),
             known_lenders=known_lenders,
+            description=description,
         )
         wb_cached_annuals[acct_lower] = _to_q2(_cell_val(cells, col_annual))
         sort_idx += 10
@@ -840,7 +846,7 @@ def _parse_recurring_expenses(
             {
                 "sort_order": sort_idx,
                 "account": account[:120],
-                "description": str(_cell_val(cells, col_desc) or "").strip()[:150],
+                "description": description,
                 "category": category,
                 "occurrence": occurrence,
                 "note": str(_cell_val(cells, col_note) or "").strip()[:255],

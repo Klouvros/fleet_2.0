@@ -417,6 +417,26 @@ class PosAccident(models.Model):
         return f"POS Accident #{self.accident_id} ({self.accident_date} {self.medallion_no})"
 
 
+class PosUnassignedToll(models.Model):
+    toll_key = models.CharField(max_length=64, primary_key=True)
+    tag = models.CharField(max_length=40, db_index=True)
+    tag_note = models.CharField(max_length=255, default="", blank=True)
+    toll_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    tran_datetime = models.DateTimeField(db_index=True)
+    post_date = models.DateField(db_index=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_unassigned_tolls"
+        ordering = ["-tran_datetime", "tag"]
+        verbose_name = "POS Unassigned Toll"
+        verbose_name_plural = "POS Unassigned Tolls"
+
+    def __str__(self) -> str:
+        return f"{self.tag} ({self.tag_note}) ${self.toll_amount} on {self.post_date}"
+
+
 class PosSyncHeartbeat(models.Model):
     PRIMARY_JOB_NAME = "pos_full_sync"
 

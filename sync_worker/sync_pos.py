@@ -12,6 +12,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -45,6 +46,7 @@ DEFAULT_FARES_DAYS = 35
 FARES_SINGLE_QUERY_MAX_DAYS = 45
 FARES_CHUNK_DAYS = 28  # 4 full Mon-Sun weeks (<= 30 days) so weeks never split across chunks
 DEFAULT_ACCIDENT_DAYS = 60
+DEFAULT_TOLL_DAYS = 90
 PG_UPSERT_PAGE_SIZE = 500
 
 ACCIDENT_STATUS_MAP: dict[int, str] = {
@@ -409,6 +411,28 @@ WHERE ACCIDENTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME
 ORDER BY ACCIDENTID
 """.strip()
 
+SQL_UNASSIGNED_TOLLS = """
+WITH tag_map AS (
+    SELECT
+        LTRIM(RTRIM(CAST(ez_pass_tag AS NVARCHAR(50)))) AS ez_pass_tag,
+        MAX(LTRIM(RTRIM(ISNULL(CAST(note AS NVARCHAR(255)), '')))) AS note
+    FROM dbo.V_EZPASS_TAG WITH (NOLOCK)
+    WHERE ez_pass_tag IS NOT NULL
+    GROUP BY LTRIM(RTRIM(CAST(ez_pass_tag AS NVARCHAR(50))))
+)
+SELECT
+    LTRIM(RTRIM(CAST(tr.TAG AS NVARCHAR(50)))) AS tag,
+    ISNULL(tm.note, '') AS tag_note,
+    ISNULL(tr.TOLL, 0) AS toll_amount,
+    tr.TRANDATE AS tran_datetime,
+    CAST(tr.[post date] AS date) AS post_date
+FROM dbo.v_ez_tran10 tr WITH (NOLOCK)
+LEFT JOIN tag_map tm
+    ON LTRIM(RTRIM(CAST(tr.TAG AS NVARCHAR(50)))) = tm.ez_pass_tag
+WHERE tr.[post date] >= DATEADD(day, -?, GETDATE())
+  AND tr.assigndate IS NULL
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -423,6 +447,7 @@ ALL_SYNC_QUERIES = {
     "pos_weekly_fares": SQL_WEEKLY_FARES,
     "pos_weekly_fares_range": SQL_WEEKLY_FARES_RANGE,
     "pos_accidents": SQL_ACCIDENTS,
+    "pos_unassigned_tolls": SQL_UNASSIGNED_TOLLS,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -557,6 +582,24 @@ CREATE INDEX IF NOT EXISTS idx_pos_accidents_medallion
     ON pos_mirror.pos_accidents (medallion_no);
 CREATE INDEX IF NOT EXISTS idx_pos_accidents_driver_hack
     ON pos_mirror.pos_accidents (driver_hack);
+"""
+
+DDL_ENSURE_UNASSIGNED_TOLLS = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_unassigned_tolls (
+    toll_key VARCHAR(64) PRIMARY KEY,
+    tag VARCHAR(40) NOT NULL,
+    tag_note VARCHAR(255) NOT NULL DEFAULT '',
+    toll_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    tran_datetime TIMESTAMPTZ NOT NULL,
+    post_date DATE NOT NULL,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_unassigned_tolls_post_date
+    ON pos_mirror.pos_unassigned_tolls (post_date);
+CREATE INDEX IF NOT EXISTS idx_pos_unassigned_tolls_tag
+    ON pos_mirror.pos_unassigned_tolls (tag);
+CREATE INDEX IF NOT EXISTS idx_pos_unassigned_tolls_tran_datetime
+    ON pos_mirror.pos_unassigned_tolls (tran_datetime);
 """
 
 
@@ -1102,6 +1145,53 @@ def ensure_pos_accidents_table(cur) -> None:
             cur.execute(cleaned + ";")
 
 
+def normalize_unassigned_toll_rows(raw_rows: Iterable[Iterable[Any]]) -> list[tuple]:
+    """
+    Normalize dbo.v_ez_tran10 + dbo.V_EZPASS_TAG rows and assign a deterministic
+    SHA-256 `toll_key` (breaking ties for identical same-minute crossings by sequence).
+    """
+    cleaned_items: list[tuple[str, str, Decimal, datetime, date]] = []
+    for raw in raw_rows:
+        vals = list(raw)
+        tag = _clean_str(vals[0], 40, default="") or ""
+        if not tag:
+            continue
+        tag_note = (_clean_str(vals[1], 255, default="") or "").strip()
+        raw_amt = _clean_decimal(vals[2], default=Decimal("0.00"))
+        amount = (raw_amt if raw_amt is not None else Decimal("0.00")).quantize(Decimal("0.01"))
+        tran_et = _attach_eastern_tz(vals[3])
+        if tran_et is None:
+            continue
+        tran_utc = tran_et.astimezone(dt_timezone.utc)
+        post_d = _clean_date(vals[4]) if len(vals) > 4 else None
+        if post_d is None:
+            post_d = tran_et.astimezone(EASTERN_TZ).date()
+        cleaned_items.append((tag, tag_note, amount, tran_utc, post_d))
+
+    # Sort without tag_note affecting order first so note edits keep stable keys unless needed
+    cleaned_items.sort(key=lambda r: (r[0], r[3], r[4], r[2], r[1]))
+
+    occurrence_counts: dict[tuple[str, str, str, str], int] = {}
+    normalized: list[tuple] = []
+    for tag, tag_note, amount, tran_utc, post_d in cleaned_items:
+        base_sig = (tag, tran_utc.isoformat(), post_d.isoformat(), f"{amount:.2f}")
+        seq = occurrence_counts.get(base_sig, 0) + 1
+        occurrence_counts[base_sig] = seq
+        digest = hashlib.sha256(f"{base_sig[0]}|{base_sig[1]}|{base_sig[2]}|{base_sig[3]}|{seq}".encode("utf-8")).hexdigest()
+        normalized.append((digest, tag, tag_note, amount, tran_utc, post_d))
+
+    normalized.sort(key=lambda r: r[0])
+    return normalized
+
+
+def ensure_pos_unassigned_tolls_table(cur) -> None:
+    """Auto-create pos_mirror.pos_unassigned_tolls and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_UNASSIGNED_TOLLS.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
 def should_sync_weekly_fares(pg_conn: psycopg.Connection, *, force: bool = False) -> bool:
     """Return True if weekly fares should run (forced, never synced, or older than 60 minutes)."""
     if force:
@@ -1314,6 +1404,7 @@ def fetch_pos_data(
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
     fares_days: int = DEFAULT_FARES_DAYS,
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
+    toll_days: int = DEFAULT_TOLL_DAYS,
     include_weekly_fares: bool = True,
 ) -> dict[str, list[tuple] | None]:
     """Fetch and normalize all allowlisted datasets from SQL Server."""
@@ -1369,6 +1460,9 @@ def fetch_pos_data(
         if row[0] and row[1] is not None and row[2] is not None
     ]
 
+    cur.execute(SQL_UNASSIGNED_TOLLS, (max(1, int(toll_days)),))
+    unassigned_tolls = normalize_unassigned_toll_rows(cur.fetchall())
+
     cur.close()
     return {
         "owners": owners,
@@ -1382,6 +1476,7 @@ def fetch_pos_data(
         "receipt_summaries": receipt_summaries,
         "weekly_fares": weekly_fares,
         "accidents": accidents,
+        "unassigned_tolls": unassigned_tolls,
     }
 
 
@@ -1492,13 +1587,14 @@ def upsert_pos_mirror(
     receipt_summaries: list[tuple] | None = None,
     weekly_fares: list[tuple] | None = None,
     accidents: list[tuple] | None = None,
+    unassigned_tolls: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
     IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
     missing from the active POS list, refresh savings/balance/live-metric/lease-card
-    mirror tables only when changed, upsert receipt summaries & weekly fares cleanly,
-    and update pos_sync_heartbeat in one transaction.
+    and unassigned-toll mirror tables only when changed, upsert receipt summaries,
+    weekly fares & accidents cleanly, and update pos_sync_heartbeat in one transaction.
     """
     owners_modified = 0
     medallions_modified = 0
@@ -1512,6 +1608,7 @@ def upsert_pos_mirror(
     receipts_modified = 0
     weekly_fares_modified = 0
     accidents_modified = 0
+    unassigned_tolls_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
@@ -1519,6 +1616,7 @@ def upsert_pos_mirror(
     receipts_count = len(receipt_summaries) if receipt_summaries is not None else 0
     weekly_fares_count = len(weekly_fares) if weekly_fares is not None else 0
     accidents_count = len(accidents) if accidents is not None else 0
+    unassigned_tolls_count = len(unassigned_tolls) if unassigned_tolls is not None else 0
 
     with pg_conn.cursor() as cur:
         ensure_pos_medallions_inspection_columns(cur)
@@ -1527,6 +1625,7 @@ def upsert_pos_mirror(
         ensure_pos_driver_lease_cards_table(cur)
         ensure_pos_csuite_tables(cur)
         ensure_pos_accidents_table(cur)
+        ensure_pos_unassigned_tolls_table(cur)
         if owners:
             cur.executemany(
                 """
@@ -2238,6 +2337,36 @@ def upsert_pos_mirror(
                 page_size=PG_UPSERT_PAGE_SIZE,
             )
 
+        if unassigned_tolls is not None:
+            incoming_tolls = sorted(_dedupe_by_first_key(unassigned_tolls), key=lambda r: r[0])
+            unassigned_tolls_count = len(incoming_tolls)
+            cur.execute(
+                """
+                SELECT toll_key, tag, tag_note, toll_amount, tran_datetime, post_date
+                FROM pos_mirror.pos_unassigned_tolls
+                ORDER BY toll_key ASC;
+                """
+            )
+            existing_tolls = cur.fetchall()
+            if existing_tolls != incoming_tolls:
+                cur.execute("DELETE FROM pos_mirror.pos_unassigned_tolls;")
+                if incoming_tolls:
+                    _execute_values_batched(
+                        cur,
+                        """
+                        INSERT INTO pos_mirror.pos_unassigned_tolls (
+                            toll_key, tag, tag_note, toll_amount,
+                            tran_datetime, post_date, synced_at
+                        )
+                        VALUES
+                        """,
+                        "(%s, %s, %s, %s, %s, %s, NOW())",
+                        ";",
+                        incoming_tolls,
+                        page_size=PG_UPSERT_PAGE_SIZE,
+                    )
+                unassigned_tolls_modified = max(len(incoming_tolls), len(existing_tolls))
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -2250,6 +2379,7 @@ def upsert_pos_mirror(
             + receipts_count
             + weekly_fares_count
             + accidents_count
+            + unassigned_tolls_count
         )
         total_modified = (
             owners_modified
@@ -2264,6 +2394,7 @@ def upsert_pos_mirror(
             + receipts_modified
             + weekly_fares_modified
             + accidents_modified
+            + unassigned_tolls_modified
         )
         cur.execute(
             """
@@ -2297,6 +2428,7 @@ def upsert_pos_mirror(
         "receipt_summaries": receipts_count,
         "weekly_fares": weekly_fares_count,
         "accidents": accidents_count,
+        "unassigned_tolls": unassigned_tolls_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -2309,6 +2441,7 @@ def upsert_pos_mirror(
         "receipt_summaries_modified": receipts_modified,
         "weekly_fares_modified": weekly_fares_modified,
         "accidents_modified": accidents_modified,
+        "unassigned_tolls_modified": unassigned_tolls_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -2348,6 +2481,7 @@ def run_sync(
     receipt_days: int = DEFAULT_RECEIPT_DAYS,
     fares_days: int = DEFAULT_FARES_DAYS,
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
+    toll_days: int = DEFAULT_TOLL_DAYS,
     force_weekly_fares: bool = True,
 ) -> int:
     started_at = time.monotonic()
@@ -2365,6 +2499,7 @@ def run_sync(
             receipt_days=receipt_days,
             fares_days=fares_days,
             accident_days=accident_days,
+            toll_days=toll_days,
             include_weekly_fares=include_weekly_fares,
         )
         fetch_elapsed = time.monotonic() - started_at
@@ -2372,6 +2507,7 @@ def run_sync(
         if dry_run:
             wf_count = len(data["weekly_fares"]) if data["weekly_fares"] is not None else 0
             acc_count = len(data["accidents"]) if data["accidents"] is not None else 0
+            tolls_count = len(data["unassigned_tolls"]) if data["unassigned_tolls"] is not None else 0
             total = (
                 len(data["owners"])
                 + len(data["medallions"])
@@ -2384,6 +2520,7 @@ def run_sync(
                 + len(data["receipt_summaries"])
                 + wf_count
                 + acc_count
+                + tolls_count
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
@@ -2397,7 +2534,8 @@ def run_sync(
                 f"driver_lease_cards={len(data['driver_lease_cards'])}, "
                 f"receipt_summaries={len(data['receipt_summaries'])}, "
                 f"weekly_fares={wf_count}, "
-                f"accidents={acc_count} (total={total}). "
+                f"accidents={acc_count}, "
+                f"unassigned_tolls={tolls_count} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
@@ -2418,6 +2556,7 @@ def run_sync(
             receipt_summaries=data["receipt_summaries"],
             weekly_fares=data["weekly_fares"],
             accidents=data["accidents"],
+            unassigned_tolls=data["unassigned_tolls"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -2434,7 +2573,8 @@ def run_sync(
             f"driver_lease_cards={counts['driver_lease_cards']}, "
             f"receipt_summaries={counts['receipt_summaries']}, "
             f"weekly_fares={counts['weekly_fares']}, "
-            f"accidents={counts['accidents']}], "
+            f"accidents={counts['accidents']}, "
+            f"unassigned_tolls={counts['unassigned_tolls']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
@@ -2445,7 +2585,8 @@ def run_sync(
             f"driver_lease_cards={counts['driver_lease_cards_modified']}, "
             f"receipt_summaries={counts['receipt_summaries_modified']}, "
             f"weekly_fares={counts['weekly_fares_modified']}, "
-            f"accidents={counts['accidents_modified']}]."
+            f"accidents={counts['accidents_modified']}, "
+            f"unassigned_tolls={counts['unassigned_tolls_modified']}]."
         )
         return 0
 
@@ -2515,6 +2656,12 @@ def main() -> None:
         help=f"Trailing day window for pos_accidents dbo.ACCIDENTS query (default: {DEFAULT_ACCIDENT_DAYS}).",
     )
     parser.add_argument(
+        "--toll-days",
+        type=int,
+        default=DEFAULT_TOLL_DAYS,
+        help=f"Trailing post-date day window for pos_unassigned_tolls dbo.v_ez_tran10 query (default: {DEFAULT_TOLL_DAYS}).",
+    )
+    parser.add_argument(
         "--throttle-weekly-fares",
         action="store_true",
         help="Skip V_triplog weekly fares query when synced within the last 60 minutes.",
@@ -2527,6 +2674,7 @@ def main() -> None:
             receipt_days=args.receipt_days,
             fares_days=args.fares_days,
             accident_days=args.accident_days,
+            toll_days=args.toll_days,
             force_weekly_fares=not args.throttle_weekly_fares,
         )
     )

@@ -556,7 +556,7 @@ def test_sync_mirror_downstream_heartbeat_tracking_and_cache_prewarm(
     call_command("sync_mirror_downstream", "--no-emails", stdout=out1, stderr=err1)
     assert err1.getvalue() == ""
     assert "[OK] sync_mirror_downstream" in out1.getvalue()
-    assert "warmed=7/7" in out1.getvalue()
+    assert "warmed=8/8" in out1.getvalue()
 
     # Every warmed service now hits cache with 0 SQL queries
     with django_assert_max_num_queries(0):
@@ -590,7 +590,7 @@ def test_sync_mirror_downstream_heartbeat_tracking_and_cache_prewarm(
     out3 = StringIO()
     call_command("sync_mirror_downstream", "--no-emails", stdout=out3)
     assert "heartbeat=advanced(caches_bumped)" in out3.getvalue()
-    assert "warmed=7/7" in out3.getvalue()
+    assert "warmed=8/8" in out3.getvalue()
     assert get_cache_version(CACHE_NS_CSUITE) > v_csuite_before
     assert get_cache_version(CACHE_NS_INSURANCE) > v_ins_before
 

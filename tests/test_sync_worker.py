@@ -64,6 +64,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_weekly_fares",
         "pos_weekly_fares_range",
         "pos_accidents",
+        "pos_unassigned_tolls",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():

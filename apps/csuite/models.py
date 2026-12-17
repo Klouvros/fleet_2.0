@@ -362,8 +362,14 @@ class RecurringLineItem(models.Model):
         LINKED_BASE_LEASE = "LINKED_BASE_LEASE", "Live: Base Lease / 3rd Party"
         LINKED_CC_PROCESSING = "LINKED_CC_PROCESSING", "Live: CC Processing"
         LINKED_FUTURE_CARS = "LINKED_FUTURE_CARS", "Live: Future Cars Capex"
-        LINKED_LIABILITY_INSURANCE = "LINKED_LIABILITY_INSURANCE", "Live: Liability Insurance"
-        LINKED_WORKERS_COMP = "LINKED_WORKERS_COMP", "Live: Workers' Comp"
+        LINKED_LIABILITY_INSURANCE = (
+            "LINKED_LIABILITY_INSURANCE",
+            "Live: Fleet Liability Insurance (Drivers)",
+        )
+        LINKED_WORKERS_COMP = (
+            "LINKED_WORKERS_COMP",
+            "Live: Fleet Workers' Comp (Drivers)",
+        )
 
     CATEGORY_CHOICES = [
         ("Medallion Income", "Medallion Income"),

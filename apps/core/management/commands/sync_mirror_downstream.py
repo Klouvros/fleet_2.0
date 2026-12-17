@@ -30,6 +30,7 @@ from apps.core.cache_utils import (
     invalidate_insurance_cache,
     invalidate_ops_dashboard_cache,
     invalidate_tif_cache,
+    invalidate_tolls_cache,
 )
 
 LAST_HEARTBEAT_CACHE_KEY = "fleet2:downstream:last_heartbeat_at"
@@ -155,6 +156,16 @@ class Command(BaseCommand):
         except Exception as exc:  # noqa: BLE001
             warm_errors.append(f"warm_tif_forecast: {exc}")
 
+        # 8. Tolls scorecard summary
+        total += 1
+        try:
+            from apps.tolls.services import get_tolls_ops_scorecard_summary
+
+            get_tolls_ops_scorecard_summary()
+            warmed += 1
+        except Exception as exc:  # noqa: BLE001
+            warm_errors.append(f"warm_tolls_scorecard: {exc}")
+
         return warmed, total, warm_errors
 
     def handle(self, *args, **options):
@@ -239,6 +250,29 @@ class Command(BaseCommand):
             errors.append(f"accidents: {exc}")
             parts.append("accidents=ERROR")
 
+        # 3b. Unassigned E-ZPass Tolls
+        try:
+            from apps.tolls.services import sync_unassigned_tolls_from_mirror
+
+            toll_res = sync_unassigned_tolls_from_mirror()
+            if toll_res.get("skipped"):
+                parts.append(f"tolls=skipped({toll_res.get('reason', 'empty')})")
+            else:
+                toll_changed = (
+                    int(toll_res.get("created_count", 0))
+                    + int(toll_res.get("auto_resolved_count", 0))
+                    + int(toll_res.get("reopened_count", 0))
+                )
+                parts.append(
+                    f"tolls=+{toll_res.get('created_count', 0)}/auto={toll_res.get('auto_resolved_count', 0)}"
+                )
+                if toll_changed > 0:
+                    invalidate_tolls_cache()
+                    any_changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"tolls: {exc}")
+            parts.append("tolls=ERROR")
+
         # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
         current_hb_iso = _read_current_heartbeat_iso()
         prev_hb_iso = cache.get(LAST_HEARTBEAT_CACHE_KEY) or ""
@@ -253,6 +287,7 @@ class Command(BaseCommand):
             invalidate_csuite_cache()
             invalidate_insurance_cache()
             invalidate_tif_cache()
+            invalidate_tolls_cache()
             invalidate_ops_dashboard_cache()
             parts.append("heartbeat=advanced(caches_bumped)")
         elif any_changed:

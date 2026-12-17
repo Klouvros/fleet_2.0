@@ -2045,5 +2045,129 @@ def test_fleet_medallions_tab_csv_sync_action_and_ops_scorecard_finance_gate(
     assert "C-Suite Medallion Sync" not in ops_clean_html
 
 
+@pytest.mark.django_db
+def test_office_liability_and_wc_remain_manual_and_separate_from_fleet_insurance():
+    """Office/Overhead Liability & Workers' Comp stay manual even when Fleet/Driver live insurance links are ON."""
+    from apps.csuite.importer import _classify_recurring_line
+    from apps.insurance.models import LiabilityPolicy, WorkersCompPolicy
+
+    MedallionDistribution.objects.create(medallion_no="1A32", monthly_distribution=Decimal("1000.00"))
+    LiabilityPolicy.objects.create(
+        policy_number="CA10000001-2026",
+        medallion_no="1A32",
+        insured_name="Harbor Cab",
+        lease_type="DOV",
+        annual_premium=Decimal("9994.81"),
+        is_active=True,
+    )
+    WorkersCompPolicy.objects.create(
+        policy_number="203WC09583",
+        insured_name="QML Fleet WC",
+        pay_plan="10PAY",
+        annual_premium=Decimal("4000.00"),
+        is_active=True,
+    )
+
+    RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Insurance: Liability",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE,
+        per_car_amount=Decimal("-700.0000"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20,
+        account="Insurance: Workers Comp",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_WORKERS_COMP,
+        annual_amount=Decimal("-999999.00"),
+    )
+    # Office/Overhead lines in manual FIXED_MONTHLY mode
+    RecurringLineItem.objects.create(
+        sort_order=30,
+        account="Insurance: Liability - Office",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_MONTHLY,
+        monthly_amount=Decimal("-450.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=40,
+        account="Insurance: Workers Comp - Office",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_MONTHLY,
+        monthly_amount=Decimal("-320.00"),
+    )
+    # Defensive edge case: unmigrated Office row mistakenly tagged LINKED_* still evaluates manually
+    RecurringLineItem.objects.create(
+        sort_order=50,
+        account="Liability Insurance (Office Building)",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE,
+        monthly_amount=Decimal("-250.00"),
+    )
+
+    cfg = CsuiteSettings.get_solo()
+    cfg.link_live_liability_insurance = True
+    cfg.link_live_workers_comp = True
+    cfg.save()
+
+    snap = compute_csuite_snapshot()
+    by_acct = {r["account"]: r for r in snap["budget"]["rows"]}
+
+    # Fleet/Driver lines pull live Insurance Financials totals
+    assert by_acct["Insurance: Liability"]["per_car"] == Decimal("-757.94")
+    assert by_acct["Insurance: Workers Comp"]["annual"] == Decimal("-4000.00")
+
+    # Office/Overhead lines stay strictly manual
+    assert by_acct["Insurance: Liability - Office"]["monthly"] == Decimal("-450.00")
+    assert by_acct["Insurance: Liability - Office"]["annual"] == Decimal("-5400.00")
+    assert by_acct["Insurance: Workers Comp - Office"]["monthly"] == Decimal("-320.00")
+    assert by_acct["Insurance: Workers Comp - Office"]["annual"] == Decimal("-3840.00")
+    assert by_acct["Liability Insurance (Office Building)"]["annual"] == Decimal("-3000.00")
+
+    # Workbook importer classification preserves manual mode for Office/Overhead lines
+    office_liab = _classify_recurring_line(
+        account="Insurance: Liability - Office",
+        category="Overhead",
+        occurrence="Monthly",
+        per_car_meta=None,
+        monthly_meta={"value": -450, "formula": ""},
+        annual_meta={"value": -5400, "formula": ""},
+        known_lenders=set(),
+    )
+    office_wc = _classify_recurring_line(
+        account="Workers Comp - Office",
+        category="Overhead",
+        occurrence="Annual",
+        per_car_meta=None,
+        monthly_meta={"value": -320, "formula": "=-3840/12"},
+        annual_meta={"value": -3840, "formula": ""},
+        known_lenders=set(),
+    )
+    fleet_liab = _classify_recurring_line(
+        account="Insurance: Liability",
+        category="Medallion Expense",
+        occurrence="Monthly",
+        per_car_meta={"value": -750, "formula": ""},
+        monthly_meta={"value": -750, "formula": ""},
+        annual_meta={"value": -9000, "formula": ""},
+        known_lenders=set(),
+    )
+    fleet_wc = _classify_recurring_line(
+        account="Insurance: Workers Comp",
+        category="Medallion Expense",
+        occurrence="Annual",
+        per_car_meta=None,
+        monthly_meta={"value": -333.33, "formula": ""},
+        annual_meta={"value": -4000, "formula": ""},
+        known_lenders=set(),
+    )
+
+    assert office_liab["calc_mode"] == RecurringLineItem.CalcMode.FIXED_MONTHLY
+    assert office_wc["calc_mode"] == RecurringLineItem.CalcMode.FIXED_ANNUAL
+    assert fleet_liab["calc_mode"] == RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
+    assert fleet_wc["calc_mode"] == RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
+
+
 
 

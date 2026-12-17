@@ -60,6 +60,7 @@ from apps.core.modules import (
     FINANCE_CATEGORY,
     OPERATIONS_CATEGORY,
     can_manage_tif_settings,
+    can_manage_toll_settings,
     clear_user_permission_cache,
     get_finance_module_keys,
     get_finance_modules,
@@ -90,6 +91,7 @@ from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
 from apps.sms.services import get_sms_failed_today_count
 from apps.tif.services import get_tif_ops_scorecard_summary
+from apps.tolls.services import get_tolls_ops_scorecard_summary
 
 
 @require_GET
@@ -121,6 +123,7 @@ def ops_dashboard(request):
     can_access_tif = "tif" in allowed_set
     can_access_csuite = "csuite" in allowed_set
     can_access_insurance_finance = "insurance_finance" in allowed_set
+    can_access_tolls = "tolls" in allowed_set
     can_access_insurance_ops = "insurance_ops" in allowed_set
     can_access_crm = "crm" in allowed_set
     can_access_inspections = user_can_view_inspections(request.user)
@@ -529,6 +532,28 @@ def ops_dashboard(request):
                         "details": csuite_details,
                         "url": reverse("csuite:dashboard") + "?tab=medallions&filter=gaps",
                         "cta_label": "Review",
+                    }
+                )
+
+        if can_access_tolls and show_fin_cards:
+            tolls_summary = get_tolls_ops_scorecard_summary()
+            open_tolls = int(tolls_summary.get("open_count", 0))
+            if open_tolls > 0:
+                open_total = tolls_summary.get("open_total", "0.00")
+                open_tags = int(tolls_summary.get("unique_open_tags", 0))
+                lookback = int(tolls_summary.get("lookback_days", 30))
+                cards.append(
+                    {
+                        "key": "toll_transactions",
+                        "module_label": "Toll Transactions",
+                        "title": "Unassigned Tolls",
+                        "count": open_tolls,
+                        "severity": "amber",
+                        "details": [
+                            f"${open_total} across {open_tags} tag{'s' if open_tags != 1 else ''} ({lookback}d window)"
+                        ],
+                        "url": reverse("tolls:dashboard") + "?tab=unresolved",
+                        "cta_label": "Reconcile",
                     }
                 )
 
@@ -1390,6 +1415,7 @@ def settings_hub(request):
     from apps.notifications.models import SmtpSettings
     from apps.sms.models import DriverEmailSettings, JustCallSettings
     from apps.tif.models import TifSettings
+    from apps.tolls.models import TollSettings
 
     dash_cfg = DashboardSettings.get_solo()
     ops_cfg = OpsModuleSettings.get_solo()
@@ -1401,6 +1427,8 @@ def settings_hub(request):
     smtp_cfg = SmtpSettings.get_solo()
     can_tif = can_manage_tif_settings(request.user)
     tif_cfg = TifSettings.get_solo() if can_tif else None
+    can_tolls = can_manage_toll_settings(request.user)
+    toll_cfg = TollSettings.get_solo() if can_tolls else None
 
     system_cards = [
         {
@@ -1484,6 +1512,16 @@ def settings_hub(request):
                 "description": f"WAV keywords, TLC hack-up alert recipients, overdue threshold ({tif_cfg.hack_up_payment_overdue_days}d), and forecast defaults.",
                 "url": reverse("tif_settings:tif_settings"),
                 "badge": f"{tif_cfg.hack_up_payment_overdue_days}d overdue alert",
+                "badge_tone": "indigo",
+            }
+        )
+    if can_tolls and toll_cfg is not None:
+        module_cards.append(
+            {
+                "title": "Toll Transactions",
+                "description": f"Unassigned E-ZPass toll lookback window ({toll_cfg.lookback_days}d) from Bekman's v_ez_tran10.",
+                "url": reverse("tolls_settings:toll_settings"),
+                "badge": f"{toll_cfg.lookback_days}d lookback",
                 "badge_tone": "indigo",
             }
         )

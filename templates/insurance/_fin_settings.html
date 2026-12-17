@@ -72,14 +72,14 @@
         <div>
             <h2 class="text-base font-semibold text-slate-900">Live C-Suite Run-Rate P&amp;L Toggles</h2>
             <p class="mt-1 text-xs text-slate-500">
-                When enabled, C-Suite Financials automatically pulls live net Liability Insurance and Workers' Comp totals instead of static workbook figures.
+                When enabled, C-Suite Financials automatically pulls live net Fleet / Driver Liability Insurance and Workers' Comp totals instead of static workbook figures. Office Liability &amp; Office Workers' Comp remain manually entered in C-Suite Budget.
             </p>
         </div>
 
         <div class="space-y-3">
             <div class="rounded-lg border border-slate-200 p-4 flex items-center justify-between gap-4">
                 <div>
-                    <div class="text-sm font-semibold text-slate-900">Link Live Liability Insurance &rarr; C-Suite</div>
+                    <div class="text-sm font-semibold text-slate-900">Link Live Fleet Liability Insurance (Drivers) &rarr; C-Suite</div>
                     <div class="text-xs text-slate-500 mt-0.5">
                         Current Live Value: <span class="font-mono font-semibold text-slate-800">-${{ liab.monthly_net_per_car|floatformat:4 }}/car/mo</span>
                     </div>
@@ -102,7 +102,7 @@
 
             <div class="rounded-lg border border-slate-200 p-4 flex items-center justify-between gap-4">
                 <div>
-                    <div class="text-sm font-semibold text-slate-900">Link Live Workers' Comp &rarr; C-Suite</div>
+                    <div class="text-sm font-semibold text-slate-900">Link Live Fleet Workers' Comp (Drivers) &rarr; C-Suite</div>
                     <div class="text-xs text-slate-500 mt-0.5">
                         Current Live Value: <span class="font-mono font-semibold text-slate-800">-${{ wc.total_wc_annual|floatformat:"2g" }}/yr</span>
                     </div>

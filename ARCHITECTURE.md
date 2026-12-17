@@ -5,7 +5,7 @@
 - **Database:** PostgreSQL with two isolated schemas (`search_path = ops, pos_mirror, public`):
   - `ops`: Django-managed tables, migrations, RBAC, workflows, financials, and audit logs.
   - `pos_mirror`: Read-only mirror populated from Bekman's MS SQL (`WEBTAXI_QM`) by `sync_worker/sync_pos.py` (running on Office Windows Server). Every ORM model in `apps/pos_mirror/models.py` has `managed = False`.
-- **Caching:** Cross-worker `FileBasedCache` (`/tmp/fleet2_django_cache` in prod, `LocMemCache` in pytest) keyed with O(1) namespace versions in `apps/core/cache_utils.py` (`CACHE_NS_CSUITE`, `CACHE_NS_INSURANCE`, `CACHE_NS_TIF`, `CACHE_NS_CRM`, `CACHE_NS_OPS_DASHBOARD`).
+- **Caching:** Cross-worker `FileBasedCache` (`/tmp/fleet2_django_cache` in prod, `LocMemCache` in pytest) keyed with O(1) namespace versions in `apps/core/cache_utils.py` (`CACHE_NS_CSUITE`, `CACHE_NS_INSURANCE`, `CACHE_NS_TIF`, `CACHE_NS_CRM`, `CACHE_NS_TOLLS`, `CACHE_NS_OPS_DASHBOARD`).
 - **Timekeeping:** `USE_TZ = True` (UTC in DB), `TIME_ZONE = "America/New_York"`. Use `apps/core/time_utils.py` (`eastern_today`, `to_eastern`, `format_est_datetime`, `format_est_csv_datetime`) everywhere.
 
 ## 2. Live Module Registry (`apps/core/modules.py`)
@@ -25,6 +25,7 @@
 11. `tif` (`apps/tif/`, `/ops/finance/tif/` or `/ops/tif/`) — WAV TIF hack-up & quarterly tracking, Curb `GET_TRIPS_LOG11` (`IMPTAX > 0`), `Owner Direct TIF`, Bank ACH posting, and C-Suite-linked annual forecast
 12. `csuite` (`apps/csuite/`, `/ops/finance/csuite/`) — Balance sheet, Medallion/Vehicle/SBA loans with live autofill, distributions & ownership, run-rate P&L, Weekly Report/P&L, Curb Daily CC Settlements (`Get_Payments` / `Get_Manual_Payments`), and `Fleet Medallions` matrix
 13. `insurance_finance` (`apps/insurance/`, `/ops/finance/insurance/`) — Liability & WC policies, Hereford statements, commission/rate settings, and C-Suite P&L feeds
+14. `tolls` (`apps/tolls/`, `/ops/finance/tolls/` & `/ops/settings/tolls/`) — Unassigned E-ZPass tolls (`v_ez_tran10` / `V_EZPASS_TAG`, `assigndate IS NULL`), lookback window (`TollSettings`, default `30d`), and reconciliation queue
 
 ## 3. Core Platform Services (`apps/core/`, `apps/notifications/`)
 - **RBAC:** Per-module `NONE` / `READ_ONLY` / `EDIT` permissions enforced via `@require_module_access("<key>")`; `Finance` access and destructive workbook preloaders gated to authorized users / Superusers.
@@ -34,7 +35,7 @@
 - **Sorting & Pagination:** Reusable `apps/core/sorting.py::apply_table_sort`, `{% sort_th %}`, and `apps/core/pagination.py` (50 rows/page).
 
 ## 4. `pos_mirror` Tables (`apps/pos_mirror/models.py`)
-`pos_owners`, `pos_medallions` (with `tlc_inspection`, `mile_run`, `state_inspection`, `ins_policy`, `wcomp_policy`, `lease_type`), `pos_drivers`, `pos_driver_presets`, `pos_sync_heartbeat`, `pos_savings_transactions`, `pos_driver_balances`, `pos_driver_live_metrics`, `pos_driver_lease_cards` (active `DRIVER_LEASE_CARD` only), `pos_receipt_summaries` (chunked `RECEIPTID` fetch, native negative payout sign), `pos_weekly_fares`, `pos_accidents`.
+`pos_owners`, `pos_medallions` (with `tlc_inspection`, `mile_run`, `state_inspection`, `ins_policy`, `wcomp_policy`, `lease_type`), `pos_drivers`, `pos_driver_presets`, `pos_sync_heartbeat`, `pos_savings_transactions`, `pos_driver_balances`, `pos_driver_live_metrics`, `pos_driver_lease_cards` (active `DRIVER_LEASE_CARD` only), `pos_receipt_summaries` (chunked `RECEIPTID` fetch, native negative payout sign), `pos_weekly_fares`, `pos_accidents`, `pos_unassigned_tolls` (`v_ez_tran10` + `V_EZPASS_TAG` where `assigndate IS NULL`).
 
 ## 5. Key Management Commands
 - **Sync & Cache:** `sync_mirror_downstream`, `init_roles`

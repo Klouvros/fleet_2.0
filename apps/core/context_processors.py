@@ -7,6 +7,7 @@ from apps.core.modules import (
     FINANCE_CATEGORY,
     OPERATIONS_CATEGORY,
     can_manage_tif_settings,
+    can_manage_toll_settings,
     get_allowed_finance_modules,
     get_allowed_modules,
     get_allowed_operations_modules,
@@ -94,6 +95,7 @@ def staff_access_context(request):
         "finance_nav_modules": [],
         "has_finance_access": False,
         "can_manage_tif_settings": False,
+        "can_manage_toll_settings": False,
         "is_admin_staff": False,
         "current_module_access_level": module_level,
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
@@ -109,6 +111,7 @@ def staff_access_context(request):
         allowed_ops = get_allowed_operations_modules(user)
         allowed_fin = get_allowed_finance_modules(user)
         manage_tif = can_manage_tif_settings(user)
+        manage_tolls = can_manage_toll_settings(user)
         ops_nav = [
             m
             for m in get_ordered_modules(OPERATIONS_CATEGORY)
@@ -136,6 +139,7 @@ def staff_access_context(request):
             "finance_nav_modules": fin_nav,
             "has_finance_access": finance_flag,
             "can_manage_tif_settings": manage_tif,
+            "can_manage_toll_settings": manage_tolls,
             "is_admin_staff": admin_flag,
         }
     )

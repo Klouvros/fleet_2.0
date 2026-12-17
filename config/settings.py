@@ -79,6 +79,7 @@ INSTALLED_APPS = [
     "apps.csuite.apps.CsuiteConfig",
     "apps.insurance.apps.InsuranceConfig",
     "apps.crm.apps.CrmConfig",
+    "apps.tolls.apps.TollsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

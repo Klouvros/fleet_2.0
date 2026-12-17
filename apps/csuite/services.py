@@ -43,6 +43,50 @@ TWELVE = Decimal("12")
 FIFTY_TWO = Decimal("52")
 HUNDRED = Decimal("100")
 
+OFFICE_INSURANCE_KEYWORDS = (
+    "office",
+    "staff",
+    "admin",
+    "building",
+    "general liability",
+    "commercial",
+    "garage",
+)
+
+
+def is_office_insurance_line(account: str, category: str = "", description: str = "") -> bool:
+    """
+    Return True when a C-Suite RecurringLineItem represents Office/Overhead insurance
+    (e.g. Liability Insurance - Office, Workers Comp - Office) rather than Fleet/Driver insurance.
+    Office/Overhead lines must ALWAYS remain manually entered and never link to live Driver Insurance feeds.
+    """
+    if (category or "").strip().lower() == "overhead":
+        return True
+    haystack = f"{account or ''} {description or ''}".strip().lower()
+    return any(kw in haystack for kw in OFFICE_INSURANCE_KEYWORDS)
+
+
+def is_fleet_liability_account(account: str, category: str = "", description: str = "") -> bool:
+    """Return True strictly for Fleet/Driver Liability Insurance budget lines (never Office/Overhead)."""
+    if is_office_insurance_line(account, category, description):
+        return False
+    acct_lower = (account or "").strip().lower()
+    return acct_lower == "insurance: liability" or (
+        "insurance" in acct_lower and "liability" in acct_lower
+    )
+
+
+def is_fleet_workers_comp_account(account: str, category: str = "", description: str = "") -> bool:
+    """Return True strictly for Fleet/Driver Workers' Comp budget lines (never Office/Overhead)."""
+    if is_office_insurance_line(account, category, description):
+        return False
+    acct_lower = (account or "").strip().lower()
+    return acct_lower in (
+        "insurance: workers comp",
+        "insurance: workers' comp",
+        "workers comp",
+    ) or ("workers comp" in acct_lower and "insurance" in acct_lower)
+
 
 def _q2(val: Decimal | float | int) -> Decimal:
     if not isinstance(val, Decimal):
@@ -716,30 +760,18 @@ def _compute_csuite_snapshot_uncached(
 
     def _eval_base_line(item: RecurringLineItem) -> dict:
         mode = item.calc_mode
-        acct_lower = (item.account or "").strip().lower()
+        office_ins = is_office_insurance_line(item.account, item.category, item.description)
         per_car = ZERO
         raw_monthly = ZERO
         raw_annual = ZERO
 
         is_liab_line = (
-            mode == RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
-            or (
-                cfg.link_live_liability_insurance
-                and (
-                    acct_lower == "insurance: liability"
-                    or ("insurance" in acct_lower and "liability" in acct_lower)
-                )
-            )
+            not office_ins
+            and mode == RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
         )
         is_wc_line = (
-            mode == RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
-            or (
-                cfg.link_live_workers_comp
-                and (
-                    acct_lower in ("insurance: workers comp", "insurance: workers' comp", "workers comp")
-                    or ("workers comp" in acct_lower and "insurance" in acct_lower)
-                )
-            )
+            not office_ins
+            and mode == RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
         )
 
         if is_liab_line:
@@ -764,6 +796,17 @@ def _compute_csuite_snapshot_uncached(
             else:
                 raw_monthly = Decimal(item.monthly_amount)
                 raw_annual = raw_monthly * TWELVE
+        elif mode in (
+            RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE,
+            RecurringLineItem.CalcMode.LINKED_WORKERS_COMP,
+        ):
+            # Defensive guard: an unmigrated Office/Overhead row marked LINKED_* must still stay manual.
+            if Decimal(item.monthly_amount or ZERO) != ZERO:
+                raw_monthly = Decimal(item.monthly_amount)
+                raw_annual = raw_monthly * TWELVE
+            else:
+                raw_annual = Decimal(item.annual_amount)
+                raw_monthly = raw_annual / TWELVE
         elif mode == RecurringLineItem.CalcMode.FIXED_MONTHLY:
             raw_monthly = Decimal(item.monthly_amount)
             raw_annual = raw_monthly * TWELVE

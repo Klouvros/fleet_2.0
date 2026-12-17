@@ -20,6 +20,7 @@ CACHE_NS_CSUITE = "csuite"
 CACHE_NS_INSURANCE = "insurance"
 CACHE_NS_TIF = "tif"
 CACHE_NS_CRM = "crm"
+CACHE_NS_TOLLS = "tolls"
 CACHE_NS_OPS_DASHBOARD = "ops_dashboard"
 
 DEFAULT_CACHE_TTL = 600
@@ -109,4 +110,9 @@ def invalidate_tif_cache() -> None:
 
 def invalidate_crm_cache() -> None:
     bump_cache_version(CACHE_NS_CRM)
+    bump_cache_version(CACHE_NS_OPS_DASHBOARD)
+
+
+def invalidate_tolls_cache() -> None:
+    bump_cache_version(CACHE_NS_TOLLS)
     bump_cache_version(CACHE_NS_OPS_DASHBOARD)

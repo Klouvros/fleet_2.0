@@ -31,6 +31,7 @@ urlpatterns = [
     path("settings/justcall/", include("apps.sms.settings_urls")),
     path("settings/driver-email/", include("apps.sms.driver_email_settings_urls")),
     path("settings/tif/", include("apps.tif.settings_urls")),
+    path("settings/tolls/", include("apps.tolls.settings_urls")),
     path("settings/crm/", include("apps.crm.settings_urls")),
     path("settings/", include("apps.notifications.urls")),
     path("contracts/", include("apps.contracts.urls")),
@@ -45,5 +46,6 @@ urlpatterns = [
     path("sms/", include("apps.sms.urls")),
     path("tif/", include("apps.tif.urls")),
     path("finance/csuite/", include("apps.csuite.urls")),
+    path("finance/tolls/", include("apps.tolls.urls")),
     path("", include("apps.insurance.urls")),
 ]
