@@ -10,6 +10,11 @@ For full database schema, module registry, RBAC matrix, and command reference, r
 - For any request touching **> 2 files**, changing **database schemas**, modifying **RBAC / Finance logic**, or adding a **new workflow**, inspect the relevant files first and present a short plan + edge cases + missing requirements.
 - **WAIT for user confirmation** before editing files unless the user explicitly says `"implement now"`.
 
+## Doc-Sync Rule (Gated)
+- Never edit `GEMINI.md` silently mid-task.
+- During `/ship-release`, automatically update `ARCHITECTURE.md` if modules, models, routes, or systemd services changed.
+- Only propose a 1–2 line diff to `GEMINI.md` when a new permanent invariant/constraint is introduced, and enforce a strict `<= 6 KB` (`6,144` bytes) ceiling on `GEMINI.md` (pruning obsolete notes before adding new ones).
+
 ## Production Stack & Infrastructure Map
 - **Local Dev (Windows 11):** `C:\Users\klouv\fleet_2_0` | Python: `.\.venv\Scripts\python.exe` | Tests: `.\.venv\Scripts\pytest.exe -v -p no:cacheprovider`
 - **Production Web/DB Host:** DigitalOcean Ubuntu Droplet (`2 vCPU / 2 GB RAM`), `/opt/fleet_2_0`, Linux user `fleet2`.

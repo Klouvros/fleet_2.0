@@ -27,10 +27,15 @@ Run all checks using the repo `.venv`:
    ```
    Confirm zero pending unmigrated model changes and zero `pos_mirror` DDL in migrations.
 
-3. **Security / Secrets Hygiene Scan:**
+3. **Doc-Sync Gate (`ARCHITECTURE.md` & `GEMINI.md`):**
+   - Check `git diff --name-only` for changes to modules (`apps/core/modules.py`), models (`apps/*/models.py`, `apps/pos_mirror/models.py`), routes (`urls.py`), or `deploy/` systemd services.
+   - If any changed, automatically update `ARCHITECTURE.md` to stay in sync and stage it for commit.
+   - Never edit `GEMINI.md` silently mid-task; only propose a 1–2 line diff to the user when a new permanent invariant or constraint is introduced, keeping `GEMINI.md <= 6 KB` (`6,144` bytes — prune obsolete notes before adding new ones).
+
+4. **Security / Secrets Hygiene Scan:**
    Run `git status -s` and `git diff --cached` (or `git diff`) to confirm `.env`, Service Account JSON keys, passwords, and `.tools/` binaries are NOT tracked or committed.
 
-4. **Run Pytest Suite:**
+5. **Run Pytest Suite:**
    ```powershell
    .\.venv\Scripts\pytest.exe -v -p no:cacheprovider
    ```
