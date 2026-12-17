@@ -72,9 +72,9 @@
 
     <!-- Collapsible Left Sidebar -->
     <aside id="app-sidebar"
-           class="fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 min-h-screen -translate-x-full md:static md:translate-x-0 transition-all duration-200">
+           class="fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 -translate-x-full md:sticky md:top-0 md:bottom-auto md:self-start md:h-screen md:translate-x-0 transition-all duration-200">
         <!-- Brand Header -->
-        <div class="sidebar-header-inner px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2 min-h-[64px]">
+        <div class="sidebar-header-inner shrink-0 px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2 min-h-[64px]">
             <div class="sidebar-label min-w-0">
                 <div class="text-lg font-bold tracking-tight text-white truncate">Fleet 2.0</div>
                 <div class="text-xs text-slate-400 truncate">Internal Operations Console</div>
@@ -86,7 +86,7 @@
         </div>
 
         <!-- Primary Navigation (Sole Module Navigation Menu) -->
-        <nav aria-label="Main navigation" class="flex-1 px-2.5 py-4 space-y-1 text-sm overflow-y-auto">
+        <nav aria-label="Main navigation" class="flex-1 min-h-0 px-2.5 py-4 space-y-1 text-sm overflow-y-auto overscroll-contain">
             {% with path=request.path %}
             <a href="{% url 'ops_dashboard' %}"
                title="Dashboard"
@@ -165,27 +165,10 @@
             </a>
             {% endif %}
             {% endwith %}
-
-            <div class="sidebar-hide-collapsed pt-4 pb-1 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Upcoming Modules
-            </div>
-
-            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
-                <span>Onboarding</span>
-                <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
-            </span>
-            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
-                <span>Comms</span>
-                <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
-            </span>
-            <span class="sidebar-hide-collapsed flex items-center justify-between px-3 py-2 rounded-lg text-slate-500 cursor-not-allowed select-none" aria-disabled="true">
-                <span>Insights</span>
-                <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Soon</span>
-            </span>
         </nav>
 
         <!-- Account Footer Links (Icons + Tooltips when collapsed) -->
-        <div class="sidebar-footer-area px-2.5 py-3 border-t border-slate-800 space-y-1 text-sm">
+        <div class="sidebar-footer-area shrink-0 px-2.5 py-3 border-t border-slate-800 space-y-1 text-sm">
             {% with path=request.path %}
             <a href="{% url 'account_password_change' %}"
                title="Change Password"

@@ -65,6 +65,15 @@ def test_staff_user_can_view_ops_and_synced_medallions(client, seeded_pos_mirror
     # Collapsible sidebar toggle & localStorage persistence key, and NO duplicate nav links in <header>
     assert 'id="sidebar-toggle-btn"' in body
     assert "fleet2_sidebar_collapsed" in body
+    assert "Upcoming Modules" not in unescaped_body
+    assert ">Onboarding<" not in body
+    assert ">Insights<" not in body
+    sidebar_tag = body.split('<aside id="app-sidebar"', 1)[1].split(">", 1)[0]
+    assert "md:sticky" in sidebar_tag
+    assert "md:top-0" in sidebar_tag
+    assert "md:h-screen" in sidebar_tag
+    assert "Change Password" in unescaped_body
+    assert "Log Out" in unescaped_body
     header_html = body.split("<header", 1)[1].split("</header>", 1)[0]
     assert "/ops/contracts/" not in header_html
     assert "/ops/driver-audit/" not in header_html
