@@ -65,7 +65,7 @@
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-sm font-semibold text-slate-900">Weekly Cash Flow &amp; P&amp;L Ledger</h2>
-            <span class="text-xs text-slate-500">{{ ws.live_week_count }} live weeks &middot; {{ ws.archive_week_count }} archived weeks</span>
+            <span class="text-xs text-slate-500">{{ ws.locked_week_count }} locked &middot; {{ ws.archive_week_count }} archived &middot; {{ ws.live_week_count }} live</span>
         </div>
         <div class="overflow-x-auto">
             <table class="w-full divide-y divide-slate-200 text-xs">
@@ -99,11 +99,34 @@
                             <td class="px-3 py-2 whitespace-nowrap">
                                 {% if r.is_in_progress %}
                                     <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                        IN PROGRESS
+                                        CURRENT WEEK
+                                    </span>
+                                {% elif r.is_locked and r.source == 'LOCKED' %}
+                                    <span title="{% if r.locked_at %}Locked {{ r.locked_at|date:'M j, Y g:i A T' }}{% else %}Locked Snapshot{% endif %}"
+                                          class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                        <svg class="h-2.5 w-2.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                                        </svg>
+                                        LOCKED
+                                    </span>
+                                {% elif r.source == 'ARCHIVE' %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                                        ARCHIVE
                                     </span>
                                 {% else %}
-                                    <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if r.source == 'LIVE' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
-                                        {{ r.source }}
+                                    <span class="inline-flex items-center gap-1.5">
+                                        <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-300">
+                                            PENDING LOCK
+                                        </span>
+                                        {% if can_edit and r.can_lock %}
+                                            <form method="post" action="{% url 'csuite:lock_week' r.week_end|date:'Y-m-d' %}" class="inline">
+                                                {% csrf_token %}
+                                                <input type="hidden" name="next_tab" value="weekly_pnl">
+                                                <button type="submit" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-900 text-white hover:bg-slate-800">
+                                                    Lock
+                                                </button>
+                                            </form>
+                                        {% endif %}
                                     </span>
                                 {% endif %}
                             </td>

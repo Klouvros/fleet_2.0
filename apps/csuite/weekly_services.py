@@ -12,8 +12,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Min, Q, Sum
 from django.db.models.functions import Trim, TruncWeek, Upper
+from django.utils import timezone
 
-from apps.core.cache_utils import CACHE_NS_CSUITE, cached_call
+from apps.core.cache_utils import CACHE_NS_CSUITE, cached_call, invalidate_csuite_cache
+from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today
 from apps.csuite.finance_math import TWO_PLACES
 from apps.csuite.models import (
@@ -24,6 +26,7 @@ from apps.csuite.models import (
     MedallionOwnership,
     RecurringLineItem,
     WeeklyFinancialHistory,
+    WeeklyMedallionPnlSnapshot,
 )
 from apps.pos_mirror.models import PosReceiptSummary, PosWeeklyFare
 
@@ -327,11 +330,14 @@ def _compute_weekly_rows_core(
     cfg: CsuiteSettings,
     run_rate_weekly: dict,
     include_live_only_fallback: bool = True,
+    ignore_locked_week_ends: set[date] | None = None,
 ) -> list[dict]:
     """
-    Core chronological builder for all completed weeks (ARCHIVE + LIVE),
+    Core chronological builder for all completed and in-progress weeks (LOCKED / ARCHIVE / LIVE),
     computing rolling 6-week trailing averages, 25-week average cash flow,
     YTD net cash flow, and 52-week prior fleet count.
+    Locked weeks (`hist.is_locked=True`) always render from their frozen snapshot and never
+    recalculate from today's live variables.
     """
     history_by_end = {
         h.week_end: h for h in WeeklyFinancialHistory.objects.all().order_by("week_end")
@@ -358,17 +364,80 @@ def _compute_weekly_rows_core(
         w_start = w_end - timedelta(days=6)
         hist = history_by_end.get(w_end)
         rec = receipts_by_week.get(w_end)
-        # Never overwrite a complete archived week with a truncated mid-week receipt window
+        # Never overwrite a complete workbook-archived week with a truncated mid-week receipt window
         # (e.g., when --receipt-days 14 starts on a Thursday, leaving the oldest synced week partial).
         is_truncated_edge_week = bool(
             hist is not None
+            and hist.source == WeeklyFinancialHistory.Source.WORKBOOK
             and hist.meds_paid_out > 0
             and min_receipt_date is not None
             and min_receipt_date > w_start
         )
         has_live_receipts = bool(rec and rec["meds_paid_out"] > 0 and not is_truncated_edge_week)
+        use_locked_snapshot = bool(
+            hist is not None
+            and hist.is_locked
+            and hist.meds_paid_out > 0
+            and (not ignore_locked_week_ends or w_end not in ignore_locked_week_ends)
+        )
 
-        if has_live_receipts:
+        if use_locked_snapshot and hist is not None:
+            source = (
+                "LOCKED"
+                if hist.source == WeeklyFinancialHistory.Source.SNAPSHOT
+                else "ARCHIVE"
+            )
+            meds_paid = hist.meds_paid_out
+            curb_net = _q2(hist.curb_net)
+            total_curb = _q2(hist.total_curb)
+            other_income = _q2(hist.other_income)
+            reimbursements = _q2(hist.reimbursements)
+            ez_pass = _q2(hist.ez_pass)
+            tickets = _q2(hist.tickets)
+            medallion_expenses = _q2(hist.medallion_expenses)
+            overhead = _q2(hist.overhead)
+            loans = _q2(hist.loans)
+            self_insurance = _q2(hist.self_insurance)
+            insider_lease = _q2(hist.insider_lease_payments)
+            cash_flow = _q2(hist.cash_flow)
+            subtotal_no_exec = _q2(
+                curb_net
+                + other_income
+                + reimbursements
+                + ez_pass
+                + tickets
+                + medallion_expenses
+                + overhead
+                + loans
+                + self_insurance
+                + insider_lease
+            )
+            if hist.exec_distributions is not None:
+                exec_dist = _q2(hist.exec_distributions)
+            else:
+                inferred_exec = _q2(cash_flow - subtotal_no_exec)
+                exec_dist = inferred_exec if abs(inferred_exec) > Decimal("1.00") else ZERO
+            exec_payroll_wk = (
+                _q2(hist.exec_payroll_weekly)
+                if hist.exec_payroll_weekly is not None
+                else ZERO
+            )
+            actual_lease_charged = _q4(hist.actual_lease_charged)
+            cc_rate = _q10(hist.cc_rate)
+            current_medallions = hist.current_medallions or meds_paid
+            avg_total_fares = _q4(hist.avg_total_fares or ZERO)
+            govt_fees_per_med = _q4(hist.govt_fees_per_med or ZERO)
+            lease_income = _q2(actual_lease_charged * Decimal(meds_paid))
+            week_number = hist.week_number
+            is_locked = True
+            lock_source = hist.source
+            locked_at = hist.locked_at
+            report_snapshot_json = hist.report_snapshot_json or {}
+            can_relock = bool(has_live_receipts and w_end < as_of)
+            can_lock = False
+            pending_lock = False
+            curb_window_day_count = 0
+        elif has_live_receipts and rec is not None:
             source = "LIVE"
             meds_paid = rec["meds_paid_out"]
             # V_RECEIPT.PAYMENT is natively negative for payouts to drivers (matching workbook Payments!K)
@@ -410,6 +479,7 @@ def _compute_weekly_rows_core(
             insider_lease = run_rate_weekly["insider_lease_weekly"]
             exec_dist = run_rate_weekly["exec_distributions_weekly"]
             curb_cat_wk = run_rate_weekly["curb_category_weekly"]
+            exec_payroll_wk = run_rate_weekly["exec_payroll_weekly"]
 
             # Actual Lease Charged = (Curb Net + Reimbursements + EZPass + Tickets - Curb Category Weekly) / Meds Paid Out
             # If Curb category weekly is 0 (e.g., synthetic dataset without recurring Curb line),
@@ -448,6 +518,14 @@ def _compute_weekly_rows_core(
                 avg_total_fares = Decimal(hist.avg_total_fares)
             avg_total_fares = _q4(avg_total_fares or ZERO)
             week_number = w_end.isocalendar()[1]
+            is_locked = False
+            lock_source = ""
+            locked_at = None
+            report_snapshot_json = {}
+            can_relock = False
+            can_lock = bool(w_end < as_of)
+            pending_lock = bool(w_end < as_of)
+            curb_window_day_count = win_2d["day_count"]
         elif hist is not None and hist.meds_paid_out > 0:
             source = "ARCHIVE"
             meds_paid = hist.meds_paid_out
@@ -463,7 +541,6 @@ def _compute_weekly_rows_core(
             self_insurance = _q2(hist.self_insurance)
             insider_lease = _q2(hist.insider_lease_payments)
             cash_flow = _q2(hist.cash_flow)
-            # Infer exec_dist from cash_flow delta or use run_rate_weekly
             subtotal_no_exec = _q2(
                 curb_net
                 + other_income
@@ -476,11 +553,15 @@ def _compute_weekly_rows_core(
                 + self_insurance
                 + insider_lease
             )
-            inferred_exec = _q2(cash_flow - subtotal_no_exec)
-            exec_dist = (
-                inferred_exec
-                if abs(inferred_exec) > Decimal("1.00")
-                else run_rate_weekly["exec_distributions_weekly"]
+            if hist.exec_distributions is not None:
+                exec_dist = _q2(hist.exec_distributions)
+            else:
+                inferred_exec = _q2(cash_flow - subtotal_no_exec)
+                exec_dist = inferred_exec if abs(inferred_exec) > Decimal("1.00") else ZERO
+            exec_payroll_wk = (
+                _q2(hist.exec_payroll_weekly)
+                if hist.exec_payroll_weekly is not None
+                else ZERO
             )
             actual_lease_charged = _q4(hist.actual_lease_charged)
             cc_rate = _q10(hist.cc_rate)
@@ -489,6 +570,14 @@ def _compute_weekly_rows_core(
             govt_fees_per_med = _q4(hist.govt_fees_per_med or ZERO)
             lease_income = _q2(actual_lease_charged * Decimal(meds_paid))
             week_number = hist.week_number
+            is_locked = False
+            lock_source = hist.source
+            locked_at = hist.locked_at
+            report_snapshot_json = hist.report_snapshot_json or {}
+            can_relock = False
+            can_lock = False
+            pending_lock = bool(w_end < as_of)
+            curb_window_day_count = 0
         else:
             continue
 
@@ -496,7 +585,6 @@ def _compute_weekly_rows_core(
         total_operating_expenses = _q2(medallion_expenses + overhead)
         gross_income = _q2(total_medallion_income + total_operating_expenses)
         total_other = _q2(self_insurance + insider_lease + exec_dist)
-        exec_payroll_wk = run_rate_weekly["exec_payroll_weekly"]
         net_profit = _q2(cash_flow - insider_lease - exec_dist + exec_payroll_wk)
 
         cc_per_med = _q4(total_curb / Decimal(meds_paid)) if meds_paid > 0 else ZERO
@@ -532,6 +620,10 @@ def _compute_weekly_rows_core(
             if cand is not None:
                 meds_1yr_ago = cand["current_medallions"]
                 break
+        if meds_1yr_ago is None and is_locked:
+            snap_1yr = (report_snapshot_json.get("growth_panel") or {}).get("medallions_1_year_ago")
+            if snap_1yr:
+                meds_1yr_ago = int(snap_1yr)
         if meds_1yr_ago is None:
             meds_1yr_ago = cfg.medallions_1_year_ago
 
@@ -541,6 +633,14 @@ def _compute_weekly_rows_core(
             "week_end": w_end,
             "year": w_end.year,
             "source": source,
+            "lock_source": lock_source,
+            "is_locked": is_locked,
+            "locked_at": locked_at,
+            "can_lock": can_lock,
+            "can_relock": can_relock,
+            "pending_lock": pending_lock,
+            "curb_window_day_count": curb_window_day_count,
+            "report_snapshot_json": report_snapshot_json,
             "curb_net": curb_net,
             "total_curb": total_curb,
             "other_income": other_income,
@@ -703,6 +803,7 @@ def build_weekly_series(
         "selected_year": selected_year if year else None,
         "latest": latest,
         "live_week_count": sum(1 for r in all_rows if r["source"] == "LIVE"),
+        "locked_week_count": sum(1 for r in all_rows if r["source"] == "LOCKED"),
         "archive_week_count": sum(1 for r in all_rows if r["source"] == "ARCHIVE"),
     }
 
@@ -718,6 +819,117 @@ def _select_week(all_rows: list[dict], week_end: date | None) -> dict | None:
     return completed[-1]
 
 
+def _build_available_weeks_list(all_rows: list[dict]) -> list[dict]:
+    """Build descending week selector options shared by Weekly Report and Driver Health."""
+    return [
+        {
+            "week_end": r["week_end"],
+            "week_start": r["week_start"],
+            "week_number": r["week_number"],
+            "year": r["year"],
+            "source": r["source"],
+            "is_in_progress": r["is_in_progress"],
+            "is_locked": r["is_locked"],
+            "pending_lock": r["pending_lock"],
+        }
+        for r in reversed(all_rows)
+    ]
+
+
+def _build_report_snapshot_payload(week_row: dict, snap: dict) -> dict:
+    """Build compact JSON-serializable Weekly Report snapshot payload for a locked week."""
+    loan_breakdown: list[dict] = []
+    for lsum in snap["loans"]["medallion_lender_summaries"]:
+        wk_pmt = _q2((Decimal(lsum["monthly_payment"]) * TWELVE) / FIFTY_TWO)
+        loan_breakdown.append({"label": lsum["lender"], "weekly_payment": str(wk_pmt)})
+    sba_wk = _q2((Decimal(snap["loans"]["total_sba_monthly"]) * TWELVE) / FIFTY_TWO)
+    car_wk = _q2((Decimal(snap["loans"]["total_vehicle_monthly"]) * TWELVE) / FIFTY_TWO)
+    loan_breakdown.append({"label": "SBA", "weekly_payment": str(sba_wk)})
+    loan_breakdown.append({"label": "Car Loans", "weekly_payment": str(car_wk)})
+
+    cur_meds = int(week_row["current_medallions"] or snap["growth"]["current_cars"] or 0)
+    meds_1yr = int(week_row["medallions_1_year_ago"] or snap["settings"].medallions_1_year_ago or 0)
+    fcf_yr = Decimal(snap["summary"]["excess_cash_flow_yearly"])
+    np_yr = Decimal(snap["summary"]["current_net_profit"])
+    gross_yr = Decimal(snap["summary"]["gross_income_yearly"])
+
+    return {
+        "loan_breakdown": loan_breakdown,
+        "growth_panel": {
+            "medallions_1_year_ago": meds_1yr,
+            "current_medallions": cur_meds,
+            "target_growth_pct": str(snap["settings"].target_growth_rate_pct),
+            "cars_target": int(snap["growth"]["target_cars"]),
+        },
+        "forward": {
+            "fcf_week": str(_q2(fcf_yr / FIFTY_TWO)),
+            "fcf_month": str(_q2(fcf_yr / TWELVE)),
+            "fcf_year": str(_q2(fcf_yr)),
+            "fcf_pct": str(_q2((fcf_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO),
+            "np_week": str(_q2(np_yr / FIFTY_TWO)),
+            "np_month": str(_q2(np_yr / TWELVE)),
+            "np_year": str(_q2(np_yr)),
+            "np_pct": str(_q2((np_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO),
+        },
+    }
+
+
+def _serialize_medallion_pnl_rows(rows: list[dict]) -> list[dict]:
+    """Serialize live Per-Medallion P&L rows into JSON-safe dicts."""
+    decimal_keys = (
+        "cc_card_amount",
+        "payment_amount",
+        "ez_pass_amount",
+        "ticket_amount",
+        "savings_amount",
+        "cc_processing",
+        "car_payment",
+        "medallion_lease",
+        "grand_total",
+    )
+    serialized: list[dict] = []
+    for r in rows:
+        item = {
+            "medallion_no": r["medallion_no"],
+            "lender": r["lender"],
+            "owners": r["owners"],
+            "has_receipts": bool(r["has_receipts"]),
+            "receipt_count": int(r["receipt_count"]),
+        }
+        for k in decimal_keys:
+            item[k] = str(_q2(r[k]))
+        serialized.append(item)
+    return serialized
+
+
+def _deserialize_medallion_pnl_rows(raw_rows: list[dict]) -> list[dict]:
+    """Restore Decimal values on frozen Per-Medallion P&L rows."""
+    decimal_keys = (
+        "cc_card_amount",
+        "payment_amount",
+        "ez_pass_amount",
+        "ticket_amount",
+        "savings_amount",
+        "cc_processing",
+        "car_payment",
+        "medallion_lease",
+        "grand_total",
+    )
+    restored: list[dict] = []
+    for r in raw_rows:
+        item = {
+            "medallion_no": r.get("medallion_no", ""),
+            "lender": r.get("lender", ""),
+            "owners": r.get("owners", ""),
+            "has_receipts": bool(r.get("has_receipts", False)),
+            "receipt_count": int(r.get("receipt_count", 0)),
+        }
+        for k in decimal_keys:
+            item[k] = _q2(r.get(k, ZERO))
+        restored.append(item)
+    return restored
+
+
 def build_weekly_report_context(
     *,
     week_end: date | None = None,
@@ -726,6 +938,7 @@ def build_weekly_report_context(
 ) -> dict:
     """
     Build the Executive Weekly Report (`WeeklyInfo2` replacement) for a chosen week.
+    Locked weeks read strictly from frozen `WeeklyFinancialHistory` + `report_snapshot_json`.
     """
     from apps.csuite.services import compute_csuite_snapshot
 
@@ -734,18 +947,7 @@ def build_weekly_report_context(
     series = build_weekly_series(as_of=today, snapshot=snap)
     all_rows = series["all_rows"]
     week = _select_week(all_rows, week_end)
-
-    available_weeks = [
-        {
-            "week_end": r["week_end"],
-            "week_start": r["week_start"],
-            "week_number": r["week_number"],
-            "year": r["year"],
-            "source": r["source"],
-            "is_in_progress": r["is_in_progress"],
-        }
-        for r in reversed(all_rows)
-    ]
+    available_weeks = _build_available_weeks_list(all_rows)
 
     if week is None:
         return {
@@ -787,21 +989,31 @@ def build_weekly_report_context(
         _pnl_row("Gross Income", week["gross_income"], is_subtotal=True, is_highlight=True),
     ]
 
-    # Dynamic Loans Breakdown matching WeeklyInfo2 (Medallion lenders + SBA + Car Loans)
     loan_rows = []
-    lender_weekly_total = ZERO
-    for lsum in snap["loans"]["medallion_lender_summaries"]:
-        wk_pmt = _q2((lsum["monthly_payment"] * TWELVE) / FIFTY_TWO)
-        lender_weekly_total = _q2(lender_weekly_total + wk_pmt)
-        loan_rows.append(_pnl_row(lsum["lender"], wk_pmt))
-    sba_wk = _q2((snap["loans"]["total_sba_monthly"] * TWELVE) / FIFTY_TWO)
-    car_wk = _q2((snap["loans"]["total_vehicle_monthly"] * TWELVE) / FIFTY_TWO)
-    loan_rows.append(_pnl_row("SBA", sba_wk))
-    loan_rows.append(_pnl_row("Car Loans", car_wk))
-    loans_breakdown_total = _q2(lender_weekly_total + sba_wk + car_wk)
-    # Use the week's recorded loans total for archive weeks so FCF reconciles cleanly
-    loans_display_total = week["loans"] if week["source"] == "ARCHIVE" else loans_breakdown_total
-    loan_rows.append(_pnl_row("Total Loans", loans_display_total, is_subtotal=True))
+    loans_breakdown_archived = False
+    snap_json = week.get("report_snapshot_json") or {}
+
+    if week["is_locked"]:
+        frozen_loans = snap_json.get("loan_breakdown") or []
+        if frozen_loans:
+            for item in frozen_loans:
+                loan_rows.append(_pnl_row(item["label"], _q2(item["weekly_payment"])))
+        else:
+            loans_breakdown_archived = True
+        loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
+    else:
+        lender_weekly_total = ZERO
+        for lsum in snap["loans"]["medallion_lender_summaries"]:
+            wk_pmt = _q2((lsum["monthly_payment"] * TWELVE) / FIFTY_TWO)
+            lender_weekly_total = _q2(lender_weekly_total + wk_pmt)
+            loan_rows.append(_pnl_row(lsum["lender"], wk_pmt))
+        sba_wk = _q2((snap["loans"]["total_sba_monthly"] * TWELVE) / FIFTY_TWO)
+        car_wk = _q2((snap["loans"]["total_vehicle_monthly"] * TWELVE) / FIFTY_TWO)
+        loan_rows.append(_pnl_row("SBA", sba_wk))
+        loan_rows.append(_pnl_row("Car Loans", car_wk))
+        loans_breakdown_total = _q2(lender_weekly_total + sba_wk + car_wk)
+        loans_display_total = week["loans"] if week["source"] == "ARCHIVE" else loans_breakdown_total
+        loan_rows.append(_pnl_row("Total Loans", loans_display_total, is_subtotal=True))
 
     other_rows = [
         _pnl_row("Self Insurance Claims", week["self_insurance"]),
@@ -820,7 +1032,10 @@ def build_weekly_report_context(
     ]
 
     # Comparative Performance (This Week vs 6-Week Avg)
-    cur_meds = week["current_medallions"] or snap["growth"]["current_cars"]
+    if week["is_locked"]:
+        cur_meds = week["current_medallions"]
+    else:
+        cur_meds = week["current_medallions"] or snap["growth"]["current_cars"]
     this_wk_running = min(week["meds_paid_out"], cur_meds) if cur_meds > 0 else week["meds_paid_out"]
     this_wk_inv_pct = _q2(week["inventory_rate_of_fleet"] * HUNDRED)
     avg6_inv_pct = _q2(week["average_inventory"] * HUNDRED)
@@ -838,36 +1053,73 @@ def build_weekly_report_context(
     }
 
     # Growth Trajectory vs Target
-    meds_1yr = week["medallions_1_year_ago"] or snap["settings"].medallions_1_year_ago
+    if week["is_locked"]:
+        gp = snap_json.get("growth_panel") or {}
+        gp_cur_meds = int(gp.get("current_medallions") or cur_meds or 0)
+        meds_1yr = int(gp.get("medallions_1_year_ago") or week["medallions_1_year_ago"] or 0)
+        target_growth_pct = (
+            Decimal(str(gp["target_growth_pct"]))
+            if gp.get("target_growth_pct") is not None
+            else None
+        )
+        cars_target = int(gp["cars_target"]) if gp.get("cars_target") is not None else None
+    else:
+        gp_cur_meds = cur_meds
+        meds_1yr = week["medallions_1_year_ago"] or snap["settings"].medallions_1_year_ago
+        target_growth_pct = snap["settings"].target_growth_rate_pct
+        cars_target = snap["growth"]["target_cars"]
+
     growth_traj_pct = (
-        _q2(((Decimal(cur_meds) - Decimal(meds_1yr)) / Decimal(meds_1yr)) * HUNDRED)
+        _q2(((Decimal(gp_cur_meds) - Decimal(meds_1yr)) / Decimal(meds_1yr)) * HUNDRED)
         if meds_1yr > 0
         else ZERO
     )
-    cars_trajectory = int(Decimal(cur_meds) * (ONE + (growth_traj_pct / HUNDRED)))
+    cars_trajectory = int(Decimal(gp_cur_meds) * (ONE + (growth_traj_pct / HUNDRED)))
     growth_panel = {
         "medallions_1_year_ago": meds_1yr,
-        "current_medallions": cur_meds,
-        "target_growth_pct": snap["settings"].target_growth_rate_pct,
+        "current_medallions": gp_cur_meds,
+        "target_growth_pct": target_growth_pct,
         "trajectory_growth_pct": growth_traj_pct,
-        "cars_target": snap["growth"]["target_cars"],
+        "cars_target": cars_target,
         "cars_trajectory": cars_trajectory,
     }
 
     # Forward-Looking FCF & Net Profit (Week / Month / Year)
-    fcf_yr = snap["summary"]["excess_cash_flow_yearly"]
-    np_yr = snap["summary"]["current_net_profit"]
-    gross_yr = snap["summary"]["gross_income_yearly"]
-    forward = {
-        "fcf_week": _q2(fcf_yr / FIFTY_TWO),
-        "fcf_month": _q2(fcf_yr / TWELVE),
-        "fcf_year": fcf_yr,
-        "fcf_pct": _q2((fcf_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO,
-        "np_week": _q2(np_yr / FIFTY_TWO),
-        "np_month": _q2(np_yr / TWELVE),
-        "np_year": np_yr,
-        "np_pct": _q2((np_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO,
-    }
+    if week["is_locked"]:
+        fwd_raw = snap_json.get("forward") or {}
+        if fwd_raw:
+            has_forward = True
+            forward = {
+                k: _q2(fwd_raw[k])
+                for k in (
+                    "fcf_week",
+                    "fcf_month",
+                    "fcf_year",
+                    "fcf_pct",
+                    "np_week",
+                    "np_month",
+                    "np_year",
+                    "np_pct",
+                )
+            }
+        else:
+            has_forward = False
+            forward = None
+    else:
+        has_forward = True
+        fcf_yr = snap["summary"]["excess_cash_flow_yearly"]
+        np_yr = snap["summary"]["current_net_profit"]
+        gross_yr = snap["summary"]["gross_income_yearly"]
+        forward = {
+            "fcf_week": _q2(fcf_yr / FIFTY_TWO),
+            "fcf_month": _q2(fcf_yr / TWELVE),
+            "fcf_year": fcf_yr,
+            "fcf_pct": _q2((fcf_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO,
+            "np_week": _q2(np_yr / FIFTY_TWO),
+            "np_month": _q2(np_yr / TWELVE),
+            "np_year": np_yr,
+            "np_pct": _q2((np_yr / gross_yr) * HUNDRED) if gross_yr > ZERO else ZERO,
+        }
 
     return {
         "has_data": True,
@@ -876,11 +1128,13 @@ def build_weekly_report_context(
         "income_rows": income_rows,
         "expense_rows": expense_rows,
         "loan_rows": loan_rows,
+        "loans_breakdown_archived": loans_breakdown_archived,
         "other_rows": other_rows,
         "net_profit_rows": net_profit_rows,
         "comparative": comparative,
         "growth_panel": growth_panel,
         "forward": forward,
+        "has_forward": has_forward,
         "cc_rate_pct": _q2(week["cc_rate"] * HUNDRED),
     }
 
@@ -902,18 +1156,7 @@ def build_driver_health_context(
     series = build_weekly_series(as_of=today, snapshot=snap)
     all_rows = series["all_rows"]
     week = _select_week(all_rows, week_end)
-
-    available_weeks = [
-        {
-            "week_end": r["week_end"],
-            "week_start": r["week_start"],
-            "week_number": r["week_number"],
-            "year": r["year"],
-            "source": r["source"],
-            "is_in_progress": r["is_in_progress"],
-        }
-        for r in reversed(all_rows)
-    ]
+    available_weeks = _build_available_weeks_list(all_rows)
 
     if week is None:
         return {
@@ -983,46 +1226,17 @@ def build_driver_health_context(
     }
 
 
-def compute_per_medallion_weekly_pnl(
-    *,
-    week_end: date | None = None,
-    filter_mode: str = "all",
-    lender: str = "",
-    query: str = "",
-    as_of: date | None = None,
-    snapshot: dict | None = None,
-) -> dict:
+def _compute_live_per_medallion_all_rows(
+    week_end: date,
+    today: date,
+    snap: dict,
+) -> tuple[list[dict], Decimal, bool]:
     """
-    Live Per-Medallion Weekly P&L (`Pivot Table 77` replacement) built from
-    `PosReceiptSummary` joined with `VehicleLoan`, `MedallionDistribution`,
-    `MedallionOwnership`, and weekly CC processing rate.
+    Compute live Per-Medallion Weekly P&L rows (unfiltered) from `PosReceiptSummary`
+    joined with live `VehicleLoan`, `MedallionDistribution`, `MedallionOwnership`,
+    and Curb processing rate.
     """
-    from apps.csuite.services import compute_csuite_snapshot
-
-    today = as_of or eastern_today()
-    snap = snapshot or compute_csuite_snapshot(as_of=today)
     cfg = snap["settings"]
-
-    # Determine available weeks that have PosReceiptSummary data
-    receipt_week_ends: list[date] = []
-    try:
-        with transaction.atomic():
-            distinct_dates = list(
-                PosReceiptSummary.objects.values_list("receipt_date", flat=True).distinct()
-            )
-        receipt_week_ends = sorted({week_bounds_for_date(d)[1] for d in distinct_dates if d}, reverse=True)
-    except DatabaseError:
-        receipt_week_ends = []
-
-    if week_end is None:
-        if receipt_week_ends:
-            # Prefer latest completed week (week_end < today) if present, else latest available
-            completed_ends = [we for we in receipt_week_ends if we < today]
-            week_end = completed_ends[0] if completed_ends else receipt_week_ends[0]
-        else:
-            _, cur_end = week_bounds_for_date(today)
-            week_end = cur_end - timedelta(days=7)
-
     week_start = week_end - timedelta(days=6)
 
     # Resolve CC rate for that week anchored to prior week [week_start - 7d .. week_end - 7d]
@@ -1104,7 +1318,6 @@ def compute_per_medallion_weekly_pnl(
     # Universe of medallions: union of receipts in week + active distributions
     all_meds = sorted(set(receipt_agg.keys()) | set(dist_by_med.keys()))
     all_rows: list[dict] = []
-    lenders_set: set[str] = set()
 
     for med in all_meds:
         rec = receipt_agg.get(med)
@@ -1132,8 +1345,6 @@ def compute_per_medallion_weekly_pnl(
         )
 
         med_lender = (dist["lender"] if dist else "") or ""
-        if med_lender:
-            lenders_set.add(med_lender)
         owners_str = ", ".join(owners_by_med.get(med, []))
 
         all_rows.append(
@@ -1155,6 +1366,84 @@ def compute_per_medallion_weekly_pnl(
             }
         )
 
+    return all_rows, cc_rate, bool(receipt_agg)
+
+
+def compute_per_medallion_weekly_pnl(
+    *,
+    week_end: date | None = None,
+    filter_mode: str = "all",
+    lender: str = "",
+    query: str = "",
+    as_of: date | None = None,
+    snapshot: dict | None = None,
+    ignore_snapshot: bool = False,
+) -> dict:
+    """
+    Per-Medallion Weekly P&L (`Pivot Table 77` replacement).
+    Locked weeks read strictly from `WeeklyMedallionPnlSnapshot`; unlocked/current weeks
+    compute live from `PosReceiptSummary` joined with `VehicleLoan`, `MedallionDistribution`,
+    `MedallionOwnership`, and weekly CC processing rate.
+    """
+    from apps.csuite.services import compute_csuite_snapshot
+
+    today = as_of or eastern_today()
+
+    # Determine available weeks from both PosReceiptSummary and locked snapshots
+    receipt_week_ends: list[date] = []
+    try:
+        with transaction.atomic():
+            distinct_dates = list(
+                PosReceiptSummary.objects.values_list("receipt_date", flat=True).distinct()
+            )
+        receipt_week_ends = sorted({week_bounds_for_date(d)[1] for d in distinct_dates if d}, reverse=True)
+    except DatabaseError:
+        receipt_week_ends = []
+
+    receipt_week_set = set(receipt_week_ends)
+    locked_snapshot_ends = set(
+        WeeklyMedallionPnlSnapshot.objects.filter(
+            weekly_history__is_locked=True
+        ).values_list("week_end", flat=True)
+    )
+    all_available_ends = sorted(receipt_week_set | locked_snapshot_ends, reverse=True)
+
+    if week_end is None:
+        if all_available_ends:
+            # Prefer latest completed week (week_end < today) if present, else latest available
+            completed_ends = [we for we in all_available_ends if we < today]
+            week_end = completed_ends[0] if completed_ends else all_available_ends[0]
+        else:
+            _, cur_end = week_bounds_for_date(today)
+            week_end = cur_end - timedelta(days=7)
+
+    week_start = week_end - timedelta(days=6)
+
+    is_locked = False
+    locked_at = None
+    can_lock = False
+    can_relock = False
+
+    if not ignore_snapshot and week_end in locked_snapshot_ends:
+        mp_snap = (
+            WeeklyMedallionPnlSnapshot.objects.select_related("weekly_history")
+            .get(week_end=week_end)
+        )
+        all_rows = _deserialize_medallion_pnl_rows(mp_snap.rows_json)
+        cc_rate = Decimal(mp_snap.cc_rate)
+        has_receipt_data = any(r["has_receipts"] for r in all_rows)
+        is_locked = True
+        locked_at = mp_snap.weekly_history.locked_at
+        can_relock = bool(week_end in receipt_week_set and week_end < today)
+    else:
+        snap = snapshot or compute_csuite_snapshot(as_of=today)
+        all_rows, cc_rate, has_receipt_data = _compute_live_per_medallion_all_rows(
+            week_end, today, snap
+        )
+        can_lock = bool(week_end < today and has_receipt_data)
+
+    lenders_set: set[str] = {r["lender"] for r in all_rows if r.get("lender")}
+
     # Summary counts before user filters
     summary_counts = {
         "total_medallions": len(all_rows),
@@ -1175,8 +1464,7 @@ def compute_per_medallion_weekly_pnl(
     elif mode == "no_receipts":
         filtered = [r for r in filtered if not r["has_receipts"]]
     else:
-        # Default "all": show medallions with receipts first or sorted by medallion
-        filtered = [r for r in filtered if r["has_receipts"]] if receipt_agg else filtered
+        filtered = [r for r in filtered if r["has_receipts"]] if has_receipt_data else filtered
 
     lender_clean = (lender or "").strip()
     if lender_clean:
@@ -1208,11 +1496,22 @@ def compute_per_medallion_weekly_pnl(
         "week_start": week_start,
         "week_end": week_end,
         "week_number": week_end.isocalendar()[1],
+        "is_locked": is_locked,
+        "locked_at": locked_at,
+        "is_in_progress": week_end >= today,
+        "can_lock": can_lock,
+        "can_relock": can_relock,
         "available_weeks": [
-            {"week_start": we - timedelta(days=6), "week_end": we, "week_number": we.isocalendar()[1]}
-            for we in receipt_week_ends
+            {
+                "week_start": we - timedelta(days=6),
+                "week_end": we,
+                "week_number": we.isocalendar()[1],
+                "is_locked": we in locked_snapshot_ends,
+                "is_in_progress": we >= today,
+            }
+            for we in all_available_ends
         ],
-        "has_receipt_data": bool(receipt_agg),
+        "has_receipt_data": has_receipt_data,
         "cc_rate": cc_rate,
         "cc_rate_pct": _q2(cc_rate * HUNDRED),
         "rows": filtered,
@@ -1222,6 +1521,232 @@ def compute_per_medallion_weekly_pnl(
         "filter_mode": mode,
         "lender_filter": lender_clean,
     }
+
+
+def lock_week(
+    week_end: date,
+    *,
+    actor=None,
+    force_refresh: bool = False,
+    as_of: date | None = None,
+    require_curb: bool = False,
+) -> dict:
+    """
+    Freeze a completed week (`week_end < eastern_today()`) into `WeeklyFinancialHistory`
+    (`source=SNAPSHOT`, `is_locked=True`) and `WeeklyMedallionPnlSnapshot`.
+    """
+    from apps.csuite.services import compute_csuite_snapshot
+
+    today = as_of or eastern_today()
+    if week_end >= today:
+        return {
+            "locked": False,
+            "reason": "Cannot lock the current in-progress week.",
+        }
+
+    existing = WeeklyFinancialHistory.objects.filter(week_end=week_end).first()
+    if existing is not None and existing.is_locked and not force_refresh:
+        return {
+            "locked": False,
+            "already_locked": True,
+            "reason": "Week is already locked.",
+        }
+
+    snap = compute_csuite_snapshot(as_of=today)
+    cfg = snap["settings"]
+    run_rate_wk = _extract_run_rate_weekly_lines(snap)
+    rows = _compute_weekly_rows_core(
+        as_of=today,
+        cfg=cfg,
+        run_rate_weekly=run_rate_wk,
+        ignore_locked_week_ends={week_end} if force_refresh else None,
+    )
+    row = next((r for r in rows if r["week_end"] == week_end), None)
+    if row is None or row["source"] != "LIVE" or row["meds_paid_out"] <= 0:
+        return {
+            "locked": False,
+            "reason": "No live Bekman's receipt summaries found for this week.",
+        }
+    if require_curb and row.get("curb_window_day_count", 0) <= 0:
+        return {
+            "locked": False,
+            "skipped_curb": True,
+            "reason": "Waiting on Curb settlement data for this week.",
+        }
+
+    all_mp_rows, mp_cc_rate, _ = _compute_live_per_medallion_all_rows(week_end, today, snap)
+    report_snap = _build_report_snapshot_payload(row, snap)
+    now_ts = timezone.now()
+
+    before_totals = None
+    if existing is not None:
+        before_totals = {
+            "source": existing.source,
+            "is_locked": existing.is_locked,
+            "curb_net": str(existing.curb_net),
+            "cash_flow": str(existing.cash_flow),
+            "meds_paid_out": existing.meds_paid_out,
+        }
+
+    with transaction.atomic():
+        hist_obj, _ = WeeklyFinancialHistory.objects.update_or_create(
+            week_end=week_end,
+            defaults={
+                "week_start": row["week_start"],
+                "week_number": row["week_number"],
+                "curb_net": row["curb_net"],
+                "total_curb": row["total_curb"],
+                "other_income": row["other_income"],
+                "reimbursements": row["reimbursements"],
+                "ez_pass": row["ez_pass"],
+                "tickets": row["tickets"],
+                "medallion_expenses": row["medallion_expenses"],
+                "overhead": row["overhead"],
+                "loans": row["loans"],
+                "self_insurance": row["self_insurance"],
+                "insider_lease_payments": row["insider_lease_payments"],
+                "exec_distributions": row["exec_distributions"],
+                "exec_payroll_weekly": row["exec_payroll_weekly"],
+                "cash_flow": row["cash_flow"],
+                "meds_paid_out": row["meds_paid_out"],
+                "actual_lease_charged": row["actual_lease_charged"],
+                "cc_rate": row["cc_rate"],
+                "current_medallions": row["current_medallions"],
+                "avg_total_fares": row["avg_total_fares"],
+                "govt_fees_per_med": row["govt_fees_per_med"],
+                "source": WeeklyFinancialHistory.Source.SNAPSHOT,
+                "is_locked": True,
+                "locked_at": now_ts,
+                "locked_by": actor,
+                "report_snapshot_json": report_snap,
+            },
+        )
+        WeeklyMedallionPnlSnapshot.objects.update_or_create(
+            week_end=week_end,
+            defaults={
+                "weekly_history": hist_obj,
+                "cc_rate": mp_cc_rate,
+                "medallion_count": len(all_mp_rows),
+                "rows_json": _serialize_medallion_pnl_rows(all_mp_rows),
+            },
+        )
+        AuditLog.objects.create(
+            actor=actor,
+            module="csuite",
+            record_id=f"week_{week_end.isoformat()}",
+            action="CSUITE_WEEK_RELOCKED" if force_refresh else "CSUITE_WEEK_LOCKED",
+            diff_json={
+                "week_end": week_end.isoformat(),
+                "week_number": int(hist_obj.week_number),
+                "curb_net": str(hist_obj.curb_net),
+                "cash_flow": str(hist_obj.cash_flow),
+                "net_profit": str(row["net_profit"]),
+                "meds_paid_out": int(hist_obj.meds_paid_out),
+                "medallion_pnl_count": len(all_mp_rows),
+                "before": before_totals,
+            },
+        )
+
+    invalidate_csuite_cache()
+    return {
+        "locked": True,
+        "week_end": week_end,
+        "week_number": hist_obj.week_number,
+        "meds_paid_out": hist_obj.meds_paid_out,
+        "cash_flow": hist_obj.cash_flow,
+    }
+
+
+def lock_completed_csuite_weeks(
+    *,
+    as_of: date | None = None,
+    actor=None,
+    require_curb: bool = True,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Automatically lock any completed unlocked weeks (`week_end < eastern_today()`)
+    chronologically once receipts (and Curb settlements if `require_curb=True`) exist.
+    Fast-paths in <3ms when no unlocked completed weeks exist.
+    """
+    today = as_of or eastern_today()
+    receipts_by_week, min_receipt_date, _ = _load_mirror_weekly_data(True)
+    if not receipts_by_week:
+        return {"locked_weeks": [], "skipped_weeks": [], "candidate_weeks": []}
+
+    locked_ends = set(
+        WeeklyFinancialHistory.objects.filter(is_locked=True).values_list(
+            "week_end", flat=True
+        )
+    )
+    candidates = sorted(
+        we
+        for we, rec in receipts_by_week.items()
+        if we < today
+        and we not in locked_ends
+        and rec["meds_paid_out"] > 0
+    )
+    if not candidates:
+        return {"locked_weeks": [], "skipped_weeks": [], "candidate_weeks": []}
+
+    if dry_run:
+        eligible: list[date] = []
+        skipped: list[dict] = []
+        if require_curb:
+            min_prev = min(candidates) - timedelta(days=13)
+            max_prev = max(candidates) - timedelta(days=7)
+            curb_by_date = _load_curb_by_date(start_date=min_prev, end_date=max_prev + timedelta(days=2))
+            for we in candidates:
+                ws = we - timedelta(days=6)
+                win_2d = _sum_curb_window(curb_by_date, ws - timedelta(days=5), we - timedelta(days=5))
+                if win_2d["day_count"] > 0:
+                    eligible.append(we)
+                else:
+                    skipped.append({"week_end": we, "reason": "Waiting on Curb settlement data."})
+        else:
+            eligible = candidates
+        return {"locked_weeks": [], "skipped_weeks": skipped, "candidate_weeks": eligible}
+
+    locked_weeks: list[dict] = []
+    skipped_weeks: list[dict] = []
+    for we in candidates:
+        res = lock_week(
+            we,
+            actor=actor,
+            force_refresh=False,
+            as_of=today,
+            require_curb=require_curb,
+        )
+        if res.get("locked"):
+            locked_weeks.append(res)
+        else:
+            skipped_weeks.append({"week_end": we, "reason": res.get("reason", "Skipped")})
+
+    return {
+        "locked_weeks": locked_weeks,
+        "skipped_weeks": skipped_weeks,
+        "candidate_weeks": candidates,
+    }
+
+
+def safe_lock_completed_csuite_weeks(
+    *,
+    as_of: date | None = None,
+    actor=None,
+    require_curb: bool = True,
+) -> dict:
+    """Defensive wrapper around `lock_completed_csuite_weeks` safe inside or outside atomic blocks."""
+    try:
+        if connection.in_atomic_block:
+            with transaction.atomic():
+                return lock_completed_csuite_weeks(
+                    as_of=as_of, actor=actor, require_curb=require_curb
+                )
+        return lock_completed_csuite_weeks(
+            as_of=as_of, actor=actor, require_curb=require_curb
+        )
+    except DatabaseError:
+        return {"locked_weeks": [], "skipped_weeks": [], "candidate_weeks": []}
 
 
 def get_curb_settlements_and_chargebacks(*, limit: int = 120) -> dict:

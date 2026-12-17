@@ -1553,6 +1553,7 @@ def test_week50_end_to_end_reconciliation_curb_offsets_self_insurance_driver_hea
         cc_rate=Decimal("-0.033990"),
         current_medallions=545,
         cash_flow=Decimal("11954.74"),
+        is_locked=False,
     )
 
     # Seed 537 distinct medallions in pos_receipt_summaries for Week 50 (Dec 7..13)
@@ -2167,6 +2168,647 @@ def test_office_liability_and_wc_remain_manual_and_separate_from_fleet_insurance
     assert office_wc["calc_mode"] == RecurringLineItem.CalcMode.FIXED_ANNUAL
     assert fleet_liab["calc_mode"] == RecurringLineItem.CalcMode.LINKED_LIABILITY_INSURANCE
     assert fleet_wc["calc_mode"] == RecurringLineItem.CalcMode.LINKED_WORKERS_COMP
+
+
+@pytest.mark.django_db
+def test_locked_older_weeks_stay_immutable_while_current_week_updates_live(
+    client, seeded_pos_mirror, monkeypatch
+):
+    """
+    Locking completed Week 50 (2026-12-07..2026-12-13) freezes Weekly P&L, Weekly Report,
+    Print Brief, Driver Health, Per-Medallion Weekly P&L (all filters), and CSV exports to $0.00
+    drift even after mutating Run-Rate P&L, Loans, Distributions, Ownership, Settings, and
+    PosReceiptSummary, while current Week 51 (2026-12-14..2026-12-20) updates live.
+    """
+    from apps.csuite.models import WeeklyMedallionPnlSnapshot
+    from apps.csuite.weekly_services import lock_completed_csuite_weeks
+
+    as_of_wed = date(2026, 12, 16)
+    monkeypatch.setattr("apps.csuite.weekly_services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.views.eastern_today", lambda: as_of_wed)
+
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.exec_payroll_annual = Decimal("520000.00")
+    cfg.target_growth_rate_pct = Decimal("10.000")
+    cfg.medallions_1_year_ago = 10
+    cfg.save()
+
+    MedallionDistribution.objects.create(
+        medallion_no="2B64", monthly_distribution=Decimal("1300.00"), lender_override="Alma Bank"
+    )
+    MedallionDistribution.objects.create(
+        medallion_no="9F99", monthly_distribution=Decimal("1300.00"), lender_override="Field Point"
+    )
+    MedallionDistribution.objects.create(
+        medallion_no="7C11", monthly_distribution=Decimal("1000.00"), lender_override="PenFed"
+    )
+    MedallionOwnership.objects.create(medallion_no="2B64", owner="Billy M", shares=Decimal("1.0000"))
+
+    med_loan = MedallionLoan.objects.create(
+        medallion_no="2B64",
+        lender="Alma Bank",
+        initial_note=Decimal("200000.00"),
+        term_length=60,
+        origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-1000.00"),
+        note_a_interest_rate=Decimal("0.04000"),
+    )
+    veh_loan = VehicleLoan.objects.create(
+        vin="5TDYRKEC000003P97",
+        medallion_override="2B64",
+        lender="Alma Bank",
+        loan_amount=Decimal("40000.00"),
+        term_length=36,
+        origination_date=date(2026, 1, 1),
+        maturity_date=date(2029, 1, 1),
+        interest_rate=Decimal("0.08750"),
+        manual_payment_override=Decimal("-1300.00"),
+    )
+    sba_loan = SbaLoan.objects.create(
+        loan_number="SBA-LOCK-1",
+        note_a=Decimal("100000.00"),
+        term_length=300,
+        origination_date=date(2021, 1, 1),
+        monthly_payment=Decimal("-500.00"),
+        interest_rate=Decimal("0.03000"),
+    )
+
+    overhead_item = RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Payroll",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-10000.00"),
+    )
+    med_exp_item = RecurringLineItem.objects.create(
+        sort_order=20,
+        account="Parts",
+        category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-2000.00"),
+    )
+    self_ins_item = RecurringLineItem.objects.create(
+        sort_order=30,
+        account="Self Insurance Claims",
+        category="Self Insurance Claims",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-52000.00"),
+    )
+    exec_dist_item = RecurringLineItem.objects.create(
+        sort_order=40,
+        account="Executive Distributions",
+        category="Executive Distributions",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-1500.00"),
+    )
+    curb_item = RecurringLineItem.objects.create(
+        sort_order=50,
+        account="CC Processing",
+        category="Curb",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-160.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=60,
+        account="Alma Bank",
+        category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER,
+        linked_lender="Alma Bank",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=70,
+        account="Vehicle Loans",
+        category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_VEHICLE_LOANS,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=80,
+        account="SBA Loan",
+        category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_SBA_LOAN,
+    )
+
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute("DELETE FROM pos_mirror.pos_weekly_fares;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES
+            -- Week 50 (completed: Dec 7..13)
+            (95001, '2026-12-09', '2B64', '5318178', 'John Driver', -1200.00, 3000.00, 950.00, 80.00, 20.00, 50.00, NOW()),
+            (95002, '2026-12-10', '9F99', '5760683', 'Jane Driver', -900.00, 1000.00, 400.00, 100.00, 50.00, 0.00, NOW()),
+            -- Week 51 (current in-progress: Dec 14..20)
+            (95101, '2026-12-15', '2B64', '5318178', 'John Driver', -1100.00, 2800.00, 900.00, 60.00, 10.00, 25.00, NOW()),
+            (95102, '2026-12-16', '9F99', '5760683', 'Jane Driver', -800.00, 1200.00, 500.00, 40.00, 0.00, 0.00, NOW());
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_weekly_fares (
+                week_end, medallions_running, drivers, trips, total_amount, avg_total_fares, synced_at
+            ) VALUES
+            ('2026-12-06', 2, 2, 100, 5800.00, 2900.0000, NOW()),
+            ('2026-12-13', 2, 2, 110, 6000.00, 3000.0000, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # Curb settlements for W50 (+2d = Dec 2..8, +1d = Dec 1..7, 0d = Nov 30..Dec 6)
+    # and W51 (+2d = Dec 9..15, +1d = Dec 8..14, 0d = Dec 7..13)
+    CurbSettlementDay.objects.create(
+        payment_id="LK-NOV30",
+        receipt_date=date(2026, 11, 30),
+        sub_total=Decimal("2500.00"),
+        processing_fees=Decimal("-100.00"),
+        deductions=Decimal("-50.00"),
+        total=Decimal("2350.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    CurbSettlementDay.objects.create(
+        payment_id="LK-DEC07",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("3000.00"),
+        processing_fees=Decimal("-120.00"),
+        deductions=Decimal("-400.00"),
+        total=Decimal("2480.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    CurbSettlementDay.objects.create(
+        payment_id="LK-DEC08",
+        receipt_date=date(2026, 12, 8),
+        sub_total=Decimal("2000.00"),
+        processing_fees=Decimal("-80.00"),
+        deductions=Decimal("-100.00"),
+        total=Decimal("1920.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+    CurbSettlementDay.objects.create(
+        payment_id="LK-DEC14",
+        receipt_date=date(2026, 12, 14),
+        sub_total=Decimal("4000.00"),
+        processing_fees=Decimal("-160.00"),
+        deductions=Decimal("-300.00"),
+        total=Decimal("3540.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    lock_res = lock_completed_csuite_weeks(as_of=as_of_wed)
+    assert len(lock_res["locked_weeks"]) == 1
+    assert lock_res["locked_weeks"][0]["week_end"] == date(2026, 12, 13)
+
+    w50_hist = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 13))
+    assert w50_hist.source == WeeklyFinancialHistory.Source.SNAPSHOT
+    assert w50_hist.is_locked is True
+    assert WeeklyMedallionPnlSnapshot.objects.filter(week_end=date(2026, 12, 13)).exists()
+    assert not WeeklyFinancialHistory.objects.filter(week_end=date(2026, 12, 20)).exists()
+
+    # Baseline W50 & W51 outputs before mutations
+    series_before = build_weekly_series(as_of=as_of_wed)
+    by_end_before = {r["week_end"]: r for r in series_before["all_rows"]}
+    w50_before = by_end_before[date(2026, 12, 13)]
+    w51_before = by_end_before[date(2026, 12, 20)]
+    assert w50_before["source"] == "LOCKED"
+    assert w50_before["is_locked"] is True
+    assert w51_before["source"] == "LIVE"
+    assert w51_before["is_in_progress"] is True
+
+    wr50_before = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    dh50_before = build_driver_health_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    mp50_all_before = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    mp50_neg_before = compute_per_medallion_weekly_pnl(
+        week_end=date(2026, 12, 13), filter_mode="negative", as_of=as_of_wed
+    )
+    mp50_none_before = compute_per_medallion_weekly_pnl(
+        week_end=date(2026, 12, 13), filter_mode="no_receipts", as_of=as_of_wed
+    )
+
+    fin_ro = _make_user(
+        "cs_lock_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY
+    )
+    client.force_login(fin_ro)
+    print_before = client.get(
+        reverse("csuite:weekly_report_print"), {"week_end": "2026-12-13"}
+    ).content.decode("utf-8")
+    csv_wk_before = client.get(reverse("csuite:export_weekly_pnl")).content.decode("utf-8")
+    csv_mp_before = client.get(
+        reverse("csuite:export_medallion_pnl"), {"week_end": "2026-12-13"}
+    ).content.decode("utf-8")
+
+    # Mutate ALL live variables + even alter W50 PosReceiptSummary rows
+    overhead_item.weekly_amount = Decimal("-25000.00")
+    overhead_item.save()
+    med_exp_item.weekly_amount = Decimal("-9000.00")
+    med_exp_item.save()
+    self_ins_item.annual_amount = Decimal("-260000.00")
+    self_ins_item.save()
+    exec_dist_item.weekly_amount = Decimal("-8000.00")
+    exec_dist_item.save()
+    curb_item.weekly_amount = Decimal("-500.00")
+    curb_item.save()
+
+    med_loan.monthly_payment = Decimal("-4000.00")
+    med_loan.save()
+    veh_loan.manual_payment_override = Decimal("-2600.00")
+    veh_loan.save()
+    sba_loan.monthly_payment = Decimal("-2000.00")
+    sba_loan.save()
+
+    MedallionDistribution.objects.filter(medallion_no="2B64").update(monthly_distribution=Decimal("2600.00"))
+    MedallionOwnership.objects.filter(medallion_no="2B64").update(owner="Changed Owner")
+
+    cfg.exec_payroll_annual = Decimal("1040000.00")
+    cfg.target_growth_rate_pct = Decimal("25.000")
+    cfg.medallions_1_year_ago = 99
+    cfg.save()
+
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            "UPDATE pos_mirror.pos_receipt_summaries SET cc_card_amount = 9999.00, payment_amount = -5000.00 WHERE receipt_id = 95001;"
+        )
+    seeded_pos_mirror.commit()
+
+    # Re-evaluate everything after mutations
+    series_after = build_weekly_series(as_of=as_of_wed)
+    by_end_after = {r["week_end"]: r for r in series_after["all_rows"]}
+    w50_after = by_end_after[date(2026, 12, 13)]
+    w51_after = by_end_after[date(2026, 12, 20)]
+
+    # Locked Week 50 must have $0.00 drift across every single P&L & KPI field
+    for k in (
+        "curb_net",
+        "total_curb",
+        "other_income",
+        "reimbursements",
+        "ez_pass",
+        "tickets",
+        "medallion_expenses",
+        "overhead",
+        "loans",
+        "self_insurance",
+        "insider_lease_payments",
+        "exec_distributions",
+        "cash_flow",
+        "exec_payroll_weekly",
+        "net_profit",
+        "actual_lease_charged",
+        "cc_per_med",
+        "avg_driver_net_income",
+        "avg_net_cash",
+        "net_cash_flow_ytd",
+        "medallions_1_year_ago",
+    ):
+        assert w50_after[k] == w50_before[k], f"W50 {k} drifted after mutation!"
+
+    # Current Week 51 MUST update live with the new variables
+    assert w51_after["overhead"] == Decimal("-25000.00")
+    assert w51_after["cash_flow"] != w51_before["cash_flow"]
+    assert w51_after["net_profit"] != w51_before["net_profit"]
+    assert w51_after["actual_lease_charged"] != w51_before["actual_lease_charged"]
+
+    # Weekly Report for locked W50 (loans breakdown, growth panel, forward projections) stays identical
+    wr50_after = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    assert wr50_after["loan_rows"] == wr50_before["loan_rows"]
+    assert wr50_after["other_rows"] == wr50_before["other_rows"]
+    assert wr50_after["net_profit_rows"] == wr50_before["net_profit_rows"]
+    assert wr50_after["growth_panel"] == wr50_before["growth_panel"]
+    assert wr50_after["forward"] == wr50_before["forward"]
+
+    # Driver Health for locked W50 stays identical
+    dh50_after = build_driver_health_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    assert dh50_after["metrics"] == dh50_before["metrics"]
+    assert dh50_after["waterfall"] == dh50_before["waterfall"]
+
+    # Per-Medallion Weekly P&L for locked W50 stays identical across all filter modes
+    mp50_all_after = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    mp50_neg_after = compute_per_medallion_weekly_pnl(
+        week_end=date(2026, 12, 13), filter_mode="negative", as_of=as_of_wed
+    )
+    mp50_none_after = compute_per_medallion_weekly_pnl(
+        week_end=date(2026, 12, 13), filter_mode="no_receipts", as_of=as_of_wed
+    )
+    assert mp50_all_after["rows"] == mp50_all_before["rows"]
+    assert mp50_all_after["totals"] == mp50_all_before["totals"]
+    assert mp50_neg_after["rows"] == mp50_neg_before["rows"]
+    assert mp50_none_after["rows"] == mp50_none_before["rows"]
+
+    # Print brief & CSV exports for W50 stay identical (strip printed_at timestamp line)
+    print_after = client.get(
+        reverse("csuite:weekly_report_print"), {"week_end": "2026-12-13"}
+    ).content.decode("utf-8")
+    assert print_after.split("Printed:")[0] == print_before.split("Printed:")[0]
+
+    csv_mp_after = client.get(
+        reverse("csuite:export_medallion_pnl"), {"week_end": "2026-12-13"}
+    ).content.decode("utf-8")
+    assert csv_mp_after == csv_mp_before
+
+    csv_wk_after = client.get(reverse("csuite:export_weekly_pnl")).content.decode("utf-8")
+    w50_line_before = next(ln for ln in csv_wk_before.splitlines() if "2026-12-13" in ln)
+    w50_line_after = next(ln for ln in csv_wk_after.splitlines() if "2026-12-13" in ln)
+    assert w50_line_after == w50_line_before
+
+
+@pytest.mark.django_db
+def test_pre_mutation_auto_lock_and_workbook_reimport_preserves_snapshots(
+    client, seeded_pos_mirror, tmp_path, monkeypatch
+):
+    """
+    1. Editing a Run-Rate P&L line after a week ends automatically locks that completed week
+       with the PRE-EDIT overhead value before applying the new edit.
+    2. Re-importing an .xlsx workbook replaces only WORKBOOK rows and preserves SNAPSHOT rows
+       plus their WeeklyMedallionPnlSnapshot children.
+    """
+    from apps.csuite.models import WeeklyMedallionPnlSnapshot
+
+    as_of_wed = date(2026, 12, 16)
+    monkeypatch.setattr("apps.csuite.weekly_services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.services.eastern_today", lambda: as_of_wed)
+
+    fin_edit = _make_user(
+        "cs_premut_edit", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT
+    )
+    client.force_login(fin_edit)
+
+    MedallionDistribution.objects.create(medallion_no="2B64", monthly_distribution=Decimal("1000.00"))
+    overhead = RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Office Overhead",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-5000.00"),
+    )
+
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES
+            (96001, '2026-12-09', '2B64', '5318178', 'John Driver', -1000.00, 2500.00, 900.00, 50.00, 0.00, 0.00, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    CurbSettlementDay.objects.create(
+        payment_id="PREMUT-DEC07",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("2500.00"),
+        processing_fees=Decimal("-100.00"),
+        deductions=Decimal("-100.00"),
+        total=Decimal("2300.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    # POST an edit to Office Overhead -> -12000/wk: W50 must lock FIRST at -5000/wk
+    resp = client.post(
+        reverse("csuite:budget_edit", args=[overhead.pk]),
+        {
+            "sort_order": "10",
+            "account": "Office Overhead",
+            "description": "Updated",
+            "category": "Overhead",
+            "occurrence": "Weekly",
+            "calc_mode": RecurringLineItem.CalcMode.FIXED_WEEKLY,
+            "per_car_amount": "0.0000",
+            "monthly_amount": "0.00",
+            "annual_amount": "0.00",
+            "weekly_amount": "-12000.00",
+            "percent_factor": "0.00000",
+            "is_active": "on",
+        },
+    )
+    assert resp.status_code == 302
+    overhead.refresh_from_db()
+    assert overhead.weekly_amount == Decimal("-12000.00")
+
+    w50_snap = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 13))
+    assert w50_snap.source == WeeklyFinancialHistory.Source.SNAPSHOT
+    assert w50_snap.is_locked is True
+    assert w50_snap.overhead == Decimal("-5000.00")
+    assert WeeklyMedallionPnlSnapshot.objects.filter(week_end=date(2026, 12, 13)).exists()
+
+    # Now re-import workbook containing an older W49 + conflicting W50 row:
+    # W49 WORKBOOK row is imported, while W50 SNAPSHOT row & medallion snapshot stay untouched!
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            (
+                "Weekly",
+                [
+                    [
+                        ("Week", None), ("Start Date", None), ("End Date", None),
+                        ("Curb", None), ("Total Curb", None), ("Med Paid Out", None),
+                        ("Actual Lease Charged", None), ("CC RATE", None),
+                        ("Current Medallions", None), ("Overhead", None), ("Cash Flow", None),
+                    ],
+                    [(49, None), (46356.0, None), (46362.0, None), (900000.0, None), (1100000.0, None), (535, None), (900.0, None), (-0.034, None), (544, None), (-4000.0, None), (5000.0, None)],
+                    [(50, None), (46363.0, None), (46369.0, None), (999999.0, None), (999999.0, None), (999, None), (999.0, None), (-0.01, None), (999, None), (-99999.0, None), (-99999.0, None)],
+                ],
+            ),
+        ]
+    )
+    wb_file = tmp_path / "reimport_preserve_snapshots.xlsx"
+    wb_file.write_bytes(xlsx_bytes)
+
+    import_csuite_workbook(wb_file, dry_run=False)
+
+    w49_wb = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 6))
+    assert w49_wb.source == WeeklyFinancialHistory.Source.WORKBOOK
+    assert w49_wb.is_locked is True
+
+    w50_after_import = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 13))
+    assert w50_after_import.source == WeeklyFinancialHistory.Source.SNAPSHOT
+    assert w50_after_import.overhead == Decimal("-5000.00")
+    assert w50_after_import.meds_paid_out == 1
+    assert WeeklyMedallionPnlSnapshot.objects.filter(week_end=date(2026, 12, 13)).exists()
+
+
+@pytest.mark.django_db
+def test_week_lock_and_relock_rbac_and_curb_completeness_guard(
+    client, seeded_pos_mirror, monkeypatch
+):
+    """
+    Verify Curb completeness guard skips auto-locking when +2d Curb settlements are missing,
+    cannot lock current in-progress week, and RBAC enforces READ_ONLY vs EDIT vs Superuser re-lock.
+    """
+    from apps.csuite.weekly_services import lock_completed_csuite_weeks
+
+    as_of_wed = date(2026, 12, 16)
+    monkeypatch.setattr("apps.csuite.weekly_services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.services.eastern_today", lambda: as_of_wed)
+
+    MedallionDistribution.objects.create(medallion_no="2B64", monthly_distribution=Decimal("1000.00"))
+    overhead = RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Payroll",
+        category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
+        weekly_amount=Decimal("-1000.00"),
+    )
+
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount, synced_at
+            ) VALUES
+            (97001, '2026-12-09', '2B64', '5318178', 'John Driver', -500.00, 1500.00, 800.00, 0.00, 0.00, 0.00, NOW()),
+            (97002, '2026-12-15', '2B64', '5318178', 'John Driver', -400.00, 1400.00, 800.00, 0.00, 0.00, 0.00, NOW());
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # 1. With 0 Curb settlement days in W50 +2d window (Dec 2..8), auto-lock skips W50
+    res_no_curb = lock_completed_csuite_weeks(as_of=as_of_wed, require_curb=True)
+    assert res_no_curb["locked_weeks"] == []
+    assert len(res_no_curb["skipped_weeks"]) == 1
+    assert not WeeklyFinancialHistory.objects.filter(week_end=date(2026, 12, 13)).exists()
+
+    # Add Curb settlement on Dec 7 -> now eligible
+    CurbSettlementDay.objects.create(
+        payment_id="RBAC-DEC07",
+        receipt_date=date(2026, 12, 7),
+        sub_total=Decimal("1500.00"),
+        processing_fees=Decimal("-60.00"),
+        deductions=Decimal("-50.00"),
+        total=Decimal("1390.00"),
+        processing_rate=Decimal("-0.040000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    fin_ro = _make_user(
+        "cs_lk_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY
+    )
+    fin_edit = _make_user(
+        "cs_lk_edit", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT
+    )
+    superuser = _make_user("cs_lk_super", "Admin", is_superuser=True)
+
+    w50_lock_url = reverse("csuite:lock_week", args=["2026-12-13"])
+    w50_relock_url = reverse("csuite:relock_week", args=["2026-12-13"])
+    w51_lock_url = reverse("csuite:lock_week", args=["2026-12-20"])
+
+    # 2. READ_ONLY -> 403 on both lock and relock
+    client.force_login(fin_ro)
+    assert client.post(w50_lock_url, {"next_tab": "weekly_report"}).status_code == 403
+    assert client.post(w50_relock_url, {"next_tab": "weekly_report"}).status_code == 403
+
+    # 3. EDIT non-superuser -> can lock completed W50, cannot lock current W51, gets 403 on relock
+    client.force_login(fin_edit)
+    assert client.post(w51_lock_url, {"next_tab": "weekly_report"}).status_code == 302
+    assert not WeeklyFinancialHistory.objects.filter(week_end=date(2026, 12, 20)).exists()
+
+    assert client.post(w50_lock_url, {"next_tab": "weekly_report"}).status_code == 302
+    w50 = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 13))
+    assert w50.is_locked is True
+    assert w50.overhead == Decimal("-1000.00")
+    assert client.post(w50_relock_url, {"next_tab": "weekly_report"}).status_code == 403
+
+    # 4. Superuser can re-lock from live after updating overhead
+    overhead.weekly_amount = Decimal("-2500.00")
+    overhead.save()
+    client.force_login(superuser)
+    assert client.post(w50_relock_url, {"next_tab": "weekly_report"}).status_code == 302
+    w50.refresh_from_db()
+    assert w50.overhead == Decimal("-2500.00")
+    assert AuditLog.objects.filter(
+        module="csuite", action="CSUITE_WEEK_RELOCKED", record_id="week_2026-12-13"
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_legacy_workbook_archive_report_does_not_leak_live_loans_or_forward_projections(client):
+    """
+    Archived WORKBOOK rows without `loan_breakdown` or `forward` in `report_snapshot_json`
+    must never pull today's live loans, settings, or forward-looking run-rate projections.
+    """
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2025, 11, 24),
+        week_end=date(2025, 11, 30),
+        week_number=48,
+        curb_net=Decimal("1000000.00"),
+        total_curb=Decimal("1200000.00"),
+        medallion_expenses=Decimal("-50000.00"),
+        overhead=Decimal("-40000.00"),
+        loans=Decimal("-85000.00"),
+        self_insurance=Decimal("-3000.00"),
+        insider_lease_payments=Decimal("-12000.00"),
+        exec_distributions=Decimal("-36000.00"),
+        exec_payroll_weekly=Decimal("14200.00"),
+        cash_flow=Decimal("774000.00"),
+        meds_paid_out=530,
+        actual_lease_charged=Decimal("940.0000"),
+        cc_rate=Decimal("-0.034000"),
+        current_medallions=540,
+        source=WeeklyFinancialHistory.Source.WORKBOOK,
+        is_locked=True,
+        report_snapshot_json={
+            "growth_panel": {
+                "medallions_1_year_ago": 520,
+                "current_medallions": 540,
+                "target_growth_pct": "10.000",
+                "cars_target": 594,
+            }
+        },
+    )
+
+    wr_before = build_weekly_report_context(week_end=date(2025, 11, 30))
+    assert wr_before["loans_breakdown_archived"] is True
+    assert wr_before["has_forward"] is False
+    assert wr_before["forward"] is None
+    assert len(wr_before["loan_rows"]) == 1
+    assert wr_before["loan_rows"][0]["label"] == "Total Loans"
+    assert wr_before["loan_rows"][0]["total"] == Decimal("-85000.00")
+
+    # Mutate live SBA loan, recurring lines, and CsuiteSettings
+    SbaLoan.objects.create(
+        loan_number="SBA-NEW-LEAK-CHECK",
+        note_a=Decimal("500000.00"),
+        term_length=300,
+        origination_date=date(2021, 1, 1),
+        monthly_payment=Decimal("-9999.00"),
+        interest_rate=Decimal("0.04000"),
+    )
+    cfg = CsuiteSettings.get_solo()
+    cfg.exec_payroll_annual = Decimal("999999.00")
+    cfg.target_growth_rate_pct = Decimal("50.000")
+    cfg.medallions_1_year_ago = 100
+    cfg.save()
+
+    wr_after = build_weekly_report_context(week_end=date(2025, 11, 30))
+    assert wr_after["loan_rows"] == wr_before["loan_rows"]
+    assert wr_after["net_profit_rows"] == wr_before["net_profit_rows"]
+    assert wr_after["growth_panel"] == wr_before["growth_panel"]
+    assert wr_after["has_forward"] is False
+
+    fin_ro = _make_user(
+        "cs_arch_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY
+    )
+    client.force_login(fin_ro)
+    resp = client.get(reverse("csuite:dashboard"), {"tab": "weekly_report", "week_end": "2025-11-30"})
+    assert resp.status_code == 200
+    html = resp.content.decode("utf-8")
+    assert "per-lender breakdown not captured" in html
+    assert "Forward-looking run-rate projections were not captured" in html
+    print_resp = client.get(reverse("csuite:weekly_report_print"), {"week_end": "2025-11-30"})
+    assert print_resp.status_code == 200
+
 
 
 

@@ -10,6 +10,7 @@ from xml.sax.saxutils import escape as xml_escape
 import requests
 from django.db import transaction
 
+from apps.core.cache_utils import invalidate_csuite_cache
 from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.csuite.models import CurbChargeback, CurbSettlementDay
@@ -454,6 +455,11 @@ def sync_csuite_curb_payments(
                 "error_count": len(errors),
             },
         )
+
+    invalidate_csuite_cache()
+    from apps.csuite.weekly_services import safe_lock_completed_csuite_weeks
+
+    safe_lock_completed_csuite_weeks(actor=actor)
 
     return {
         "skipped": False,

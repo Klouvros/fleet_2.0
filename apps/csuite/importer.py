@@ -1182,6 +1182,7 @@ def _parse_weekly_history(rows: list[tuple[int, dict[str, dict]]]) -> list[dict]
         col_loans = _find_col(header_map, "loans")
         col_self = _find_col(header_map, "self insurance")
         col_ins = _find_col(header_map, "insider lease payments", "insider lease")
+        col_exec_dist = _find_col(header_map, "executive distributions", "exec distributions")
         col_cf = _find_col(header_map, "cash flow")
         col_med_paid = _find_col(header_map, "med paid out")
         col_act_lease = _find_col(header_map, "actual lease charged")
@@ -1207,6 +1208,13 @@ def _parse_weekly_history(rows: list[tuple[int, dict[str, dict]]]) -> list[dict]
         if abs(cc_rate_raw) >= Decimal("1"):
             cc_rate_raw = Decimal("0")
 
+        raw_exec_dist = _to_decimal(_cell_val(cells, col_exec_dist), default=None) if col_exec_dist else None
+        exec_dist_val = (
+            raw_exec_dist.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            if raw_exec_dist is not None
+            else None
+        )
+
         by_end[week_end] = {
             "week_start": week_start,
             "week_end": week_end,
@@ -1222,6 +1230,7 @@ def _parse_weekly_history(rows: list[tuple[int, dict[str, dict]]]) -> list[dict]
             "loans": _to_q2(_cell_val(cells, col_loans)),
             "self_insurance": _to_q2(_cell_val(cells, col_self)),
             "insider_lease_payments": _to_q2(_cell_val(cells, col_ins)),
+            "exec_distributions": exec_dist_val,
             "cash_flow": _to_q2(_cell_val(cells, col_cf)),
             "meds_paid_out": meds_paid,
             "actual_lease_charged": (
@@ -1317,11 +1326,86 @@ def _apply_parsed_payload(
             CurbSettlementDay.objects.bulk_create(to_insert, batch_size=500)
 
     if weekly_history:
-        WeeklyFinancialHistory.objects.all().delete()
-        WeeklyFinancialHistory.objects.bulk_create(
-            [WeeklyFinancialHistory(**row) for row in weekly_history],
-            batch_size=500,
+        snapshot_ends = set(
+            WeeklyFinancialHistory.objects.filter(
+                source=WeeklyFinancialHistory.Source.SNAPSHOT
+            ).values_list("week_end", flat=True)
         )
+        WeeklyFinancialHistory.objects.filter(
+            source=WeeklyFinancialHistory.Source.WORKBOOK
+        ).delete()
+
+        exec_payroll_wk = _to_q2(
+            Decimal(cfg.exec_payroll_annual or Decimal("0.00")) / Decimal("52")
+        )
+        target_growth_pct = Decimal(cfg.target_growth_rate_pct or Decimal("10.000"))
+        default_1yr = int(cfg.medallions_1_year_ago or 550)
+        by_week_end: dict[date, int] = {}
+        to_insert_history: list[WeeklyFinancialHistory] = []
+
+        for row in weekly_history:
+            w_end = row["week_end"]
+            cur_meds = int(row["current_medallions"] or row["meds_paid_out"] or 0)
+            by_week_end[w_end] = cur_meds
+            if w_end in snapshot_ends:
+                continue
+
+            row_copy = dict(row)
+            if row_copy.get("exec_distributions") is None:
+                subtotal_no_exec = _to_q2(
+                    row_copy["curb_net"]
+                    + row_copy["other_income"]
+                    + row_copy["reimbursements"]
+                    + row_copy["ez_pass"]
+                    + row_copy["tickets"]
+                    + row_copy["medallion_expenses"]
+                    + row_copy["overhead"]
+                    + row_copy["loans"]
+                    + row_copy["self_insurance"]
+                    + row_copy["insider_lease_payments"]
+                )
+                inferred = _to_q2(row_copy["cash_flow"] - subtotal_no_exec)
+                row_copy["exec_distributions"] = (
+                    inferred if abs(inferred) > Decimal("1.00") else Decimal("0.00")
+                )
+
+            target_1yr = w_end - timedelta(days=364)
+            meds_1yr = None
+            for offset in (0, -1, 1, -2, 2, -3, 3, -4, 4):
+                cand = by_week_end.get(target_1yr + timedelta(days=offset))
+                if cand is not None:
+                    meds_1yr = cand
+                    break
+            if meds_1yr is None:
+                meds_1yr = default_1yr
+            cars_target = int(
+                round(
+                    float(
+                        Decimal(cur_meds)
+                        * (Decimal("1") + (target_growth_pct / Decimal("100")))
+                    )
+                )
+            )
+
+            to_insert_history.append(
+                WeeklyFinancialHistory(
+                    **row_copy,
+                    exec_payroll_weekly=exec_payroll_wk,
+                    source=WeeklyFinancialHistory.Source.WORKBOOK,
+                    is_locked=True,
+                    report_snapshot_json={
+                        "growth_panel": {
+                            "medallions_1_year_ago": int(meds_1yr),
+                            "current_medallions": int(cur_meds),
+                            "target_growth_pct": str(target_growth_pct),
+                            "cars_target": cars_target,
+                        }
+                    },
+                )
+            )
+
+        if to_insert_history:
+            WeeklyFinancialHistory.objects.bulk_create(to_insert_history, batch_size=500)
 
 
 def import_csuite_workbook(

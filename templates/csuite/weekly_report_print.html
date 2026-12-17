@@ -49,7 +49,7 @@
         <div class="header">
             <div>
                 <h1>Queens Medallion Leasing &middot; Executive Weekly Financial Brief</h1>
-                <div class="meta">Week {{ w.week_number }} &middot; {{ w.week_start|date:"M j, Y" }} &ndash; {{ w.week_end|date:"M j, Y" }} &middot; Source: {{ w.source }}</div>
+                <div class="meta">Week {{ w.week_number }} &middot; {{ w.week_start|date:"M j, Y" }} &ndash; {{ w.week_end|date:"M j, Y" }} &middot; {% if w.is_in_progress %}Current Week (Live){% elif w.source == 'LOCKED' %}Locked Snapshot{% elif w.source == 'ARCHIVE' %}Archived Workbook{% else %}Pending Lock{% endif %}</div>
             </div>
             <div style="text-align: right;">
                 <div style="font-weight: 700;">CONFIDENTIAL &middot; FINANCE</div>
@@ -149,6 +149,7 @@
                     <tr><td>Lease Charge</td><td class="num">${{ comp.lease_avg6|floatformat:"2g" }}</td><td class="num">${{ comp.lease_this_week|floatformat:"2g" }}</td><td class="num">${{ comp.lease_diff|floatformat:"2g" }}</td></tr>
                 </tbody>
             </table>
+            {% if wr.has_forward and fwd %}
             <table>
                 <thead>
                     <tr><th>Forward Run-Rate</th><th class="num">Week</th><th class="num">Month</th><th class="num">Year</th></tr>
@@ -158,11 +159,16 @@
                     <tr class="subtotal"><td>Net Profit</td><td class="num">${{ fwd.np_week|floatformat:"0g" }}</td><td class="num">${{ fwd.np_month|floatformat:"0g" }}</td><td class="num">${{ fwd.np_year|floatformat:"0g" }}</td></tr>
                 </tbody>
             </table>
+            {% else %}
+            <div style="border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px; color: #64748b; font-size: 11px;">
+                Forward-looking run-rate projections were not captured for legacy workbook archive weeks.
+            </div>
+            {% endif %}
         </div>
 
         <div class="footer">
             <span>QML Fleet 2.0 &middot; C-Suite Financials</span>
-            <span>{{ snapshot.baselines.label }} &middot; Printed {{ printed_at }}</span>
+            <span>{% if w.is_locked %}Locked Snapshot{% else %}{{ snapshot.baselines.label }}{% endif %} &middot; Printed {{ printed_at }}</span>
         </div>
         {% endwith %}
     {% endif %}

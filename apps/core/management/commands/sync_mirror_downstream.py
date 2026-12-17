@@ -176,6 +176,20 @@ class Command(BaseCommand):
         parts: list[str] = []
         errors: list[str] = []
 
+        # 0. Lock newly completed C-Suite weeks BEFORE updating medallion distributions
+        try:
+            from apps.csuite.weekly_services import lock_completed_csuite_weeks
+
+            lock_res = lock_completed_csuite_weeks(require_curb=True)
+            locked_cnt = len(lock_res.get("locked_weeks") or [])
+            if locked_cnt > 0:
+                parts.append(f"csuite_locked={locked_cnt}")
+                invalidate_csuite_cache()
+                any_changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"csuite_lock: {exc}")
+            parts.append("csuite_lock=ERROR")
+
         # 1. C-Suite Medallions
         try:
             from apps.csuite.services import sync_csuite_medallions_from_bekmans

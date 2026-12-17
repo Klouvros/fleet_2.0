@@ -55,6 +55,8 @@ from apps.csuite.weekly_services import (
     build_weekly_series,
     compute_per_medallion_weekly_pnl,
     get_curb_settlements_and_chargebacks,
+    lock_week,
+    safe_lock_completed_csuite_weeks,
 )
 from apps.tif.services import sync_tif_enrollments_from_bekmans
 
@@ -386,6 +388,7 @@ def save_settings(request):
     cfg = CsuiteSettings.get_solo()
     form = CsuiteSettingsForm(request.POST, instance=cfg)
     if form.is_valid():
+        safe_lock_completed_csuite_weeks(actor=request.user)
         with transaction.atomic():
             obj = form.save(commit=False)
             obj.updated_by = request.user
@@ -415,6 +418,7 @@ def save_settings(request):
 @csuite_edit_required
 @require_POST
 def toggle_live_tif(request):
+    safe_lock_completed_csuite_weeks(actor=request.user)
     cfg = CsuiteSettings.get_solo()
     old_val = cfg.link_live_tif_forecast
     cfg.link_live_tif_forecast = not old_val
@@ -445,6 +449,7 @@ def toggle_live_insurance(request):
         messages.error(request, "Invalid insurance link target.")
         return redirect(reverse("csuite:dashboard") + "?tab=growth")
 
+    safe_lock_completed_csuite_weeks(actor=request.user)
     cfg = CsuiteSettings.get_solo()
     field_name = "link_live_liability_insurance" if target == "liability" else "link_live_workers_comp"
     old_val = bool(getattr(cfg, field_name))
@@ -576,6 +581,7 @@ def _crud_form_view(
     if request.method == "POST":
         form = form_class(request.POST, instance=instance)
         if form.is_valid():
+            safe_lock_completed_csuite_weeks(actor=request.user)
             with transaction.atomic():
                 obj = form.save(commit=False)
                 if hasattr(obj, "updated_by"):
@@ -638,6 +644,7 @@ def _loan_form_view(
     if request.method == "POST":
         form = form_class(request.POST, instance=instance)
         if form.is_valid():
+            safe_lock_completed_csuite_weeks(actor=request.user)
             with transaction.atomic():
                 obj = form.save(commit=False)
                 if hasattr(obj, "updated_by"):
@@ -698,6 +705,7 @@ def _crud_delete_view(request, *, model_cls, pk: int, back_url: str, audit_actio
     obj = get_object_or_404(model_cls, pk=pk)
     label = label_fn(obj)
     obj_id = str(obj.pk)
+    safe_lock_completed_csuite_weeks(actor=request.user)
     with transaction.atomic():
         AuditLog.objects.create(
             actor=request.user,
@@ -1484,6 +1492,7 @@ def loan_preview_api(request):
 @require_POST
 def sync_medallions_view(request):
     """Synchronize C-Suite MedallionDistribution and TIF WAV Enrollments from Bekman's."""
+    safe_lock_completed_csuite_weeks(actor=request.user)
     csuite_res = sync_csuite_medallions_from_bekmans(actor=request.user)
     tif_res = sync_tif_enrollments_from_bekmans(send_emails=True, actor=request.user)
     invalidate_csuite_cache()
@@ -1582,3 +1591,51 @@ def export_medallions_csv(request):
             ]
         )
     return response
+
+
+def _handle_week_lock_action(request, week_end_str: str, *, force_refresh: bool):
+    """Shared handler for locking or Superuser re-locking a completed C-Suite week."""
+    next_tab = (request.POST.get("next_tab") or "weekly_report").strip().lower()
+    if next_tab not in ("weekly_report", "weekly_pnl", "driver_health", "medallion_pnl"):
+        next_tab = "weekly_report"
+
+    parsed_date = _parse_iso_date(week_end_str)
+    if parsed_date is None:
+        messages.error(request, "Invalid week ending date.")
+        return redirect(reverse("csuite:dashboard") + f"?tab={next_tab}")
+
+    res = lock_week(
+        parsed_date,
+        actor=request.user,
+        force_refresh=force_refresh,
+        require_curb=False,
+    )
+    if res.get("locked"):
+        verb = "Re-locked" if force_refresh else "Locked"
+        messages.success(
+            request,
+            f"{verb} Week {res['week_number']} (ending {parsed_date.isoformat()}) — "
+            f"Free Cash Flow ${res['cash_flow']:.2f} across {res['meds_paid_out']} medallions.",
+        )
+    else:
+        messages.warning(request, res.get("reason") or "Could not lock week.")
+
+    url = reverse("csuite:dashboard") + f"?tab={next_tab}"
+    if next_tab != "weekly_pnl":
+        url += f"&week_end={parsed_date.isoformat()}"
+    return redirect(url)
+
+
+@csuite_edit_required
+@require_POST
+def lock_week_view(request, week_end: str):
+    """Lock a completed C-Suite week into an immutable snapshot (EDIT Finance users)."""
+    return _handle_week_lock_action(request, week_end, force_refresh=False)
+
+
+@require_superuser
+@csuite_edit_required
+@require_POST
+def relock_week_view(request, week_end: str):
+    """Superuser-only escape hatch to refresh & re-lock a completed week from live data."""
+    return _handle_week_lock_action(request, week_end, force_refresh=True)

@@ -486,7 +486,11 @@ class CurbChargeback(models.Model):
 
 
 class WeeklyFinancialHistory(models.Model):
-    """Archived historical Weekly P&L rows (2024-2026) preloaded from workbook."""
+    """Archived historical & locked Weekly P&L snapshot rows."""
+
+    class Source(models.TextChoices):
+        WORKBOOK = "WORKBOOK", "Archived Workbook"
+        SNAPSHOT = "SNAPSHOT", "Locked Snapshot"
 
     week_start = models.DateField(unique=True)
     week_end = models.DateField(unique=True, db_index=True)
@@ -502,6 +506,8 @@ class WeeklyFinancialHistory(models.Model):
     loans = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     self_insurance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     insider_lease_payments = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    exec_distributions = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    exec_payroll_weekly = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     cash_flow = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     meds_paid_out = models.PositiveIntegerField(default=0)
     actual_lease_charged = models.DecimalField(max_digits=10, decimal_places=4, default=Decimal("0.0000"))
@@ -509,10 +515,48 @@ class WeeklyFinancialHistory(models.Model):
     current_medallions = models.PositiveIntegerField(default=0)
     avg_total_fares = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     govt_fees_per_med = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
-    source = models.CharField(max_length=20, default="WORKBOOK")
+    source = models.CharField(
+        max_length=20,
+        choices=Source.choices,
+        default=Source.WORKBOOK,
+        db_index=True,
+    )
+    is_locked = models.BooleanField(default=True, db_index=True)
+    locked_at = models.DateTimeField(null=True, blank=True)
+    locked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="locked_csuite_weeks",
+    )
+    report_snapshot_json = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["-week_end"]
 
     def __str__(self) -> str:
         return f"Week {self.week_number} ({self.week_start} - {self.week_end})"
+
+
+class WeeklyMedallionPnlSnapshot(models.Model):
+    """Frozen Per-Medallion Weekly P&L snapshot tied 1-to-1 to a locked WeeklyFinancialHistory."""
+
+    weekly_history = models.OneToOneField(
+        WeeklyFinancialHistory,
+        on_delete=models.CASCADE,
+        related_name="medallion_pnl_snapshot",
+    )
+    week_end = models.DateField(unique=True, db_index=True)
+    cc_rate = models.DecimalField(
+        max_digits=12, decimal_places=10, default=Decimal("0.0000000000")
+    )
+    medallion_count = models.PositiveIntegerField(default=0)
+    rows_json = models.JSONField(default=list, blank=True)
+    locked_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-week_end"]
+
+    def __str__(self) -> str:
+        return f"Medallion P&L Snapshot {self.week_end} ({self.medallion_count} medallions)"

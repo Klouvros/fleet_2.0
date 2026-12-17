@@ -11,6 +11,7 @@ from apps.csuite.models import (
     SbaLoan,
     VehicleLoan,
     WeeklyFinancialHistory,
+    WeeklyMedallionPnlSnapshot,
 )
 
 
@@ -81,5 +82,10 @@ class CurbChargebackAdmin(admin.ModelAdmin):
 
 @admin.register(WeeklyFinancialHistory)
 class WeeklyFinancialHistoryAdmin(admin.ModelAdmin):
-    list_display = ("week_end", "week_number", "meds_paid_out", "curb_net", "cash_flow", "source")
-    list_filter = ("source",)
+    list_display = ("week_end", "week_number", "meds_paid_out", "curb_net", "cash_flow", "source", "is_locked", "locked_at")
+    list_filter = ("source", "is_locked")
+
+
+@admin.register(WeeklyMedallionPnlSnapshot)
+class WeeklyMedallionPnlSnapshotAdmin(admin.ModelAdmin):
+    list_display = ("week_end", "medallion_count", "cc_rate", "locked_at")

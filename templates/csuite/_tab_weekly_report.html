@@ -19,21 +19,55 @@
                     class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800">
                 {% for opt in wr.available_weeks %}
                     <option value="{{ opt.week_end|date:'Y-m-d' }}" {% if opt.week_end == w.week_end %}selected{% endif %}>
-                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({% if opt.is_in_progress %}IN PROGRESS{% else %}{{ opt.source }}{% endif %})
+                        Week {{ opt.week_number }} &middot; {{ opt.week_start|date:"M j" }} &ndash; {{ opt.week_end|date:"M j, Y" }} ({% if opt.is_in_progress %}CURRENT WEEK{% elif opt.is_locked %}{{ opt.source }}{% else %}PENDING LOCK{% endif %})
                     </option>
                 {% endfor %}
             </select>
             {% if w.is_in_progress %}
                 <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                    IN PROGRESS
+                    CURRENT WEEK &middot; LIVE
+                </span>
+            {% elif w.is_locked and w.source == 'LOCKED' %}
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                    <svg class="h-3 w-3 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                    </svg>
+                    LOCKED{% if w.locked_at %} &middot; {{ w.locked_at|date:"M j, Y g:i A T" }}{% endif %}
+                </span>
+            {% elif w.source == 'ARCHIVE' %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                    Archived Workbook
                 </span>
             {% else %}
-                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if w.source == 'LIVE' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-slate-100 text-slate-600 border border-slate-200{% endif %}">
-                    {% if w.source == 'LIVE' %}Live Sync{% else %}Archived Workbook{% endif %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300">
+                    PENDING LOCK
                 </span>
             {% endif %}
         </form>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+            {% if can_edit and w.can_lock %}
+                <form method="post" action="{% url 'csuite:lock_week' w.week_end|date:'Y-m-d' %}" class="inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="next_tab" value="weekly_report">
+                    <button type="submit"
+                            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                        Lock Week Now
+                    </button>
+                </form>
+            {% endif %}
+            {% if is_superuser and w.can_relock %}
+                <form method="post"
+                      action="{% url 'csuite:relock_week' w.week_end|date:'Y-m-d' %}"
+                      onsubmit="return confirm('Re-lock Week {{ w.week_number }} from current live variables and receipts? This overwrites the frozen snapshot.');"
+                      class="inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="next_tab" value="weekly_report">
+                    <button type="submit"
+                            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition">
+                        Re-Lock from Live
+                    </button>
+                </form>
+            {% endif %}
             <a href="{% url 'csuite:weekly_report_print' %}?week_end={{ w.week_end|date:'Y-m-d' }}"
                target="_blank"
                rel="noopener"
@@ -121,6 +155,9 @@
                         {% endfor %}
 
                         <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Loans</td></tr>
+                        {% if wr.loans_breakdown_archived %}
+                            <tr class="bg-slate-50/40"><td colspan="4" class="px-5 py-1.5 text-xs italic text-slate-500">Archived workbook week &mdash; per-lender breakdown not captured</td></tr>
+                        {% endif %}
                         {% for row in wr.loan_rows %}
                             <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
                                 <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
@@ -214,8 +251,8 @@
                         <div class="mt-1 font-mono text-lg font-bold text-slate-900">{{ grp.current_medallions }}</div>
                     </div>
                     <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
-                        <div class="text-xs text-slate-500">Target ({{ grp.target_growth_pct|floatformat:1 }}%)</div>
-                        <div class="mt-1 font-mono text-lg font-bold text-emerald-700">{{ grp.cars_target }} cars</div>
+                        <div class="text-xs text-slate-500">Target ({% if grp.target_growth_pct is not None %}{{ grp.target_growth_pct|floatformat:1 }}%{% else %}&mdash;{% endif %})</div>
+                        <div class="mt-1 font-mono text-lg font-bold text-emerald-700">{% if grp.cars_target is not None %}{{ grp.cars_target }} cars{% else %}&mdash;{% endif %}</div>
                     </div>
                     <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
                         <div class="text-xs text-slate-500">Trajectory ({{ grp.trajectory_growth_pct|floatformat:2 }}%)</div>
@@ -231,6 +268,7 @@
                 <div class="px-5 py-3.5 border-b border-slate-200">
                     <h2 class="text-sm font-semibold text-slate-900">Forward-Looking Run-Rate Projections</h2>
                 </div>
+                {% if wr.has_forward and fwd %}
                 <div class="overflow-x-auto">
                     <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
                         <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -260,6 +298,11 @@
                         </tbody>
                     </table>
                 </div>
+                {% else %}
+                <div class="p-5 text-xs text-slate-500">
+                    Forward-looking run-rate projections were not captured for legacy workbook archive weeks.
+                </div>
+                {% endif %}
             </section>
         </div>
     </div>
