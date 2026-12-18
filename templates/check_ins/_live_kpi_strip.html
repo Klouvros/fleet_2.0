@@ -1,55 +1,45 @@
 <div id="checkins-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+     class="grid grid-cols-2 lg:grid-cols-4 gap-2">
     <!-- Waiting Now -->
-    <div class="rounded-xl border p-4 shadow-sm {% if kpis.waiting_count > 0 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.waiting_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %}">
+    <a href="{% url 'check_ins:dashboard' %}?tab=live"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if kpis.waiting_count > 0 %}bg-amber-50/60 border-amber-300 hover:border-amber-400{% else %}bg-white border-emerald-200 hover:border-emerald-400{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.waiting_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %} truncate">
             Waiting Now
         </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.waiting_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.waiting_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
             {{ kpis.waiting_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-600">
-            Visitors currently in lobby
-        </div>
-    </div>
+    </a>
 
     <!-- Unassigned -->
-    <div class="rounded-xl border p-4 shadow-sm {% if kpis.unassigned_count > 0 %}bg-red-50/60 border-red-300{% else %}bg-white border-slate-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.unassigned_count > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
+    <div class="rounded-lg border px-3 py-2 shadow-sm {% if kpis.unassigned_count > 0 %}bg-red-50/60 border-red-300{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.unassigned_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} truncate">
             Unassigned
         </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.unassigned_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.unassigned_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
             {{ kpis.unassigned_count }}
-        </div>
-        <div class="mt-1.5 text-xs {% if kpis.unassigned_count > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
-            Needs rep or group assignment
         </div>
     </div>
 
     <!-- Longest Wait -->
-    <div class="rounded-xl border p-4 shadow-sm {% if kpis.max_wait_minutes >= 20 %}bg-red-50/60 border-red-300{% elif kpis.max_wait_minutes >= 10 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-slate-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.max_wait_minutes >= 20 %}text-red-700{% elif kpis.max_wait_minutes >= 10 %}text-amber-800{% else %}text-slate-500{% endif %}">
+    <div class="rounded-lg border px-3 py-2 shadow-sm {% if kpis.max_wait_minutes >= 20 %}bg-red-50/60 border-red-300{% elif kpis.max_wait_minutes >= 10 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.max_wait_minutes >= 20 %}text-red-700{% elif kpis.max_wait_minutes >= 10 %}text-amber-800{% else %}text-slate-500{% endif %} truncate">
             Longest Wait
         </div>
-        <div class="mt-2 text-3xl font-bold font-mono {% if kpis.max_wait_minutes >= 20 %}text-red-700{% elif kpis.max_wait_minutes >= 10 %}text-amber-800{% else %}text-slate-900{% endif %}">
+        <div class="mt-0.5 text-lg font-bold font-mono leading-tight {% if kpis.max_wait_minutes >= 20 %}text-red-700{% elif kpis.max_wait_minutes >= 10 %}text-amber-800{% else %}text-slate-900{% endif %}">
             {{ kpis.max_wait_display }}
-        </div>
-        <div class="mt-1.5 text-xs text-slate-500">
-            Oldest active check-in
         </div>
     </div>
 
     <!-- Completed Today -->
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+    <a href="{% url 'check_ins:dashboard' %}?tab=history"
+       class="block bg-white rounded-lg border border-slate-200 hover:border-slate-400 hover:shadow px-3 py-2 shadow-sm transition">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
             Completed Today
         </div>
-        <div class="mt-2 text-3xl font-bold text-slate-900">
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
             {{ kpis.completed_today_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-500">
-            Serviced since midnight (ET)
-        </div>
-    </div>
+    </a>
 </div>

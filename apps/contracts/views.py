@@ -143,6 +143,9 @@ def contracts_dashboard(request):
 
     query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "").strip().upper()
+    window = request.GET.get("window", "").strip().lower()
+    if window not in ("urgent", "review", "auto_email"):
+        window = ""
     archive_filter = request.GET.get("archive_filter", "all").strip().lower()
     if archive_filter not in ("all", "open_contract", "safe"):
         archive_filter = "all"
@@ -224,6 +227,19 @@ def contracts_dashboard(request):
         contracts_qs = contracts_qs.filter(contract_q)
     if status_filter and status_filter in OwnerContract.Status.values:
         contracts_qs = contracts_qs.filter(status=status_filter)
+    if window == "urgent":
+        contracts_qs = contracts_qs.filter(
+            status=OwnerContract.Status.EXECUTED,
+            notice_cutoff_date__lte=urgent_limit,
+        ).exclude(auto_renewing_q)
+    elif window == "review":
+        contracts_qs = contracts_qs.filter(
+            status=OwnerContract.Status.EXECUTED,
+            notice_cutoff_date__gt=urgent_limit,
+            notice_cutoff_date__lte=review_limit,
+        )
+    elif window == "auto_email":
+        contracts_qs = contracts_qs.filter(auto_email_enabled=True)
 
     contract_rows = []
     for contract in contracts_qs:
@@ -360,6 +376,7 @@ def contracts_dashboard(request):
         "tab": tab,
         "query": query,
         "status_filter": status_filter,
+        "window": window,
         "archive_filter": archive_filter,
         "status_choices": OwnerContract.Status.choices,
         "kpis": kpis,

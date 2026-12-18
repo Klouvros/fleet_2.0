@@ -1,6 +1,6 @@
 import csv
 from datetime import datetime
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.contrib import messages
 from django.db import DatabaseError, transaction
@@ -318,12 +318,26 @@ def update_entry(request, pk: int):
     if request.headers.get("HX-Request") == "true":
         row = get_enriched_single_entry(entry)
         kpis = get_enriched_sheet_data(entry.sheet, min_owed=min_owed)["kpis"]
+        cur_qs = parse_qs(urlparse(request.headers.get("HX-Current-URL") or "").query)
+        cur_status = (cur_qs.get("status") or ["all"])[0].strip().lower()
+        if cur_status not in STATUS_FILTER_CHOICES:
+            cur_status = "all"
+        cur_lt = (cur_qs.get("lease_type") or [""])[0].strip().upper()
+        if cur_lt not in LEASE_TYPE_FILTER_CHOICES:
+            cur_lt = ""
+        cur_q = (cur_qs.get("q") or [""])[0].strip()
         return render(
             request,
             "balances/_entry_update_response.html",
             {
                 "row": row,
                 "kpis": kpis,
+                "selected_sheet": entry.sheet,
+                "filters": {
+                    "status": cur_status,
+                    "lease_type": cur_lt,
+                    "query": cur_q,
+                },
                 "min_owed_str": min_owed_str,
                 "can_write": True,
                 "can_access_savings": has_module_access(request.user, "savings"),

@@ -1,63 +1,54 @@
 <div id="hackups-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-    <!-- 1. On-Site Not Reserved -->
-    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=1.0"
-       class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if kpis.onsite_unreserved_count > 0 %}bg-emerald-50/50 border-emerald-300 hover:border-emerald-400{% else %}bg-white border-slate-200 hover:border-slate-300{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.onsite_unreserved_count > 0 %}text-emerald-800{% else %}text-slate-500{% endif %}">
-            On-Site Not Reserved
-        </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.onsite_unreserved_count > 0 %}text-emerald-700{% else %}text-slate-900{% endif %}">
-            {{ kpis.onsite_unreserved_count }}
-        </div>
-        <div class="mt-2 text-xs {% if kpis.onsite_unreserved_count > 0 %}text-emerald-800{% else %}text-slate-500{% endif %} group-hover:underline">
-            Ready cars sitting unleased &rarr;
-        </div>
-    </a>
-
-    <!-- 2. On-Site Reserved -->
-    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=2.0"
-       class="group bg-white rounded-xl border border-cyan-200 hover:border-cyan-300 p-4 shadow-sm transition flex flex-col justify-between">
-        <div class="text-xs font-semibold uppercase tracking-wider text-cyan-800">
-            On-Site Reserved
-        </div>
-        <div class="mt-2 text-3xl font-bold text-cyan-700">
-            {{ kpis.onsite_reserved_count }}
-        </div>
-        <div class="mt-2 text-xs text-cyan-800 group-hover:underline">
-            Hacked up &amp; held for driver &rarr;
-        </div>
-    </a>
-
-    <!-- 3. Overdue TLC Appts -->
-    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=3.0"
-       class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if kpis.overdue_appt_count > 0 %}bg-red-50/60 border-red-300 hover:border-red-400{% else %}bg-white border-emerald-200 hover:border-emerald-300{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            Overdue TLC Appts
-        </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            {{ kpis.overdue_appt_count }}
-        </div>
-        <div class="mt-2 text-xs {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} group-hover:underline">
-            {% if kpis.overdue_appt_count > 0 %}
-                Appt passed, not hacked up &rarr;
-            {% else %}
-                0 overdue appointments
-            {% endif %}
-        </div>
-    </a>
-
-    <!-- 4. Active Pipeline Total -->
+     class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+    <!-- 1. Active Pipeline -->
     <a href="{% url 'hack_ups:dashboard' %}?tab=active"
-       class="group bg-white rounded-xl border border-slate-200 hover:border-slate-300 p-4 shadow-sm transition flex flex-col justify-between">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Active Pipeline Total
-        </div>
-        <div class="mt-2 text-3xl font-bold text-slate-900">
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'active' and not filters.stage %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Active Hack Ups</div>
+        <div id="hackups-active-count" class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
             {{ kpis.active_pipeline_count }}
         </div>
-        <div class="mt-2 text-xs text-slate-500">
-            {{ kpis.leased_count }} archived in Leased History
+    </a>
+
+    <!-- 2. On-Site Not Reserved -->
+    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=1.0"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'active' and filters.stage == '1.0' %}border-emerald-700 ring-2 ring-emerald-700{% else %}hover:border-emerald-400 hover:shadow{% endif %} {% if kpis.onsite_unreserved_count > 0 %}bg-emerald-50/50 border-emerald-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.onsite_unreserved_count > 0 %}text-emerald-800{% else %}text-slate-500{% endif %} truncate">
+            On-Site Not Reserved
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.onsite_unreserved_count > 0 %}text-emerald-700{% else %}text-slate-900{% endif %}">
+            {{ kpis.onsite_unreserved_count }}
+        </div>
+    </a>
+
+    <!-- 3. On-Site Reserved -->
+    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=2.0"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'active' and filters.stage == '2.0' %}border-cyan-700 ring-2 ring-cyan-700 bg-cyan-50/40{% else %}border-cyan-200 bg-white hover:border-cyan-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-cyan-800 truncate">
+            On-Site Reserved
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-cyan-700">
+            {{ kpis.onsite_reserved_count }}
+        </div>
+    </a>
+
+    <!-- 4. Overdue TLC Appts -->
+    <a href="{% url 'hack_ups:dashboard' %}?tab=active&stage=3.0"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'active' and filters.stage == '3.0' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if kpis.overdue_appt_count > 0 %}bg-red-50/60 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
+            Overdue TLC Appts
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.overdue_appt_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+            {{ kpis.overdue_appt_count }}
+        </div>
+    </a>
+
+    <!-- 5. Leased History -->
+    <a href="{% url 'hack_ups:dashboard' %}?tab=leased"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'leased' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Leased History</div>
+        <div id="hackups-leased-count" class="mt-0.5 text-lg font-bold leading-tight text-slate-700">
+            {{ kpis.leased_count }}
         </div>
     </a>
 </div>

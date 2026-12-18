@@ -2,7 +2,7 @@ import csv
 import tempfile
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.contrib import messages
 from django.core.paginator import Paginator
@@ -300,6 +300,10 @@ def toggle_milestone(request, pk: int, milestone: str):
                 duplicate_reason=dup_reasons.get(vehicle.pk, ""),
             )
 
+        cur_qs = parse_qs(urlparse(request.headers.get("HX-Current-URL") or "").query)
+        cur_stage = (cur_qs.get("stage") or [""])[0].strip()
+        if cur_stage not in VALID_STAGE_KEYS:
+            cur_stage = ""
         return render(
             request,
             "hack_ups/_toggle_response.html",
@@ -308,6 +312,7 @@ def toggle_milestone(request, pk: int, milestone: str):
                 "kpis": kpis,
                 "can_write": True,
                 "tab": tab,
+                "filters": {"stage": cur_stage},
                 "remove_row": moved_out_of_tab,
             },
         )

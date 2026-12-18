@@ -4,91 +4,94 @@
 {% block title %}Toll Transactions · Fleet 2.0{% endblock %}
 
 {% block content %}
-<div class="w-full max-w-none space-y-6">
-    <!-- Header -->
-    <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">Toll Transactions</h1>
-            <p class="mt-0.5 text-sm text-slate-500">
-                Unassigned E-ZPass toll crossings from Bekman's (<code class="font-mono text-xs">v_ez_tran10</code>, <code class="font-mono text-xs">assigndate IS NULL</code>) over the trailing <strong>{{ cfg.lookback_days }}</strong> days.
-            </p>
+<div class="w-full max-w-none space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h1 class="text-lg font-bold text-slate-900">Toll Transactions</h1>
+            <span class="text-xs text-slate-500">Trailing {{ cfg.lookback_days }}d (<code class="font-mono text-[11px]">assigndate IS NULL</code>)</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             {% if can_edit %}
                 <form method="post" action="{% url 'tolls:sync_now' %}">
                     {% csrf_token %}
                     <input type="hidden" name="next_tab" value="{{ tab }}">
                     <button type="submit"
-                            class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                         Sync Mirror Now
                     </button>
                 </form>
             {% endif %}
             <a href="{% url 'tolls:export_csv' %}?tab={{ tab }}{% if q %}&q={{ q|urlencode }}{% endif %}{% if tag_filter %}&tag={{ tag_filter|urlencode }}{% endif %}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}{% if match_filter %}&match={{ match_filter|urlencode }}{% endif %}"
-               class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+               class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                 Download CSV
             </a>
         </div>
     </div>
 
-    <!-- KPI Strip -->
-    <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Open Unassigned Tolls</div>
-            <div class="mt-1 flex items-baseline gap-2">
-                <span class="text-2xl font-bold text-slate-900">{{ kpi.open_count }}</span>
-                <span class="font-mono text-sm font-semibold text-amber-700">${{ kpi.open_total|floatformat:"2g" }}</span>
+    <!-- Compact Clickable KPI Strip -->
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
+        <a href="{% url 'tolls:dashboard' %}?tab=unresolved"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'unresolved' and not status_filter %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Open Unassigned Tolls</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpi.open_count }}</span>
+                <span class="font-mono text-xs font-semibold text-amber-700">${{ kpi.open_total|floatformat:"2g" }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ kpi.unique_open_tags }} tags</span>
             </div>
-            <div class="mt-1 text-xs text-slate-500">{{ kpi.unique_open_tags }} unique E-ZPass tag{{ kpi.unique_open_tags|pluralize }}</div>
-        </div>
-        <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Unresolved Queue</div>
-            <div class="mt-1 flex items-baseline gap-2">
-                <span class="text-2xl font-bold text-red-700">{{ kpi.unresolved_count }}</span>
-                <span class="font-mono text-sm font-semibold text-slate-700">${{ kpi.unresolved_total|floatformat:"2g" }}</span>
+        </a>
+        <a href="{% url 'tolls:dashboard' %}?tab=unresolved&status=UNRESOLVED"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'unresolved' and status_filter == 'UNRESOLVED' %}border-red-600 ring-2 ring-red-600 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Unresolved Queue</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-red-700">{{ kpi.unresolved_count }}</span>
+                <span class="font-mono text-xs font-semibold text-slate-700">${{ kpi.unresolved_total|floatformat:"2g" }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ kpi.in_review_count }} review</span>
             </div>
-            <div class="mt-1 text-xs text-slate-500">{{ kpi.in_review_count }} in review (${{ kpi.in_review_total|floatformat:"2g" }})</div>
-        </div>
-        <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Medallion Tag vs. Note Only</div>
-            <div class="mt-1 flex items-baseline gap-2">
-                <span class="text-2xl font-bold text-slate-900">{{ kpi.open_medallion_count }}</span>
-                <span class="text-xs font-semibold text-slate-500">medallion &middot; {{ kpi.open_other_count }} non-medallion</span>
+        </a>
+        <a href="{% url 'tolls:dashboard' %}?tab=by_tag"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'by_tag' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">By Tag (Med vs Note)</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpi.open_medallion_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">med &middot; {{ kpi.open_other_count }} other</span>
             </div>
-            <div class="mt-1 text-xs text-slate-500">Auto-matched via Bekman's tag &amp; note</div>
-        </div>
-        <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Auto-Reconciled (Bekman's)</div>
-            <div class="mt-1 text-2xl font-bold text-emerald-700">{{ kpi.resolved_bekmans_count }}</div>
-            <div class="mt-1 text-xs text-slate-500">{{ kpi.company_expense_count }} office expense &middot; {{ kpi.disputed_count }} disputed</div>
-        </div>
-        <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Oldest Open Crossing</div>
-            <div class="mt-1 text-sm font-semibold text-slate-900">
+        </a>
+        <a href="{% url 'tolls:dashboard' %}?tab=resolved"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'resolved' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-emerald-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Auto-Reconciled (Bekman's)</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-emerald-700">{{ kpi.resolved_bekmans_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ kpi.company_expense_count }} exp &middot; {{ kpi.disputed_count }} disp</span>
+            </div>
+        </a>
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Oldest Open Crossing</div>
+            <div class="mt-0.5 text-xs font-semibold text-slate-900 truncate">
                 {% if kpi.oldest_open_dt %}{{ kpi.oldest_open_dt|est_datetime }}{% else %}None open{% endif %}
             </div>
-            <div class="mt-1 text-xs text-slate-500">Window since {{ kpi.cutoff_date|date:"M j, Y" }}</div>
+            <div class="text-[11px] text-slate-500 truncate">Since {{ kpi.cutoff_date|date:"M j, Y" }}</div>
         </div>
     </div>
 
-    <!-- Navigation Tabs -->
+    <!-- Compact Navigation Tabs -->
     <div class="border-b border-slate-200">
         <nav class="flex flex-wrap items-center gap-1 -mb-px">
             <a href="{% url 'tolls:dashboard' %}?tab=unresolved"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if tab == 'unresolved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if tab == 'unresolved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
                 Unresolved Queue ({{ kpi.open_count }})
             </a>
             <a href="{% url 'tolls:dashboard' %}?tab=by_tag"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if tab == 'by_tag' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if tab == 'by_tag' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
                 By Tag ({{ kpi.unique_open_tags }})
             </a>
             <a href="{% url 'tolls:dashboard' %}?tab=resolved"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if tab == 'resolved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if tab == 'resolved' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
                 Resolved History ({{ kpi.resolved_total_count }})
             </a>
             {% if can_manage_settings %}
                 <a href="{% url 'tolls:dashboard' %}?tab=settings"
-                   class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if tab == 'settings' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
+                   class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if tab == 'settings' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800{% endif %}">
                     Settings ({{ cfg.lookback_days }}d)
                 </a>
             {% endif %}
@@ -129,17 +132,17 @@
 
     {% elif tab == 'by_tag' %}
         <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <form method="get" action="{% url 'tolls:dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <form method="get" action="{% url 'tolls:dashboard' %}" class="flex flex-wrap items-center gap-1.5">
                     <input type="hidden" name="tab" value="by_tag">
                     <input type="search" name="q" value="{{ q }}" placeholder="Search tag, note, medallion..."
-                           class="w-60 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
-                    <select name="match" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                           class="w-56 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <select name="match" class="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
                         <option value="all" {% if match_filter == 'all' %}selected{% endif %}>All Tags</option>
                         <option value="medallion" {% if match_filter == 'medallion' %}selected{% endif %}>Matched to Medallion</option>
                         <option value="non_medallion" {% if match_filter == 'non_medallion' %}selected{% endif %}>Driver / Non-Medallion Note</option>
                     </select>
-                    <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+                    <button type="submit" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
                 </form>
             </div>
             <div class="overflow-x-auto">
@@ -212,19 +215,19 @@
     {% else %}
         <!-- Unresolved Queue OR Resolved History -->
         <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <form method="get" action="{% url 'tolls:dashboard' %}" class="flex flex-wrap items-center gap-2">
+            <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <form method="get" action="{% url 'tolls:dashboard' %}" class="flex flex-wrap items-center gap-1.5">
                     <input type="hidden" name="tab" value="{{ tab }}">
-                    <input type="search" name="q" value="{{ q }}" placeholder="Search tag, note, medallion, notes..."
-                           class="w-60 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <input type="search" name="q" value="{{ q }}" placeholder="Search tag, note, medallion..."
+                           class="w-48 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
                     <input type="text" name="tag" value="{{ tag_filter }}" placeholder="Exact tag..."
-                           class="w-32 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
-                    <select name="match" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                           class="w-28 rounded-lg border border-slate-300 px-2 py-1 text-xs font-mono">
+                    <select name="match" class="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
                         <option value="all" {% if match_filter == 'all' %}selected{% endif %}>All Matches</option>
                         <option value="medallion" {% if match_filter == 'medallion' %}selected{% endif %}>Matched Medallion Only</option>
                         <option value="non_medallion" {% if match_filter == 'non_medallion' %}selected{% endif %}>No Medallion Match</option>
                     </select>
-                    <select name="status" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                    <select name="status" class="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
                         <option value="">All Statuses</option>
                         {% if tab == 'resolved' %}
                             {% for val, lbl in resolved_status_choices %}
@@ -236,7 +239,7 @@
                             {% endfor %}
                         {% endif %}
                     </select>
-                    <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+                    <button type="submit" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
                     {% if q or tag_filter or status_filter or match_filter != 'all' %}
                         <a href="{% url 'tolls:dashboard' %}?tab={{ tab }}" class="text-xs font-semibold text-slate-500 hover:text-slate-900">Clear</a>
                     {% endif %}

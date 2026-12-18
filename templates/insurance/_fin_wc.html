@@ -1,51 +1,51 @@
 {% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2">
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=policies"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if wc_sub == 'policies' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if wc_sub == 'policies' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 WC Policies ({{ wc.active_count }})
             </a>
             <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if wc_sub == 'allocation' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if wc_sub == 'allocation' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Fleet Allocation ({{ wc.fleet_medallions_count }})
             </a>
             <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=due"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if wc_sub == 'due' %}bg-slate-900 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if wc_sub == 'due' %}bg-slate-900 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
                 WC Due &amp; Cancellations ({{ wc.open_due_count }})
             </a>
             {% if wc_sub == 'allocation' %}
                 <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'missing_wc' %}all{% else %}missing_wc{% endif %}"
-                   class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'missing_wc' %}border-red-600 bg-red-600 text-white{% else %}border-red-200 bg-red-50 text-red-700 hover:bg-red-100{% endif %}">
+                   class="px-2.5 py-1 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'missing_wc' %}border-red-600 bg-red-600 text-white{% else %}border-red-200 bg-red-50 text-red-700 hover:bg-red-100{% endif %}">
                     Missing WC ({{ wc.missing_wc_count }})
                 </a>
                 <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'exempt' %}all{% else %}exempt{% endif %}"
-                   class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'exempt' %}border-indigo-700 bg-indigo-700 text-white{% else %}border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100{% endif %}">
+                   class="px-2.5 py-1 rounded-lg text-xs font-semibold border transition {% if wc_filter == 'exempt' %}border-indigo-700 bg-indigo-700 text-white{% else %}border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100{% endif %}">
                     MOD Exemptions ({{ wc.exempt_approved_count }} Approved / {{ wc.exempt_eligible_count }} Eligible)
                 </a>
                 {% if wc.exemption_violation_count > 0 %}
                     <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter={% if wc_filter == 'violation' %}all{% else %}violation{% endif %}"
-                       class="px-3 py-1.5 rounded-lg text-xs font-bold border transition {% if wc_filter == 'violation' %}border-red-800 bg-red-800 text-white{% else %}border-red-300 bg-red-100 text-red-900 hover:bg-red-200{% endif %}">
+                       class="px-2.5 py-1 rounded-lg text-xs font-bold border transition {% if wc_filter == 'violation' %}border-red-800 bg-red-800 text-white{% else %}border-red-300 bg-red-100 text-red-900 hover:bg-red-200{% endif %}">
                         Exemption Violations ({{ wc.exemption_violation_count }})
                     </a>
                 {% endif %}
             {% endif %}
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'insurance:finance_dashboard' %}" class="flex items-center gap-1.5">
                 <input type="hidden" name="tab" value="wc">
                 <input type="hidden" name="sub" value="{{ wc_sub }}">
                 {% if wc_filter != 'all' %}<input type="hidden" name="filter" value="{{ wc_filter }}">{% endif %}
                 <input type="search" name="q" value="{{ query }}" placeholder="Search policy, insured, med..."
-                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
-                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Search</button>
+                       class="w-44 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Search</button>
             </form>
             {% if can_edit and wc_sub == 'policies' %}
-                <a href="{% url 'insurance:wc_policy_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add WC Policy</a>
+                <a href="{% url 'insurance:wc_policy_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add WC Policy</a>
             {% endif %}
             <a href="{% url 'insurance:export_wc' %}?sub={{ wc_sub }}&filter={{ wc_filter }}&q={{ query|urlencode }}"
-               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Download CSV
             </a>
         </div>

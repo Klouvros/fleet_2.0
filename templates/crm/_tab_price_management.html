@@ -1,58 +1,47 @@
 {% load fleet_tables %}
-<!-- Price Management KPIs -->
-<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Needs Validation</div>
-        <div class="mt-1.5 text-2xl font-bold {% if price_board.kpis.pending_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+<!-- Compact Clickable Price Management Scorecards -->
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+    <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'pending' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/60{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Needs Validation</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if price_board.kpis.pending_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
             {{ price_board.kpis.pending_count }}
         </div>
-        <div class="mt-1 text-xs text-slate-500">Closed Won deals pending manager review</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Validated</div>
-        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ price_board.kpis.validated_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Pricing &amp; terms verified</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Closed Won</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ price_board.kpis.total_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">All signed lease transactions</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">With Discounts / Free Days</div>
-        <div class="mt-1.5 text-2xl font-bold text-indigo-700">{{ price_board.kpis.with_concessions_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Deals with discounts or free starting days</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=validated{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'validated' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Validated</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ price_board.kpis.validated_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">All Closed Won</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ price_board.kpis.total_count }}</div>
+    </a>
+    <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Discounts / Free Days</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-indigo-700">{{ price_board.kpis.with_concessions_count }}</div>
     </div>
 </div>
 
-<!-- Filter Pills + Search -->
+<!-- Search + Table -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'pending' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Needs Validation ({{ price_board.kpis.pending_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=validated{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'validated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Validated ({{ price_board.kpis.validated_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=price_management&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All Closed Won ({{ price_board.kpis.total_count }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if filter_mode == 'pending' %}Needs Validation{% elif filter_mode == 'validated' %}Validated{% else %}All Closed Won{% endif %}
+            <span class="text-slate-400 font-normal">({{ price_pg.total_count }})</span>
         </div>
 
-        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-1.5">
             <input type="hidden" name="tab" value="price_management">
             <input type="hidden" name="filter" value="{{ filter_mode }}">
             <input type="search"
                    name="q"
                    value="{{ query }}"
                    placeholder="Search med, driver, hack, discount..."
-                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                   class="w-60 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
             <button type="submit"
-                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                    class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50">
                 Search
             </button>
         </form>

@@ -1095,11 +1095,23 @@ def test_crm_cases_subtabs_auto_sort_ins_badge_removal_and_form_safeguard(client
     client.force_login(edit_user)
     today = eastern_today()
 
-    # Create In Inventory cases with varied days_in_inventory & None
+    # Create In Inventory cases across group types with varied days_in_inventory & None
     c_inv_10 = CrmCase.objects.create(
         medallion_no="1A32",
         marked="Inventory",
         return_date=today - timedelta(days=10),
+        upcoming_status="Available",
+    )
+    c_inv_5 = CrmCase.objects.create(
+        medallion_no="1B99",
+        marked="Inventory",
+        return_date=today - timedelta(days=5),
+        upcoming_status="Available",
+    )
+    c_unavail_1 = CrmCase.objects.create(
+        medallion_no="2A11",
+        marked="Unavailable",
+        return_date=today - timedelta(days=1),
         upcoming_status="Available",
     )
     c_inv_2 = CrmCase.objects.create(
@@ -1147,16 +1159,20 @@ def test_crm_cases_subtabs_auto_sort_ins_badge_removal_and_form_safeguard(client
         close_date=today,
     )
 
-    # 1. Default In Inventory auto-sorts ascending by days_in_inventory (min first, None last)
+    # 1. Default In Inventory groups by Inventory -> Unavailable -> Medallion Returned -> New,
+    # sorting ascending by days_in_inventory (min first, None last) within each group
     resp_inv = client.get(reverse("crm:dashboard"), {"tab": "cases", "filter": "inventory"})
     assert resp_inv.status_code == 200
     inv_ids = [r["id"] for r in resp_inv.context["cases_pg"]["items"]]
-    assert inv_ids == [c_inv_2.pk, c_inv_10.pk, c_inv_none.pk]
+    assert inv_ids == [c_inv_5.pk, c_inv_10.pk, c_unavail_1.pk, c_inv_2.pk, c_inv_none.pk]
     html_inv = resp_inv.content.decode("utf-8")
-    assert "In Inventory (" in html_inv
-    assert "Scheduled Returns (" in html_inv
-    assert "Available (" in html_inv
-    assert "Reserved (" in html_inv
+    assert 'data-return-group="Inventory"' in html_inv
+    assert 'data-return-group="Unavailable"' in html_inv
+    assert 'data-return-group="Medallion Returned"' in html_inv
+    assert "filter=inventory" in html_inv
+    assert "filter=scheduled" in html_inv
+    assert "filter=available" in html_inv
+    assert "filter=reserved" in html_inv
     assert "filter=unvalidated" not in html_inv
     assert "filter=all" not in html_inv
     assert "Ins: OK" not in html_inv
@@ -1265,3 +1281,97 @@ def test_crm_insurance_handoff_policy_number_resolution_search_sort_and_csv(clie
     assert "LP-9001001-A" in csv_text
     assert "LNK-778899" in csv_text
     assert opp_pos.pk > 0 and case_lnk.pk > 0
+
+
+@pytest.mark.django_db
+def test_crm_case_edit_from_inventory_back_to_scheduled(client):
+    edit_user = _make_crm_user("crm_revert", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+    today = eastern_today()
+
+    case = CrmCase.objects.create(
+        date_added=today,
+        medallion_no="8K12",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=2),
+        upcoming_status="Available",
+    )
+
+    # 1. Mark returned -> transitions to Inventory with return_date/return_datetime set
+    resp_ret = client.post(
+        reverse("crm:case_mark_returned", kwargs={"pk": case.pk}),
+        {"next_filter": "inventory"},
+    )
+    assert resp_ret.status_code == 302
+    case.refresh_from_db()
+    assert case.marked == "Inventory"
+    assert case.return_date == today
+    assert case.return_datetime is not None
+
+    # Validate + insurance-validate the returned case
+    client.post(reverse("crm:case_toggle_validated", kwargs={"pk": case.pk}))
+    client.post(reverse("crm:case_toggle_insurance_validated", kwargs={"pk": case.pk}))
+    case.refresh_from_db()
+    assert case.validated is True
+    assert case.insurance_validated is True
+
+    # 2. Revert back to Scheduled via case_edit even if return_date is still in POST payload
+    resp_edit = client.post(
+        reverse("crm:case_edit", kwargs={"pk": case.pk}),
+        {
+            "date_added": today.isoformat(),
+            "medallion_no": "8K12",
+            "marked": "Scheduled",
+            "scheduled_return_date": (today + timedelta(days=2)).isoformat(),
+            "return_date": today.isoformat(),
+            "upcoming_status": "Available",
+        },
+    )
+    assert resp_edit.status_code == 302
+    assert "tab=cases" in resp_edit.url
+    assert "filter=scheduled" in resp_edit.url
+
+    case.refresh_from_db()
+    assert case.marked == "Scheduled"
+    assert case.return_date is None
+    assert case.return_datetime is None
+    assert case.validated is False
+    assert case.insurance_validated is False
+
+    # 3. Attempting to revert a leased Inventory case back to Scheduled raises field error on lease_date
+    leased_case = CrmCase.objects.create(
+        date_added=today,
+        medallion_no="8K13",
+        marked="Inventory",
+        return_date=today - timedelta(days=3),
+        lease_date=today,
+        upcoming_status="Available",
+    )
+    resp_leased = client.post(
+        reverse("crm:case_edit", kwargs={"pk": leased_case.pk}),
+        {
+            "date_added": today.isoformat(),
+            "medallion_no": "8K13",
+            "marked": "Scheduled",
+            "lease_date": today.isoformat(),
+            "upcoming_status": "Available",
+        },
+    )
+    assert resp_leased.status_code == 400
+    assert "lease_date" in resp_leased.context["form"].errors
+    leased_case.refresh_from_db()
+    assert leased_case.marked == "Inventory"
+
+    # 4. Editing an already-Scheduled case with return_date provided still auto-switches to Inventory
+    sched_form = CrmCaseForm(
+        data={
+            "date_added": today.isoformat(),
+            "medallion_no": "8K12",
+            "marked": "Scheduled",
+            "return_date": today.isoformat(),
+            "upcoming_status": "Available",
+        },
+        instance=case,
+    )
+    assert sched_form.is_valid(), sched_form.errors
+    assert sched_form.cleaned_data["marked"] == "Inventory"

@@ -1,51 +1,41 @@
 {% load fleet_tables %}
-<!-- Contacts KPIs -->
-<div class="grid grid-cols-2 lg:grid-cols-3 gap-4">
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Directory</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ contacts_board.kpis.total_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Bekman's + CRM prospects</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Fleet Drivers</div>
-        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ contacts_board.kpis.active_fleet_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Currently active in Bekman's</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">CRM Prospects</div>
-        <div class="mt-1.5 text-2xl font-bold text-indigo-700">{{ contacts_board.kpis.crm_prospects_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Tracked with CRM metadata</div>
-    </div>
+<!-- Compact Clickable Contacts Scorecards -->
+<div class="grid grid-cols-3 gap-2">
+    <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Directory</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ contacts_board.kpis.total_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=active_fleet{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'active_fleet' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Active Fleet Drivers</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ contacts_board.kpis.active_fleet_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=prospects{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'prospects' %}border-indigo-700 ring-2 ring-indigo-700 bg-indigo-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">CRM Prospects</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-indigo-700">{{ contacts_board.kpis.crm_prospects_count }}</div>
+    </a>
 </div>
 
-<!-- Filter Pills + Table -->
+<!-- Search + Table -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All ({{ contacts_board.kpis.total_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=active_fleet{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'active_fleet' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Active Fleet ({{ contacts_board.kpis.active_fleet_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=contacts&filter=prospects{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'prospects' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                CRM Prospects ({{ contacts_board.kpis.crm_prospects_count }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if filter_mode == 'active_fleet' %}Active Fleet{% elif filter_mode == 'prospects' %}CRM Prospects{% else %}All Contacts{% endif %}
+            <span class="text-slate-400 font-normal">({{ contacts_pg.total_count }})</span>
         </div>
 
-        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-1.5">
             <input type="hidden" name="tab" value="contacts">
             <input type="hidden" name="filter" value="{{ filter_mode }}">
             <input type="search"
                    name="q"
                    value="{{ query }}"
                    placeholder="Search hack, name, phone, email..."
-                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                   class="w-60 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
             <button type="submit"
-                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                    class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50">
                 Search
             </button>
         </form>

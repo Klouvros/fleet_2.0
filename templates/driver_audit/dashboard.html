@@ -4,129 +4,73 @@
 {% block title %}Driver Lease Audit &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="w-full space-y-6">
-    <!-- Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">Driver Lease Audit</h1>
-            <p class="text-sm text-slate-500 mt-1">
-                Verifies every primary active Bekman's driver has an active Medallion Lease charge and flags paused presets of any type across active drivers (0 exemptions allowed). Fixes made in Bekman's clear automatically on the next 5-minute sync.
-            </p>
-        </div>
+<div class="w-full space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <h1 class="text-lg font-bold text-slate-900">Driver Lease Audit</h1>
 
         <a href="{% url 'driver_audit:export' %}{% if export_query_string %}?{{ export_query_string }}{% endif %}"
-           class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+           class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
             Download Flagged CSV
         </a>
     </div>
 
-    <!-- Top 4 KPI Scorecard Cards -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <!-- 1. Missing Medallion Lease -->
-        <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=missing"
-           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if audit.missing_count > 0 %}bg-red-50/50 border-red-300 hover:border-red-400{% else %}bg-white border-emerald-200 hover:border-emerald-300{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if audit.missing_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+    <!-- Compact Clickable Scorecards -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=all{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'flagged' and issue == 'all' %}border-slate-900 ring-2 ring-slate-900{% else %}hover:border-slate-400 hover:shadow{% endif %} {% if audit.flagged_count > 0 %}bg-red-50/40 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Flagged Leases &amp; Presets</div>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight {% if audit.flagged_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">{{ audit.flagged_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">all flagged</span>
+            </div>
+        </a>
+
+        <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=missing{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'flagged' and issue == 'missing' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if audit.missing_count > 0 %}bg-red-50/50 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider {% if audit.missing_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
                 Missing Medallion Lease
             </div>
-            <div class="mt-2 text-3xl font-bold {% if audit.missing_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if audit.missing_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
                 {{ audit.missing_count }}
             </div>
-            <div class="mt-2 text-xs {% if audit.missing_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} group-hover:underline">
-                {% if audit.missing_count > 0 %}
-                    Missing, paused, expired, or deleted lease &rarr;
-                {% else %}
-                    0 missing leases
-                {% endif %}
-            </div>
         </a>
 
-        <!-- 2. Paused Presets (All Types) -->
-        <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=paused"
-           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if audit.paused_presets_count > 0 %}bg-amber-50/50 border-amber-300 hover:border-amber-400{% else %}bg-white border-emerald-200 hover:border-emerald-300{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if audit.paused_presets_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %}">
+        <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=paused{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'flagged' and issue == 'paused' %}border-amber-600 ring-2 ring-amber-600{% else %}hover:border-amber-400 hover:shadow{% endif %} {% if audit.paused_presets_count > 0 %}bg-amber-50/50 border-amber-200{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider {% if audit.paused_presets_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %} truncate">
                 Paused Presets (All Types)
             </div>
-            <div class="mt-2 text-3xl font-bold {% if audit.paused_presets_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
-                {{ audit.paused_presets_count }}
-            </div>
-            <div class="mt-2 text-xs {% if audit.paused_presets_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %} group-hover:underline">
-                {% if audit.paused_presets_count > 0 %}
-                    {{ audit.paused_drivers_count }} active driver{{ audit.paused_drivers_count|pluralize }} &rarr;
-                {% else %}
-                    0 paused presets
-                {% endif %}
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight {% if audit.paused_presets_count > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">{{ audit.paused_presets_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ audit.paused_drivers_count }} driver{{ audit.paused_drivers_count|pluralize }}</span>
             </div>
         </a>
 
-        <!-- 3. Active Billing Coverage -->
-        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
+        <a href="{% url 'driver_audit:dashboard' %}?tab=covered{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'covered' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
             <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Billing Coverage</span>
-                <span class="text-xs font-semibold {% if audit.coverage_pct == 100 %}text-emerald-700{% elif audit.coverage_pct >= 90 %}text-amber-700{% else %}text-red-700{% endif %}">
-                    {{ audit.coverage_pct }}%
-                </span>
+                <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Actively Billed</span>
+                <span class="text-[11px] font-bold {% if audit.coverage_pct == 100 %}text-emerald-700{% elif audit.coverage_pct >= 90 %}text-amber-700{% else %}text-red-700{% endif %}">{{ audit.coverage_pct }}%</span>
             </div>
-            <div class="mt-2 flex items-baseline gap-1.5">
-                <span class="text-3xl font-bold text-slate-900">{{ audit.covered_count }}</span>
-                <span class="text-sm text-slate-500">/ {{ audit.total_primary }} drivers</span>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ audit.covered_count }}<span class="text-xs font-normal text-slate-500">/{{ audit.total_primary }}</span></span>
+                <span class="text-[10px] text-slate-500 truncate">DOV:{{ audit.lease_type_breakdown.DOV }} W:{{ audit.lease_type_breakdown.WKLY }} M:{{ audit.lease_type_breakdown.MANAGER }} MOD:{{ audit.lease_type_breakdown.MOD }}</span>
             </div>
-            <div class="mt-3 w-full h-2 rounded-full bg-slate-100 overflow-hidden">
-                <div class="h-full rounded-full {% if audit.coverage_pct == 100 %}bg-emerald-500{% elif audit.coverage_pct >= 90 %}bg-amber-500{% else %}bg-red-500{% endif %}"
-                     style="width: {{ audit.coverage_pct }}%;"></div>
-            </div>
-        </div>
-
-        <!-- 4. Primary Active Drivers -->
-        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Primary Active Drivers
-            </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
-                {{ audit.total_primary }}
-            </div>
-            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">DOV: {{ audit.lease_type_breakdown.DOV }}</span>
-                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">WKLY: {{ audit.lease_type_breakdown.WKLY }}</span>
-                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">MANAGER: {{ audit.lease_type_breakdown.MANAGER }}</span>
-                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">MOD: {{ audit.lease_type_breakdown.MOD }}</span>
-            </div>
-        </div>
+        </a>
     </div>
 
     <!-- Main Audit Table Section -->
     <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <!-- Tabs + Search/Lease Type Bar -->
-        <div class="px-5 pt-4 pb-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-            <div class="flex flex-wrap items-center gap-2">
-                <a href="{% url 'driver_audit:dashboard' %}?tab=flagged{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
-                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'flagged' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
-                    <span>Flagged Leases &amp; Presets</span>
-                    {% if audit.missing_count > 0 %}
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200">
-                            {{ audit.flagged_count }}
-                        </span>
-                    {% elif audit.paused_presets_count > 0 %}
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
-                            {{ audit.flagged_count }}
-                        </span>
-                    {% else %}
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-700 border border-emerald-200">
-                            0
-                        </span>
-                    {% endif %}
-                </a>
-                <a href="{% url 'driver_audit:dashboard' %}?tab=covered{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
-                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'covered' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
-                    <span>Actively Billed</span>
-                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700">
-                        {{ audit.covered_count }}
-                    </span>
-                </a>
+        <!-- Search/Lease Type Bar -->
+        <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold text-slate-600">
+                {% if tab == 'covered' %}Actively Billed ({{ audit.covered_count }}){% elif issue == 'missing' %}Missing Medallion Lease ({{ audit.missing_count }}){% elif issue == 'paused' %}Paused Presets ({{ audit.paused_presets_count }}){% else %}All Flagged ({{ audit.flagged_count }}){% endif %}
             </div>
 
             <form method="get"
                   action="{% url 'driver_audit:dashboard' %}"
-                  class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  class="flex flex-wrap items-center gap-1.5">
                 <input type="hidden" name="tab" value="{{ tab }}">
                 {% if tab == 'flagged' and issue != 'all' %}
                     <input type="hidden" name="issue" value="{{ issue }}">
@@ -134,12 +78,12 @@
                 <input type="search"
                        name="q"
                        value="{{ query }}"
-                       placeholder="Search driver, hack, medallion, preset type, or note..."
-                       class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       placeholder="Search driver, hack, medallion, preset, note..."
+                       class="w-full sm:w-64 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
 
                 <select name="lease_type"
                         onchange="this.form.submit()"
-                        class="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
                     <option value="">All Lease Types</option>
                     {% for lt in lease_type_choices %}
                         <option value="{{ lt }}" {% if lease_type == lt %}selected{% endif %}>{{ lt }}</option>
@@ -147,29 +91,20 @@
                 </select>
 
                 <button type="submit"
-                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                        class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
                     Filter
                 </button>
+
+                {% if query or lease_type %}
+                    <a href="{% url 'driver_audit:dashboard' %}?tab={{ tab }}{% if tab == 'flagged' %}&issue={{ issue }}{% endif %}"
+                       class="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900">
+                        Clear
+                    </a>
+                {% endif %}
             </form>
         </div>
 
         {% if tab == 'flagged' %}
-            <!-- Sub-Filter Pills inside Flagged Leases & Presets -->
-            <div class="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2">
-                <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=all{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
-                   class="px-3 py-1 rounded-full text-xs font-medium border transition {% if issue == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
-                    All Flagged ({{ audit.flagged_count }})
-                </a>
-                <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=missing{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
-                   class="px-3 py-1 rounded-full text-xs font-medium border transition {% if issue == 'missing' %}bg-red-700 text-white border-red-700{% else %}bg-red-50 text-red-700 border-red-200 hover:bg-red-100{% endif %}">
-                    Missing Lease ({{ audit.missing_count }})
-                </a>
-                <a href="{% url 'driver_audit:dashboard' %}?tab=flagged&issue=paused{% if query %}&q={{ query|urlencode }}{% endif %}{% if lease_type %}&lease_type={{ lease_type|urlencode }}{% endif %}"
-                   class="px-3 py-1 rounded-full text-xs font-medium border transition {% if issue == 'paused' %}bg-amber-600 text-white border-amber-600{% else %}bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100{% endif %}">
-                    Paused Presets ({{ audit.paused_presets_count }})
-                </a>
-            </div>
-
             {% if audit.flagged_count == 0 %}
                 <div class="px-6 py-12 text-center bg-emerald-50/40">
                     <div class="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">

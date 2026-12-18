@@ -1,5 +1,5 @@
 import csv
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.contrib import messages
 from django.core.paginator import Paginator
@@ -64,6 +64,25 @@ VALID_RECON_FILTERS = (
     "matched",
     "excluded",
 )
+
+
+def _oob_filters_from_request(request, *, recon_filter_fallback: str = "mismatches") -> dict:
+    cur_qs = parse_qs(urlparse(request.headers.get("HX-Current-URL") or "").query)
+    urgency = (cur_qs.get("urgency") or [""])[0].strip().lower()
+    if urgency not in ("urgent", "next_week"):
+        urgency = ""
+    missing_step = (cur_qs.get("missing_step") or [""])[0].strip().lower()
+    if missing_step not in VALID_FULFILLMENT_STEP_KEYS:
+        missing_step = ""
+    rf = (cur_qs.get("recon_filter") or [recon_filter_fallback])[0].strip().lower()
+    if rf not in VALID_RECON_FILTERS:
+        rf = recon_filter_fallback
+    return {
+        "urgency": urgency,
+        "missing_step": missing_step,
+        "recon_filter": rf,
+        "q": (cur_qs.get("q") or [""])[0].strip(),
+    }
 
 
 def _parse_board_filters(request) -> dict:
@@ -917,17 +936,18 @@ def toggle_step(request, pk: int, step: str):
 
     if request.headers.get("HX-Request"):
         kpis = get_driver_requests_kpis()
+        oob_filters = _oob_filters_from_request(request)
         if tab == "open" and req_obj.is_completed:
             return render(
                 request,
                 "driver_requests/_kpi_strip.html",
-                {"kpis": kpis, "oob": True},
+                {"kpis": kpis, "active_tab": tab, "filters": oob_filters, "oob": True},
             )
         if tab == "completed" and not req_obj.is_completed:
             return render(
                 request,
                 "driver_requests/_kpi_strip.html",
-                {"kpis": kpis, "oob": True},
+                {"kpis": kpis, "active_tab": tab, "filters": oob_filters, "oob": True},
             )
 
         enrich_requests_with_live_bekmans([req_obj])
@@ -937,6 +957,7 @@ def toggle_step(request, pk: int, step: str):
             {
                 "req": req_obj,
                 "active_tab": tab,
+                "filters": oob_filters,
                 "kpis": kpis,
                 "can_write": True,
                 "is_admin": user_is_driver_requests_admin(request.user),
@@ -995,11 +1016,12 @@ def sync_curb_row(request, pk: int):
 
     if request.headers.get("HX-Request"):
         kpis = get_driver_requests_kpis()
+        oob_filters = _oob_filters_from_request(request)
         if tab == "open" and req_obj.is_completed:
             return render(
                 request,
                 "driver_requests/_kpi_strip.html",
-                {"kpis": kpis, "oob": True},
+                {"kpis": kpis, "active_tab": tab, "filters": oob_filters, "oob": True},
             )
         enrich_requests_with_live_bekmans([req_obj])
         return render(
@@ -1008,6 +1030,7 @@ def sync_curb_row(request, pk: int):
             {
                 "req": req_obj,
                 "active_tab": tab,
+                "filters": oob_filters,
                 "kpis": kpis,
                 "can_write": True,
                 "is_admin": user_is_driver_requests_admin(request.user),
@@ -1072,6 +1095,7 @@ def update_mvr(request, pk: int):
             {
                 "req": req_obj,
                 "active_tab": tab,
+                "filters": _oob_filters_from_request(request),
                 "kpis": get_driver_requests_kpis(),
                 "can_write": True,
                 "is_admin": user_is_driver_requests_admin(request.user),
@@ -1439,11 +1463,12 @@ def recheck_fleet_medallion(request, medallion: str):
             medallion_no=med
         ).first()
         recon_summary = get_curb_reconciliation_summary()
+        oob_filters = _oob_filters_from_request(request, recon_filter_fallback=recon_filter)
         if row is None:
             return render(
                 request,
                 "driver_requests/_reconciliation_kpi_strip.html",
-                {"recon_summary": recon_summary, "oob": True},
+                {"recon_summary": recon_summary, "filters": oob_filters, "oob": True},
             )
         row.open_request_pk = recon_summary["open_request_medallions"].get(row.medallion_no)
         return render(
@@ -1453,6 +1478,7 @@ def recheck_fleet_medallion(request, medallion: str):
                 "row": row,
                 "recon_summary": recon_summary,
                 "recon_filter": recon_filter,
+                "filters": oob_filters,
                 "can_write": True,
                 "is_admin": user_is_driver_requests_admin(request.user),
             },
@@ -1523,10 +1549,11 @@ def toggle_fleet_exclude(request, medallion: str):
 
     if request.headers.get("HX-Request"):
         recon_summary = get_curb_reconciliation_summary()
+        oob_filters = _oob_filters_from_request(request, recon_filter_fallback=recon_filter)
         return render(
             request,
             "driver_requests/_reconciliation_kpi_strip.html",
-            {"recon_summary": recon_summary, "oob": True},
+            {"recon_summary": recon_summary, "filters": oob_filters, "oob": True},
         )
 
     if new_excluded:

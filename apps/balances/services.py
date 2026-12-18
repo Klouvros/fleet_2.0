@@ -419,6 +419,7 @@ def compute_sheet_kpis(
         (r["entry"].monday_balance for r in rows if not r["is_paid_full"]), ZERO
     ).quantize(Decimal("0.01"))
     cc_covering_count = sum(1 for r in rows if r["cc_is_covering"])
+    not_covered_count = sum(1 for r in rows if not r["cc_is_covering"])
     unpaid_not_covered_count = sum(
         1 for r in rows if not r["is_paid_full"] and not r["cc_is_covering"]
     )
@@ -436,6 +437,7 @@ def compute_sheet_kpis(
         "open_balance_total": open_balance_total,
         "open_balance_total_formatted": format_currency(open_balance_total),
         "cc_covering_count": cc_covering_count,
+        "not_covered_count": not_covered_count,
         "unpaid_not_covered_count": unpaid_not_covered_count,
     }
 

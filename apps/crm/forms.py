@@ -67,6 +67,7 @@ class CrmCaseForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         inst = self.instance if (self.instance and self.instance.pk) else None
+        self._initial_marked = (inst.marked or "").strip().lower() if inst else ""
         self.fields["return_reason"].choices = [("", "--- Select Reason ---")] + get_dropdown_choices(
             CrmDropdownOption.Category.RETURN_REASON,
             include_current=inst.return_reason if inst else "",
@@ -91,10 +92,24 @@ class CrmCaseForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
-        if (
-            cleaned_data.get("return_date") is not None
-            and (cleaned_data.get("marked") or "").strip().lower() == "scheduled"
-        ):
+        marked_low = (cleaned_data.get("marked") or "").strip().lower()
+        is_reverting_to_scheduled = bool(
+            self.instance
+            and self.instance.pk
+            and self._initial_marked
+            and self._initial_marked != "scheduled"
+            and marked_low == "scheduled"
+        )
+        if is_reverting_to_scheduled:
+            if cleaned_data.get("lease_date") is not None:
+                self.add_error(
+                    "lease_date",
+                    "Clear Re-Leased Date before moving this case back to Scheduled.",
+                )
+            else:
+                cleaned_data["return_date"] = None
+                cleaned_data["marked"] = "Scheduled"
+        elif cleaned_data.get("return_date") is not None and marked_low == "scheduled":
             cleaned_data["marked"] = "Inventory"
         return cleaned_data
 
@@ -242,6 +257,7 @@ class CrmContactForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         inst = self.instance if (self.instance and self.instance.pk) else None
+        self._initial_marked = (inst.marked or "").strip().lower() if inst else ""
         self.fields["lead_source"].choices = [("", "--- Select Lead Source ---")] + get_dropdown_choices(
             CrmDropdownOption.Category.OPPORTUNITY_SOURCE,
             include_current=inst.lead_source if inst else "",

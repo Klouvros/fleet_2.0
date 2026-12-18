@@ -1,79 +1,65 @@
 {% load fleet_tables %}
 {% with m=medallions_matrix c=medallions_matrix.counts %}
-<!-- Top KPI Strip -->
-<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Bekman's Fleet</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.active_bekmans }}</div>
-        <div class="mt-0.5 text-xs text-slate-500">Anchored to live POS mirror</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Distributions Synced</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.distributions_synced }} <span class="text-sm font-normal text-slate-400">/ {{ c.active_bekmans }}</span></div>
-        <div class="mt-0.5 text-xs {% if c.dist_needs_setup > 0 %}text-amber-700 font-medium{% else %}text-emerald-700{% endif %}">
-            {% if c.dist_needs_setup > 0 %}{{ c.dist_needs_setup }} need distribution setup{% else %}All distributions configured{% endif %}
+<!-- Compact Clickable Fleet Medallions Scorecards -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">All Active Fleet</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ c.active_bekmans }}</div>
+    </a>
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=gaps{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'gaps' %}border-amber-600 ring-2 ring-amber-600{% else %}hover:border-amber-400 hover:shadow{% endif %} {% if c.total_gaps > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-emerald-50/70 border-emerald-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if c.total_gaps > 0 %}text-amber-800{% else %}text-emerald-800{% endif %} truncate">Action Needed</div>
+        <div class="mt-0.5 flex items-baseline gap-1.5">
+            <span class="text-lg font-bold leading-tight {% if c.total_gaps > 0 %}text-amber-900{% else %}text-emerald-900{% endif %}">{{ c.rows_with_gaps }}</span>
+            <span class="text-[11px] text-slate-500 truncate">{{ c.total_gaps }} gaps</span>
         </div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Ownership Complete</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.ownership_complete }} <span class="text-sm font-normal text-slate-400">/ {{ c.active_bekmans }}</span></div>
-        <div class="mt-0.5 text-xs {% if c.ownership_gaps > 0 %}text-red-700 font-medium{% else %}text-emerald-700{% endif %}">
-            {% if c.ownership_gaps > 0 %}{{ c.missing_ownership }} missing &middot; {{ c.bad_ownership_shares }} share mismatch{% else %}100% shares verified{% endif %}
+    </a>
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=dist_setup{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'dist_setup' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Dist Setup Needed</div>
+        <div class="mt-0.5 flex items-baseline gap-1.5">
+            <span class="text-lg font-bold leading-tight {% if c.dist_needs_setup > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">{{ c.dist_needs_setup }}</span>
+            <span class="text-[11px] text-slate-400 truncate">{{ c.distributions_synced }}/{{ c.active_bekmans }} ok</span>
         </div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">WAVs Tracked in TIF</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ c.wavs_tracked_in_tif }} <span class="text-sm font-normal text-slate-400">/ {{ c.wavs_active }}</span></div>
-        <div class="mt-0.5 text-xs {% if c.tif_gaps > 0 %}text-amber-700 font-medium{% else %}text-emerald-700{% endif %}">
-            {% if c.tif_gaps > 0 %}{{ c.tif_missing_wav }} missing &middot; {{ c.tif_needs_hack_up_date }} need TLC date{% else %}All active WAVs enrolled{% endif %}
+    </a>
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=ownership{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'ownership' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Ownership Gaps</div>
+        <div class="mt-0.5 flex items-baseline gap-1.5">
+            <span class="text-lg font-bold leading-tight {% if c.ownership_gaps > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">{{ c.ownership_gaps }}</span>
+            <span class="text-[11px] text-slate-400 truncate">{{ c.ownership_complete }}/{{ c.active_bekmans }} ok</span>
         </div>
-    </div>
-    <div class="rounded-xl border p-4 shadow-sm {% if c.total_gaps > 0 %}bg-amber-50/70 border-amber-200{% else %}bg-emerald-50/70 border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if c.total_gaps > 0 %}text-amber-800{% else %}text-emerald-800{% endif %}">Action Needed (Gaps)</div>
-        <div class="mt-1 text-2xl font-bold {% if c.total_gaps > 0 %}text-amber-900{% else %}text-emerald-900{% endif %}">{{ c.total_gaps }}</div>
-        <div class="mt-0.5 text-xs {% if c.departed_open_records > 0 %}text-red-700 font-medium{% else %}text-slate-600{% endif %}">
-            {% if c.departed_open_records > 0 %}{{ c.departed_open_records }} departed w/ open records{% elif c.total_gaps == 0 %}Fleet fully tied out{% else %}Across {{ c.rows_with_gaps }} medallion{{ c.rows_with_gaps|pluralize }}{% endif %}
+    </a>
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=tif{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'tif' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">WAV / TIF Gaps</div>
+        <div class="mt-0.5 flex items-baseline gap-1.5">
+            <span class="text-lg font-bold leading-tight {% if c.tif_gaps > 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">{{ c.tif_gaps }}</span>
+            <span class="text-[11px] text-slate-400 truncate">{{ c.wavs_tracked_in_tif }}/{{ c.wavs_active }} WAV</span>
         </div>
-    </div>
+    </a>
+    <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=departed{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if m.filter_mode == 'departed' %}border-red-600 ring-2 ring-red-600 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-red-700 truncate">Departed Open</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if c.departed_open_records > 0 %}text-red-700{% else %}text-slate-600{% endif %}">{{ c.departed_open_records }}</div>
+    </a>
 </div>
 
 <!-- Filter Bar & Actions -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All Active ({{ c.active_bekmans }})
-            </a>
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=gaps{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'gaps' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
-                Action Needed ({{ c.rows_with_gaps }})
-            </a>
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=dist_setup{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'dist_setup' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Dist Setup ({{ c.dist_needs_setup }})
-            </a>
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=ownership{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'ownership' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Ownership ({{ c.ownership_gaps }})
-            </a>
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=tif{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'tif' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                WAV / TIF ({{ c.tif_gaps }})
-            </a>
-            <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=departed{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if m.filter_mode == 'departed' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
-                Departed Open ({{ c.departed_open_records }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if m.filter_mode == 'gaps' %}Action Needed{% elif m.filter_mode == 'dist_setup' %}Dist Setup Needed{% elif m.filter_mode == 'ownership' %}Ownership Gaps{% elif m.filter_mode == 'tif' %}WAV / TIF Gaps{% elif m.filter_mode == 'departed' %}Departed Open{% else %}All Active Medallions{% endif %}
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'csuite:dashboard' %}" class="flex items-center gap-1.5">
                 <input type="hidden" name="tab" value="medallions">
                 <input type="hidden" name="filter" value="{{ m.filter_mode }}">
                 <input type="search" name="q" value="{{ query }}" placeholder="Search medallion, VIN, owner..."
-                       class="w-48 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
-                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                       class="w-48 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                     Search
                 </button>
             </form>
@@ -83,14 +69,14 @@
                     {% csrf_token %}
                     <input type="hidden" name="next_tab" value="medallions">
                     <button type="submit"
-                            class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                         Sync Fleet Medallions
                     </button>
                 </form>
             {% endif %}
 
             <a href="{% url 'csuite:export_medallions' %}?filter={{ m.filter_mode }}{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Download CSV
             </a>
         </div>

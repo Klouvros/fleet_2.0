@@ -3,75 +3,70 @@
 {% block title %}CRM &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="w-full space-y-5">
-    <!-- Header -->
-    <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">CRM &mdash; Returns, Pipeline &amp; Contacts</h1>
-            <p class="text-sm text-slate-500 mt-1">
-                Vehicle returns &amp; inventory turnover, return history validation, leasing opportunities, price management, insurance handoff, and live NYC TLC / Bekman's lookup.
-            </p>
-        </div>
+<div class="w-full space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <h1 class="text-lg font-bold text-slate-900">CRM &mdash; Returns, Pipeline &amp; Contacts</h1>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             {% if can_edit %}
                 <a href="{% url 'crm:case_create' %}"
-                   class="inline-flex items-center px-3.5 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
                     + New Return Case
                 </a>
                 <a href="{% url 'crm:opportunity_create' %}"
-                   class="inline-flex items-center px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-sm font-medium hover:bg-emerald-800 transition whitespace-nowrap">
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 transition whitespace-nowrap">
                     + New Opportunity
                 </a>
                 <a href="{% url 'crm:contact_create' %}"
-                   class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                     + New Contact
                 </a>
             {% endif %}
             <a href="{% url 'crm:export' %}?tab={{ active_tab }}&filter={{ filter_mode }}&q={{ query|urlencode }}"
-               class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                 Export CSV
             </a>
             {% if is_superuser %}
                 <a href="{% url 'crm:import_workbook' %}"
-                   class="inline-flex items-center px-3.5 py-2 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-sm font-medium hover:bg-indigo-100 transition whitespace-nowrap">
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
                     Import Workbook
                 </a>
             {% endif %}
             {% if is_admin %}
                 <a href="{% url 'crm_settings:crm_settings' %}"
-                   class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                   class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                     CRM Settings
                 </a>
             {% endif %}
         </div>
     </div>
 
-    <!-- 6-Tab Bar -->
+    <!-- Compact 6-Tab Bar -->
     <div class="border-b border-slate-200">
         <nav aria-label="CRM sections" class="flex flex-wrap items-center gap-1 -mb-px">
             <a href="{% url 'crm:dashboard' %}?tab=cases"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'cases' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'cases' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Returns &amp; Inventory
             </a>
             <a href="{% url 'crm:dashboard' %}?tab=return_history"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'return_history' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'return_history' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Return History
             </a>
             <a href="{% url 'crm:dashboard' %}?tab=opportunities"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'opportunities' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'opportunities' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Opportunities
             </a>
             <a href="{% url 'crm:dashboard' %}?tab=price_management"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'price_management' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'price_management' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Price Management
             </a>
             <a href="{% url 'crm:dashboard' %}?tab=insurance_handoff"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'insurance_handoff' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'insurance_handoff' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Insurance Handoff
             </a>
             <a href="{% url 'crm:dashboard' %}?tab=contacts"
-               class="px-4 py-2.5 text-sm font-medium border-b-2 transition {% if active_tab == 'contacts' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'contacts' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Contacts
             </a>
         </nav>

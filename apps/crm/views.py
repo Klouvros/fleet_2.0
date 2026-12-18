@@ -125,12 +125,7 @@ def dashboard(request):
     if tab == "cases":
         filter_mode = (request.GET.get("filter") or "inventory").strip().lower()
         board = build_cases_board(filter_mode=filter_mode, query=query)
-        if board["filter_mode"] == "inventory":
-            default_sort = "inventory_days"
-        elif board["filter_mode"] == "scheduled":
-            default_sort = "return_date"
-        else:
-            default_sort = ""
+        default_sort = "return_date" if board["filter_mode"] == "scheduled" else ""
         sorted_rows, sort_state = apply_table_sort(
             board["rows"],
             request,
@@ -146,6 +141,8 @@ def dashboard(request):
             default_sort=default_sort,
             default_dir="asc",
         )
+        if board["filter_mode"] in ("inventory", "available", "reserved"):
+            sorted_rows = sorted(sorted_rows, key=lambda r: r["return_group_rank"])
         pg = paginate_items(sorted_rows, request, per_page=50)
         context.update(
             {
@@ -350,10 +347,16 @@ def case_edit(request, pk: int):
     if form.is_valid():
         with transaction.atomic():
             obj = form.save(commit=False)
+            if obj.return_date is None:
+                obj.return_datetime = None
             if not obj.is_confirmed_return:
                 obj.validated = False
                 obj.validated_at = None
                 obj.validated_by = None
+            if not obj.is_insurance_handoff_candidate:
+                obj.insurance_validated = False
+                obj.insurance_validated_at = None
+                obj.insurance_validated_by = None
             obj.updated_by = request.user
             obj.save()
             AuditLog.objects.create(

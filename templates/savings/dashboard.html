@@ -4,158 +4,102 @@
 {% block title %}Driver Savings &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="w-full space-y-6">
-    <!-- Header & Quick Hack Jump-Search -->
-    <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">Driver Savings</h1>
-            <p class="text-sm text-slate-500 mt-1">
-                Read-only Bekman's driver savings balances, negative balance alerts, active savings presets, and printable hack license statements (rolling 6-year ledger, synced every 5 minutes).
-            </p>
-        </div>
+<div class="w-full space-y-3">
+    <!-- Compact Header & Quick Hack Jump-Search -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <h1 class="text-lg font-bold text-slate-900">Driver Savings</h1>
 
-        <div class="flex flex-wrap items-center gap-2.5">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get"
                   action="{% url 'savings:ledger_lookup' %}"
-                  class="flex items-center gap-1.5">
+                  class="flex items-center gap-1">
                 <input type="text"
                        name="hack"
                        placeholder="Jump to Hack License..."
                        aria-label="Jump to Hack License"
-                       class="w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       class="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
                 <button type="submit"
-                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-sm font-medium hover:bg-slate-100 transition whitespace-nowrap">
+                        class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                     Open Ledger
                 </button>
             </form>
 
             <a href="{% url 'savings:export' %}?{{ export_query_string }}"
-               class="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition whitespace-nowrap">
+               class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
                 Download CSV
             </a>
         </div>
     </div>
 
-    <!-- Top 5 Executive KPI Cards -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <!-- 1. Negative Savings -->
-        <a href="{% url 'savings:dashboard' %}?tab=negative"
-           class="group rounded-xl border p-4 shadow-sm transition flex flex-col justify-between {% if summary.negative_count > 0 %}bg-red-50/60 border-red-300 hover:border-red-400{% else %}bg-white border-emerald-200 hover:border-emerald-300{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if summary.negative_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+    <!-- Compact Clickable Scorecards -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        <a href="{% url 'savings:dashboard' %}?tab=negative{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'negative' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if summary.negative_count > 0 %}bg-red-50/60 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider {% if summary.negative_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
                 Negative Savings
             </div>
-            <div class="mt-2 text-3xl font-bold {% if summary.negative_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                {{ summary.negative_count }}
-            </div>
-            <div class="mt-2 text-xs {% if summary.negative_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} group-hover:underline">
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight {% if summary.negative_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">{{ summary.negative_count }}</span>
                 {% if summary.negative_count > 0 %}
-                    Exposure: {{ summary.negative_exposure_formatted }} &rarr;
-                {% else %}
-                    0 negative balances
+                    <span class="text-[11px] font-mono text-red-700 truncate">{{ summary.negative_exposure_formatted }}</span>
                 {% endif %}
             </div>
         </a>
 
-        <!-- 2. Drivers w/ Presets -->
-        <a href="{% url 'savings:dashboard' %}?tab=presets"
-           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-300 p-4 shadow-sm transition flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Drivers w/ Presets
+        <a href="{% url 'savings:dashboard' %}?tab=summary{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'summary' and balance_filter != 'positive' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                All Balances ({{ summary.nonzero_count }})
             </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
-                {{ summary.drivers_with_presets }}
-            </div>
-            <div class="mt-2 text-xs text-slate-500 group-hover:underline">
-                Active primary &amp; secondary &rarr;
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ summary.total_balance_formatted }}</span>
+                <span class="text-[11px] text-slate-500 truncate">avg {{ summary.avg_savings_balance_formatted }}</span>
             </div>
         </a>
 
-        <!-- 3. Weekly Incoming -->
-        <a href="{% url 'savings:dashboard' %}?tab=presets"
-           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-300 p-4 shadow-sm transition flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Weekly Incoming
+        <a href="{% url 'savings:dashboard' %}?tab=summary&filter=positive{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'summary' and balance_filter == 'positive' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                Drivers w/ Savings (+)
             </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
-                {{ summary.weekly_incoming_formatted }}
-            </div>
-            <div class="mt-2 text-xs text-slate-500">
-                Normalized active weekly presets
-            </div>
-        </a>
-
-        <!-- 4. Drivers w/ Savings -->
-        <a href="{% url 'savings:dashboard' %}?tab=summary&filter=positive"
-           class="group bg-white rounded-xl border border-slate-200 hover:border-slate-300 p-4 shadow-sm transition flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Drivers w/ Savings
-            </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
+            <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
                 {{ summary.drivers_with_savings }}
             </div>
-            <div class="mt-2 text-xs text-slate-500 group-hover:underline">
-                Positive balance accounts &rarr;
+        </a>
+
+        <a href="{% url 'savings:dashboard' %}?tab=presets{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tab == 'presets' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                Active Savings Presets
+            </div>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ summary.preset_rows_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ summary.drivers_with_presets }} drivers</span>
             </div>
         </a>
 
-        <!-- 5. Total Savings Balance -->
-        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Total Savings Balance
+        <a href="{% url 'savings:dashboard' %}?tab=presets{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition border-slate-200 bg-white hover:border-slate-400 hover:shadow">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                Weekly Incoming
             </div>
-            <div class="mt-2 text-3xl font-bold text-slate-900">
-                {{ summary.total_balance_formatted }}
+            <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
+                {{ summary.weekly_incoming_formatted }}
             </div>
-            <div class="mt-2 text-xs text-slate-500 space-y-0.5">
-                <div>Avg Balance: <span class="font-semibold text-slate-700">{{ summary.avg_savings_balance_formatted }}</span></div>
-                {% if summary.has_net_difference %}
-                    <div class="text-[11px] text-slate-500">
-                        Net incl. negatives: <span class="font-medium text-slate-700">{{ summary.net_total_balance_formatted }}</span>
-                    </div>
-                {% endif %}
-            </div>
-        </div>
+        </a>
     </div>
 
     <!-- Main Tabbed Table Container -->
     <section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <!-- Tabs + Search Bar -->
-        <div class="px-5 pt-4 pb-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-            <div class="flex flex-wrap items-center gap-2">
-                <a href="{% url 'savings:dashboard' %}?tab=negative{% if query %}&q={{ query|urlencode }}{% endif %}"
-                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'negative' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
-                    <span>Negative Savings</span>
-                    {% if summary.negative_count > 0 %}
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200">
-                            {{ summary.negative_count }}
-                        </span>
-                    {% else %}
-                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-700 border border-emerald-200">
-                            0
-                        </span>
-                    {% endif %}
-                </a>
-
-                <a href="{% url 'savings:dashboard' %}?tab=summary{% if query %}&q={{ query|urlencode }}{% endif %}{% if balance_filter %}&filter={{ balance_filter }}{% endif %}"
-                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'summary' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
-                    <span>All Balances</span>
-                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700">
-                        {{ summary.nonzero_count }}
-                    </span>
-                </a>
-
-                <a href="{% url 'savings:dashboard' %}?tab=presets{% if query %}&q={{ query|urlencode }}{% endif %}"
-                   class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition {% if tab == 'presets' %}bg-slate-900 text-white{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
-                    <span>Active Savings Presets</span>
-                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700">
-                        {{ summary.preset_rows_count }}
-                    </span>
-                </a>
+        <!-- Search Bar -->
+        <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold text-slate-600">
+                {% if tab == 'negative' %}Negative Savings ({{ summary.negative_count }}){% elif tab == 'presets' %}Active Savings Presets ({{ summary.preset_rows_count }}){% elif balance_filter == 'positive' %}Positive Balances ({{ summary.drivers_with_savings }}){% else %}All Balances ({{ summary.nonzero_count }}){% endif %}
             </div>
 
             <form method="get"
                   action="{% url 'savings:dashboard' %}"
-                  class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  class="flex flex-wrap items-center gap-1.5">
                 <input type="hidden" name="tab" value="{{ tab }}">
                 {% if tab == 'summary' %}
                     <input type="hidden" name="filter" value="{{ balance_filter }}">
@@ -164,14 +108,14 @@
                        name="q"
                        value="{{ query }}"
                        placeholder="Search driver name, hack license, or medallion..."
-                       class="w-full sm:w-72 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       class="w-full sm:w-64 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
                 <button type="submit"
-                        class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                        class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
                     Search
                 </button>
                 {% if query %}
                     <a href="{% url 'savings:dashboard' %}?tab={{ tab }}{% if tab == 'summary' %}&filter={{ balance_filter }}{% endif %}"
-                       class="px-3 py-2 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-800 text-center">
+                       class="px-2 py-1 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-800 text-center">
                         Clear
                     </a>
                 {% endif %}

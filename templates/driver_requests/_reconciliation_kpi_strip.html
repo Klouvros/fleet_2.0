@@ -1,55 +1,82 @@
+{% with rf=filters.recon_filter|default:'mismatches' %}
 <div id="recon-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-    <!-- 1. Driver Mismatches -->
-    <div class="rounded-xl border p-4 shadow-sm {% if recon_summary.total_mismatches > 0 %}bg-red-50/60 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if recon_summary.total_mismatches > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            Driver Mismatches
+     class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+    <!-- 1. Mismatches -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=mismatches{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'mismatches' %}border-slate-900 ring-2 ring-slate-900{% else %}hover:border-slate-400 hover:shadow{% endif %} {% if recon_summary.total_mismatches > 0 %}bg-red-50/50 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if recon_summary.total_mismatches > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
+            Mismatches
         </div>
-        <div class="mt-2 text-3xl font-bold {% if recon_summary.total_mismatches > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if recon_summary.total_mismatches > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
             {{ recon_summary.total_mismatches }}
         </div>
-        <div class="mt-1.5 text-xs {% if recon_summary.unaddressed_mismatch_count > 0 %}text-red-700 font-semibold{% else %}text-slate-600{% endif %}">
-            {{ recon_summary.unaddressed_mismatch_count }} unaddressed
-        </div>
-    </div>
+    </a>
 
-    <!-- 2. In Curb Only -->
-    <div class="rounded-xl border p-4 shadow-sm {% if recon_summary.in_curb_only_count > 0 %}bg-red-50/40 border-red-200{% else %}bg-white border-slate-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if recon_summary.in_curb_only_count > 0 %}text-red-700{% else %}text-slate-500{% endif %}">
+    <!-- 2. Unaddressed -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=unaddressed{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'unaddressed' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if recon_summary.unaddressed_mismatch_count > 0 %}bg-red-50/60 border-red-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if recon_summary.unaddressed_mismatch_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} truncate">
+            Unaddressed
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if recon_summary.unaddressed_mismatch_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+            {{ recon_summary.unaddressed_mismatch_count }}
+        </div>
+    </a>
+
+    <!-- 3. In Curb Only -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=in_curb_only{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'in_curb_only' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if recon_summary.in_curb_only_count > 0 %}bg-red-50/40 border-red-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if recon_summary.in_curb_only_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} truncate">
             In Curb Only
         </div>
-        <div class="mt-2 text-3xl font-bold {% if recon_summary.in_curb_only_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if recon_summary.in_curb_only_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
             {{ recon_summary.in_curb_only_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-600">
-            Remove from Curb or add to Rate Card
-        </div>
-    </div>
+    </a>
 
-    <!-- 3. In Bekman's Only -->
-    <div class="rounded-xl border p-4 shadow-sm {% if recon_summary.in_bekmans_only_count > 0 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-slate-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if recon_summary.in_bekmans_only_count > 0 %}text-amber-800{% else %}text-slate-500{% endif %}">
+    <!-- 4. In Bekman's Only -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=in_bekmans_only{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'in_bekmans_only' %}border-amber-600 ring-2 ring-amber-600{% else %}hover:border-amber-400 hover:shadow{% endif %} {% if recon_summary.in_bekmans_only_count > 0 %}bg-amber-50/60 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if recon_summary.in_bekmans_only_count > 0 %}text-amber-800{% else %}text-slate-500{% endif %} truncate">
             In Bekman's Only
         </div>
-        <div class="mt-2 text-3xl font-bold {% if recon_summary.in_bekmans_only_count > 0 %}text-amber-900{% else %}text-slate-900{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if recon_summary.in_bekmans_only_count > 0 %}text-amber-900{% else %}text-slate-900{% endif %}">
             {{ recon_summary.in_bekmans_only_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-600">
-            Add to Curb or remove from Rate Card
-        </div>
-    </div>
+    </a>
 
-    <!-- 4. Matched Cabs -->
-    <div class="bg-white rounded-xl border border-emerald-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-emerald-700">
+    <!-- 5. Curb Errors -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=errors{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'errors' %}border-rose-700 ring-2 ring-rose-700 bg-rose-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if recon_summary.curb_error_count > 0 %}text-rose-700{% else %}text-slate-500{% endif %} truncate">
+            Curb Errors
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if recon_summary.curb_error_count > 0 %}text-rose-700{% else %}text-slate-900{% endif %}">
+            {{ recon_summary.curb_error_count }}
+        </div>
+    </a>
+
+    <!-- 6. Matched -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=matched{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'matched' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-emerald-200 bg-white hover:border-emerald-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 truncate">
             Matched Cabs
         </div>
-        <div class="mt-2 text-3xl font-bold text-emerald-700">
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">
             {{ recon_summary.matched_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-500">
-            {{ recon_summary.curb_error_count }} Curb error{% if recon_summary.curb_error_count != 1 %}s{% endif %} &middot; {{ recon_summary.excluded_count }} excluded
+    </a>
+
+    <!-- 7. Excluded -->
+    <a href="{% url 'driver_requests:dashboard' %}?tab=reconciliation&recon_filter=excluded{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if rf == 'excluded' %}border-slate-700 ring-2 ring-slate-700 bg-slate-100/70{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+            Excluded
         </div>
-    </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-700">
+            {{ recon_summary.excluded_count }}
+        </div>
+    </a>
 </div>
+{% endwith %}

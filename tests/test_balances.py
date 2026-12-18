@@ -677,3 +677,32 @@ def test_full_row_color_highlighting_and_colored_landscape_print_view(
         assert "<button" not in table_match.group(0)
     finally:
         _cleanup_balances_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_balances_not_covered_kpi_and_oob_active_state(client, seeded_pos_mirror):
+    _seed_balances_mirror(seeded_pos_mirror)
+    ops_user = _make_user("ops_bal_notcov", "Operations", modules=["balances"])
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
+    try:
+        sheet, _, _ = create_weekly_balance_sheet(week_date=date(2026, 12, 14))
+        enriched = get_enriched_sheet_data(sheet)
+        # HACK9001, HACK9002, HACK9003 have cc_is_covering=False (seeded balance -500/-200/-300 vs 7d cc)
+        expected_not_cov = sum(1 for r in enriched["rows"] if not r["cc_is_covering"])
+        assert enriched["kpis"]["not_covered_count"] == expected_not_cov
+
+        entry = sheet.entries.get(hack_license="HACK9001")
+        resp = client.post(
+            reverse("balances:update_entry", kwargs={"pk": entry.pk}),
+            {"payment_status": "PAID_FULL", "amount_paid_note": "PAID FULL"},
+            HTTP_HX_REQUEST="true",
+            HTTP_HX_CURRENT_URL="http://testserver/balances/?week=2026-12-14&status=not_covered",
+        )
+        assert resp.status_code == 200
+        body = resp.content.decode()
+        assert 'id="balances-kpi-strip"' in body
+        assert "status=not_covered" in body
+        assert "ring-2 ring-slate-900" in body
+    finally:
+        _cleanup_balances_mirror(seeded_pos_mirror)

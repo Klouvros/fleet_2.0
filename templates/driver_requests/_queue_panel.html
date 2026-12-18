@@ -5,11 +5,11 @@
          hx-trigger="every 30s"
          hx-swap="outerHTML"
      {% endif %}
-     class="space-y-4">
+     class="space-y-2.5">
     {% include "driver_requests/_kpi_strip.html" with oob=False %}
 
     <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div class="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+        <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
             <div class="flex items-center gap-2">
                 <h2 class="text-sm font-semibold text-slate-900">
                     {% if active_tab == 'open' %}

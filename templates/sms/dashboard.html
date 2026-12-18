@@ -4,61 +4,59 @@
 {% block title %}SMS &amp; Email · Fleet 2.0{% endblock %}
 
 {% block content %}
-<div class="w-full max-w-none space-y-6">
-    <!-- Header -->
-    <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">SMS &amp; Email</h1>
-            <p class="mt-0.5 text-sm text-slate-500">
-                JustCall SMS/MMS, Driver Emailing (<span class="font-mono">{{ driver_email_config.effective_from_email }}</span>), scheduled fleet sends with live refresh, templates, and inspection automations.
-            </p>
+<div class="w-full max-w-none space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h1 class="text-lg font-bold text-slate-900">SMS &amp; Email</h1>
+            <span class="text-xs text-slate-500 font-mono">{{ driver_email_config.effective_from_email }}</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             {% if config.is_configured and config.is_enabled %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
-                    JustCall Ready · {{ config.from_number }}
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                    JustCall &middot; {{ config.from_number }}
                 </span>
             {% elif not config.is_configured %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                    <span class="h-2 w-2 rounded-full bg-amber-500"></span>
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
                     JustCall Not Configured
                 </span>
             {% else %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
-                    <span class="h-2 w-2 rounded-full bg-red-500"></span>
-                    SMS Dispatch Disabled
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-red-500"></span>
+                    SMS Disabled
                 </span>
             {% endif %}
 
-            <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold {% if sms_segments_today >= config.daily_segment_cap %}bg-red-50 text-red-700 border border-red-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
-                SMS Segments Today: {{ sms_segments_today }} / {{ config.daily_segment_cap }}
+            <span class="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold {% if sms_segments_today >= config.daily_segment_cap %}bg-red-50 text-red-700 border border-red-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                SMS: {{ sms_segments_today }}/{{ config.daily_segment_cap }}
             </span>
 
             {% if driver_email_config.is_delivery_ready and driver_email_config.is_enabled %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
-                    Gmail API Ready &middot; {{ sent_last_24h }}/{{ driver_email_config.daily_send_cap }}
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                    Gmail &middot; {{ sent_last_24h }}/{{ driver_email_config.daily_send_cap }}
                 </span>
             {% elif not driver_email_config.is_enabled %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
-                    <span class="h-2 w-2 rounded-full bg-red-500"></span>
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-red-500"></span>
                     Email Disabled
                 </span>
             {% else %}
-                <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                    <span class="h-2 w-2 rounded-full bg-amber-500"></span>
-                    Gmail API Key Missing
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                    Gmail API Missing
                 </span>
             {% endif %}
 
             {% if is_admin %}
                 <a href="{% url 'sms_settings:justcall_settings' %}"
-                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                   class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                     JustCall Settings
                 </a>
                 <a href="{% url 'driver_email_settings:settings' %}"
-                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                   class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                     Driver Email Settings
                 </a>
             {% endif %}
@@ -66,7 +64,7 @@
     </div>
 
     {% if not config.is_configured %}
-        <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+        <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
             <span>
                 <strong>JustCall credentials not configured yet.</strong>
                 You can preview recipients, build templates, and configure automation rules, but sending requires an Admin to configure JustCall API credentials.
@@ -76,7 +74,7 @@
             {% endif %}
         </div>
     {% elif not config.is_enabled %}
-        <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900 flex flex-wrap items-center justify-between gap-2">
+        <div class="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-900 flex flex-wrap items-center justify-between gap-2">
             <span>
                 <strong>JustCall SMS dispatch is currently disabled in Admin Settings.</strong> Outbound sends will be skipped or blocked until re-enabled.
             </span>
@@ -86,45 +84,45 @@
         </div>
     {% endif %}
 
-    <!-- Tab Navigation -->
+    <!-- Compact Tab Navigation -->
     <div class="border-b border-slate-200">
         <nav class="-mb-px flex flex-wrap gap-1" aria-label="SMS and Email Tabs">
             <a href="{% url 'sms:dashboard' %}?tab=batch"
-               class="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'batch' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'batch' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Send / Schedule SMS
                 {% if active_jobs_count > 0 %}
-                    <span class="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-700">{{ active_jobs_count }}</span>
+                    <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-700">{{ active_jobs_count }}</span>
                 {% endif %}
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=email"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'email' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'email' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Send / Schedule Email
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=scheduled"
-               class="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'scheduled' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'scheduled' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Scheduled Queue
                 {% if scheduled_count > 0 %}
-                    <span class="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-700">{{ scheduled_count }}</span>
+                    <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700">{{ scheduled_count }}</span>
                 {% endif %}
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=direct"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'direct' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'direct' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Direct / Test
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=upcoming"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'upcoming' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'upcoming' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Upcoming Due
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=templates"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'templates' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'templates' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Templates (SMS &amp; Email)
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=automations"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'automations' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'automations' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Automations
             </a>
             <a href="{% url 'sms:dashboard' %}?tab=logs"
-               class="px-3.5 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'logs' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'logs' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Delivery Logs
             </a>
         </nav>

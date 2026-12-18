@@ -1,71 +1,58 @@
 {% load fleet_tables %}
-<!-- Returns & Inventory KPIs -->
-<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">In Inventory</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ cases_board.kpis.in_inventory_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">
+<!-- Compact Clickable Scorecards -->
+<div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
+    <a href="{% url 'crm:dashboard' %}?tab=cases&filter=inventory{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'inventory' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">In Inventory</div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-slate-900">{{ cases_board.kpis.in_inventory_count }}</span>
             {% if cases_board.kpis.stale_inventory_count > 0 %}
-                <span class="font-semibold text-red-700">{{ cases_board.kpis.stale_inventory_count }} &ge; {{ cases_board.inventory_alert_days }}d</span>
-            {% else %}
-                Returned, awaiting lease
+                <span class="text-[11px] font-semibold text-red-700 truncate">{{ cases_board.kpis.stale_inventory_count }} &ge;{{ cases_board.inventory_alert_days }}d</span>
             {% endif %}
         </div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Scheduled Returns</div>
-        <div class="mt-1.5 text-2xl font-bold text-amber-700">{{ cases_board.kpis.scheduled_returns_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Pending vehicle return</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Available</div>
-        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ cases_board.kpis.available_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Ready to assign</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Reserved</div>
-        <div class="mt-1.5 text-2xl font-bold text-blue-700">{{ cases_board.kpis.reserved_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Upcoming driver held</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avg Days in Inventory</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ cases_board.kpis.avg_days_in_inventory }}d</div>
-        <div class="mt-1 text-xs text-slate-500">{{ cases_board.kpis.unvalidated_count }} confirmed returns unvalidated</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=cases&filter=scheduled{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'scheduled' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/60{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Scheduled Returns</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-amber-700">{{ cases_board.kpis.scheduled_returns_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=cases&filter=available{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'available' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Available</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ cases_board.kpis.available_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=cases&filter=reserved{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'reserved' %}border-blue-700 ring-2 ring-blue-700 bg-blue-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Reserved</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-blue-700">{{ cases_board.kpis.reserved_count }}</div>
+    </a>
+    <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Avg Days in Inventory</div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-slate-900">{{ cases_board.kpis.avg_days_in_inventory }}d</span>
+            <span class="text-[11px] text-slate-500 truncate">{{ cases_board.kpis.unvalidated_count }} unvalidated</span>
+        </div>
     </div>
 </div>
 
-<!-- Filter Pills + Table -->
+<!-- Compact Search Toolbar + Grouped Table -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=inventory{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'inventory' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                In Inventory ({{ cases_board.kpis.in_inventory_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=scheduled{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'scheduled' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Scheduled Returns ({{ cases_board.kpis.scheduled_returns_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=available{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'available' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Available ({{ cases_board.kpis.available_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=reserved{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'reserved' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Reserved ({{ cases_board.kpis.reserved_count }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if filter_mode == 'scheduled' %}Scheduled Returns{% elif filter_mode == 'available' %}Available{% elif filter_mode == 'reserved' %}Reserved{% else %}In Inventory{% endif %}
+            <span class="text-slate-400 font-normal">({{ cases_pg.total_count }})</span>
         </div>
 
-        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-1.5">
             <input type="hidden" name="tab" value="cases">
             <input type="hidden" name="filter" value="{{ filter_mode }}">
             <input type="search"
                    name="q"
                    value="{{ query }}"
                    placeholder="Search medallion, hack, name, note..."
-                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                   class="w-60 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
             <button type="submit"
-                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                    class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50">
                 Search
             </button>
         </form>
@@ -87,6 +74,18 @@
             </thead>
             <tbody class="divide-y divide-slate-100 bg-white">
                 {% for row in cases_pg.items %}
+                    {% if filter_mode != 'scheduled' %}
+                        {% ifchanged row.return_group %}
+                            <tr class="bg-slate-100/90 border-t border-slate-200" data-return-group="{{ row.return_group }}">
+                                <td colspan="8" class="px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                                    {{ row.return_group }}
+                                    <span class="ml-1 inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-white text-slate-600 border border-slate-200">
+                                        {{ row.return_group_count }}
+                                    </span>
+                                </td>
+                            </tr>
+                        {% endifchanged %}
+                    {% endif %}
                     <tr class="hover:bg-slate-50 {% if row.is_stale_inventory %}bg-red-50/40{% endif %}">
                         <td class="px-3 py-2.5 align-top whitespace-nowrap">
                             <div class="font-bold text-slate-900">{{ row.medallion_no }}</div>

@@ -1,37 +1,37 @@
 {% with g=snapshot.growth %}
-<!-- Live-Computed Growth KPIs -->
-<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-3">
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Current Cars</div>
-        <div class="mt-1 text-xl font-bold text-slate-900">{{ g.current_cars }}</div>
+<!-- Live-Computed Compact Growth KPIs -->
+<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Current Cars</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ g.current_cars }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Target Cars</div>
-        <div class="mt-1 text-xl font-bold text-slate-900">{{ g.target_cars }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Target Cars</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ g.target_cars }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Inventory</div>
-        <div class="mt-1 text-xl font-bold text-amber-700">{{ g.inventory_cars }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Inventory</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-amber-700">{{ g.inventory_cars }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Cars Running</div>
-        <div class="mt-1 text-xl font-bold text-emerald-700">{{ g.cars_running }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Cars Running</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ g.cars_running }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Cars Retiring/Yr</div>
-        <div class="mt-1 text-xl font-bold text-slate-900">{{ g.cars_retiring|floatformat:2 }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Retiring / Yr</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ g.cars_retiring|floatformat:2 }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Cars to Grow</div>
-        <div class="mt-1 text-xl font-bold text-slate-900">{{ g.cars_to_grow }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Cars to Grow</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ g.cars_to_grow }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Avg Car Cost</div>
-        <div class="mt-1 text-xl font-bold text-slate-900">${{ g.avg_car_cost|floatformat:"0g" }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Avg Car Cost</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ g.avg_car_cost|floatformat:"0g" }}</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Future Cars Capex</div>
-        <div class="mt-1 text-xl font-bold text-red-700">${{ g.future_cars_annual|floatformat:"0g" }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Future Capex</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-red-700">${{ g.future_cars_annual|floatformat:"0g" }}</div>
     </div>
 </div>
 

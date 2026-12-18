@@ -1,51 +1,46 @@
 {% with s=snapshot.summary l=snapshot.loans o=snapshot.ownership g=snapshot.growth %}
-<!-- Top Executive KPI Cards -->
-<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Gross Income (Yearly)</div>
-        <div class="mt-2 text-2xl font-bold text-slate-900">${{ s.gross_income_yearly|floatformat:"2g" }}</div>
-        <div class="mt-1 text-xs text-slate-500">${{ g.gross_income_per_car|floatformat:"2g" }} / car &middot; {{ g.current_cars }} cars</div>
+<!-- Top Compact Executive KPI Cards -->
+<div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Gross Income (Yearly)</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ s.gross_income_yearly|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-[11px] text-slate-500 truncate">${{ g.gross_income_per_car|floatformat:"0g" }}/car &middot; {{ g.current_cars }} cars</div>
     </div>
 
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Expenses (Yearly)</div>
-        <div class="mt-2 text-2xl font-bold text-red-700">${{ s.total_expenses_yearly|floatformat:"2g" }}</div>
-        <div class="mt-1 text-xs text-slate-500">Overhead: ${{ snapshot.budget.overhead_annual|floatformat:"2g" }}</div>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Expenses (Yearly)</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-red-700">${{ s.total_expenses_yearly|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-[11px] text-slate-500 truncate">Ovh: ${{ snapshot.budget.overhead_annual|floatformat:"0g" }}</div>
     </div>
 
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Excess Free Cash Flow</div>
-        <div class="mt-2 text-2xl font-bold {% if s.excess_cash_flow_yearly >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Excess Free Cash Flow</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if s.excess_cash_flow_yearly >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
             ${{ s.excess_cash_flow_yearly|floatformat:"2g" }}
         </div>
-        <div class="mt-1 text-xs text-slate-500">After exec dist &amp; excess lease</div>
+        <div class="mt-0.5 text-[11px] text-slate-500 truncate">After exec dist &amp; lease</div>
     </div>
 
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="flex items-center justify-between gap-2">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Current Net Profit</div>
-            <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-50 text-emerald-700 border border-emerald-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="flex items-center justify-between gap-1.5">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Current Net Profit</div>
+            <span class="inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-semibold {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-50 text-emerald-700 border border-emerald-200{% else %}bg-amber-50 text-amber-800 border border-amber-200{% endif %}">
                 {{ s.current_margin_pct|floatformat:2 }}%
             </span>
         </div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">${{ s.current_net_profit|floatformat:"2g" }}</div>
-        <div class="mt-2">
-            <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                <div class="h-full rounded-full {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-500{% else %}bg-amber-500{% endif %}"
-                     style="width: {{ s.margin_progress_pct }}%"></div>
-            </div>
-            <div class="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                <span>Goal {{ s.goal_low_pct|floatformat:0 }}%&ndash;{{ s.goal_high_pct|floatformat:0 }}%</span>
-                <span>Avg ${{ s.goal_avg_income|floatformat:"0g" }}</span>
-            </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ s.current_net_profit|floatformat:"2g" }}</div>
+        <div class="mt-1 h-1 w-full rounded-full bg-slate-100 overflow-hidden">
+            <div class="h-full rounded-full {% if s.current_margin_pct >= s.goal_low_pct %}bg-emerald-500{% else %}bg-amber-500{% endif %}"
+                 style="width: {{ s.margin_progress_pct }}%"></div>
         </div>
     </div>
 
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Debt Balance</div>
-        <div class="mt-2 text-2xl font-bold text-slate-900">${{ l.total_debt_balance|floatformat:"2g" }}</div>
-        <div class="mt-1 text-xs text-slate-500">Monthly debt service: ${{ l.total_debt_monthly|floatformat:"2g" }}</div>
-    </div>
+    <a href="{% url 'csuite:dashboard' %}?tab=loans"
+       class="block bg-white rounded-lg border border-slate-200 hover:border-slate-400 hover:shadow px-3 py-2 shadow-sm transition">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Debt Balance</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ l.total_debt_balance|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-[11px] text-slate-500 truncate">${{ l.total_debt_monthly|floatformat:"0g" }}/mo</div>
+    </a>
 </div>
 
 <!-- Balance Sheet & Business/Medallion Health -->

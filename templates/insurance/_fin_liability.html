@@ -1,26 +1,26 @@
 {% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'insurance:finance_dashboard' %}?tab=liability"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if not flag_filter %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if not flag_filter %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 All Active ({{ liab.all_rows_count }})
             </a>
             <a href="{% url 'insurance:finance_dashboard' %}?tab=liability&flag=surcharged{% if lease_type_filter %}&lease_type={{ lease_type_filter }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if flag_filter == 'surcharged' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if flag_filter == 'surcharged' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100{% endif %}">
                 Surcharged by Carrier ({{ liab.surcharged_count }})
             </a>
             <a href="{% url 'insurance:finance_dashboard' %}?tab=liability&flag=under_billed{% if lease_type_filter %}&lease_type={{ lease_type_filter }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if flag_filter == 'under_billed' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if flag_filter == 'under_billed' %}bg-red-700 text-white{% else %}bg-red-50 text-red-700 border border-red-200 hover:bg-red-100{% endif %}">
                 Under-Billed ({{ liab.under_billed_count }})
             </a>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'insurance:finance_dashboard' %}" class="flex items-center gap-1.5">
                 <input type="hidden" name="tab" value="liability">
                 {% if flag_filter %}<input type="hidden" name="flag" value="{{ flag_filter }}">{% endif %}
-                <select name="lease_type" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <select name="lease_type" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs">
                     <option value="">All Lease Types</option>
                     <option value="DOV" {% if lease_type_filter == 'DOV' %}selected{% endif %}>DOV</option>
                     <option value="WKLY" {% if lease_type_filter == 'WKLY' %}selected{% endif %}>WKLY</option>
@@ -28,16 +28,16 @@
                     <option value="MOD" {% if lease_type_filter == 'MOD' %}selected{% endif %}>MOD</option>
                 </select>
                 <input type="search" name="q" value="{{ query }}" placeholder="Search medallion, policy, insured..."
-                       class="w-48 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
-                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                       class="w-44 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                     Search
                 </button>
             </form>
             {% if can_edit %}
-                <a href="{% url 'insurance:liability_policy_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Policy</a>
+                <a href="{% url 'insurance:liability_policy_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Policy</a>
             {% endif %}
             <a href="{% url 'insurance:export_liability' %}?lease_type={{ lease_type_filter|urlencode }}&flag={{ flag_filter|urlencode }}&q={{ query|urlencode }}"
-               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Download CSV
             </a>
         </div>

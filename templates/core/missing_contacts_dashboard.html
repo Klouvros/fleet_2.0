@@ -4,98 +4,76 @@
 {% block title %}Missing Driver Contact Info &middot; Fleet 2.0 Ops{% endblock %}
 
 {% block content %}
-<div class="w-full max-w-none space-y-6">
-    <!-- Header -->
-    <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-            <div class="text-xs text-slate-500">
-                <a href="{% url 'ops_dashboard' %}" class="hover:underline">Operations Dashboard</a>
-                <span>/ Missing Driver Contact Info</span>
-            </div>
-            <h1 class="text-2xl font-bold text-slate-900 mt-1">Missing Driver Contact Info</h1>
-            <p class="mt-0.5 text-sm text-slate-500">
-                Active Bekman's drivers ({{ report.active_drivers_checked }} checked) missing a valid cell phone number or email address.
-                If <strong>In CRM</strong> appears, update Bekman's driver profile with the fallback contact shown.
-            </p>
+<div class="w-full max-w-none space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <a href="{% url 'ops_dashboard' %}" class="text-xs text-slate-500 hover:underline">&larr; Ops</a>
+            <h1 class="text-lg font-bold text-slate-900">Missing Driver Contact Info</h1>
+            <span class="text-xs text-slate-500">{{ report.active_drivers_checked }} active drivers checked</span>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <a href="{{ export_url }}"
-               class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+               class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
                 Export CSV
             </a>
         </div>
     </div>
 
-    <!-- Summary Strip -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <a href="{% url 'missing_contacts_dashboard' %}?filter=all"
-           class="bg-white rounded-xl border {% if report.total_flagged_drivers > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-emerald-200 border-l-4 border-l-emerald-500{% endif %} p-4 shadow-sm hover:shadow transition">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Total Flagged Drivers</div>
-            <div class="mt-1 text-2xl font-bold text-slate-900">{{ report.total_flagged_drivers }}</div>
-            <div class="mt-0.5 text-xs text-slate-500">Out of {{ report.active_drivers_checked }} active drivers</div>
+    <!-- Compact Clickable Scorecards -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=all{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+           class="block bg-white rounded-lg border {% if filters.filter == 'all' %}border-slate-900 ring-2 ring-slate-900{% elif report.total_flagged_drivers > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-emerald-200 border-l-4 border-l-emerald-500{% endif %} px-3 py-2 shadow-sm hover:shadow transition">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Flagged Drivers</div>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ report.total_flagged_drivers }}</span>
+                <span class="text-[11px] text-slate-500 truncate">of {{ report.active_drivers_checked }} active</span>
+            </div>
         </a>
-        <a href="{% url 'missing_contacts_dashboard' %}?filter=phone"
-           class="bg-white rounded-xl border {% if report.missing_phone_count > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Phone</div>
-            <div class="mt-1 text-2xl font-bold {% if report.missing_phone_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=phone{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+           class="block bg-white rounded-lg border {% if filters.filter == 'phone' %}border-red-600 ring-2 ring-red-600{% elif report.missing_phone_count > 0 %}border-red-200 border-l-4 border-l-red-600{% else %}border-slate-200{% endif %} px-3 py-2 shadow-sm hover:shadow transition">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Missing Phone</div>
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if report.missing_phone_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
                 {{ report.missing_phone_count }}
             </div>
-            <div class="mt-0.5 text-xs text-slate-600">Blank, N/A, or non-10-digit</div>
         </a>
-        <a href="{% url 'missing_contacts_dashboard' %}?filter=email"
-           class="bg-white rounded-xl border {% if report.missing_email_count > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Email</div>
-            <div class="mt-1 text-2xl font-bold {% if report.missing_email_count > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=email{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+           class="block bg-white rounded-lg border {% if filters.filter == 'email' %}border-amber-600 ring-2 ring-amber-600{% elif report.missing_email_count > 0 %}border-amber-200 border-l-4 border-l-amber-500{% else %}border-slate-200{% endif %} px-3 py-2 shadow-sm hover:shadow transition">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Missing Email</div>
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if report.missing_email_count > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">
                 {{ report.missing_email_count }}
             </div>
-            <div class="mt-0.5 text-xs text-slate-600">Blank or invalid email format</div>
         </a>
-        <a href="{% url 'missing_contacts_dashboard' %}?filter=both"
-           class="bg-white rounded-xl border {% if report.missing_both_count > 0 %}border-red-200 border-l-4 border-l-red-700{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:shadow transition">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Both</div>
-            <div class="mt-1 text-2xl font-bold {% if report.missing_both_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+        <a href="{% url 'missing_contacts_dashboard' %}?filter=both{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
+           class="block bg-white rounded-lg border {% if filters.filter == 'both' %}border-red-700 ring-2 ring-red-700{% elif report.missing_both_count > 0 %}border-red-200 border-l-4 border-l-red-700{% else %}border-slate-200{% endif %} px-3 py-2 shadow-sm hover:shadow transition">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Missing Both</div>
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if report.missing_both_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
                 {{ report.missing_both_count }}
             </div>
-            <div class="mt-0.5 text-xs text-slate-600">No phone &amp; no email on file</div>
         </a>
     </div>
 
-    <!-- Filter Pills & Search -->
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
-        <div class="flex flex-wrap items-center gap-2">
-            <a href="{% url 'missing_contacts_dashboard' %}?filter=all{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                All Flagged ({{ report.total_flagged_drivers }})
-            </a>
-            <a href="{% url 'missing_contacts_dashboard' %}?filter=phone{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'phone' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                Missing Phone ({{ report.missing_phone_count }})
-            </a>
-            <a href="{% url 'missing_contacts_dashboard' %}?filter=email{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'email' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                Missing Email ({{ report.missing_email_count }})
-            </a>
-            <a href="{% url 'missing_contacts_dashboard' %}?filter=both{% if filters.q %}&q={{ filters.q|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if filters.filter == 'both' %}bg-red-800 text-white border-red-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                Missing Both ({{ report.missing_both_count }})
-            </a>
+    <!-- Compact Search Bar -->
+    <div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2 shadow-sm flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if filters.filter == 'phone' %}Missing Phone{% elif filters.filter == 'email' %}Missing Email{% elif filters.filter == 'both' %}Missing Both{% else %}All Flagged{% endif %}
         </div>
 
-        <form method="get" action="{% url 'missing_contacts_dashboard' %}" class="flex flex-wrap items-center gap-2">
+        <form method="get" action="{% url 'missing_contacts_dashboard' %}" class="flex flex-wrap items-center gap-1.5">
             <input type="hidden" name="filter" value="{{ filters.filter }}">
             <input type="search"
                    name="q"
                    value="{{ filters.q }}"
                    placeholder="Search driver name, hack license, or medallion..."
-                   class="w-full sm:w-80 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                   class="w-full sm:w-64 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
             <button type="submit"
-                    class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                 Search
             </button>
             {% if filters.q or filters.filter != "all" %}
                 <a href="{% url 'missing_contacts_dashboard' %}"
-                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                   class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
                     Reset
                 </a>
             {% endif %}

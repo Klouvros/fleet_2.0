@@ -1,80 +1,80 @@
 {% with l=snapshot.loans %}
-<!-- Lender Summary Strip -->
-<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+<!-- Compact Lender Summary Strip -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
     {% if loan_sub == 'medallion' %}
         {% for item in l.medallion_lender_summaries %}
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=medallion&lender={{ item.lender|urlencode }}"
-               class="bg-white rounded-xl border p-3.5 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-1 ring-slate-900{% else %}border-slate-200 hover:border-slate-300{% endif %}">
-                <div class="text-xs font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
-                <div class="mt-1 text-base font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
-                <div class="text-[11px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
+               class="bg-white rounded-lg border px-3 py-2 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 hover:border-slate-400{% endif %}">
+                <div class="text-[10px] font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
+                <div class="mt-0.5 text-sm font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
+                <div class="text-[10px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
             </a>
         {% endfor %}
     {% elif loan_sub == 'vehicle' %}
         {% for item in l.vehicle_lender_summaries %}
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle&lender={{ item.lender|urlencode }}"
-               class="bg-white rounded-xl border p-3.5 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-1 ring-slate-900{% else %}border-slate-200 hover:border-slate-300{% endif %}">
-                <div class="text-xs font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
-                <div class="mt-1 text-base font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
-                <div class="text-[11px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
+               class="bg-white rounded-lg border px-3 py-2 shadow-sm transition {% if lender_filter == item.lender %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 hover:border-slate-400{% endif %}">
+                <div class="text-[10px] font-semibold text-slate-600 truncate">{{ item.lender }} ({{ item.count }})</div>
+                <div class="mt-0.5 text-sm font-bold text-slate-900">${{ item.balance|floatformat:"0g" }}</div>
+                <div class="text-[10px] font-mono text-red-700">${{ item.monthly_payment|floatformat:"2g" }}/mo</div>
             </a>
         {% endfor %}
     {% else %}
-        <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-            <div class="text-xs font-semibold text-slate-600">SBA Loans ({{ l.sba_count }})</div>
-            <div class="mt-1 text-base font-bold text-slate-900">${{ l.total_sba_balance|floatformat:"2g" }}</div>
-            <div class="text-[11px] font-mono text-red-700">${{ l.total_sba_monthly|floatformat:"2g" }}/mo</div>
+        <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold text-slate-600">SBA Loans ({{ l.sba_count }})</div>
+            <div class="mt-0.5 text-sm font-bold text-slate-900">${{ l.total_sba_balance|floatformat:"2g" }}</div>
+            <div class="text-[10px] font-mono text-red-700">${{ l.total_sba_monthly|floatformat:"2g" }}/mo</div>
         </div>
     {% endif %}
 </div>
 
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <!-- Sub-pills -->
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=medallion"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'medallion' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'medallion' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Medallion Loans ({{ l.medallion_count }})
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'vehicle' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'vehicle' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Vehicle Loans ({{ l.vehicle_count }})
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=sba"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition {% if loan_sub == 'sba' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'sba' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 SBA Loans ({{ l.sba_count }})
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub={{ loan_sub }}{% if lender_filter %}&lender={{ lender_filter|urlencode }}{% endif %}{% if not maturing_only %}&maturing=1{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if maturing_only %}border-amber-500 bg-amber-100 text-amber-900{% else %}border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold border transition {% if maturing_only %}border-amber-500 bg-amber-100 text-amber-900{% else %}border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
                 Maturity &le; 90d
             </a>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'csuite:dashboard' %}" class="flex items-center gap-1.5">
                 <input type="hidden" name="tab" value="loans">
                 <input type="hidden" name="sub" value="{{ loan_sub }}">
                 {% if maturing_only %}<input type="hidden" name="maturing" value="1">{% endif %}
-                <select name="lender" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <select name="lender" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs">
                     <option value="">All Lenders</option>
                     {% for lnd in loan_lenders %}
                         <option value="{{ lnd }}" {% if lender_filter == lnd %}selected{% endif %}>{{ lnd }}</option>
                     {% endfor %}
                 </select>
                 <input type="search" name="q" value="{{ query }}" placeholder="Search med / VIN / loan..."
-                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
-                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                       class="w-40 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                     Search
                 </button>
             </form>
 
             {% if can_edit %}
                 {% if loan_sub == 'medallion' %}
-                    <a href="{% url 'csuite:medallion_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                    <a href="{% url 'csuite:medallion_loan_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
                 {% elif loan_sub == 'vehicle' %}
-                    <a href="{% url 'csuite:vehicle_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                    <a href="{% url 'csuite:vehicle_loan_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
                 {% else %}
-                    <a href="{% url 'csuite:sba_loan_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
+                    <a href="{% url 'csuite:sba_loan_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add Loan</a>
                 {% endif %}
             {% endif %}
 

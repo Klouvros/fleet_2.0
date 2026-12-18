@@ -1,68 +1,73 @@
 {% load fleet_tables %}
 {% with k=accidents.kpis %}
-<!-- Top KPI Strip -->
-<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Accidents</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.total_accidents }}</div>
+<!-- Compact Clickable Accident Scorecards -->
+<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2">
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and not status_filter %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Accidents</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.total_accidents }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&status=CLAIM"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and status_filter == 'CLAIM' %}border-red-600 ring-2 ring-red-600 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-red-700 truncate">Open Claims</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-red-700">{{ k.open_claims }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&status=SETTLED"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and status_filter == 'SETTLED' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Settled</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.settled_count }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&status=NO_CLAIM"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and status_filter == 'NO_CLAIM' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-emerald-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">No Claim</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ k.no_claim_count }}</div>
+    </a>
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Claim Rate</div>
+        <div class="mt-0.5 text-lg font-bold font-mono leading-tight text-slate-900">{{ k.claim_rate_pct }}%</div>
     </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-red-700">Open Claims</div>
-        <div class="mt-1 text-2xl font-bold text-red-700">{{ k.open_claims }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Settled</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.settled_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">No Claim</div>
-        <div class="mt-1 text-2xl font-bold text-emerald-700">{{ k.no_claim_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Claim Rate</div>
-        <div class="mt-1 text-2xl font-bold font-mono text-slate-900">{{ k.claim_rate_pct }}%</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Unique Drivers</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.unique_drivers }}</div>
-    </div>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=worst_drivers&range={{ range_preset }}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'worst_drivers' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Unique Drivers</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.unique_drivers }}</div>
+    </a>
     <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents"
-       class="rounded-xl border p-3.5 shadow-sm {% if k.watch_list_new_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-800">Watch List New Acc</div>
-        <div class="mt-1 text-2xl font-bold text-amber-900">{{ k.watch_list_new_count }}</div>
+       class="block rounded-lg border px-3 py-2 shadow-sm transition hover:border-amber-400 hover:shadow {% if k.watch_list_new_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-amber-800 truncate">Watch List New Acc</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-amber-900">{{ k.watch_list_new_count }}</div>
     </a>
 </div>
 
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <!-- Controls Toolbar -->
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2">
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=summary&range={{ range_preset }}"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'summary' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Summary &amp; Breakdowns
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold {% if acc_sub == 'summary' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                Summary
             </a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=worst_drivers&range={{ range_preset }}"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'worst_drivers' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold {% if acc_sub == 'worst_drivers' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Worst Drivers
             </a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}"
-               class="px-3.5 py-1.5 rounded-lg text-xs font-semibold {% if acc_sub == 'log' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+               class="px-2.5 py-1 rounded-lg text-xs font-semibold {% if acc_sub == 'log' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
                 Accident Log ({{ k.total_accidents }})
             </a>
 
-            <span class="mx-1 text-slate-300">|</span>
+            <span class="mx-0.5 text-slate-300">|</span>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=90d"
-               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == '90d' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">Last 90d</a>
+               class="px-2 py-0.5 rounded text-[11px] font-semibold {% if range_preset == '90d' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">90d</a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=12m"
-               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == '12m' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">Last 12m</a>
+               class="px-2 py-0.5 rounded text-[11px] font-semibold {% if range_preset == '12m' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">12m</a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=ytd"
-               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == 'ytd' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">2026 YTD</a>
+               class="px-2 py-0.5 rounded text-[11px] font-semibold {% if range_preset == 'ytd' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">2026 YTD</a>
             <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub={{ acc_sub }}&range=all"
-               class="px-2.5 py-1 rounded text-xs font-semibold {% if range_preset == 'all' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">All Time</a>
+               class="px-2 py-0.5 rounded text-[11px] font-semibold {% if range_preset == 'all' %}bg-indigo-700 text-white{% else %}bg-slate-100 text-slate-600{% endif %}">All</a>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800"
+        <div class="flex flex-wrap items-center gap-1.5">
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800"
                   title="{% if bekmans_sync_status.last_synced_at %}Last mirrored: {{ bekmans_sync_status.last_synced_at|date:'M j, Y g:i A T' }}{% else %}Waiting for sync_pos.py mirror{% endif %}">
                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
                 Auto-synced from Bekman's ({{ bekmans_sync_status.bekmans_records|default:0 }})
@@ -73,15 +78,15 @@
                     <input type="hidden" name="next_tab" value="accidents">
                     <input type="hidden" name="next_sub" value="{{ acc_sub }}">
                     <button type="submit"
-                            class="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-900 hover:bg-emerald-100">
+                            class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-900 hover:bg-emerald-100">
                         Sync Now
                     </button>
                 </form>
-                <a href="{% url 'insurance:accident_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Log Accident</a>
-                <a href="{% url 'insurance:accidents_upload' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Upload CSV/XLSX</a>
+                <a href="{% url 'insurance:accident_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Log Accident</a>
+                <a href="{% url 'insurance:accidents_upload' %}" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Upload</a>
             {% endif %}
             <a href="{% url 'insurance:export_accidents' %}?range={{ range_preset }}&status={{ status_filter|urlencode }}"
-               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Export CSV
             </a>
         </div>

@@ -4,65 +4,60 @@
 {% block title %}TIF Payments · Fleet 2.0{% endblock %}
 
 {% block content %}
-<div class="w-full max-w-none space-y-6">
-    <!-- Header -->
-    <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-            <h1 class="text-2xl font-bold text-slate-900">TIF Payments</h1>
-            <p class="mt-0.5 text-sm text-slate-500">
-                NYC TLC Taxi Improvement Fund (TIF) WAV hack-up grants, 16-quarter operational payouts, live 750-trip pace tracker, Bank ACH posting, and annual revenue forecast.
-            </p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
+<div class="w-full max-w-none space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <h1 class="text-lg font-bold text-slate-900">TIF Payments</h1>
+        <div class="flex flex-wrap items-center gap-1.5">
             {% if can_write %}
                 <form method="post" action="{% url 'tif:sync_wavs' %}">
                     {% csrf_token %}
                     <button type="submit"
-                            class="px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                         Sync WAVs Now
                     </button>
                 </form>
                 <a href="{% url 'tif:dashboard' %}?tab=payments"
-                   class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
-                    Post Bank ACH Payments
+                   class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    Post Bank ACH
                 </a>
                 <a href="{% url 'tif:enrollment_create' %}"
-                   class="px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 transition">
-                    + Manual Entry
+                   class="px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 transition">
+                    + Manual
                 </a>
             {% endif %}
             {% if is_admin %}
                 <a href="{% url 'tif:import_workbook' %}"
-                   class="px-3.5 py-2 rounded-lg border border-indigo-300 bg-indigo-50 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 transition">
+                   class="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 transition">
                     Import Workbook (.xlsx)
                 </a>
             {% endif %}
             {% if can_manage_tif_settings %}
                 <a href="{% url 'tif_settings:tif_settings' %}"
-                   class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                   class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                     TIF Settings
                 </a>
             {% endif %}
         </div>
     </div>
 
-    <!-- Tab Navigation -->
+    <!-- Compact Tab Navigation -->
     <div class="border-b border-slate-200">
         <nav class="-mb-px flex flex-wrap gap-1" aria-label="TIF Payments Tabs">
             <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'tracker' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'tracker' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Tracker
             </a>
             <a href="{% url 'tif:dashboard' %}?tab=trips"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'trips' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'trips' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 750-Trip Pace
             </a>
             <a href="{% url 'tif:dashboard' %}?tab=payments"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'payments' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'payments' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Bank ACH Payments
             </a>
             <a href="{% url 'tif:dashboard' %}?tab=forecast&year={{ selected_year }}"
-               class="px-4 py-2.5 text-sm font-semibold border-b-2 transition {% if active_tab == 'forecast' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'forecast' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Forecast
             </a>
         </nav>
@@ -70,98 +65,82 @@
 
     {% comment %} ==================== TAB 1: TRACKER ==================== {% endcomment %}
     {% if active_tab == "tracker" %}
-        <!-- 4 KPI Cards -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <!-- 4 Compact Clickable Scorecards -->
+        <div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
             <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=pending_apps"
-               class="bg-white rounded-xl border p-4 shadow-sm hover:border-slate-400 transition {% if kpi_pending_apps > 0 %}border-amber-300 bg-amber-50/40{% else %}border-slate-200{% endif %}">
-                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Pending Applications</div>
-                <div class="mt-1 text-2xl font-bold {% if kpi_pending_apps > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">
-                    {{ kpi_pending_apps }}
+               class="block rounded-lg border px-3 py-2 shadow-sm transition {% if active_pill == 'pending_apps' %}border-amber-600 ring-2 ring-amber-600{% else %}hover:border-amber-400 hover:shadow{% endif %} {% if kpi_pending_apps > 0 %}border-amber-200 bg-amber-50/40{% else %}border-slate-200 bg-white{% endif %}">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider truncate">Pending Applications</div>
+                <div class="mt-0.5 flex items-baseline gap-2">
+                    <span class="text-lg font-bold leading-tight {% if kpi_pending_apps > 0 %}text-amber-700{% else %}text-slate-900{% endif %}">{{ kpi_pending_apps }}</span>
+                    <span class="text-[11px] text-slate-500 truncate">awaiting TLC app</span>
                 </div>
-                <div class="mt-0.5 text-xs text-slate-500">WAVs waiting to file TLC TIF app</div>
             </a>
 
             <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=hack_up_due"
-               class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-slate-400 transition">
-                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Hack-Ups Due</div>
-                <div class="mt-1 text-2xl font-bold font-mono text-slate-900">
-                    ${{ kpi_hack_ups_due_amount|floatformat:"0g" }}
+               class="block bg-white rounded-lg border px-3 py-2 shadow-sm transition {% if active_pill == 'hack_up_due' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 hover:border-slate-400 hover:shadow{% endif %}">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider truncate">Hack-Ups Due</div>
+                <div class="mt-0.5 flex items-baseline gap-2">
+                    <span class="text-lg font-bold font-mono leading-tight text-slate-900">${{ kpi_hack_ups_due_amount|floatformat:"0g" }}</span>
+                    <span class="text-[11px] text-slate-500 truncate">{{ kpi_hack_ups_due_count }} eligible</span>
                 </div>
-                <div class="mt-0.5 text-xs text-slate-500">{{ kpi_hack_ups_due_count }} eligible WAV{{ kpi_hack_ups_due_count|pluralize }} unpaid</div>
             </a>
 
             <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=missing_payment"
-               class="bg-white rounded-xl border p-4 shadow-sm hover:border-slate-400 transition {% if kpi_missing_payments > 0 %}border-red-300 bg-red-50/40{% else %}border-slate-200{% endif %}">
-                <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Missing Payments (&ge;{{ config.trip_threshold }} Trips)</div>
-                <div class="mt-1 text-2xl font-bold {% if kpi_missing_payments > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+               class="block rounded-lg border px-3 py-2 shadow-sm transition {% if active_pill == 'missing_payment' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if kpi_missing_payments > 0 %}border-red-200 bg-red-50/40{% else %}border-slate-200 bg-white{% endif %}">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider truncate">Missing Payments (&ge;{{ config.trip_threshold }})</div>
+                <div class="mt-0.5 text-lg font-bold leading-tight {% if kpi_missing_payments > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
                     {{ kpi_missing_payments }}
                 </div>
-                <div class="mt-0.5 text-xs text-slate-500">Qualified quarters overdue from TLC</div>
             </a>
 
             <a href="{% url 'tif:dashboard' %}?tab=forecast&year={{ selected_year }}"
-               class="bg-white rounded-xl border border-emerald-200 bg-emerald-50/30 p-4 shadow-sm hover:border-emerald-400 transition">
-                <div class="text-xs font-semibold text-emerald-700 uppercase tracking-wider">{{ selected_year }} TIF Income Estimate</div>
-                <div class="mt-1 text-2xl font-bold font-mono text-emerald-900">
-                    ${{ kpi_annual_forecast|floatformat:"0g" }}
+               class="block bg-emerald-50/30 rounded-lg border border-emerald-200 px-3 py-2 shadow-sm hover:border-emerald-400 hover:shadow transition">
+                <div class="text-[10px] font-semibold text-emerald-700 uppercase tracking-wider truncate">{{ selected_year }} TIF Income Estimate</div>
+                <div class="mt-0.5 flex items-baseline gap-2">
+                    <span class="text-lg font-bold font-mono leading-tight text-emerald-900">${{ kpi_annual_forecast|floatformat:"0g" }}</span>
+                    <span class="text-[11px] text-emerald-700 truncate">Forecast &rarr;</span>
                 </div>
-                <div class="mt-0.5 text-xs text-emerald-700">View Forecast &amp; Assumptions &rarr;</div>
             </a>
         </div>
 
-        <!-- Filter Bar -->
-        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
-            <form method="get" action="{% url 'tif:dashboard' %}" class="flex flex-wrap items-end gap-3">
+        <!-- Compact Filter Bar -->
+        <div class="bg-white rounded-xl border border-slate-200 p-2.5 shadow-sm space-y-2">
+            <form method="get" action="{% url 'tif:dashboard' %}" class="flex flex-wrap items-center gap-2">
                 <input type="hidden" name="tab" value="tracker">
-                <div>
-                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Year</label>
-                    <select name="year" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900">
-                        {% for yr in year_choices %}
-                            <option value="{{ yr }}" {% if yr == selected_year %}selected{% endif %}>{{ yr }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div>
-                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Status</label>
-                    <select name="status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
-                        <option value="">All Statuses</option>
-                        {% for val, label in status_choices %}
-                            <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div class="flex-1 min-w-[200px]">
-                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
-                    <input type="text" name="q" value="{{ q_search }}" placeholder="Medallion, VIN, model, notes..."
-                           class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
-                </div>
-                <div class="flex items-center gap-2">
-                    <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
-                    <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
-                    <a href="{{ tracker_export_url }}" class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50">Download CSV</a>
+                <select name="year" onchange="this.form.submit()" aria-label="Year" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900">
+                    {% for yr in year_choices %}
+                        <option value="{{ yr }}" {% if yr == selected_year %}selected{% endif %}>{{ yr }}</option>
+                    {% endfor %}
+                </select>
+                <select name="status" aria-label="Status" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900">
+                    <option value="">All Statuses</option>
+                    {% for val, label in status_choices %}
+                        <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                <input type="text" name="q" value="{{ q_search }}" placeholder="Medallion, VIN, model, notes..."
+                       class="flex-1 min-w-[180px] rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-900">
+                <div class="flex items-center gap-1.5">
+                    <button type="submit" class="px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">Filter</button>
+                    <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Reset</a>
+                    <a href="{{ tracker_export_url }}" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50">Download CSV</a>
                 </div>
             </form>
 
-            <!-- Quick Pills -->
-            <div class="flex flex-wrap gap-1.5 pt-1">
+            <!-- Quick Pills (non-scorecard secondary filters) -->
+            <div class="flex flex-wrap gap-1 pt-0.5">
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=all"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">All</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">All</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=needs_hack_up_date"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'needs_hack_up_date' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Needs TLC Hack-Up Date</a>
-                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=pending_apps"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'pending_apps' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Pending Apps</a>
-                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=hack_up_due"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'hack_up_due' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Hack-Up Due</a>
-                <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=missing_payment"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'missing_payment' %}bg-red-700 text-white border-red-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Missing Payment</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'needs_hack_up_date' %}bg-amber-600 text-white border-amber-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Needs TLC Hack-Up Date</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=short_trips"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'short_trips' %}bg-orange-600 text-white border-orange-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Short Trips</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'short_trips' %}bg-orange-600 text-white border-orange-600{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Short Trips</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=owner_direct"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'owner_direct' %}bg-indigo-700 text-white border-indigo-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Owner Direct ({{ owner_direct_count }})</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'owner_direct' %}bg-indigo-700 text-white border-indigo-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Owner Direct ({{ owner_direct_count }})</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=removed"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'removed' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Removed</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'removed' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Removed</a>
                 <a href="{% url 'tif:dashboard' %}?tab=tracker&year={{ selected_year }}&pill=expired"
-                   class="px-2.5 py-1 rounded-full text-xs font-semibold border transition {% if active_pill == 'expired' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Expired</a>
+                   class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition {% if active_pill == 'expired' %}bg-slate-700 text-white border-slate-700{% else %}bg-white text-slate-600 border-slate-200 hover:bg-slate-50{% endif %}">Expired</a>
             </div>
         </div>
 

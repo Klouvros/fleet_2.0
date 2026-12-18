@@ -1,70 +1,73 @@
 <div id="balances-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="space-y-2">
+     class="space-y-1.5">
     {% if kpis.is_min_owed_active %}
-        <div class="flex items-center justify-between text-xs text-slate-600 px-1">
+        <div class="flex items-center justify-between text-xs text-slate-600 px-0.5">
             <span>
                 Filtered by <strong>Min Owed {{ kpis.min_owed_label }}</strong> &mdash;
-                Showing <strong>{{ kpis.total_drivers }}</strong> of <strong>{{ kpis.total_unfiltered }}</strong> drivers
+                Showing {{ kpis.total_drivers }} of {{ kpis.total_unfiltered }} drivers
             </span>
         </div>
     {% endif %}
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <!-- 1. Open / Unpaid Drivers -->
-        <div class="rounded-xl border p-4 shadow-sm flex flex-col justify-between {% if kpis.unpaid_count > 0 %}bg-red-50/50 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
-            <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                Open / Unpaid Drivers
+    {% with wk=selected_sheet.week_date|date:'Y-m-d' %}
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        <!-- 1. All / Monday Exposure -->
+        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=all{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filters.status == 'all' or not filters.status %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                All ({{ kpis.total_drivers }})
             </div>
-            <div class="mt-2 text-3xl font-bold {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                {{ kpis.unpaid_count }}
-            </div>
-            <div class="mt-2 text-xs {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-                Open Balance: <span class="font-mono font-semibold">{{ kpis.open_balance_total_formatted }}</span>
-            </div>
-        </div>
-
-        <!-- 2. Paid Full -->
-        <div class="bg-white rounded-xl border border-yellow-300 p-4 shadow-sm flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-amber-800">
-                Paid Full
-            </div>
-            <div class="mt-2 flex items-baseline gap-1.5">
-                <span class="text-3xl font-bold text-slate-900">{{ kpis.paid_full_count }}</span>
-                <span class="text-sm text-slate-500">/ {{ kpis.total_drivers }}</span>
-            </div>
-            <div class="mt-2 text-xs text-slate-500">
-                Marked paid in full this week
-            </div>
-        </div>
-
-        <!-- 3. CC Is Covering -->
-        <div class="bg-white rounded-xl border border-emerald-200 p-4 shadow-sm flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-emerald-700">
-                CC Is Covering
-            </div>
-            <div class="mt-2 text-3xl font-bold text-emerald-700">
-                {{ kpis.cc_covering_count }}
-            </div>
-            <div class="mt-2 text-xs text-emerald-700">
-                Open CC exceeds Monday balance
-            </div>
-        </div>
-
-        <!-- 4. Total Monday Exposure -->
-        <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between">
-            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Total Monday Exposure
-            </div>
-            <div class="mt-2 text-3xl font-bold font-mono text-slate-900">
+            <div class="mt-0.5 text-lg font-bold font-mono leading-tight text-slate-900">
                 {{ kpis.total_monday_balance_formatted }}
             </div>
-            <div class="mt-2 text-xs text-slate-500">
-                {% if kpis.is_min_owed_active %}
-                    Showing {{ kpis.total_drivers }} of {{ kpis.total_unfiltered }} drivers
-                {% else %}
-                    {{ kpis.total_drivers }} driver{{ kpis.total_drivers|pluralize }} snapshotted
-                {% endif %}
+        </a>
+
+        <!-- 2. Unpaid / Open Drivers -->
+        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=open{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filters.status == 'open' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if kpis.unpaid_count > 0 %}bg-red-50/50 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
+                Unpaid / Open
             </div>
-        </div>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight {% if kpis.unpaid_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">{{ kpis.unpaid_count }}</span>
+                <span class="text-[11px] font-mono text-slate-600 truncate">{{ kpis.open_balance_total_formatted }}</span>
+            </div>
+        </a>
+
+        <!-- 3. Paid Full -->
+        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=paid_full{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filters.status == 'paid_full' %}border-amber-600 ring-2 ring-amber-600 bg-yellow-50/60{% else %}border-yellow-300 bg-white hover:border-yellow-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-amber-800 truncate">
+                Paid Full
+            </div>
+            <div class="mt-0.5 flex items-baseline gap-1">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpis.paid_full_count }}</span>
+                <span class="text-[11px] text-slate-500">/ {{ kpis.total_drivers }}</span>
+            </div>
+        </a>
+
+        <!-- 4. CC Is Covering -->
+        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=cc_covering{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filters.status == 'cc_covering' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-emerald-200 bg-white hover:border-emerald-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 truncate">
+                CC Covering
+            </div>
+            <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">
+                {{ kpis.cc_covering_count }}
+            </div>
+        </a>
+
+        <!-- 5. Not Covered by CC -->
+        <a href="{% url 'balances:dashboard' %}?week={{ wk }}&status=not_covered{% if min_owed_str %}&min_owed={{ min_owed_str }}{% endif %}{% if filters.query %}&q={{ filters.query|urlencode }}{% endif %}{% if filters.lease_type %}&lease_type={{ filters.lease_type }}{% endif %}"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filters.status == 'not_covered' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+                Not Covered by CC
+            </div>
+            <div class="mt-0.5 flex items-baseline gap-2">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpis.not_covered_count }}</span>
+                <span class="text-[11px] text-slate-500 truncate">{{ kpis.unpaid_not_covered_count }} unpaid</span>
+            </div>
+        </a>
     </div>
+    {% endwith %}
 </div>

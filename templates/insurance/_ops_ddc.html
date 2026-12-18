@@ -1,70 +1,60 @@
 {% load fleet_tables %}
 {% with k=ddc.kpis %}
-<div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Open DDCs</div>
-        <div class="mt-1 text-2xl font-bold text-amber-800">{{ k.open_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Receipt Only</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.receipt_only_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Message / No Answer</div>
-        <div class="mt-1 text-2xl font-bold text-slate-900">{{ k.contacted_no_answer_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Completed</div>
-        <div class="mt-1 text-2xl font-bold text-emerald-700">{{ k.completed_count }}</div>
-    </div>
-    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Left Fleet (Open)</div>
-        <div class="mt-1 text-2xl font-bold text-slate-600">{{ k.left_fleet_count }}</div>
-    </div>
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'open' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Open DDCs</div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-amber-800">{{ k.open_count }}</span>
+            {% if k.left_fleet_count > 0 %}<span class="text-[11px] text-slate-500 truncate">{{ k.left_fleet_count }} left fleet</span>{% endif %}
+        </div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=receipt_only{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'receipt_only' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Receipt Only</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.receipt_only_count }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=message_no_answer{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'message_no_answer' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Msg / No Answer</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.contacted_no_answer_count }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=does_not_drive{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'does_not_drive' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Does Not Drive</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-600">{{ k.does_not_drive_count }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=completed{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'completed' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Completed</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ k.completed_count }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if ddc.filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">All DDCs</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.total_count }}</div>
+    </a>
 </div>
 
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'open' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Open ({{ k.open_count }})
-            </a>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=receipt_only{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'receipt_only' %}bg-amber-600 text-white{% else %}bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
-                Receipt Only ({{ k.receipt_only_count }})
-            </a>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=message_no_answer{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'message_no_answer' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Msg / No Answer ({{ k.contacted_no_answer_count }})
-            </a>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=does_not_drive{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'does_not_drive' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Does Not Drive ({{ k.does_not_drive_count }})
-            </a>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=completed{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'completed' %}bg-emerald-700 text-white{% else %}bg-emerald-50 text-emerald-800 hover:bg-emerald-100{% endif %}">
-                Completed ({{ k.completed_count }})
-            </a>
-            <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-semibold {% if ddc.filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All ({{ k.total_count }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if ddc.filter_mode == 'open' %}Open{% elif ddc.filter_mode == 'receipt_only' %}Receipt Only{% elif ddc.filter_mode == 'message_no_answer' %}Msg / No Answer{% elif ddc.filter_mode == 'does_not_drive' %}Does Not Drive{% elif ddc.filter_mode == 'completed' %}Completed{% else %}All{% endif %}
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
                 <input type="hidden" name="tab" value="ddc">
                 <input type="hidden" name="filter" value="{{ ddc.filter_mode }}">
                 <input type="search" name="q" value="{{ query }}" placeholder="Search driver, hack, med..."
-                       class="w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs">
-                <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700">Search</button>
+                       class="w-48 rounded-lg border border-slate-300 px-2.5 py-1 text-xs">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Search</button>
             </form>
             {% if can_edit %}
-                <a href="{% url 'insurance:ddc_create' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add DDC Follow-Up</a>
+                <a href="{% url 'insurance:ddc_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Add DDC Follow-Up</a>
             {% endif %}
             <a href="{% url 'insurance:export_ddc' %}?filter={{ ddc.filter_mode }}&q={{ query|urlencode }}"
-               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Export CSV
             </a>
         </div>

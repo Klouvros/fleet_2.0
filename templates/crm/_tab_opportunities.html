@@ -1,75 +1,58 @@
 {% load fleet_tables %}
-<!-- Opportunities KPIs -->
-<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Open / Wait List</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-900">{{ opps_board.kpis.open_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Active leasing leads</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Follow-Up Due</div>
-        <div class="mt-1.5 text-2xl font-bold {% if opps_board.kpis.follow_up_due_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+<!-- Compact Clickable Opportunities Scorecards -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'open' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Open / Wait List</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ opps_board.kpis.open_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=follow_up_due{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'follow_up_due' %}border-red-600 ring-2 ring-red-600 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Follow-Up Due</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if opps_board.kpis.follow_up_due_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
             {{ opps_board.kpis.follow_up_due_count }}
         </div>
-        <div class="mt-1 text-xs text-slate-500">Due on or before today</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Closed Won</div>
-        <div class="mt-1.5 text-2xl font-bold text-emerald-700">{{ opps_board.kpis.closed_won_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Leases signed</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Closed Lost</div>
-        <div class="mt-1.5 text-2xl font-bold text-slate-600">{{ opps_board.kpis.closed_lost_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Did not lease</div>
-    </div>
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Unvalidated</div>
-        <div class="mt-1.5 text-2xl font-bold text-amber-700">{{ opps_board.kpis.unvalidated_count }}</div>
-        <div class="mt-1 text-xs text-slate-500">Closed Won pending validation</div>
-    </div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_won{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'closed_won' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/50{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Closed Won</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">{{ opps_board.kpis.closed_won_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_lost{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'closed_lost' %}border-slate-700 ring-2 ring-slate-700 bg-slate-100/70{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Closed Lost</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-600">{{ opps_board.kpis.closed_lost_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=unvalidated{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'unvalidated' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/60{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Unvalidated</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-amber-700">{{ opps_board.kpis.unvalidated_count }}</div>
+    </a>
+    <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">All Opportunities</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ opps_board.kpis.total_count }}</div>
+    </a>
 </div>
 
-<!-- Filter Pills + Table -->
+<!-- Search + Table -->
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-3.5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=open{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'open' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Open / Wait List ({{ opps_board.kpis.open_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=follow_up_due{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'follow_up_due' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Follow-Up Due ({{ opps_board.kpis.follow_up_due_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_won{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'closed_won' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Closed Won ({{ opps_board.kpis.closed_won_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=closed_lost{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'closed_lost' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Closed Lost ({{ opps_board.kpis.closed_lost_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=unvalidated{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'unvalidated' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Unvalidated ({{ opps_board.kpis.unvalidated_count }})
-            </a>
-            <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if filter_mode == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                All ({{ opps_board.kpis.total_count }})
-            </a>
+    <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-600">
+            {% if filter_mode == 'open' %}Open / Wait List{% elif filter_mode == 'follow_up_due' %}Follow-Up Due{% elif filter_mode == 'closed_won' %}Closed Won{% elif filter_mode == 'closed_lost' %}Closed Lost{% elif filter_mode == 'unvalidated' %}Unvalidated{% else %}All Opportunities{% endif %}
+            <span class="text-slate-400 font-normal">({{ opps_pg.total_count }})</span>
         </div>
 
-        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-2">
+        <form method="get" action="{% url 'crm:dashboard' %}" class="flex items-center gap-1.5">
             <input type="hidden" name="tab" value="opportunities">
             <input type="hidden" name="filter" value="{{ filter_mode }}">
             <input type="search"
                    name="q"
                    value="{{ query }}"
                    placeholder="Search driver, hack, med, phone..."
-                   class="w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                   class="w-60 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
             <button type="submit"
-                    class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">
+                    class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50">
                 Search
             </button>
         </form>

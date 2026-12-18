@@ -406,6 +406,23 @@ def get_dropdown_choices(category: str, *, include_current: str = "") -> list[tu
     return [(lbl, lbl) for lbl in labels]
 
 
+def _crm_return_group_info(marked: str | None) -> tuple[int, str]:
+    """Return canonical display order rank and section label for CRM case marked status."""
+    raw = (marked or "").strip()
+    low = raw.lower()
+    if low == "inventory":
+        return 0, "Inventory"
+    if low == "unavailable":
+        return 1, "Unavailable"
+    if low == "medallion returned":
+        return 2, "Medallion Returned"
+    if low == "new":
+        return 3, "New"
+    if low == "scheduled":
+        return 4, "Scheduled"
+    return 5, raw or "Other"
+
+
 def _build_cases_board_base(today: date) -> dict:
     cfg = CrmSettings.get_solo()
     alert_days = int(cfg.inventory_alert_days or 14)
@@ -443,6 +460,7 @@ def _build_cases_board_base(today: date) -> dict:
         is_sched = bool(marked_low == "scheduled" and c.return_date is None and c.lease_date is None)
         is_avail = bool((in_inv or is_sched) and up_low == "available" and c.lease_date is None)
         is_res = bool((in_inv or is_sched) and up_low == "reserved" and c.lease_date is None)
+        grp_rank, grp_label = _crm_return_group_info(c.marked)
 
         if in_inv:
             kpis["in_inventory_count"] += 1
@@ -472,6 +490,8 @@ def _build_cases_board_base(today: date) -> dict:
                 "vehicle_year": c.vehicle_year,
                 "vehicle_model": c.vehicle_model,
                 "marked": c.marked,
+                "return_group_rank": grp_rank,
+                "return_group": grp_label,
                 "return_date": c.return_date,
                 "return_datetime": c.return_datetime,
                 "validated": c.validated,
@@ -533,9 +553,29 @@ def build_cases_board(*, filter_mode: str = "inventory", query: str = "", as_of:
             or q_low in r["owner"].lower()
         ]
 
+    group_counts: dict[str, int] = {}
+    for r in filtered:
+        grp = r["return_group"]
+        group_counts[grp] = group_counts.get(grp, 0) + 1
+
+    rows_with_counts = [
+        dict(r, return_group_count=group_counts[r["return_group"]])
+        for r in filtered
+    ]
+    if mode in ("inventory", "available", "reserved"):
+        rows_with_counts.sort(
+            key=lambda r: (
+                r["return_group_rank"],
+                r["days_in_inventory"] is None,
+                r["days_in_inventory"] or 0,
+                -r["id"],
+            )
+        )
+
     return {
-        "rows": filtered,
+        "rows": rows_with_counts,
         "kpis": base["kpis"],
+        "group_counts": group_counts,
         "filter_mode": mode,
         "inventory_alert_days": base["inventory_alert_days"],
     }

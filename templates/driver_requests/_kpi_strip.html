@@ -1,59 +1,45 @@
 <div id="dr-kpi-strip"
      {% if oob %}hx-swap-oob="true"{% endif %}
-     class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+     class="grid grid-cols-2 lg:grid-cols-4 gap-2">
     <!-- 1. Open Requests -->
-    <div class="rounded-xl border p-4 shadow-sm {% if kpis.urgent_open_count > 0 %}bg-red-50/50 border-red-300{% elif kpis.open_count > 0 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %}">
+    <a href="{% url 'driver_requests:dashboard' %}?tab=open"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if active_tab == 'open' and not filters.urgency %}ring-2 ring-slate-900 border-slate-900{% else %}hover:border-slate-400 hover:shadow{% endif %} {% if kpis.urgent_open_count > 0 %}bg-red-50/50 border-red-200{% elif kpis.open_count > 0 %}bg-amber-50/60 border-amber-200{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %} truncate">
             Open Requests
         </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.urgent_open_count > 0 %}text-red-700{% elif kpis.open_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
             {{ kpis.open_count }}
         </div>
-        <div class="mt-1.5 text-xs text-slate-600">
-            Pending one or more checkoffs
-        </div>
-    </div>
+    </a>
 
     <!-- 2. Urgent Adds -->
-    <div class="rounded-xl border p-4 shadow-sm {% if kpis.urgent_open_count > 0 %}bg-red-50/60 border-red-300{% else %}bg-white border-emerald-200{% endif %}">
-        <div class="text-xs font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+    <a href="{% url 'driver_requests:dashboard' %}?tab=open&urgency=urgent"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if active_tab == 'open' and filters.urgency == 'urgent' %}ring-2 ring-red-600 border-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if kpis.urgent_open_count > 0 %}bg-red-50/60 border-red-200{% else %}bg-white border-emerald-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %} truncate">
             Urgent Adds
         </div>
-        <div class="mt-2 text-3xl font-bold {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
             {{ kpis.urgent_open_count }}
         </div>
-        <div class="mt-1.5 text-xs {% if kpis.urgent_open_count > 0 %}text-red-700{% else %}text-emerald-700{% endif %}">
-            {% if kpis.urgent_open_count > 0 %}
-                Drivers waiting to drive now
-            {% else %}
-                No urgent adds waiting
-            {% endif %}
-        </div>
-    </div>
+    </a>
 
     <!-- 3. Pending Rate Card / Curb -->
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
             Pending Rate Card / Curb
         </div>
-        <div class="mt-2 text-3xl font-bold text-slate-900">
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
             {{ kpis.pending_bekmans_curb_count }}
-        </div>
-        <div class="mt-1.5 text-xs text-slate-500">
-            Open rows missing Rate Card or Curb
         </div>
     </div>
 
     <!-- 4. Pending INS / Charged -->
-    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+    <div class="bg-white rounded-lg border border-slate-200 px-3 py-2 shadow-sm">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
             Pending INS / Charged
         </div>
-        <div class="mt-2 text-3xl font-bold text-slate-900">
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
             {{ kpis.pending_ins_charged_count }}
-        </div>
-        <div class="mt-1.5 text-xs text-slate-500">
-            Open rows missing INS or Charged
         </div>
     </div>
 </div>

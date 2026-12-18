@@ -1299,3 +1299,63 @@ def test_non_admin_without_contracts_module_gets_403_on_all_contract_endpoints(c
     assert client.post(reverse("contracts_remove_exemption", kwargs={"pos_owner_id": 502})).status_code == 403
     assert client.post(reverse("contracts_delete", kwargs={"contract_id": contract.id})).status_code == 403
     assert client.get(reverse("contracts_cleanup_export")).status_code == 403
+
+
+@pytest.mark.django_db
+def test_contracts_tracked_window_filters(client):
+    from apps.core.time_utils import eastern_today
+
+    ops_user = _create_staff_user("ops_contract_windows", "Operations", grant_contracts=True)
+    assert client.login(username=ops_user.username, password="testpassword123!")
+    today = eastern_today()
+
+    # Urgent: expiration within <= 15 days and non-auto-renewing
+    c_urgent = OwnerContract.objects.create(
+        pos_owner_id=601,
+        counterparty_name="Urgent Owner Corp",
+        counterparty_email="urgent@example.com",
+        effective_date=today - timedelta(days=355),
+        expiration_date=today + timedelta(days=10),
+        auto_renew=False,
+        notice_days=30,
+        auto_email_enabled=True,
+        updated_by=ops_user,
+    )
+    # Review: notice window active (urgent_limit < notice_cutoff_date <= review_limit)
+    c_review = OwnerContract.objects.create(
+        pos_owner_id=602,
+        counterparty_name="Review Owner Corp",
+        counterparty_email="review@example.com",
+        effective_date=today - timedelta(days=275),
+        expiration_date=today + timedelta(days=90),
+        notice_days=60,
+        auto_email_enabled=False,
+        updated_by=ops_user,
+    )
+    # Safe: well outside notice window
+    c_safe = OwnerContract.objects.create(
+        pos_owner_id=603,
+        counterparty_name="Safe Owner Corp",
+        counterparty_email="safe@example.com",
+        effective_date=today - timedelta(days=60),
+        expiration_date=today + timedelta(days=300),
+        notice_days=60,
+        auto_email_enabled=False,
+        updated_by=ops_user,
+    )
+
+    resp_urgent = client.get(reverse("contracts_dashboard"), {"tab": "tracked", "window": "urgent"})
+    assert resp_urgent.status_code == 200
+    assert [r["contract"].id for r in resp_urgent.context["contract_rows"]] == [c_urgent.id]
+
+    resp_review = client.get(reverse("contracts_dashboard"), {"tab": "tracked", "window": "review"})
+    assert resp_review.status_code == 200
+    assert [r["contract"].id for r in resp_review.context["contract_rows"]] == [c_review.id]
+
+    resp_auto = client.get(reverse("contracts_dashboard"), {"tab": "tracked", "window": "auto_email"})
+    assert resp_auto.status_code == 200
+    assert [r["contract"].id for r in resp_auto.context["contract_rows"]] == [c_urgent.id]
+
+    resp_all = client.get(reverse("contracts_dashboard"), {"tab": "tracked"})
+    assert resp_all.status_code == 200
+    assert {r["contract"].id for r in resp_all.context["contract_rows"]} == {c_urgent.id, c_review.id, c_safe.id}
