@@ -52,6 +52,7 @@ from apps.csuite.models import (
 from apps.csuite.services import (
     compute_csuite_snapshot,
     compute_distribution_over_reg,
+    compute_medallion_lease_breakdown,
     compute_medallion_loan_snapshot,
     compute_sba_loan_snapshot,
     compute_vehicle_loan_snapshot,
@@ -283,31 +284,52 @@ def test_excel_finance_math_and_loan_snapshots_match_within_five_cents(seeded_po
 def test_distribution_over_reg_cap_table_and_base_lease_identity():
     base = Decimal("600.00")
 
-    # Branch 1: no lender & monthly_distribution > base -> dist - base
-    assert compute_distribution_over_reg(
-        monthly_distribution=Decimal("1000.00"),
-        lender="",
-        loan_payment=Decimal("0.00"),
-        base_lease_rate=base,
-    ) == Decimal("400.00")
+    # 1. Truth-table verification for compute_medallion_lease_breakdown (Option A)
+    cases = [
+        # (dist, loan, exclude, exp_cash, exp_loan_base, exp_loan_over, exp_base_cash, exp_excess_cash, exp_over_reg, exp_op_cost)
+        (Decimal("1000.00"), Decimal("0.00"), False, Decimal("1000.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00"), Decimal("-400.00"), Decimal("400.00"), Decimal("-600.00")),
+        (Decimal("600.00"), Decimal("0.00"), False, Decimal("600.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00")),
+        (Decimal("0.00"), Decimal("0.00"), False, Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00")),
+        (Decimal("450.00"), Decimal("0.00"), False, Decimal("450.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-450.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-450.00")),
+        (Decimal("1400.00"), Decimal("-1000.00"), False, Decimal("1400.00"), Decimal("-600.00"), Decimal("-400.00"), Decimal("0.00"), Decimal("-400.00"), Decimal("400.00"), Decimal("-600.00")),
+        (Decimal("1000.00"), Decimal("-1000.00"), False, Decimal("1000.00"), Decimal("-600.00"), Decimal("-400.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00")),
+        (Decimal("600.00"), Decimal("-1200.00"), False, Decimal("1200.00"), Decimal("-600.00"), Decimal("-600.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00")),
+        (Decimal("1000.00"), Decimal("-300.00"), False, Decimal("1000.00"), Decimal("-300.00"), Decimal("0.00"), Decimal("-300.00"), Decimal("-400.00"), Decimal("400.00"), Decimal("-600.00")),
+        (Decimal("600.00"), Decimal("-300.00"), False, Decimal("600.00"), Decimal("-300.00"), Decimal("0.00"), Decimal("-300.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-600.00")),
+        (Decimal("900.00"), Decimal("0.00"), True, Decimal("900.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-900.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-900.00")),
+        (Decimal("1400.00"), Decimal("-1000.00"), True, Decimal("1400.00"), Decimal("-1000.00"), Decimal("0.00"), Decimal("-400.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-1400.00")),
+    ]
+    for dist_v, loan_v, excl, exp_cash, exp_lb, exp_lob, exp_bc, exp_ec, exp_or, exp_op in cases:
+        bd = compute_medallion_lease_breakdown(
+            monthly_distribution=dist_v,
+            loan_payment=loan_v,
+            base_lease_rate=base,
+            exclude_from_excess=excl,
+        )
+        assert bd["cash_outflow_monthly"] == exp_cash
+        assert bd["loan_base_portion_monthly"] == exp_lb
+        assert bd["loan_over_base_monthly"] == exp_lob
+        assert bd["base_lease_cash_monthly"] == exp_bc
+        assert bd["excess_lease_cash_monthly"] == exp_ec
+        assert bd["over_reg"] == exp_or
+        assert bd["operating_lease_cost_monthly"] == exp_op
+        # Cash identity: loan + base_lease_cash + excess_lease_cash == -cash_outflow
+        assert bd["loan_payment_monthly"] + bd["base_lease_cash_monthly"] + bd["excess_lease_cash_monthly"] == -bd["cash_outflow_monthly"]
+        # Operating Net Profit identity: -cash_outflow - excess_lease_cash - loan_over_base == operating_lease_cost
+        assert -bd["cash_outflow_monthly"] - bd["excess_lease_cash_monthly"] - bd["loan_over_base_monthly"] == bd["operating_lease_cost_monthly"]
+        assert compute_distribution_over_reg(
+            monthly_distribution=dist_v,
+            loan_payment=loan_v,
+            base_lease_rate=base,
+            exclude_from_excess=excl,
+        ) == exp_or
 
-    # Branch 2: lender present (MOD) & loan_payment == 0 -> dist - base
-    assert compute_distribution_over_reg(
-        monthly_distribution=Decimal("900.00"),
-        lender="MOD",
-        loan_payment=Decimal("0.00"),
-        base_lease_rate=base,
-    ) == Decimal("300.00")
-
-    # Branch 3: lender & loan_payment < 0 -> dist + loan_payment
-    assert compute_distribution_over_reg(
-        monthly_distribution=Decimal("1500.00"),
-        lender="Alma Bank",
-        loan_payment=Decimal("-1024.21"),
-        base_lease_rate=base,
-    ) == Decimal("475.79")
-
-    # Seed 3 medallions to verify exact Excess Lease & Base Lease accounting identity
+    # 2. Seed 5 medallions:
+    # - 1A11: Exec, dist=$1,400, loan=-$1,000 -> over_reg=$400, loan>base=-$400, base_cash=$0, op=-$600
+    # - 2B22: Exec, dist=$1,000, loan=$0, lender_override="MOD" -> over_reg=$400, base_cash=-$600, op=-$600
+    # - 3C33: 100% Public (auto-excluded), dist=$900, loan=$0 -> over_reg=$0, base_cash=-$900, op=-$900
+    # - 4D44: Mixed 50/50 Public+Exec (NOT auto-excluded), dist=$1,000, loan=$0 -> over_reg=$400, base_cash=-$600, op=-$600
+    # - 5E55: Exec, dist=$0 (auto-synced), loan=$0 -> over_reg=$0, base_cash=$0, op=$0
     MedallionLoan.objects.create(
         medallion_no="1A11",
         lender="Alma Bank",
@@ -319,29 +341,52 @@ def test_distribution_over_reg_cap_table_and_base_lease_identity():
     )
     MedallionDistribution.objects.create(medallion_no="1A11", monthly_distribution=Decimal("1400.00"))
     MedallionDistribution.objects.create(medallion_no="2B22", monthly_distribution=Decimal("1000.00"), lender_override="MOD")
-    MedallionDistribution.objects.create(medallion_no="3C33", monthly_distribution=Decimal("600.00"))
+    MedallionDistribution.objects.create(medallion_no="3C33", monthly_distribution=Decimal("900.00"))
+    MedallionDistribution.objects.create(medallion_no="4D44", monthly_distribution=Decimal("1000.00"))
+    MedallionDistribution.objects.create(medallion_no="5E55", monthly_distribution=Decimal("0.00"))
 
     MedallionOwnership.objects.create(medallion_no="1A11", owner="Billy M", shares=Decimal("1.0000"))
     MedallionOwnership.objects.create(medallion_no="2B22", owner="Tony G", shares=Decimal("1.0000"))
     MedallionOwnership.objects.create(medallion_no="3C33", owner="Public", shares=Decimal("1.0000"))
+    MedallionOwnership.objects.create(medallion_no="4D44", owner="Public", shares=Decimal("0.5000"))
+    MedallionOwnership.objects.create(medallion_no="4D44", owner="Billy M", shares=Decimal("0.5000"))
+    MedallionOwnership.objects.create(medallion_no="5E55", owner="Billy M", shares=Decimal("1.0000"))
 
     snap = compute_csuite_snapshot(as_of=date(2026, 6, 1))
     d = snap["distributions"]
     l = snap["loans"]
     o = snap["ownership"]
+    by_med = {r["medallion_no"]: r for r in d["rows"]}
 
-    # Over Reg: 1A11 = 1400 + (-1000) = 400; 2B22 = 1000 - 600 = 400; 3C33 = 600 - 600 = 0 -> Total 800
-    assert d["total_over_reg_monthly"] == Decimal("800.00")
-    assert d["excess_lease_monthly"] == Decimal("-800.00")
-    # Accounting identity: excess_lease + base_lease_3rd_party + total_med_loans == -total_dist
+    assert by_med["3C33"]["is_all_public"] is True
+    assert by_med["3C33"]["is_excluded"] is True
+    assert by_med["3C33"]["over_reg"] == Decimal("0.00")
+    assert by_med["3C33"]["base_lease_cash_monthly"] == Decimal("-900.00")
+
+    assert by_med["4D44"]["is_all_public"] is False
+    assert by_med["4D44"]["is_excluded"] is False
+    assert by_med["4D44"]["over_reg"] == Decimal("400.00")
+
+    assert by_med["5E55"]["over_reg"] == Decimal("0.00")
+    assert by_med["5E55"]["base_lease_cash_monthly"] == Decimal("0.00")
+
+    # Over Reg: 1A11 (400) + 2B22 (400) + 4D44 (400) = 1200
+    assert d["total_over_reg_monthly"] == Decimal("1200.00")
+    assert d["excess_lease_monthly"] == Decimal("-1200.00")
+    # Base Lease / 3rd Party: 2B22 (-600) + 3C33 (-900) + 4D44 (-600) = -2100
+    assert d["base_lease_third_party_monthly"] == Decimal("-2100.00")
+    assert d["total_active_loan_over_base_monthly"] == Decimal("-400.00")
+    assert d["total_operating_lease_cost_monthly"] == Decimal("-2700.00")  # -600*3 (1A11,2B22,4D44) - 900 (3C33)
+    # Cash accounting identity: excess_lease + base_lease_3rd_party + total_active_med_loans == -total_cash_outflow
     assert (
         d["excess_lease_monthly"]
         + d["base_lease_third_party_monthly"]
-        + l["total_medallion_monthly"]
-        == -d["total_monthly"]
+        + d["total_active_loan_monthly"]
+        == -d["total_cash_outflow_monthly"]
     )
-    assert o["exec_medallions"] == Decimal("2.00")
-    assert o["public_monthly"] == Decimal("600.00")
+    assert l["total_medallion_monthly"] == Decimal("-1000.00")
+    assert o["exec_medallions"] == Decimal("3.50")
+    assert o["public_monthly"] == Decimal("1400.00")
 
 
 @pytest.mark.django_db
@@ -3622,29 +3667,32 @@ def test_operating_debt_service_vs_personal_medallion_loans_economic_separation(
     assert loans["total_medallion_monthly"] == Decimal("-1800.00")
     assert loans["total_debt_monthly"] == Decimal("-3300.00")
 
-    # 2. Zero false variance alert
+    # 2. Zero false variance alert & Base-Lease-anchored per-medallion split
     b = snap["budget"]
+    d = snap["distributions"]
     assert b["has_loan_pnl_variance"] is False
     assert b["operating_loans_annual"] == Decimal("-18000.00")
     assert b["medallion_loans_annual"] == Decimal("-21600.00")
-    # 2 distinct loaned active medallions (1A01 + 2B02; 9Z99 departed) -> 2 * 600 * 12 = -$14,400 base lease
+    # Loan Base Lease portions: 1A01 (-$600/mo) + 2B02 (-$300/mo) = -$900/mo = -$10,800/yr
+    # Departed 9Z99 (-$500/mo) contributes $0 to Base Lease and 100% (-$6,000/yr) to Over Base
     assert b["loaned_active_medallion_count"] == 2
-    assert b["medallion_loan_base_lease_annual"] == Decimal("-14400.00")
-    # Over base = -21,600 - (-14,400) = -$7,200 (added back to Net Profit)
-    assert b["medallion_loan_over_base_annual"] == Decimal("-7200.00")
-    assert b["medallion_loan_over_base_profit_add"] == Decimal("7200.00")
+    assert b["medallion_loan_base_lease_annual"] == Decimal("-10800.00")
+    # Over base = -21,600 - (-10,800) = -$10,800 (-$400*12 from 1A01 + -$500*12 from departed 9Z99)
+    assert b["medallion_loan_over_base_annual"] == Decimal("-10800.00")
+    assert b["medallion_loan_over_base_profit_add"] == Decimal("10800.00")
 
-    # 3. Verify exact economic Net Profit:
-    # Over Reg: 1A01 = 1400 + (-1000) = 400; 2B02 = 1000 + (-300) = 700; 3C03 = 600 - 600 = 0 -> Total = 1100/mo (-13,200/yr excess lease)
-    # Base Lease 3rd party: -600 (Public) + (-(3000 - 600 + (-1800)) - (-1100)) = -600 + (-600 + 1100) = -100/mo (-1,200/yr)
-    # Wait: base_lease_3rd_party (-$1,200) + medallion_loan_base_lease (-$14,400) = -$15,600/yr = -$1,300/mo!
-    # Check: 1A01 (-$600) + 2B02 (-$600) + 3C03 (-$600) ... wait 2B02 loan is -$300, over_reg is +$700 (which includes $300 loan shortfall vs base + $400 above $1000? No: $1000 - $300 = $700; remaining $300 in base_lease = $600 - $300 = +$300, wait: 1A01 puts $0 into base_lease_3rd_party, 2B02 puts -(1000 - 300) - (-700) = 0, wait:
-    # Total dist = 3000; public = 600; total_med_loan = -1800 (includes -500 departed!).
-    # So total_dist - public + total_med_loan = 2400 - 1800 = 600 -> -600 - (-1100) = +500 -> -600 + 500 = -100/mo (-1200/yr) because departed loan -$500/mo was inside total_med_loan!
-    # And medallion_loan_base_lease (-14,400) + base_lease (-1,200) = -15,600/yr (-1,300/mo = -600*3 + +500 departed!).
-    # Crucially: Gross Income ($120,000) - Operating Loans ($18,000) - Base Lease ($1,200) - Medallion Loan Base ($14,400) = $86,400!
-    assert snap["summary"]["excess_cash_flow_yearly"] == Decimal("66000.00")  # 120000 - 18000 - 21600 - 13200 - 1200
-    assert snap["summary"]["current_net_profit"] == Decimal("86400.00")
+    # 3. Verify exact economic Net Profit (Base-Lease anchored):
+    # - 1A01 (dist $1,400, loan -$1,000): loan_base=-$600, loan>base=-$400, base_cash=$0, excess=-$400
+    # - 2B02 (dist $1,000, loan -$300): loan_base=-$300, loan>base=$0, base_cash=-$300, excess=-$400
+    # - 3C03 (dist $600, Public auto-excl): loan_base=$0, base_cash=-$600, excess=$0
+    # - 9Z99 (departed, loan -$500): loan_base=$0, loan>base=-$500, base_cash=$0 (no leak!), excess=$0
+    assert d["base_lease_third_party_monthly"] == Decimal("-900.00")   # -$10,800/yr
+    assert d["excess_lease_monthly"] == Decimal("-800.00")             # -$9,600/yr
+    assert d["departed_loan_monthly"] == Decimal("-500.00")
+    # FCF = 120,000 - 18,000 (Op Loans) - 21,600 (Med Loans) - 9,600 (Excess) - 10,800 (Base Lease) = $60,000
+    # Net Profit = 120,000 - 18,000 (Op Loans) - 3 * 600 * 12 (3 active medallions @ Base Lease) = $80,400
+    assert snap["summary"]["excess_cash_flow_yearly"] == Decimal("60000.00")
+    assert snap["summary"]["current_net_profit"] == Decimal("80400.00")
 
     # Growth tab per-car identity still exact
     g = snap["growth"]
@@ -3770,6 +3818,147 @@ def test_operating_debt_service_vs_personal_medallion_loans_economic_separation(
     assert RecurringLineItem.objects.get(account="Vehicle Loans").category == "Operating Debt Service"
     assert RecurringLineItem.objects.get(account="SBA Loan").category == "Operating Debt Service"
     assert RecurringLineItem.objects.get(account="Alma Bank").category == "Owner Medallion Loans"
+
+
+@pytest.mark.django_db
+def test_distribution_exclude_toggle_rbac_public_auto_and_per_medallion_cash_outflow(
+    client, seeded_pos_mirror
+):
+    """
+    Verify:
+    1. Public ownership auto-excludes medallions > $600/mo from Excess Lease.
+    2. Manual exclude_from_excess toggle route is RBAC-gated (READ_ONLY -> 403, EDIT -> 302 + AuditLog + cache bump).
+    3. Toggling exclude_from_excess flips Excess Lease -> Base/3rd-Party Lease and updates Net Profit.
+    4. Distribution filters, CSV export columns, and Per-Medallion Weekly P&L actual cash outflow max(D, |L|).
+    """
+    cfg = CsuiteSettings.get_solo()
+    cfg.base_lease_rate_monthly = Decimal("600.00")
+    cfg.use_live_weekly_baselines = False
+    cfg.link_live_tif_forecast = False
+    cfg.save()
+
+    d_exec = MedallionDistribution.objects.create(
+        medallion_no="1E01", corporation="Exec Corp", monthly_distribution=Decimal("1000.00")
+    )
+    d_loan = MedallionDistribution.objects.create(
+        medallion_no="2L02", corporation="Loan Corp", monthly_distribution=Decimal("600.00")
+    )
+    MedallionDistribution.objects.create(
+        medallion_no="3P03", corporation="Public Corp", monthly_distribution=Decimal("900.00")
+    )
+
+    MedallionOwnership.objects.create(medallion_no="1E01", owner="Billy M", shares=Decimal("1.0000"))
+    MedallionOwnership.objects.create(medallion_no="2L02", owner="Billy M", shares=Decimal("1.0000"))
+    MedallionOwnership.objects.create(medallion_no="3P03", owner="Public", shares=Decimal("1.0000"))
+
+    MedallionLoan.objects.create(
+        medallion_no="2L02",
+        lender="Alma Bank",
+        loan_number="L-2L02",
+        initial_note=Decimal("120000.00"),
+        term_length=60,
+        origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-1200.00"),
+        note_a_interest_rate=Decimal("0.04000"),
+    )
+
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Lease Income", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_MONTHLY, monthly_amount=Decimal("10000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Alma Bank", category="Owner Medallion Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER, linked_lender="Alma Bank",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=30, account="Excess Lease", category="Excess Medallion Lease over Base",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=40, account="Base Lease", category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_BASE_LEASE,
+    )
+
+    as_of_wed = date(2026, 12, 16)
+    snap_before = compute_csuite_snapshot(as_of=as_of_wed)
+    assert snap_before["distributions"]["excess_lease_monthly"] == Decimal("-400.00")
+    assert snap_before["distributions"]["base_lease_third_party_monthly"] == Decimal("-1500.00")
+    assert snap_before["budget"]["medallion_loan_over_base_annual"] == Decimal("-7200.00")
+    # Net profit = 120000 - (600 [1E01] + 600 [2L02] + 900 [3P03])*12 = 120000 - 25200 = 94800
+    assert snap_before["summary"]["current_net_profit"] == Decimal("94800.00")
+
+    fin_ro = _make_user("cs_dist_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    fin_edit = _make_user("cs_dist_edit", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT)
+
+    toggle_url = reverse("csuite:distribution_toggle_exclude", args=[d_exec.pk])
+
+    # READ_ONLY blocked with 403
+    client.force_login(fin_ro)
+    ro_resp = client.post(toggle_url)
+    assert ro_resp.status_code == 403
+    d_exec.refresh_from_db()
+    assert d_exec.exclude_from_excess is False
+
+    # READ_ONLY cannot see toggle buttons in UI
+    dist_html_ro = client.get(
+        reverse("csuite:dashboard"), {"tab": "ownership", "sub": "distributions"}
+    ).content.decode("utf-8")
+    assert "Public (Auto)" in dist_html_ro
+    assert toggle_url not in dist_html_ro
+
+    # EDIT can toggle exclude_from_excess with AuditLog + cache version bump
+    client.force_login(fin_edit)
+    ver_before = get_cache_version(CACHE_NS_CSUITE)
+    edit_resp = client.post(toggle_url, {"dist_filter": "excess"})
+    assert edit_resp.status_code == 302
+    assert "dist_filter=excess" in edit_resp.url
+    d_exec.refresh_from_db()
+    assert d_exec.exclude_from_excess is True
+    assert get_cache_version(CACHE_NS_CSUITE) > ver_before
+    assert AuditLog.objects.filter(
+        module="csuite",
+        action="CSUITE_DISTRIBUTION_TOGGLE_EXCLUDE",
+        record_id=str(d_exec.pk),
+    ).exists()
+
+    snap_after = compute_csuite_snapshot(as_of=as_of_wed)
+    assert snap_after["distributions"]["excess_lease_monthly"] == Decimal("0.00")
+    assert snap_after["distributions"]["base_lease_third_party_monthly"] == Decimal("-1900.00")
+    # Net profit drops by $400/mo ($4,800/yr) because 1E01 is now treated as 3rd-party cost
+    assert snap_after["summary"]["current_net_profit"] == Decimal("90000.00")
+
+    # Filter pills & CSV export
+    excl_html = client.get(
+        reverse("csuite:dashboard"), {"tab": "ownership", "sub": "distributions", "dist_filter": "excluded"}
+    ).content.decode("utf-8")
+    assert "1E01" in excl_html
+    assert "3P03" in excl_html
+    assert "2L02" not in excl_html
+
+    csv_resp = client.get(reverse("csuite:export_ownership"), {"sub": "distributions"})
+    csv_text = csv_resp.content.decode("utf-8")
+    assert "Base / 3rd-Party Lease,Loan > Base,Excess Lease (Over Reg),Operating Lease Cost,Exclusion" in csv_text
+    assert "Excluded (Manual)" in csv_text
+    assert "Public (Auto)" in csv_text
+
+    # Per-Medallion Weekly P&L uses actual cash outflow max(D, |L|) = $1,200/mo for 2L02
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount
+            ) VALUES
+                (99001, '2026-12-10', '2L02', 'H2', 'D2', -1000.00, 2500.00, 900.00, 0.00, 0.00, 0.00);
+            """
+        )
+    seeded_pos_mirror.commit()
+    mp = compute_per_medallion_weekly_pnl(week_end=date(2026, 12, 13), as_of=as_of_wed, snapshot=snap_after)
+    row_2l02 = next(r for r in mp["rows"] if r["medallion_no"] == "2L02")
+    # -1200 * 12 / 52 = -276.92 (instead of -600 * 12 / 52 = -138.46)
+    assert row_2l02["medallion_lease"] == Decimal("-276.92")
 
 
 

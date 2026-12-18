@@ -474,9 +474,18 @@ class MedallionDistributionForm(_StyledModelForm):
             "corporation",
             "monthly_distribution",
             "lender_override",
+            "exclude_from_excess",
             "is_active",
             "notes",
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["exclude_from_excess"].label = "Exclude from Excess Lease"
+        self.fields["exclude_from_excess"].help_text = (
+            "Treat the entire distribution as a true Base / 3rd-Party operating lease cost "
+            "(no Excess Lease or Loan-Over-Base add-back). 100% Public medallions are excluded automatically."
+        )
 
     def save(self, commit=True):
         obj = super().save(commit=False)

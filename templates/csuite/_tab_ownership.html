@@ -1,3 +1,4 @@
+{% load fleet_tables %}
 {% with d=snapshot.distributions o=snapshot.ownership %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
     <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -28,6 +29,7 @@
                 <input type="hidden" name="tab" value="ownership">
                 <input type="hidden" name="sub" value="{{ ownership_sub }}">
                 {% if owner_filter %}<input type="hidden" name="owner" value="{{ owner_filter }}">{% endif %}
+                {% if ownership_sub == 'distributions' and dist_filter and dist_filter != 'all' %}<input type="hidden" name="dist_filter" value="{{ dist_filter }}">{% endif %}
                 <input type="search" name="q" value="{{ query }}" placeholder="Search owner / med / corp..."
                        class="w-40 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
                 <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
@@ -84,15 +86,45 @@
                 </tbody>
             </table>
         {% elif ownership_sub == 'distributions' %}
-            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
+            <div class="px-4 py-2 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=distributions&dist_filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if dist_filter == 'all' or not dist_filter %}bg-slate-900 text-white{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-100{% endif %}">
+                        All ({{ dist_filter_counts.all|default:d.count }})
+                    </a>
+                    <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=distributions&dist_filter=excess{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if dist_filter == 'excess' %}bg-amber-600 text-white{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-100{% endif %}">
+                        Excess &gt; $0 ({{ dist_filter_counts.excess|default:0 }})
+                    </a>
+                    <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=distributions&dist_filter=loaned{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if dist_filter == 'loaned' %}bg-slate-900 text-white{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-100{% endif %}">
+                        Loaned ({{ dist_filter_counts.loaned|default:0 }})
+                    </a>
+                    <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=distributions&dist_filter=excluded{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if dist_filter == 'excluded' %}bg-slate-900 text-white{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-100{% endif %}">
+                        Excluded ({{ dist_filter_counts.excluded|default:0 }})
+                    </a>
+                    <a href="{% url 'csuite:dashboard' %}?tab=ownership&sub=distributions&dist_filter=public{% if query %}&q={{ query|urlencode }}{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if dist_filter == 'public' %}bg-indigo-700 text-white{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-100{% endif %}">
+                        Public Auto ({{ dist_filter_counts.public|default:0 }})
+                    </a>
+                </div>
+                <div class="text-xs text-slate-600">
+                    Anchored to <strong>${{ d.base_lease_rate_monthly|floatformat:"0g" }}/mo Base Lease</strong> unless excluded (100% Public medallions auto-excluded).
+                </div>
+            </div>
+            <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
-                        <th class="px-4 py-2.5">Medallion</th>
-                        <th class="px-4 py-2.5">Corporation</th>
-                        <th class="px-4 py-2.5 text-right">Monthly Distribution</th>
-                        <th class="px-4 py-2.5">Lender</th>
-                        <th class="px-4 py-2.5 text-right">Loan Payment</th>
-                        <th class="px-4 py-2.5 text-right">Over Reg</th>
+                        {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5" %}
+                        {% sort_th "Corporation" "corporation" th_class="px-4 py-2.5" %}
+                        {% sort_th "Monthly Dist" "monthly_dist" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Lender" "lender" th_class="px-4 py-2.5" %}
+                        {% sort_th "Loan Pmt" "loan_pmt" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Base / 3rd-Party" "base_lease" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Loan > Base" "loan_over_base" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Excess (Cash)" "over_reg" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Rule" "rule" th_class="px-4 py-2.5" %}
                         {% if can_edit %}<th class="px-4 py-2.5 text-right">Actions</th>{% endif %}
                     </tr>
                 </thead>
@@ -104,7 +136,31 @@
                             <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.monthly_distribution|floatformat:"2g" }}</td>
                             <td class="px-4 py-2.5 text-xs text-slate-700">{{ row.lender|default:"-" }}</td>
                             <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.loan_payment|floatformat:"2g" }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold {% if row.over_reg > 0 %}text-amber-700{% else %}text-slate-600{% endif %}">${{ row.over_reg|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-700">${{ row.base_lease_cash_monthly|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs {% if row.loan_over_base_monthly < 0 %}text-indigo-700 font-semibold{% else %}text-slate-500{% endif %}">${{ row.loan_over_base_monthly|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold {% if row.over_reg > 0 %}text-amber-700{% else %}text-slate-500{% endif %}">${{ row.over_reg|floatformat:"2g" }}</td>
+                            <td class="px-4 py-2.5 whitespace-nowrap">
+                                <div class="inline-flex items-center gap-1.5">
+                                    {% if row.is_all_public %}
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200">Public (Auto)</span>
+                                    {% elif row.exclude_from_excess %}
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">Excluded</span>
+                                    {% else %}
+                                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">Base Lease</span>
+                                    {% endif %}
+                                    {% if can_edit and not row.is_all_public %}
+                                        <form method="post" action="{% url 'csuite:distribution_toggle_exclude' row.id %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="dist_filter" value="{{ dist_filter }}">
+                                            <input type="hidden" name="q" value="{{ query }}">
+                                            <button type="submit"
+                                                    class="px-2 py-0.5 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition">
+                                                {% if row.exclude_from_excess %}Include{% else %}Exclude{% endif %}
+                                            </button>
+                                        </form>
+                                    {% endif %}
+                                </div>
+                            </td>
                             {% if can_edit %}
                                 <td class="px-4 py-2.5 text-right whitespace-nowrap">
                                     <a href="{% url 'csuite:distribution_edit' row.id %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100">Edit</a>
@@ -112,16 +168,24 @@
                             {% endif %}
                         </tr>
                     {% empty %}
-                        <tr><td colspan="{% if can_edit %}7{% else %}6{% endif %}" class="px-5 py-8 text-center text-slate-500">No distribution rows found.</td></tr>
+                        <tr><td colspan="{% if can_edit %}10{% else %}9{% endif %}" class="px-5 py-8 text-center text-slate-500">No distribution rows found.</td></tr>
                     {% endfor %}
                 </tbody>
                 <tfoot class="bg-slate-50 border-t border-slate-200 text-xs font-semibold text-slate-900">
                     <tr>
                         <td colspan="2" class="px-4 py-2.5">Active Totals ({{ d.count }} Medallions)</td>
                         <td class="px-4 py-2.5 text-right font-mono">${{ d.total_monthly|floatformat:"2g" }}</td>
-                        <td class="px-4 py-2.5 text-xs text-slate-500">Base Lease/3rd Party: ${{ d.base_lease_third_party_monthly|floatformat:"2g" }}</td>
-                        <td class="px-4 py-2.5"></td>
-                        <td class="px-4 py-2.5 text-right font-mono">${{ d.total_over_reg_monthly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-xs text-slate-500">
+                            Excluded: {{ d.excluded_count }}
+                            {% if d.departed_loan_monthly != 0 %}
+                                &middot; Departed Loans: ${{ d.departed_loan_monthly|floatformat:"2g" }}
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 text-right font-mono text-red-700">${{ d.total_active_loan_monthly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono">${{ d.base_lease_third_party_monthly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-indigo-700">${{ d.total_active_loan_over_base_monthly|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-amber-700">${{ d.total_over_reg_monthly|floatformat:"2g" }}</td>
+                        <td></td>
                         {% if can_edit %}<td></td>{% endif %}
                     </tr>
                 </tfoot>

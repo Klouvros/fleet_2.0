@@ -1530,10 +1530,17 @@ def _compute_live_per_medallion_all_rows(
                 car_pmt_by_med[med] + (Decimal(vrow["monthly_payment"]) * TWELVE) / FIFTY_TWO
             )
 
-    # Distribution (medallion lease) & lender per medallion
+    # Distribution (medallion lease / actual cash outflow) & lender per medallion
     dist_by_med: dict[str, dict] = {
         r["medallion_no"]: r for r in snap["distributions"]["rows"]
     }
+    med_loan_pmt_by_med: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    for mrow in snap["loans"]["medallion_rows"]:
+        med = (mrow["medallion_no"] or "").strip().upper()
+        if med:
+            med_loan_pmt_by_med[med] = _q2(
+                med_loan_pmt_by_med[med] + Decimal(mrow["monthly_payment"])
+            )
 
     # Owners lookup per medallion
     owners_by_med: dict[str, list[str]] = defaultdict(list)
@@ -1597,11 +1604,16 @@ def _compute_live_per_medallion_all_rows(
 
         cc_processing = _q2(cc_amt * cc_rate)
         car_payment = car_pmt_by_med.get(med, ZERO)
-        medallion_lease = (
-            _q2(-(Decimal(dist["monthly_distribution"]) * TWELVE) / FIFTY_TWO)
-            if dist is not None
-            else ZERO
-        )
+        if dist is not None:
+            medallion_lease = _q2(
+                -(Decimal(dist["cash_outflow_monthly"]) * TWELVE) / FIFTY_TWO
+            )
+        elif med_loan_pmt_by_med.get(med, ZERO) != ZERO:
+            medallion_lease = _q2(
+                (Decimal(med_loan_pmt_by_med[med]) * TWELVE) / FIFTY_TWO
+            )
+        else:
+            medallion_lease = ZERO
         # V_RECEIPT.PAYMENT is natively negative for payouts to drivers, so add `pmt_amt`
         # and subtract EZ-Pass, Tickets, and Savings deductions cleanly.
         grand_total = _q2(

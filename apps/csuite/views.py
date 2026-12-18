@@ -12,6 +12,7 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.http import urlencode
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.cache_utils import invalidate_csuite_cache, invalidate_tif_cache
@@ -81,6 +82,7 @@ VALID_TABS = (
 VALID_WEEKLY_PNL_SUBS = ("ledger", "settlements", "chargebacks")
 VALID_LOAN_SUBS = ("medallion", "vehicle", "sba")
 VALID_OWNERSHIP_SUBS = ("cap_table", "distributions", "splits")
+VALID_DIST_FILTERS = ("all", "excess", "loaned", "excluded", "public")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -354,13 +356,34 @@ def dashboard(request):
         if sub not in VALID_OWNERSHIP_SUBS:
             sub = "cap_table"
         owner_filter = (request.GET.get("owner") or "").strip()
+        dist_filter = (request.GET.get("dist_filter") or "all").strip().lower()
+        if dist_filter not in VALID_DIST_FILTERS:
+            dist_filter = "all"
+        dist_filter_counts: dict[str, int] = {}
+        sort_state = {}
 
         if sub == "cap_table":
             rows = snapshot["ownership"]["cap_table"]
             if q_lower:
                 rows = [r for r in rows if q_lower in r["owner"].lower()]
         elif sub == "distributions":
-            rows = snapshot["distributions"]["rows"]
+            all_dist_rows = snapshot["distributions"]["rows"]
+            dist_filter_counts = {
+                "all": len(all_dist_rows),
+                "excess": sum(1 for r in all_dist_rows if r["over_reg"] > Decimal("0.00")),
+                "loaned": sum(1 for r in all_dist_rows if r["loan_payment"] != Decimal("0.00")),
+                "excluded": sum(1 for r in all_dist_rows if r["is_excluded"]),
+                "public": sum(1 for r in all_dist_rows if r["is_all_public"]),
+            }
+            rows = all_dist_rows
+            if dist_filter == "excess":
+                rows = [r for r in rows if r["over_reg"] > Decimal("0.00")]
+            elif dist_filter == "loaned":
+                rows = [r for r in rows if r["loan_payment"] != Decimal("0.00")]
+            elif dist_filter == "excluded":
+                rows = [r for r in rows if r["is_excluded"]]
+            elif dist_filter == "public":
+                rows = [r for r in rows if r["is_all_public"]]
             if q_lower:
                 rows = [
                     r
@@ -368,7 +391,23 @@ def dashboard(request):
                     if q_lower in r["medallion_no"].lower()
                     or q_lower in r["corporation"].lower()
                     or q_lower in r["lender"].lower()
+                    or q_lower in r["notes"].lower()
                 ]
+            rows, sort_state = apply_table_sort(
+                rows,
+                request,
+                {
+                    "medallion": "medallion_no",
+                    "corporation": "corporation",
+                    "monthly_dist": "monthly_distribution",
+                    "lender": "lender",
+                    "loan_pmt": "loan_payment",
+                    "base_lease": "base_lease_cash_monthly",
+                    "loan_over_base": "loan_over_base_monthly",
+                    "over_reg": "over_reg",
+                    "rule": ("is_excluded", "is_all_public"),
+                },
+            )
         else:
             rows = snapshot["ownership"]["rows"]
             if owner_filter:
@@ -388,6 +427,9 @@ def dashboard(request):
                 "ownership_sub": sub,
                 "ownership_view_rows": rows,
                 "owner_filter": owner_filter,
+                "dist_filter": dist_filter,
+                "dist_filter_counts": dist_filter_counts,
+                "sort_state": sort_state,
             }
         )
 
@@ -1021,6 +1063,41 @@ def distribution_delete(request, pk: int):
 
 
 @csuite_edit_required
+@require_POST
+def distribution_toggle_exclude(request, pk: int):
+    obj = get_object_or_404(MedallionDistribution, pk=pk)
+    safe_lock_completed_csuite_weeks(actor=request.user)
+    old_val = bool(obj.exclude_from_excess)
+    new_val = not old_val
+    with transaction.atomic():
+        obj.exclude_from_excess = new_val
+        obj.updated_by = request.user
+        obj.save(update_fields=["exclude_from_excess", "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="csuite",
+            record_id=str(obj.pk),
+            action="CSUITE_DISTRIBUTION_TOGGLE_EXCLUDE",
+            diff_json={
+                "medallion_no": obj.medallion_no,
+                "exclude_from_excess": {"old": old_val, "new": new_val},
+            },
+        )
+    invalidate_csuite_cache()
+    state_label = "Excluded from Excess Lease" if new_val else "Included in Base-Lease Excess calculation"
+    messages.success(request, f"{obj.medallion_no}: {state_label}.")
+
+    params: dict[str, str] = {"tab": "ownership", "sub": "distributions"}
+    req_filter = (request.POST.get("dist_filter") or "").strip().lower()
+    if req_filter in VALID_DIST_FILTERS and req_filter != "all":
+        params["dist_filter"] = req_filter
+    req_q = (request.POST.get("q") or "").strip()
+    if req_q:
+        params["q"] = req_q
+    return redirect(f"{reverse('csuite:dashboard')}?{urlencode(params)}")
+
+
+@csuite_edit_required
 def ownership_create(request):
     initial: dict = {}
     med = (request.GET.get("medallion") or "").strip().upper()
@@ -1248,8 +1325,28 @@ def export_ownership_csv(request):
                 ]
             )
     elif sub == "distributions":
-        writer.writerow(["Medallion", "Corporation", "Monthly Distribution", "Lender", "Loan Payment", "Over Reg", "Notes"])
+        writer.writerow(
+            [
+                "Medallion",
+                "Corporation",
+                "Monthly Distribution",
+                "Lender",
+                "Loan Payment",
+                "Base / 3rd-Party Lease",
+                "Loan > Base",
+                "Excess Lease (Over Reg)",
+                "Operating Lease Cost",
+                "Exclusion",
+                "Notes",
+            ]
+        )
         for r in snapshot["distributions"]["rows"]:
+            if r["is_all_public"]:
+                excl_label = "Public (Auto)"
+            elif r["exclude_from_excess"]:
+                excl_label = "Excluded (Manual)"
+            else:
+                excl_label = "Base Lease"
             writer.writerow(
                 [
                     _sanitize_csv(r["medallion_no"]),
@@ -1257,7 +1354,11 @@ def export_ownership_csv(request):
                     f"{r['monthly_distribution']:.2f}",
                     _sanitize_csv(r["lender"]),
                     f"{r['loan_payment']:.2f}",
+                    f"{r['base_lease_cash_monthly']:.2f}",
+                    f"{r['loan_over_base_monthly']:.2f}",
                     f"{r['over_reg']:.2f}",
+                    f"{r['operating_lease_cost_monthly']:.2f}",
+                    excl_label,
                     _sanitize_csv(r["notes"]),
                 ]
             )

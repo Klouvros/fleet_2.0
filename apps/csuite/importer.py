@@ -1316,9 +1316,24 @@ def _apply_parsed_payload(
         )
 
     if distributions:
+        preserved_excludes = set(
+            MedallionDistribution.objects.filter(exclude_from_excess=True).values_list(
+                "medallion_no", flat=True
+            )
+        )
         MedallionDistribution.objects.all().delete()
         MedallionDistribution.objects.bulk_create(
-            [MedallionDistribution(**row, updated_by=actor) for row in distributions]
+            [
+                MedallionDistribution(
+                    **row,
+                    exclude_from_excess=(
+                        bool(row.get("exclude_from_excess", False))
+                        or row["medallion_no"] in preserved_excludes
+                    ),
+                    updated_by=actor,
+                )
+                for row in distributions
+            ]
         )
 
     if ownerships:

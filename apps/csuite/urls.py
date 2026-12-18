@@ -45,6 +45,11 @@ urlpatterns = [
     path("distributions/new/", views.distribution_create, name="distribution_create"),
     path("distributions/<int:pk>/edit/", views.distribution_edit, name="distribution_edit"),
     path("distributions/<int:pk>/delete/", views.distribution_delete, name="distribution_delete"),
+    path(
+        "distributions/<int:pk>/toggle-exclude/",
+        views.distribution_toggle_exclude,
+        name="distribution_toggle_exclude",
+    ),
     path("ownership/new/", views.ownership_create, name="ownership_create"),
     path("ownership/<int:pk>/edit/", views.ownership_edit, name="ownership_edit"),
     path("ownership/<int:pk>/delete/", views.ownership_delete, name="ownership_delete"),

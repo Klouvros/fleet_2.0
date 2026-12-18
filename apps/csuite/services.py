@@ -432,29 +432,73 @@ def compute_sba_loan_snapshot(loan: SbaLoan, as_of: date | None = None) -> dict:
     }
 
 
+def compute_medallion_lease_breakdown(
+    *,
+    monthly_distribution: Decimal,
+    loan_payment: Decimal,
+    base_lease_rate: Decimal,
+    exclude_from_excess: bool = False,
+) -> dict:
+    """
+    Base-Lease-anchored per-medallion waterfall (Option A):
+    - Total cash outflow per medallion = max(dist, |loan|).
+    - Unless excluded (manual `exclude_from_excess` or 100% Public), each medallion's
+      Operating Net Profit lease charge is anchored at `base_lease_rate` ($600/mo):
+        * loan_base_portion  = -min(|loan|, base)
+        * loan_over_base     = -max(0, |loan| - base)
+        * base_lease_cash    = -max(0, min(dist, base) - |loan|)
+        * excess_lease_cash  = -max(0, dist - max(base, |loan|))
+    - When excluded, 100% of cash outflow is Operating Lease Cost with $0 excess/add-back:
+        * loan_base_portion  = -|loan|
+        * loan_over_base     = 0
+        * base_lease_cash    = -max(0, dist - |loan|)
+        * excess_lease_cash  = 0
+    """
+    dist_val = max(ZERO, Decimal(monthly_distribution or ZERO))
+    loan_abs = abs(Decimal(loan_payment or ZERO))
+    base_val = max(ZERO, Decimal(base_lease_rate or ZERO))
+    cash_outflow = max(dist_val, loan_abs)
+
+    if exclude_from_excess:
+        loan_base = -loan_abs
+        loan_over_base = ZERO
+        base_lease_cash = -max(ZERO, dist_val - loan_abs)
+        excess_lease_cash = ZERO
+    else:
+        loan_base = -min(loan_abs, base_val)
+        loan_over_base = -max(ZERO, loan_abs - base_val)
+        base_lease_cash = -max(ZERO, min(dist_val, base_val) - loan_abs)
+        excess_lease_cash = -max(ZERO, dist_val - max(base_val, loan_abs))
+
+    return {
+        "cash_outflow_monthly": _q2(cash_outflow),
+        "loan_payment_monthly": _q2(-loan_abs),
+        "loan_base_portion_monthly": _q2(loan_base),
+        "loan_over_base_monthly": _q2(loan_over_base),
+        "base_lease_cash_monthly": _q2(base_lease_cash),
+        "excess_lease_cash_monthly": _q2(excess_lease_cash),
+        "over_reg": _q2(-excess_lease_cash),
+        "total_over_base_monthly": _q2(-(excess_lease_cash + loan_over_base)),
+        "operating_lease_cost_monthly": _q2(loan_base + base_lease_cash),
+    }
+
+
 def compute_distribution_over_reg(
     *,
     monthly_distribution: Decimal,
-    lender: str,
-    loan_payment: Decimal,
-    base_lease_rate: Decimal,
+    lender: str = "",
+    loan_payment: Decimal = ZERO,
+    base_lease_rate: Decimal = Decimal("600.00"),
+    exclude_from_excess: bool = False,
 ) -> Decimal:
-    """
-    Exact workbook Distributions!F2 formula:
-    - If lender == "" and monthly_distribution > base_lease: monthly_distribution - base_lease
-    - Else if loan_payment == 0: monthly_distribution - base_lease
-    - Else: monthly_distribution + loan_payment (loan_payment is negative)
-    """
-    dist_val = Decimal(monthly_distribution or ZERO)
-    pmt_val = Decimal(loan_payment or ZERO)
-    base_val = Decimal(base_lease_rate or ZERO)
-    clean_lender = (lender or "").strip()
-
-    if clean_lender == "" and dist_val > base_val:
-        return _q2(dist_val - base_val)
-    if pmt_val == ZERO:
-        return _q2(dist_val - base_val)
-    return _q2(dist_val + pmt_val)
+    """Return positive monthly Excess Lease (`over_reg`) for a single medallion."""
+    del lender
+    return compute_medallion_lease_breakdown(
+        monthly_distribution=monthly_distribution,
+        loan_payment=loan_payment,
+        base_lease_rate=base_lease_rate,
+        exclude_from_excess=exclude_from_excess,
+    )["over_reg"]
 
 
 def _get_live_tif_annual_estimate(year: int) -> Decimal:
@@ -641,6 +685,16 @@ def _compute_csuite_snapshot_uncached(
     # 2. Distributions & Ownership Cap Table
     # ------------------------------------------------------------------
     base_lease = Decimal(cfg.base_lease_rate_monthly or Decimal("600.00"))
+    ownership_qs = list(MedallionOwnership.objects.all())
+    owners_by_med: dict[str, list[str]] = defaultdict(list)
+    for own in ownership_qs:
+        owners_by_med[own.medallion_no].append(own.owner or "")
+    all_public_meds = {
+        med
+        for med, owners in owners_by_med.items()
+        if owners and all(o.strip().lower() == "public" for o in owners)
+    }
+
     active_dists = list(MedallionDistribution.objects.filter(is_active=True))
     dist_by_med: dict[str, dict] = {}
     dist_rows: list[dict] = []
@@ -649,11 +703,13 @@ def _compute_csuite_snapshot_uncached(
         loan_info = med_loan_by_medallion.get(dist.medallion_no)
         resolved_lender = dist.lender_override or (loan_info["lender"] if loan_info else "")
         loan_pmt = loan_info["monthly_payment"] if loan_info else ZERO
-        over_reg = compute_distribution_over_reg(
+        is_all_public = dist.medallion_no in all_public_meds
+        effective_excluded = bool(dist.exclude_from_excess or is_all_public)
+        breakdown = compute_medallion_lease_breakdown(
             monthly_distribution=dist.monthly_distribution,
-            lender=resolved_lender,
             loan_payment=loan_pmt,
             base_lease_rate=base_lease,
+            exclude_from_excess=effective_excluded,
         )
         row = {
             "obj": dist,
@@ -664,7 +720,17 @@ def _compute_csuite_snapshot_uncached(
             "lender": resolved_lender,
             "lender_override": dist.lender_override,
             "loan_payment": loan_pmt,
-            "over_reg": over_reg,
+            "over_reg": breakdown["over_reg"],
+            "exclude_from_excess": bool(dist.exclude_from_excess),
+            "is_all_public": is_all_public,
+            "is_excluded": effective_excluded,
+            "cash_outflow_monthly": breakdown["cash_outflow_monthly"],
+            "loan_base_portion_monthly": breakdown["loan_base_portion_monthly"],
+            "loan_over_base_monthly": breakdown["loan_over_base_monthly"],
+            "base_lease_cash_monthly": breakdown["base_lease_cash_monthly"],
+            "excess_lease_cash_monthly": breakdown["excess_lease_cash_monthly"],
+            "total_over_base_monthly": breakdown["total_over_base_monthly"],
+            "operating_lease_cost_monthly": breakdown["operating_lease_cost_monthly"],
             "notes": dist.notes,
         }
         dist_rows.append(row)
@@ -673,9 +739,33 @@ def _compute_csuite_snapshot_uncached(
     current_cars = len(dist_rows)
     loaned_active_medallion_count = sum(1 for r in dist_rows if r["loan_payment"] != ZERO)
     total_dist_monthly = _q2(sum((r["monthly_distribution"] for r in dist_rows), ZERO))
+    total_cash_outflow_monthly = _q2(sum((r["cash_outflow_monthly"] for r in dist_rows), ZERO))
     total_over_reg_monthly = _q2(sum((r["over_reg"] for r in dist_rows), ZERO))
+    excess_lease_monthly = _q2(sum((r["excess_lease_cash_monthly"] for r in dist_rows), ZERO))
+    base_lease_third_party_monthly = _q2(
+        sum((r["base_lease_cash_monthly"] for r in dist_rows), ZERO)
+    )
+    total_loan_base_portion_monthly = _q2(
+        sum((r["loan_base_portion_monthly"] for r in dist_rows), ZERO)
+    )
+    total_active_loan_over_base_monthly = _q2(
+        sum((r["loan_over_base_monthly"] for r in dist_rows), ZERO)
+    )
+    total_active_loan_monthly = _q2(
+        sum((r["loan_payment"] for r in dist_rows), ZERO)
+    )
+    total_operating_lease_cost_monthly = _q2(
+        sum((r["operating_lease_cost_monthly"] for r in dist_rows), ZERO)
+    )
+    excluded_count = sum(1 for r in dist_rows if r["is_excluded"])
+    active_dist_meds = set(dist_by_med.keys())
+    departed_loan_monthly = _q2(
+        sum(
+            (r["monthly_payment"] for r in med_loan_rows if r["medallion_no"] not in active_dist_meds),
+            ZERO,
+        )
+    )
 
-    ownership_qs = list(MedallionOwnership.objects.all())
     ownership_rows: list[dict] = []
     cap_table_map: dict[str, dict] = {}
 
@@ -759,17 +849,6 @@ def _compute_csuite_snapshot_uncached(
     )
     loan_per_exec_med = (
         _q2(total_med_loan_balance / exec_meds) if exec_meds > 0 else ZERO
-    )
-
-    excess_lease_monthly = _q2(-total_over_reg_monthly)
-    # Exact workbook formula:
-    # -public_monthly + ((-(total_dist - public_monthly + total_med_loan_pmt)) - excess_lease_monthly)
-    base_lease_third_party_monthly = _q2(
-        -public_monthly
-        + (
-            -(total_dist_monthly - public_monthly + total_med_loan_monthly)
-            - excess_lease_monthly
-        )
     )
 
     # ------------------------------------------------------------------
@@ -1112,12 +1191,12 @@ def _compute_csuite_snapshot_uncached(
     loans_live_annual = _q2(total_debt_monthly * TWELVE)
     loan_pnl_variance_annual = _q2(matched_loan_lines_annual - loans_live_annual)
 
-    # Economic separation: charge only Base Lease ($600/mo) per mortgaged active medallion
-    # to Operating Net Profit; any excess personal Medallion Loan payment is added back.
-    if medallion_loans_annual != ZERO:
-        medallion_loan_base_lease_annual = _q2(
-            -(Decimal(loaned_active_medallion_count) * base_lease * TWELVE)
-        )
+    # Economic separation: charge only Base Lease ($600/mo) per active non-excluded loaned
+    # medallion (or full loan when excluded) to Operating Net Profit; any excess personal
+    # Medallion Loan payment (plus 100% of departed medallion loans) is added back.
+    if medallion_loans_annual < ZERO:
+        live_loan_base_annual = _q2(total_loan_base_portion_monthly * TWELVE)
+        medallion_loan_base_lease_annual = max(medallion_loans_annual, live_loan_base_annual)
         medallion_loan_over_base_annual = _q2(
             medallion_loans_annual - medallion_loan_base_lease_annual
         )
@@ -1234,9 +1313,17 @@ def _compute_csuite_snapshot_uncached(
             "rows": dist_rows,
             "count": len(dist_rows),
             "total_monthly": total_dist_monthly,
+            "total_cash_outflow_monthly": total_cash_outflow_monthly,
             "total_over_reg_monthly": total_over_reg_monthly,
             "excess_lease_monthly": excess_lease_monthly,
             "base_lease_third_party_monthly": base_lease_third_party_monthly,
+            "total_loan_base_portion_monthly": total_loan_base_portion_monthly,
+            "total_active_loan_over_base_monthly": total_active_loan_over_base_monthly,
+            "total_active_loan_monthly": total_active_loan_monthly,
+            "total_operating_lease_cost_monthly": total_operating_lease_cost_monthly,
+            "departed_loan_monthly": departed_loan_monthly,
+            "excluded_count": excluded_count,
+            "base_lease_rate_monthly": base_lease,
         },
         "ownership": {
             "rows": ownership_rows,
