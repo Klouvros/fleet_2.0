@@ -6,6 +6,7 @@ from apps.crm.models import (
     CrmCase,
     CrmContact,
     CrmDropdownOption,
+    CrmInventoryReportEmailConfig,
     CrmOpportunity,
     CrmSettings,
 )
@@ -257,7 +258,6 @@ class CrmContactForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         inst = self.instance if (self.instance and self.instance.pk) else None
-        self._initial_marked = (inst.marked or "").strip().lower() if inst else ""
         self.fields["lead_source"].choices = [("", "--- Select Lead Source ---")] + get_dropdown_choices(
             CrmDropdownOption.Category.OPPORTUNITY_SOURCE,
             include_current=inst.lead_source if inst else "",
@@ -284,4 +284,67 @@ class CrmSettingsForm(forms.ModelForm):
         val = self.cleaned_data.get("inventory_alert_days") or 14
         if val < 1 or val > 365:
             raise forms.ValidationError("Inventory alert threshold must be between 1 and 365 days.")
+        return val
+
+
+HOUR_EST_CHOICES = [
+    (h, f"{12 if h % 12 == 0 else h % 12}:00 {'AM' if h < 12 else 'PM'} ET")
+    for h in range(24)
+]
+
+
+class CrmInventoryReportEmailConfigForm(forms.ModelForm):
+    send_hour_est = forms.TypedChoiceField(
+        choices=HOUR_EST_CHOICES,
+        coerce=int,
+        widget=forms.Select(attrs={"class": SELECT_CLS}),
+    )
+
+    class Meta:
+        model = CrmInventoryReportEmailConfig
+        fields = [
+            "is_enabled",
+            "sender_email",
+            "sender_name",
+            "recipients",
+            "frequency",
+            "send_day_of_week",
+            "send_hour_est",
+            "subject_template",
+            "custom_intro",
+        ]
+        widgets = {
+            "is_enabled": forms.CheckboxInput(
+                attrs={"class": "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"}
+            ),
+            "sender_email": forms.EmailInput(attrs={"class": INPUT_CLS, "placeholder": "kosta@qmltaxi.com"}),
+            "sender_name": forms.TextInput(attrs={"class": INPUT_CLS, "placeholder": "QML Fleet Inventory"}),
+            "recipients": forms.Textarea(
+                attrs={
+                    "rows": 3,
+                    "class": TEXTAREA_CLS,
+                    "placeholder": "exec@qmltaxi.com, manager@qmltaxi.com",
+                }
+            ),
+            "frequency": forms.Select(attrs={"class": SELECT_CLS}),
+            "send_day_of_week": forms.Select(attrs={"class": SELECT_CLS}),
+            "subject_template": forms.TextInput(
+                attrs={
+                    "class": INPUT_CLS,
+                    "placeholder": "QML Inventory & Upcoming Returns — {date_label}",
+                }
+            ),
+            "custom_intro": forms.Textarea(
+                attrs={
+                    "rows": 2,
+                    "class": TEXTAREA_CLS,
+                    "placeholder": "Optional brief note shown at top of the summary email...",
+                }
+            ),
+        }
+
+    def clean_send_hour_est(self):
+        val = int(self.cleaned_data.get("send_hour_est", 8))
+        if val < 0 or val > 23:
+            raise forms.ValidationError("Send hour must be between 0 and 23.")
         return val

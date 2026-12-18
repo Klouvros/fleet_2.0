@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import models
 from django.utils import timezone
 
@@ -446,3 +448,191 @@ class CrmCase(models.Model):
 
     def __str__(self) -> str:
         return f"{self.medallion_no} ({self.marked} / {self.upcoming_status})"
+
+
+class CrmTlcStatus(models.Model):
+    """Persisted NYC Open Data TLC license verification cache per normalized hack license."""
+
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        EXPIRED = "EXPIRED", "Expired"
+        NOT_FOUND = "NOT_FOUND", "Not Found"
+        ERROR = "ERROR", "API Error"
+
+    hack_license = models.CharField(max_length=40, unique=True)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.NOT_FOUND,
+        db_index=True,
+    )
+    tlc_name = models.CharField(max_length=150, blank=True, default="")
+    expiration_date = models.DateField(null=True, blank=True, db_index=True)
+    source_last_updated = models.DateField(null=True, blank=True)
+    checked_at = models.DateTimeField(default=timezone.now, db_index=True)
+    error_message = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-checked_at", "hack_license"]
+        verbose_name = "CRM TLC Status"
+        verbose_name_plural = "CRM TLC Statuses"
+
+    def save(self, *args, **kwargs):
+        self.hack_license = normalize_crm_hack(self.hack_license)
+        self.tlc_name = (self.tlc_name or "").strip()[:150]
+        self.error_message = (self.error_message or "").strip()[:255]
+        super().save(*args, **kwargs)
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == self.Status.ACTIVE and (
+            self.expiration_date is None or self.expiration_date >= eastern_today()
+        )
+
+    def __str__(self) -> str:
+        return f"{self.hack_license}: {self.status}"
+
+
+class CrmInventoryReportEmailConfig(models.Model):
+    """Singleton (pk=1) config for automated & on-demand CRM inventory summary emails."""
+
+    class Frequency(models.TextChoices):
+        WEEKDAYS = "WEEKDAYS", "Weekdays (Mon–Fri)"
+        DAILY = "DAILY", "Every Day (Mon–Sun)"
+        WEEKLY = "WEEKLY", "Weekly (Selected Day)"
+
+    DAY_OF_WEEK_CHOICES = [
+        (0, "Monday"),
+        (1, "Tuesday"),
+        (2, "Wednesday"),
+        (3, "Thursday"),
+        (4, "Friday"),
+        (5, "Saturday"),
+        (6, "Sunday"),
+    ]
+
+    is_enabled = models.BooleanField(default=False)
+    sender_email = models.EmailField(default="kosta@qmltaxi.com")
+    sender_name = models.CharField(
+        max_length=120, default="QML Fleet Inventory", blank=True
+    )
+    recipients = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline separated executive/manager email addresses",
+    )
+    frequency = models.CharField(
+        max_length=16,
+        choices=Frequency.choices,
+        default=Frequency.WEEKDAYS,
+    )
+    send_day_of_week = models.PositiveSmallIntegerField(
+        choices=DAY_OF_WEEK_CHOICES,
+        default=0,
+    )
+    send_hour_est = models.PositiveSmallIntegerField(default=8)
+    subject_template = models.CharField(
+        max_length=200,
+        default="QML Inventory & Upcoming Returns — {date_label}",
+        blank=True,
+    )
+    custom_intro = models.TextField(blank=True, default="")
+    last_sent_date = models.DateField(null=True, blank=True)
+    last_sent_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "CRM Inventory Report Email Config"
+        verbose_name_plural = "CRM Inventory Report Email Config"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls) -> "CrmInventoryReportEmailConfig":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def get_recipient_list(self) -> list[str]:
+        """Parse, validate, and case-insensitively deduplicate configured recipient emails."""
+        raw_tokens = re.split(r"[,;\r\n]+", self.recipients or "")
+        seen: set[str] = set()
+        valid: list[str] = []
+        for token in raw_tokens:
+            addr = token.strip()
+            if not addr:
+                continue
+            try:
+                validate_email(addr)
+            except ValidationError:
+                continue
+            lowered = addr.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                valid.append(addr)
+        return valid
+
+    def schedule_summary(self) -> str:
+        hr = int(self.send_hour_est or 0)
+        suffix = "AM" if hr < 12 else "PM"
+        hr_12 = 12 if (hr % 12 == 0) else (hr % 12)
+        time_lbl = f"{hr_12}:00 {suffix} ET"
+        if self.frequency == self.Frequency.DAILY:
+            return f"Daily {time_lbl}"
+        if self.frequency == self.Frequency.WEEKLY:
+            return f"{self.get_send_day_of_week_display()}s {time_lbl}"
+        return f"Weekdays {time_lbl}"
+
+    def __str__(self) -> str:
+        return f"CRM Inventory Report Config ({self.sender_email})"
+
+
+class CrmInventoryReportEmailLog(models.Model):
+    """Append-only delivery log for CRM inventory executive summary emails."""
+
+    class TriggerType(models.TextChoices):
+        AUTO = "AUTO", "Scheduled Auto"
+        MANUAL = "MANUAL", "Manual Send"
+
+    class Status(models.TextChoices):
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+        DRY_RUN = "DRY_RUN", "Dry Run"
+
+    report_date = models.DateField(null=True, blank=True, db_index=True)
+    trigger_type = models.CharField(
+        max_length=16,
+        choices=TriggerType.choices,
+        default=TriggerType.MANUAL,
+    )
+    status = models.CharField(max_length=16, choices=Status.choices)
+    sender_email = models.CharField(max_length=255, blank=True, default="")
+    recipients = models.TextField(blank=True, default="")
+    subject = models.CharField(max_length=255, blank=True, default="")
+    summary_snapshot = models.CharField(max_length=200, blank=True, default="")
+    error_message = models.TextField(blank=True, default="")
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "CRM Inventory Report Email Log"
+        verbose_name_plural = "CRM Inventory Report Email Logs"
+
+    def __str__(self) -> str:
+        return f"Inventory Report {self.report_date} [{self.status}]"

@@ -13,27 +13,37 @@ from django.urls import reverse
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import ACCESS_EDIT, ACCESS_READ_ONLY
 from apps.core.time_utils import EASTERN_TZ, eastern_today
+from apps.crm.email_services import (
+    build_inventory_report_context,
+    run_scheduled_crm_inventory_email,
+)
 from apps.crm.forms import CrmCaseForm, CrmOpportunityForm
 from apps.crm.importers import import_crm_workbook
 from apps.crm.models import (
     CrmCase,
     CrmContact,
     CrmDropdownOption,
+    CrmInventoryReportEmailConfig,
+    CrmInventoryReportEmailLog,
     CrmOpportunity,
     CrmSettings,
+    CrmTlcStatus,
     normalize_crm_hack,
     normalize_crm_medallion,
 )
 from apps.crm.services import (
     build_cases_board,
+    build_contacts_board,
     build_insurance_handoff_board,
     build_opportunities_board,
     build_price_management_board,
     build_return_history_board,
     lookup_tlc_license,
+    sync_crm_tlc_statuses,
 )
 from apps.driver_requests.models import DriverChangeItem, DriverChangeRequest
 from apps.insurance.models import LiabilityPolicy, MedallionInsuranceLink, NotApprovedDriver
+from apps.notifications.models import SmtpSettings
 
 
 def _make_crm_user(
@@ -1375,3 +1385,409 @@ def test_crm_case_edit_from_inventory_back_to_scheduled(client):
     )
     assert sched_form.is_valid(), sched_form.errors
     assert sched_form.cleaned_data["marked"] == "Inventory"
+
+
+# ============================================================================
+# 11. Auto-TLC Batch Sync, No Manual TLC Buttons & Strict Prospects Filter
+# ============================================================================
+
+@pytest.mark.django_db
+def test_crm_auto_tlc_batch_sync_and_no_manual_button(client, seeded_pos_mirror):
+    edit_user = _make_crm_user("crm_tlc_auto", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+    today = eastern_today()
+
+    # Contacts: one active TLC, one expired TLC, one not found on TLC list
+    c_active = CrmContact.objects.create(
+        hack_license="5900001", first_name="Elena", last_name="Vega", phone="917-555-1001"
+    )
+    c_expired = CrmContact.objects.create(
+        hack_license="5900002", first_name="Omar", last_name="Khan", phone="917-555-1002"
+    )
+    CrmContact.objects.create(
+        hack_license="5900003", first_name="Ghost", last_name="Driver"
+    )
+
+    future_exp = (today + timedelta(days=120)).isoformat()
+    past_exp = (today - timedelta(days=15)).isoformat()
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = [
+        {
+            "license_number": "5900001",
+            "name": "VEGA,ELENA",
+            "expiration_date": f"{future_exp}T00:00:00.000",
+            "last_date_updated": "2026-12-10T00:00:00.000",
+        },
+        {
+            "license_number": "5900002",
+            "name": "KHAN,OMAR",
+            "expiration_date": f"{past_exp}T00:00:00.000",
+            "last_date_updated": "2026-12-10T00:00:00.000",
+        },
+    ]
+
+    with patch("apps.crm.services.requests.get", return_value=mock_resp) as mock_get:
+        res = sync_crm_tlc_statuses(
+            hacks=["5900001", "5900002", "5900003"],
+            batch_size=50,
+            max_batches_per_run=5,
+        )
+    assert mock_get.call_count == 1
+    assert "$where" in mock_get.call_args.kwargs["params"]
+    assert res["checked"] == 3
+    assert res["active"] == 1
+    assert res["expired"] == 1
+    assert res["not_found"] == 1
+
+    st1 = CrmTlcStatus.objects.get(hack_license="5900001")
+    st2 = CrmTlcStatus.objects.get(hack_license="5900002")
+    st3 = CrmTlcStatus.objects.get(hack_license="5900003")
+    assert st1.status == CrmTlcStatus.Status.ACTIVE
+    assert st1.expiration_date == date.fromisoformat(future_exp)
+    assert st2.status == CrmTlcStatus.Status.EXPIRED
+    assert st3.status == CrmTlcStatus.Status.NOT_FOUND
+
+    c_active.refresh_from_db()
+    assert c_active.tlc_expiration_date == date.fromisoformat(future_exp)
+    assert c_active.tlc_last_checked_at is not None
+
+    # API timeout/failure must NOT overwrite existing ACTIVE status
+    with patch("apps.crm.services.requests.get", side_effect=requests.Timeout("timeout")):
+        err_res = sync_crm_tlc_statuses(hacks=["5900001"], force=True)
+    assert len(err_res["errors"]) == 1
+    st1.refresh_from_db()
+    assert st1.status == CrmTlcStatus.Status.ACTIVE
+
+    # No manual "Check TLC" buttons anywhere in Contacts tab or CRM forms
+    contacts_html = client.get(reverse("crm:dashboard"), {"tab": "contacts"}).content.decode("utf-8")
+    assert "Check TLC" not in contacts_html
+    assert "crmCheckContactTlc" not in contacts_html
+    for form_url in (
+        reverse("crm:case_create"),
+        reverse("crm:opportunity_create"),
+        reverse("crm:contact_create"),
+    ):
+        form_html = client.get(form_url).content.decode("utf-8")
+        assert "Check TLC" not in form_html
+
+    # CrmContactForm edit works cleanly (regression check for removed _initial_marked bug)
+    # and contact_create auto-checks TLC on save when uncached
+    edit_resp = client.post(
+        reverse("crm:contact_edit", kwargs={"pk": c_expired.pk}),
+        {
+            "hack_license": "5900002",
+            "first_name": "Omar",
+            "last_name": "Khan",
+            "phone": "917-555-1002",
+            "email": "omar@example.com",
+            "lead_source": "Referral",
+            "contact_owner": "ops",
+            "notes": "Updated",
+        },
+    )
+    assert edit_resp.status_code == 302
+    c_expired.refresh_from_db()
+    assert c_expired.email == "omar@example.com"
+
+    auto_resp = MagicMock()
+    auto_resp.status_code = 200
+    auto_resp.json.return_value = [
+        {
+            "license_number": "5900099",
+            "name": "SOLIS,MARIA",
+            "expiration_date": f"{future_exp}T00:00:00.000",
+        }
+    ]
+    with patch("apps.crm.services.requests.get", return_value=auto_resp):
+        create_resp = client.post(
+            reverse("crm:contact_create"),
+            {
+                "hack_license": "5900099",
+                "first_name": "Maria",
+                "last_name": "Solis",
+                "phone": "917-555-9911",
+            },
+        )
+    assert create_resp.status_code == 302
+    assert CrmTlcStatus.objects.get(hack_license="5900099").status == CrmTlcStatus.Status.ACTIVE
+
+    # CLI command --dry-run works cleanly
+    out = StringIO()
+    call_command("sync_crm_tlc_statuses", "--dry-run", stdout=out)
+    assert "[DRY-RUN]" in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_crm_prospects_strictly_tlc_active_and_not_driving_for_us(client, seeded_pos_mirror):
+    edit_user = _make_crm_user("crm_prospects_user", "Operations", modules={"crm": ACCESS_EDIT})
+    client.force_login(edit_user)
+    today = eastern_today()
+    future_exp = today + timedelta(days=90)
+    past_exp = today - timedelta(days=5)
+
+    # Seed Bekman's pos_drivers & pos_driver_lease_cards edge cases:
+    # - 5410001 is active primary (status_id=0 in seeded_pos_mirror) -> Active Fleet, NOT Prospect
+    # - 5490001 is former driver (status_id=2, NO lease card) -> Prospect if TLC Active!
+    # - 5490002 is status_id=2 in pos_drivers BUT has active PosDriverLeaseCard -> Active Fleet, NOT Prospect!
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers
+                (driver_id, first_name, last_name, hack_license, status_id, medallion_no)
+            VALUES
+                (9001, 'Former', 'ActiveTlc', '5490001', 2, ''),
+                (9002, 'Card', 'Driver', '5490002', 2, '9Z99')
+            ON CONFLICT (driver_id) DO NOTHING;
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards
+                (medallion_no, hack_license, driver_name, status_id)
+            VALUES ('9Z99', '5490002', 'Card Driver', 0)
+            ON CONFLICT DO NOTHING;
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # CRM Leads
+    CrmContact.objects.create(hack_license="5910001", first_name="Lead", last_name="Active")
+    CrmContact.objects.create(hack_license="5910002", first_name="Lead", last_name="Expired")
+    CrmContact.objects.create(hack_license="5910003", first_name="Lead", last_name="NotFound")
+    CrmContact.objects.create(hack_license="5910004", first_name="Lead", last_name="Pending")
+    # Lead who IS currently driving (5410001)
+    CrmContact.objects.create(hack_license="5410001", first_name="Marcus", last_name="Alvarez")
+
+    # Verified TLC statuses
+    CrmTlcStatus.objects.create(
+        hack_license="5410001", status=CrmTlcStatus.Status.ACTIVE, expiration_date=future_exp
+    )
+    CrmTlcStatus.objects.create(
+        hack_license="5490001", status=CrmTlcStatus.Status.ACTIVE, expiration_date=future_exp
+    )
+    CrmTlcStatus.objects.create(
+        hack_license="5490002", status=CrmTlcStatus.Status.ACTIVE, expiration_date=future_exp
+    )
+    CrmTlcStatus.objects.create(
+        hack_license="5910001", status=CrmTlcStatus.Status.ACTIVE, expiration_date=future_exp
+    )
+    CrmTlcStatus.objects.create(
+        hack_license="5910002", status=CrmTlcStatus.Status.EXPIRED, expiration_date=past_exp
+    )
+    CrmTlcStatus.objects.create(
+        hack_license="5910003", status=CrmTlcStatus.Status.NOT_FOUND
+    )
+
+    board = build_contacts_board(filter_mode="prospects", as_of=today)
+    prospect_hacks = {r["hack_license"] for r in board["rows"]}
+
+    assert prospect_hacks == {"5490001", "5910001"}
+    assert board["kpis"]["crm_prospects_count"] == 2
+
+    # 5490002 must be in active_fleet because of active PosDriverLeaseCard
+    active_board = build_contacts_board(filter_mode="active_fleet", as_of=today)
+    active_hacks = {r["hack_license"] for r in active_board["rows"]}
+    assert "5410001" in active_hacks
+    assert "5490002" in active_hacks
+    assert "5490001" not in active_hacks
+
+    # Contacts tab & CSV reflect strict Prospects & TLC Status
+    html = client.get(
+        reverse("crm:dashboard"), {"tab": "contacts", "filter": "prospects"}
+    ).content.decode("utf-8")
+    assert "5910001" in html
+    assert "5490001" in html
+    assert "5410001" not in html
+    assert "5490002" not in html
+    assert "5910002" not in html
+    assert "5910003" not in html
+    assert "5910004" not in html
+
+    csv_resp = client.get(
+        reverse("crm:export"), {"tab": "contacts", "filter": "prospects"}
+    )
+    assert csv_resp.status_code == 200
+    csv_body = csv_resp.content.decode("utf-8")
+    assert "TLC Status" in csv_body
+    assert "5910001" in csv_body
+    assert "5490002" not in csv_body
+
+
+@pytest.mark.django_db
+def test_crm_inventory_report_summary_email_rbac_schedule_and_idempotency(client):
+    today = eastern_today()
+    # Seed inventory & upcoming returns
+    CrmCase.objects.create(
+        medallion_no="1A10",
+        vehicle_year=2024,
+        vehicle_model="Toyota Sienna",
+        driver_hack="5410001",
+        contact_name="Driver One",
+        marked="Inventory",
+        return_date=today - timedelta(days=18),  # aged >=14d
+        upcoming_status="Available",
+    )
+    CrmCase.objects.create(
+        medallion_no="1A11",
+        vehicle_year=2023,
+        vehicle_model="Toyota Sienna",
+        driver_hack="5410002",
+        contact_name="Driver Two",
+        marked="Inventory",
+        return_date=today - timedelta(days=4),
+        upcoming_status="Reserved",
+        upcoming_hack="5550001",
+    )
+    CrmCase.objects.create(
+        medallion_no="2B20",
+        vehicle_year=2024,
+        vehicle_model="Toyota RAV4",
+        driver_hack="5410003",
+        contact_name="Driver Three",
+        marked="Unavailable",
+        return_date=today - timedelta(days=6),
+        upcoming_status="Available",
+    )
+    CrmCase.objects.create(
+        medallion_no="3C30",
+        vehicle_year=2024,
+        vehicle_model="Toyota Sienna",
+        driver_hack="5410004",
+        contact_name="Upcoming Driver",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=3),
+        return_reason="Switch",
+        upcoming_status="Available",
+    )
+    CrmCase.objects.create(
+        medallion_no="3C31",
+        vehicle_year=2023,
+        vehicle_model="Nissan NV200",
+        driver_hack="5410005",
+        contact_name="Later Driver",
+        marked="Scheduled",
+        scheduled_return_date=today + timedelta(days=12),
+        return_reason="Vacation",
+        upcoming_status="Reserved",
+        upcoming_hack="5550002",
+    )
+
+    report = build_inventory_report_context(as_of=today)
+    k = report["kpis"]
+    assert k["in_inventory_count"] == 3
+    assert k["stale_inventory_count"] == 1
+    assert k["inv_available_count"] == 2
+    assert k["inv_reserved_count"] == 1
+    assert k["scheduled_returns_count"] == 2
+    assert k["sched_due_7d_count"] == 1
+    assert k["sched_available_count"] == 1
+    assert k["sched_reserved_count"] == 1
+    assert k["total_available_count"] == 3
+    assert k["total_reserved_count"] == 2
+    assert report["model_summary"][0]["model"] == "Toyota Sienna"
+    assert report["model_summary"][0]["total"] == 2
+
+    smtp = SmtpSettings.get_solo()
+    smtp.master_enabled = True
+    smtp.from_email = "kosta@qmltaxi.com"
+    smtp.set_service_account_json(
+        '{"type":"service_account","client_email":"sa@test.iam.gserviceaccount.com","private_key":"FAKE_KEY"}'
+    )
+    smtp.save()
+
+    no_access = _make_crm_user("inv_no_access", "Operations", modules={"contracts": ACCESS_EDIT})
+    ro_user = _make_crm_user("inv_ro", "Read-Only", modules={"crm": ACCESS_READ_ONLY})
+    edit_user = _make_crm_user("inv_edit", "Operations", modules={"crm": ACCESS_EDIT})
+    admin_user = _make_crm_user("inv_admin", "Admin", modules={"crm": ACCESS_EDIT})
+
+    # Unauthorized blocked
+    client.force_login(no_access)
+    assert client.get(reverse("crm:inventory_report")).status_code == 403
+
+    # READ_ONLY can preview, gets 403 on Send POST and 403 on Settings save
+    client.force_login(ro_user)
+    ro_resp = client.get(reverse("crm:inventory_report"))
+    assert ro_resp.status_code == 200
+    assert "Email Report Now" not in ro_resp.content.decode("utf-8")
+    assert client.post(reverse("crm:inventory_report_send")).status_code == 403
+    assert client.post(reverse("crm_settings:inventory_report_save")).status_code == 403
+
+    # CRM EDIT cannot change Admin schedule settings, CAN send on demand
+    client.force_login(edit_user)
+    assert client.post(reverse("crm_settings:inventory_report_save")).status_code == 403
+
+    sent_calls = []
+
+    def _fake_gmail_send(message, **kwargs):
+        sent_calls.append((message, kwargs))
+        return 1
+
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        send_resp = client.post(
+            reverse("crm:inventory_report_send"),
+            {
+                "override_recipients": "exec@qmltaxi.com, manager@qmltaxi.com",
+                "custom_intro": "Morning fleet check.",
+            },
+        )
+    assert send_resp.status_code == 302
+    assert len(sent_calls) == 1
+    msg_sent, send_kw = sent_calls[0]
+    assert send_kw["delegated_user"] == "kosta@qmltaxi.com"
+    assert msg_sent.to == ["exec@qmltaxi.com", "manager@qmltaxi.com"]
+    assert "Morning fleet check." in msg_sent.body
+    html_alt = msg_sent.alternatives[0][0]
+    assert "1A10" in html_alt
+    assert "3C30" in html_alt
+    assert CrmInventoryReportEmailLog.objects.filter(
+        trigger_type="MANUAL", status="SENT"
+    ).exists()
+    assert AuditLog.objects.filter(module="crm", action="CRM_INVENTORY_EMAIL_SENT").exists()
+
+    # Admin configures automated Weekdays 8:00 AM ET schedule
+    client.force_login(admin_user)
+    save_resp = client.post(
+        reverse("crm_settings:inventory_report_save"),
+        {
+            "is_enabled": "on",
+            "frequency": "WEEKDAYS",
+            "send_day_of_week": "0",
+            "send_hour_est": "8",
+            "sender_email": "kosta@qmltaxi.com",
+            "sender_name": "QML Fleet Inventory",
+            "recipients": "exec@qmltaxi.com\nmanager@qmltaxi.com",
+            "subject_template": "QML Inventory & Upcoming Returns — {date_label}",
+            "custom_intro": "",
+        },
+    )
+    assert save_resp.status_code == 302
+    cfg = CrmInventoryReportEmailConfig.get_solo()
+    assert cfg.is_enabled is True
+    assert cfg.frequency == "WEEKDAYS"
+    assert cfg.send_hour_est == 8
+    assert cfg.get_recipient_list() == ["exec@qmltaxi.com", "manager@qmltaxi.com"]
+
+    # Schedule evaluation in America/New_York
+    # Saturday Dec 19, 2026 09:00 AM ET -> skipped (weekend)
+    sat_dt = datetime(2026, 12, 19, 9, 0, tzinfo=EASTERN_TZ)
+    assert run_scheduled_crm_inventory_email(now=sat_dt)["status"] == "SKIPPED"
+
+    # Monday Dec 21, 2026 07:30 AM ET -> skipped (before 8:00 AM)
+    mon_early = datetime(2026, 12, 21, 7, 30, tzinfo=EASTERN_TZ)
+    assert run_scheduled_crm_inventory_email(now=mon_early)["status"] == "SKIPPED"
+
+    # Monday Dec 21, 2026 08:05 AM ET -> SENT once, second run same day -> SKIPPED
+    mon_due = datetime(2026, 12, 21, 8, 5, tzinfo=EASTERN_TZ)
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        auto_res = run_scheduled_crm_inventory_email(now=mon_due)
+        dup_res = run_scheduled_crm_inventory_email(now=mon_due)
+    assert auto_res["status"] == "SENT"
+    assert dup_res["status"] == "SKIPPED"
+    assert len(sent_calls) == 2
+
+    # Management command --dry-run works cleanly
+    cmd_out = StringIO()
+    call_command("send_crm_inventory_report", "--dry-run", "--force", stdout=cmd_out)
+    assert "[DRY-RUN]" in cmd_out.getvalue()

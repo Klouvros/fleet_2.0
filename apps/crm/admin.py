@@ -4,8 +4,11 @@ from apps.crm.models import (
     CrmCase,
     CrmContact,
     CrmDropdownOption,
+    CrmInventoryReportEmailConfig,
+    CrmInventoryReportEmailLog,
     CrmOpportunity,
     CrmSettings,
+    CrmTlcStatus,
 )
 
 
@@ -25,6 +28,25 @@ class CrmDropdownOptionAdmin(admin.ModelAdmin):
 class CrmContactAdmin(admin.ModelAdmin):
     list_display = ("hack_license", "first_name", "last_name", "phone", "lead_source", "tlc_expiration_date")
     search_fields = ("hack_license", "first_name", "last_name", "email", "phone")
+
+
+@admin.register(CrmTlcStatus)
+class CrmTlcStatusAdmin(admin.ModelAdmin):
+    list_display = ("hack_license", "status", "tlc_name", "expiration_date", "checked_at")
+    list_filter = ("status",)
+    search_fields = ("hack_license", "tlc_name")
+
+
+@admin.register(CrmInventoryReportEmailConfig)
+class CrmInventoryReportEmailConfigAdmin(admin.ModelAdmin):
+    list_display = ("pk", "is_enabled", "frequency", "send_hour_est", "sender_email", "last_sent_date")
+
+
+@admin.register(CrmInventoryReportEmailLog)
+class CrmInventoryReportEmailLogAdmin(admin.ModelAdmin):
+    list_display = ("report_date", "trigger_type", "status", "sender_email", "created_at")
+    list_filter = ("status", "trigger_type")
+    search_fields = ("recipients", "subject", "summary_snapshot")
 
 
 @admin.register(CrmOpportunity)

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import time
 
+from django.conf import settings
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
 from django.db import DatabaseError
@@ -83,6 +84,12 @@ class Command(BaseCommand):
             action="store_true",
             default=False,
             help="Unconditionally bump all shared versioned cache namespaces before pre-warming (use on code deploys).",
+        )
+        parser.add_argument(
+            "--no-tlc-sync",
+            action="store_true",
+            default=False,
+            help="Skip automated NYC Open Data TLC background check for CRM Contacts/Drivers.",
         )
 
     def _warm_hot_caches(self) -> tuple[int, int, list[str]]:
@@ -213,6 +220,20 @@ class Command(BaseCommand):
                 errors.append(f"csuite_email: {exc}")
                 parts.append("csuite_email=ERROR")
 
+            # 0c. Automated CRM Inventory & Upcoming Returns Summary Email (idempotent per Eastern date)
+            try:
+                from apps.crm.email_services import run_scheduled_crm_inventory_email
+
+                crm_email_res = run_scheduled_crm_inventory_email()
+                if crm_email_res.get("status") == "SENT":
+                    parts.append(f"crm_inv_email=sent({crm_email_res.get('report_date')})")
+                elif crm_email_res.get("status") == "FAILED":
+                    errors.append(f"crm_inv_email: {crm_email_res.get('reason', 'failed')}")
+                    parts.append("crm_inv_email=FAILED")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"crm_inv_email: {exc}")
+                parts.append("crm_inv_email=ERROR")
+
         # 1. C-Suite Medallions
         try:
             from apps.csuite.services import sync_csuite_medallions_from_bekmans
@@ -309,6 +330,25 @@ class Command(BaseCommand):
         except Exception as exc:  # noqa: BLE001
             errors.append(f"tolls: {exc}")
             parts.append("tolls=ERROR")
+
+        # 3c. Automated CRM TLC Status Refresh (24h stale check, bounded per run, skipped in pytest)
+        if not options.get("no_tlc_sync") and not getattr(settings, "IS_TESTING", False):
+            try:
+                from apps.crm.services import sync_crm_tlc_statuses
+
+                tlc_res = sync_crm_tlc_statuses(max_batches_per_run=5)
+                if not tlc_res.get("skipped") and int(tlc_res.get("checked", 0)) > 0:
+                    parts.append(
+                        f"crm_tlc=checked:{tlc_res['checked']}(chg:{tlc_res['changed']})"
+                    )
+                    if int(tlc_res.get("changed", 0)) > 0:
+                        invalidate_crm_cache()
+                        any_changed = True
+                if tlc_res.get("errors"):
+                    errors.extend(f"crm_tlc: {e}" for e in tlc_res["errors"])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"crm_tlc: {exc}")
+                parts.append("crm_tlc=ERROR")
 
         # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
         current_hb_iso = _read_current_heartbeat_iso()

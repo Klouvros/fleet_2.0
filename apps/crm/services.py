@@ -10,15 +10,16 @@ CRM Services:
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import requests
 from django.core.cache import cache
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Q
 from django.urls import reverse
+from django.utils import timezone
 
-from apps.core.cache_utils import CACHE_NS_CRM, cached_call
+from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.crm.models import (
     CrmCase,
@@ -26,6 +27,7 @@ from apps.crm.models import (
     CrmDropdownOption,
     CrmOpportunity,
     CrmSettings,
+    CrmTlcStatus,
     is_case_confirmed_return,
     is_case_in_inventory,
     is_case_insurance_handoff,
@@ -52,10 +54,95 @@ def _parse_iso_date_prefix(raw: str | None) -> date | None:
 
 
 # ============================================================================
-# 1. Live NYC Open Data TLC License Check (jb3k-j3gp)
+# 1. Live NYC Open Data TLC License Check (jb3k-j3gp) + Batched Auto Sync
 # ============================================================================
 
-def lookup_tlc_license(hack_license: str, *, force_refresh: bool = False) -> dict:
+
+def _parse_tlc_api_row(row: dict, *, today: date | None = None) -> dict:
+    """Normalize a single Socrata jb3k-j3gp payload row into standard TLC lookup fields."""
+    today = today or eastern_today()
+    raw_name = str(row.get("name") or "").strip()
+    if "," in raw_name:
+        parts = [p.strip() for p in raw_name.split(",") if p.strip()]
+        tlc_name = f"{parts[1]} {parts[0]}".strip() if len(parts) >= 2 else raw_name
+    else:
+        tlc_name = raw_name
+
+    exp_raw = str(row.get("expiration_date") or "").strip()
+    exp_date = _parse_iso_date_prefix(exp_raw)
+    exp_iso = exp_date.isoformat() if exp_date else None
+
+    upd_raw = str(row.get("last_date_updated") or row.get("last_updated_date") or "").strip()
+    upd_date = _parse_iso_date_prefix(upd_raw)
+    upd_iso = upd_date.isoformat() if upd_date else (upd_raw[:10] if upd_raw else None)
+
+    is_active = bool(exp_date >= today) if exp_date else True
+    return {
+        "found": True,
+        "active": is_active,
+        "tlc_name": tlc_name,
+        "expiration_date": exp_iso,
+        "last_updated": upd_iso,
+        "error": None,
+    }
+
+
+def _persist_tlc_result(hk: str, result: dict, *, now: datetime | None = None) -> bool:
+    """
+    Persist a verified TLC result into CrmTlcStatus (and matching CrmContact).
+    Never overwrites an existing valid status with an API error.
+    Returns True if status or expiration_date changed (or row newly created).
+    """
+    if not hk or result.get("error"):
+        return False
+
+    check_ts = now or timezone.now()
+    if result.get("found"):
+        new_status = (
+            CrmTlcStatus.Status.ACTIVE if result.get("active") else CrmTlcStatus.Status.EXPIRED
+        )
+    else:
+        new_status = CrmTlcStatus.Status.NOT_FOUND
+
+    exp_date = _parse_iso_date_prefix(result.get("expiration_date"))
+    upd_date = _parse_iso_date_prefix(result.get("last_updated"))
+    tlc_name = str(result.get("tlc_name") or "").strip()[:150]
+
+    existing = CrmTlcStatus.objects.filter(hack_license=hk).first()
+    changed = existing is None or (
+        existing.status != new_status or existing.expiration_date != exp_date
+    )
+
+    CrmTlcStatus.objects.update_or_create(
+        hack_license=hk,
+        defaults={
+            "status": new_status,
+            "tlc_name": tlc_name,
+            "expiration_date": exp_date,
+            "source_last_updated": upd_date,
+            "checked_at": check_ts,
+            "error_message": "",
+        },
+    )
+
+    contact = CrmContact.objects.filter(hack_license=hk).first()
+    if contact is not None:
+        update_fields = ["tlc_last_checked_at", "updated_at"]
+        contact.tlc_last_checked_at = check_ts
+        if exp_date is not None and contact.tlc_expiration_date != exp_date:
+            contact.tlc_expiration_date = exp_date
+            update_fields.append("tlc_expiration_date")
+        contact.save(update_fields=update_fields)
+
+    return changed
+
+
+def lookup_tlc_license(
+    hack_license: str,
+    *,
+    force_refresh: bool = False,
+    persist: bool = True,
+) -> dict:
     """
     Query NYC Open Data TLC Active Drivers dataset (`jb3k-j3gp`) for `hack_license`.
     Caches valid results for 24 hours per hack number and fails gracefully without blocking forms.
@@ -137,46 +224,245 @@ def lookup_tlc_license(hack_license: str, *, force_refresh: bool = False) -> dic
             "last_updated": None,
             "error": None,
         }
-        try:
-            cache.set(cache_key, result, timeout=TLC_CACHE_TTL)
-        except Exception:  # noqa: BLE001
-            pass
-        return result
-
-    row = payload[0] if isinstance(payload[0], dict) else {}
-    raw_name = str(row.get("name") or "").strip()
-    if "," in raw_name:
-        parts = [p.strip() for p in raw_name.split(",") if p.strip()]
-        if len(parts) >= 2:
-            tlc_name = f"{parts[1]} {parts[0]}".strip()
-        else:
-            tlc_name = raw_name
     else:
-        tlc_name = raw_name
+        row = payload[0] if isinstance(payload[0], dict) else {}
+        result = _parse_tlc_api_row(row)
 
-    exp_raw = str(row.get("expiration_date") or "").strip()
-    exp_date = _parse_iso_date_prefix(exp_raw)
-    exp_iso = exp_date.isoformat() if exp_date else None
-
-    upd_raw = str(row.get("last_date_updated") or row.get("last_updated_date") or "").strip()
-    upd_date = _parse_iso_date_prefix(upd_raw)
-    upd_iso = upd_date.isoformat() if upd_date else (upd_raw[:10] if upd_raw else None)
-
-    is_active = bool(exp_date >= eastern_today()) if exp_date else True
-
-    result = {
-        "found": True,
-        "active": is_active,
-        "tlc_name": tlc_name,
-        "expiration_date": exp_iso,
-        "last_updated": upd_iso,
-        "error": None,
-    }
     try:
         cache.set(cache_key, result, timeout=TLC_CACHE_TTL)
     except Exception:  # noqa: BLE001
         pass
+
+    if persist:
+        try:
+            if _persist_tlc_result(hk, result):
+                invalidate_crm_cache()
+        except DatabaseError:
+            pass
+
     return result
+
+
+def sync_crm_tlc_statuses(
+    *,
+    stale_hours: int = 24,
+    batch_size: int = 150,
+    max_batches_per_run: int = 5,
+    force: bool = False,
+    hacks: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Batch-verify directory hack licenses against NYC Open Data (`jb3k-j3gp`).
+    Prioritizes unchecked hacks first, then oldest stale checks (> stale_hours).
+    Never overwrites existing verified records when the API fails or times out.
+    """
+    cfg = CrmSettings.get_solo()
+    if not cfg.tlc_api_enabled:
+        return {
+            "skipped": True,
+            "reason": "TLC API lookup is disabled in CRM Settings.",
+            "checked": 0,
+            "active": 0,
+            "expired": 0,
+            "not_found": 0,
+            "changed": 0,
+            "remaining": 0,
+            "errors": [],
+        }
+
+    target_set: set[str] = set()
+    if hacks is not None:
+        for raw_hk in hacks:
+            hk = normalize_crm_hack(raw_hk)
+            if hk:
+                target_set.add(hk)
+    else:
+        for raw_hk in CrmContact.objects.values_list("hack_license", flat=True):
+            hk = normalize_crm_hack(raw_hk)
+            if hk:
+                target_set.add(hk)
+        for raw_hk in CrmOpportunity.objects.exclude(driver_hack="").values_list(
+            "driver_hack", flat=True
+        ):
+            hk = normalize_crm_hack(raw_hk)
+            if hk:
+                target_set.add(hk)
+        pos_hacks = _safe_mirror_fetch(
+            lambda: list(
+                PosDriver.objects.exclude(hack_license__isnull=True)
+                .exclude(hack_license="")
+                .values_list("hack_license", flat=True)
+            ),
+            [],
+        )
+        for raw_hk in pos_hacks:
+            hk = normalize_crm_hack(raw_hk)
+            if hk:
+                target_set.add(hk)
+
+    if not target_set:
+        return {
+            "skipped": False,
+            "total_hacks": 0,
+            "stale_count": 0,
+            "batches_planned": 0,
+            "checked": 0,
+            "active": 0,
+            "expired": 0,
+            "not_found": 0,
+            "changed": 0,
+            "remaining": 0,
+            "errors": [],
+        }
+
+    now = timezone.now()
+    stale_cutoff = now - timedelta(hours=max(1, int(stale_hours)))
+    existing_map = {
+        hk: (st, chk)
+        for hk, st, chk in CrmTlcStatus.objects.filter(hack_license__in=target_set).values_list(
+            "hack_license", "status", "checked_at"
+        )
+    }
+
+    unchecked: list[str] = []
+    stale: list[tuple[datetime, str]] = []
+    for hk in sorted(target_set):
+        if force:
+            unchecked.append(hk)
+            continue
+        rec = existing_map.get(hk)
+        if rec is None:
+            unchecked.append(hk)
+        else:
+            st, chk = rec
+            if st == CrmTlcStatus.Status.ERROR or chk is None or chk < stale_cutoff:
+                stale.append((chk or datetime(2000, 1, 1, tzinfo=EASTERN_TZ), hk))
+
+    stale.sort(key=lambda item: item[0])
+    due_hacks = unchecked + [hk for _, hk in stale]
+    eff_batch_size = max(1, min(int(batch_size or 150), 250))
+    all_batches = [
+        due_hacks[i : i + eff_batch_size] for i in range(0, len(due_hacks), eff_batch_size)
+    ]
+    if max_batches_per_run and max_batches_per_run > 0:
+        batches_to_run = all_batches[: int(max_batches_per_run)]
+    else:
+        batches_to_run = all_batches
+
+    planned_count = sum(len(b) for b in batches_to_run)
+    remaining_after = max(0, len(due_hacks) - planned_count)
+
+    if dry_run:
+        return {
+            "skipped": False,
+            "total_hacks": len(target_set),
+            "stale_count": len(due_hacks),
+            "batches_planned": len(batches_to_run),
+            "checked": 0,
+            "active": 0,
+            "expired": 0,
+            "not_found": 0,
+            "changed": 0,
+            "remaining": len(due_hacks),
+            "errors": [],
+        }
+
+    headers = {"Accept": "application/json"}
+    if cfg.tlc_api_app_token:
+        headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
+
+    today = eastern_today()
+    checked = 0
+    active_cnt = 0
+    expired_cnt = 0
+    not_found_cnt = 0
+    changed_cnt = 0
+    errors: list[str] = []
+
+    for idx, batch in enumerate(batches_to_run):
+        in_clause = ",".join(f"'{hk}'" for hk in batch)
+        try:
+            resp = requests.get(
+                NYC_TLC_API_URL,
+                params={
+                    "$where": f"license_number in ({in_clause})",
+                    "$limit": max(500, len(batch) * 2),
+                },
+                headers=headers,
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                errors.append(f"Batch {idx + 1}: HTTP {resp.status_code}")
+                continue
+            payload = resp.json()
+            if not isinstance(payload, list):
+                errors.append(f"Batch {idx + 1}: unexpected JSON payload")
+                continue
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Batch {idx + 1}: {exc}")
+            continue
+
+        found_by_hack: dict[str, dict] = {}
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            row_hk = normalize_crm_hack(row.get("license_number"))
+            if not row_hk:
+                continue
+            parsed = _parse_tlc_api_row(row, today=today)
+            prev = found_by_hack.get(row_hk)
+            if prev is None or (parsed["active"] and not prev["active"]):
+                found_by_hack[row_hk] = parsed
+
+        for hk in batch:
+            res = found_by_hack.get(
+                hk,
+                {
+                    "found": False,
+                    "active": False,
+                    "tlc_name": "",
+                    "expiration_date": None,
+                    "last_updated": None,
+                    "error": None,
+                },
+            )
+            checked += 1
+            if res["found"]:
+                if res["active"]:
+                    active_cnt += 1
+                else:
+                    expired_cnt += 1
+            else:
+                not_found_cnt += 1
+
+            try:
+                if _persist_tlc_result(hk, res, now=now):
+                    changed_cnt += 1
+            except DatabaseError as exc:
+                errors.append(f"{hk}: {exc}")
+
+            try:
+                cache.set(f"fleet2:crm:tlc:{hk}", res, timeout=TLC_CACHE_TTL)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if changed_cnt > 0:
+        invalidate_crm_cache()
+
+    return {
+        "skipped": False,
+        "total_hacks": len(target_set),
+        "stale_count": len(due_hacks),
+        "batches_planned": len(batches_to_run),
+        "checked": checked,
+        "active": active_cnt,
+        "expired": expired_cnt,
+        "not_found": not_found_cnt,
+        "changed": changed_cnt,
+        "remaining": remaining_after,
+        "errors": errors,
+    }
 
 
 # ============================================================================
@@ -1169,11 +1455,13 @@ def build_return_history_board(
     }
 
 
-def _build_contacts_board_base() -> dict:
+def _build_contacts_board_base(today: date | None = None) -> dict:
     """
-    Build unified deduplicated contacts directory combining CrmContact + PosDriver
-    using lightweight values_list() queries (zero N+1, cached 600s under CACHE_NS_CRM).
+    Build unified deduplicated contacts directory combining CrmContact + PosDriver +
+    PosDriverLeaseCard + CrmTlcStatus using lightweight values_list() queries (zero N+1,
+    cached 600s under CACHE_NS_CRM).
     """
+    today = today or eastern_today()
     by_hack: dict[str, dict] = {}
 
     for (
@@ -1219,8 +1507,8 @@ def _build_contacts_board_base() -> dict:
             "source_badge": "CRM Contact",
         }
 
-    def _fetch_pos_drivers():
-        return list(
+    def _fetch_pos_drivers_and_cards():
+        drv_rows = list(
             PosDriver.objects.exclude(hack_license__isnull=True)
             .exclude(hack_license="")
             .order_by("status_id", "-driver_id")
@@ -1238,8 +1526,27 @@ def _build_contacts_board_base() -> dict:
                 "tlc_exp",
             )
         )
+        lc_rows = list(
+            PosDriverLeaseCard.objects.exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .order_by("status_id", "-card_dated")
+            .values_list("hack_license", "medallion_no", "driver_name", "status_id")
+        )
+        return drv_rows, lc_rows
 
-    pos_rows = _safe_mirror_fetch(_fetch_pos_drivers, [])
+    pos_rows, lease_card_rows = _safe_mirror_fetch(_fetch_pos_drivers_and_cards, ([], []))
+
+    active_lc_by_hack: dict[str, tuple[str, str]] = {}
+    for hk_raw, med_raw, drv_name, lc_status_id in lease_card_rows:
+        if lc_status_id not in (None, 0, 1):
+            continue
+        hk = normalize_crm_hack(hk_raw)
+        if hk and hk not in active_lc_by_hack:
+            active_lc_by_hack[hk] = (
+                normalize_crm_medallion(med_raw),
+                (drv_name or "").strip(),
+            )
+
     seen_pos: set[str] = set()
     for (
         hk_raw,
@@ -1264,7 +1571,10 @@ def _build_contacts_board_base() -> dict:
         pos_phone = (cell or home or "").strip()
         pos_email = (email or "").strip()
         med = normalize_crm_medallion(med_raw)
-        is_act = bool(status_id in (0, 1))
+        lc_info = active_lc_by_hack.get(hk)
+        if not med and lc_info:
+            med = lc_info[0]
+        is_act = bool(status_id in (0, 1) or lc_info is not None)
         pos_tlc_date = tlc_exp_dt.date() if isinstance(tlc_exp_dt, datetime) else tlc_exp_dt
 
         existing = by_hack.get(hk)
@@ -1298,10 +1608,72 @@ def _build_contacts_board_base() -> dict:
             existing["is_active_fleet"] = is_act
             existing["source_badge"] = "Bekman's Active + CRM" if is_act else "Bekman's + CRM"
 
+    # Also ensure any active lease card driver without a PosDriver row is marked active fleet
+    for hk, (lc_med, lc_name) in active_lc_by_hack.items():
+        existing = by_hack.get(hk)
+        if existing is None:
+            by_hack[hk] = {
+                "crm_contact_id": None,
+                "hack_license": hk,
+                "name": lc_name,
+                "phone": "",
+                "email": "",
+                "lead_source": "",
+                "contact_owner": "QML Fleet",
+                "tlc_expiration_date": None,
+                "notes": "",
+                "medallion_no": lc_med,
+                "lease_type": "",
+                "is_active_fleet": True,
+                "source_badge": "Bekman's Active",
+            }
+        else:
+            existing["is_active_fleet"] = True
+            if not existing["medallion_no"] and lc_med:
+                existing["medallion_no"] = lc_med
+            if not existing["name"] and lc_name:
+                existing["name"] = lc_name
+            existing["source_badge"] = (
+                "Bekman's Active + CRM" if existing["crm_contact_id"] else "Bekman's Active"
+            )
+
+    tlc_by_hack: dict[str, tuple[str, date | None, datetime | None, str]] = {}
+    tlc_last_sync_at: datetime | None = None
+    for hk_raw, tlc_st, tlc_exp_dt, chk_at, tlc_nm in CrmTlcStatus.objects.all().values_list(
+        "hack_license", "status", "expiration_date", "checked_at", "tlc_name"
+    ):
+        hk = normalize_crm_hack(hk_raw)
+        if not hk:
+            continue
+        tlc_by_hack[hk] = (tlc_st, tlc_exp_dt, chk_at, tlc_nm)
+        if chk_at and (tlc_last_sync_at is None or chk_at > tlc_last_sync_at):
+            tlc_last_sync_at = chk_at
+
+    for hk, row in by_hack.items():
+        tlc_rec = tlc_by_hack.get(hk)
+        if tlc_rec is None:
+            row["tlc_status"] = "PENDING"
+            row["is_tlc_active"] = False
+            row["tlc_checked_at"] = None
+        else:
+            raw_st, exp_dt, chk_at, tlc_nm = tlc_rec
+            eff_st = raw_st
+            if raw_st == CrmTlcStatus.Status.ACTIVE and exp_dt is not None and exp_dt < today:
+                eff_st = CrmTlcStatus.Status.EXPIRED
+            row["tlc_status"] = eff_st
+            row["is_tlc_active"] = bool(eff_st == CrmTlcStatus.Status.ACTIVE)
+            row["tlc_checked_at"] = chk_at
+            if exp_dt is not None:
+                row["tlc_expiration_date"] = exp_dt
+            if not row["name"] and tlc_nm:
+                row["name"] = tlc_nm
+        row["is_prospect"] = bool((not row["is_active_fleet"]) and row["is_tlc_active"])
+
     rows = sorted(
         by_hack.values(),
         key=lambda r: (
             0 if r["is_active_fleet"] else 1,
+            0 if r["is_prospect"] else 1,
             0 if r["crm_contact_id"] else 1,
             (r["name"] or r["hack_license"]).lower(),
         ),
@@ -1310,16 +1682,21 @@ def _build_contacts_board_base() -> dict:
     kpis = {
         "total_count": len(rows),
         "active_fleet_count": sum(1 for r in rows if r["is_active_fleet"]),
-        "crm_prospects_count": sum(1 for r in rows if r["crm_contact_id"] is not None),
+        "crm_prospects_count": sum(1 for r in rows if r["is_prospect"]),
+        "tlc_checked_count": sum(1 for r in rows if r["tlc_status"] != "PENDING"),
+        "tlc_last_sync_at": tlc_last_sync_at,
     }
     return {"rows": rows, "kpis": kpis}
 
 
-def build_contacts_board(*, filter_mode: str = "all", query: str = "") -> dict:
+def build_contacts_board(
+    *, filter_mode: str = "all", query: str = "", as_of: date | None = None
+) -> dict:
+    today = as_of or eastern_today()
     base = cached_call(
         CACHE_NS_CRM,
-        "contacts_board",
-        _build_contacts_board_base,
+        f"contacts_board:{today.isoformat()}",
+        lambda: _build_contacts_board_base(today),
         timeout=CRM_BOARD_CACHE_TTL,
     )
     rows = base["rows"]
@@ -1327,7 +1704,7 @@ def build_contacts_board(*, filter_mode: str = "all", query: str = "") -> dict:
     if mode == "active_fleet":
         filtered = [r for r in rows if r["is_active_fleet"]]
     elif mode == "prospects":
-        filtered = [r for r in rows if r["crm_contact_id"] is not None]
+        filtered = [r for r in rows if r["is_prospect"]]
     else:
         mode = "all"
         filtered = rows

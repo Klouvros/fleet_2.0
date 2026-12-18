@@ -27,6 +27,10 @@
                class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                 Export CSV
             </a>
+            <a href="{% url 'crm:inventory_report' %}"
+               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-50 text-blue-800 text-xs font-semibold hover:bg-blue-100 transition whitespace-nowrap">
+                Inventory Report
+            </a>
             {% if is_superuser %}
                 <a href="{% url 'crm:import_workbook' %}"
                    class="inline-flex items-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">

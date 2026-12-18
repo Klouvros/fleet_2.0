@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+
+{% block title %}CRM Inventory Report &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-7xl mx-auto space-y-4">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <div class="text-xs text-slate-500">
+                <a href="{% url 'crm:dashboard' %}?tab=cases&filter=inventory" class="hover:underline">CRM / Returns &amp; Inventory</a>
+                <span>/ Inventory Summary Report</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 mt-1">
+                <h1 class="text-xl font-bold text-slate-900">Executive Inventory &amp; Returns Report</h1>
+                {% if email_cfg.is_enabled %}
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        AUTO ON &middot; {{ email_cfg.schedule_summary }}
+                    </span>
+                {% else %}
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                        AUTO OFF
+                    </span>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            {% if is_admin %}
+                <a href="{% url 'crm_settings:crm_settings' %}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                    Configure Schedule &amp; Recipients
+                </a>
+            {% endif %}
+            <a href="{% url 'crm:dashboard' %}?tab=cases&filter=inventory"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                &larr; Back to CRM
+            </a>
+        </div>
+    </div>
+
+    {% if not smtp_ready %}
+        <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            Google Workspace Service Account JSON is not configured yet in <strong>Settings &rarr; Email Settings</strong>. Configure it there before sending report emails.
+        </div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <!-- Left 4 Cols: Send Now + Delivery Log -->
+        <div class="lg:col-span-4 space-y-4">
+            {% if can_edit %}
+                <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3">
+                    <div>
+                        <h2 class="text-sm font-bold text-slate-900">Send Report Now</h2>
+                        <p class="text-xs text-slate-500 mt-0.5">
+                            Emails this concise summary immediately via Gmail API from <strong>{{ email_cfg.sender_email }}</strong>.
+                        </p>
+                    </div>
+
+                    <form method="post" action="{% url 'crm:inventory_report_send' %}" class="space-y-3">
+                        {% csrf_token %}
+                        <div>
+                            <label for="id_override_recipients" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                Recipients (Optional Override)
+                            </label>
+                            <textarea id="id_override_recipients"
+                                      name="override_recipients"
+                                      rows="2"
+                                      placeholder="{{ email_cfg.recipients|default:'Enter comma-separated emails or configure defaults in CRM Settings' }}"
+                                      class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                            <p class="text-[11px] text-slate-400 mt-0.5">
+                                Leave blank to use {{ email_cfg.get_recipient_list|length }} configured recipient{{ email_cfg.get_recipient_list|length|pluralize }}.
+                            </p>
+                        </div>
+
+                        <div>
+                            <label for="id_oneoff_intro" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                Note (Optional)
+                            </label>
+                            <textarea id="id_oneoff_intro"
+                                      name="custom_intro"
+                                      rows="2"
+                                      placeholder="Optional one-off note for executives/managers..."
+                                      class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ email_cfg.custom_intro }}</textarea>
+                        </div>
+
+                        <button type="submit"
+                                class="w-full px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            Email Report Now
+                        </button>
+                    </form>
+                </section>
+            {% else %}
+                <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 text-xs text-slate-500">
+                    Read-Only Access: On-demand email sending requires CRM Edit access.
+                </section>
+            {% endif %}
+
+            <!-- Recent Delivery Log -->
+            <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <h2 class="text-xs font-bold uppercase tracking-wider text-slate-700">Recent Delivery Log</h2>
+                    <span class="text-[11px] text-slate-500">Last {{ recent_logs|length }}</span>
+                </div>
+                <div class="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                    {% for log in recent_logs %}
+                        <div class="px-4 py-2.5 space-y-1 text-xs">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold border
+                                    {% if log.status == 'SENT' %}bg-emerald-50 text-emerald-700 border-emerald-200
+                                    {% elif log.status == 'FAILED' %}bg-red-50 text-red-700 border-red-200
+                                    {% else %}bg-slate-100 text-slate-600 border-slate-200{% endif %}">
+                                    {{ log.status }} &middot; {{ log.get_trigger_type_display }}
+                                </span>
+                                <span class="text-[11px] text-slate-400">{{ log.created_at|date:"M j, g:i A" }}</span>
+                            </div>
+                            {% if log.summary_snapshot %}
+                                <div class="font-medium text-slate-800">{{ log.summary_snapshot }}</div>
+                            {% endif %}
+                            <div class="text-[11px] text-slate-500 truncate" title="{{ log.recipients }}">
+                                To: {{ log.recipients|default:"(none)" }}
+                            </div>
+                            {% if log.error_message %}
+                                <div class="text-[11px] text-red-700">{{ log.error_message }}</div>
+                            {% endif %}
+                        </div>
+                    {% empty %}
+                        <div class="px-4 py-6 text-center text-xs text-slate-500">
+                            No inventory report emails sent yet.
+                        </div>
+                    {% endfor %}
+                </div>
+            </section>
+        </div>
+
+        <!-- Right 8 Cols: Live Concise Email Preview -->
+        <div class="lg:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-semibold text-slate-700">
+                    Email Preview: <span class="text-slate-900">{{ rendered.subject }}</span>
+                </div>
+                <span class="text-[11px] text-slate-500">{{ rendered.summary_snapshot }}</span>
+            </div>
+            <div class="p-3 bg-slate-100">
+                <iframe title="CRM Inventory Email Preview"
+                        srcdoc="{{ rendered.html_body }}"
+                        class="w-full min-h-[720px] rounded-lg border border-slate-200 bg-white"></iframe>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

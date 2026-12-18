@@ -47,6 +47,120 @@
         </form>
     </section>
 
+    <!-- Inventory Summary Report Email Schedule -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="text-base font-bold text-slate-900">Inventory Report Email Schedule</h2>
+                    {% if inventory_email_cfg.is_enabled %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            AUTO ON &middot; {{ inventory_email_cfg.schedule_summary }}
+                        </span>
+                    {% else %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                            AUTO OFF
+                        </span>
+                    {% endif %}
+                </div>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    Sends a concise inventory &amp; upcoming returns summary to executives and managers via Gmail API (HTTPS 443).
+                </p>
+            </div>
+            <a href="{% url 'crm:inventory_report' %}"
+               class="px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-50 text-blue-800 text-xs font-semibold hover:bg-blue-100 whitespace-nowrap">
+                Preview &amp; Send Now &rarr;
+            </a>
+        </div>
+
+        {% if not smtp_ready %}
+            <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                Google Workspace Service Account JSON is not configured yet in <strong>Settings &rarr; Email Settings</strong>. Configure it there before sending report emails.
+            </div>
+        {% elif not smtp_master_enabled %}
+            <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                Note: Master Email Switch in <strong>Settings &rarr; Email Settings</strong> is currently OFF, so automated sends will stay paused until enabled.
+            </div>
+        {% endif %}
+
+        <form method="post" action="{% url 'crm_settings:inventory_report_save' %}" class="space-y-4">
+            {% csrf_token %}
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                <label class="inline-flex items-center gap-2 cursor-pointer text-sm font-semibold text-slate-900">
+                    {{ inventory_email_form.is_enabled }}
+                    <span>Enable Automatic Scheduled Inventory Report</span>
+                </label>
+                {% if inventory_email_cfg.last_sent_date %}
+                    <span class="text-xs text-slate-500">
+                        Last auto-sent: {{ inventory_email_cfg.last_sent_date|date:"M j, Y" }}
+                    </span>
+                {% endif %}
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="id_frequency" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Frequency
+                    </label>
+                    {{ inventory_email_form.frequency }}
+                </div>
+                <div>
+                    <label for="id_send_day_of_week" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Day (If Weekly)
+                    </label>
+                    {{ inventory_email_form.send_day_of_week }}
+                </div>
+                <div>
+                    <label for="id_send_hour_est" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Send Time (EST)
+                    </label>
+                    {{ inventory_email_form.send_hour_est }}
+                </div>
+                <div>
+                    <label for="id_sender_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Sender Email
+                    </label>
+                    {{ inventory_email_form.sender_email }}
+                </div>
+                <div>
+                    <label for="id_sender_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Sender Display Name
+                    </label>
+                    {{ inventory_email_form.sender_name }}
+                </div>
+                <div>
+                    <label for="id_subject_template" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Subject Template
+                    </label>
+                    {{ inventory_email_form.subject_template }}
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_recipients" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Executive &amp; Manager Recipients
+                    </label>
+                    {{ inventory_email_form.recipients }}
+                    <p class="mt-1 text-[11px] text-slate-500">Comma or newline separated email addresses.</p>
+                </div>
+                <div>
+                    <label for="id_custom_intro" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Optional Intro Note
+                    </label>
+                    {{ inventory_email_form.custom_intro }}
+                </div>
+            </div>
+
+            <div>
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
+                    Save Inventory Report Schedule
+                </button>
+            </div>
+        </form>
+    </section>
+
     <!-- Admin-Customizable Dropdown Categories -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {% for cat in grouped_categories %}

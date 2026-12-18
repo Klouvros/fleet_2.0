@@ -67,14 +67,8 @@
                 <label for="id_driver_hack" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
                     Returning Driver Hack
                 </label>
-                <div class="flex gap-2">
-                    {{ form.driver_hack }}
-                    <button type="button"
-                            onclick="crmLookupDriverField('id_driver_hack', 'id_contact_name')"
-                            class="px-3 py-2 rounded-lg border border-blue-300 bg-blue-50 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap">
-                        Check TLC
-                    </button>
-                </div>
+                {{ form.driver_hack }}
+                <p id="id_driver_hack_tlc_hint" class="hidden mt-1 text-[11px] text-slate-500">Auto-checking NYC TLC...</p>
             </div>
             <div>
                 <label for="id_contact_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
@@ -143,14 +137,8 @@
                 <label for="id_upcoming_hack" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
                     Upcoming Driver Hack
                 </label>
-                <div class="flex gap-2">
-                    {{ form.upcoming_hack }}
-                    <button type="button"
-                            onclick="crmLookupDriverField('id_upcoming_hack', null)"
-                            class="px-2.5 py-2 rounded-lg border border-blue-300 bg-blue-50 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap">
-                        Check
-                    </button>
-                </div>
+                {{ form.upcoming_hack }}
+                <p id="id_upcoming_hack_tlc_hint" class="hidden mt-1 text-[11px] text-slate-500">Auto-checking NYC TLC...</p>
             </div>
         </div>
 
@@ -220,10 +208,13 @@
 
     function crmLookupDriverField(hackFieldId, nameFieldId) {
         const hackEl = document.getElementById(hackFieldId);
+        const hintEl = document.getElementById(hackFieldId + "_tlc_hint");
         if (!hackEl || !hackEl.value.trim()) return;
+        if (hintEl) hintEl.classList.remove("hidden");
         fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hackEl.value.trim()))
             .then(function (r) { return r.json(); })
             .then(function (data) {
+                if (hintEl) hintEl.classList.add("hidden");
                 crmRenderDriverBanner(data);
                 if (nameFieldId) {
                     const nameEl = document.getElementById(nameFieldId);
@@ -237,6 +228,9 @@
                         window.FleetAutoField.unlock(nameEl, { asOverride: false });
                     }
                 }
+            })
+            .catch(function () {
+                if (hintEl) hintEl.classList.add("hidden");
             });
     }
 
@@ -342,6 +336,9 @@
                 timer = setTimeout(run, 400);
             });
             el.addEventListener("blur", run);
+            if (el.value.trim().length >= 4) {
+                run();
+            }
         }
         bindDriverAutoLookup("id_driver_hack", "id_contact_name");
         bindDriverAutoLookup("id_upcoming_hack", null);

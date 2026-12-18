@@ -42,14 +42,8 @@
                     <label for="id_driver_hack" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
                         Hack License #
                     </label>
-                    <div class="flex gap-2">
-                        {{ form.driver_hack }}
-                        <button type="button"
-                                id="btn-opp-lookup-driver"
-                                class="px-3 py-2 rounded-lg border border-blue-300 bg-blue-50 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap">
-                            Lookup
-                        </button>
-                    </div>
+                    {{ form.driver_hack }}
+                    <p id="opp-tlc-checking" class="hidden mt-1 text-[11px] text-slate-500">Auto-checking NYC TLC...</p>
                 </div>
                 <div>
                     <label for="id_driver_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
@@ -274,9 +268,9 @@
 
 <script>
     (function () {
-        const drvBtn = document.getElementById("btn-opp-lookup-driver");
         const hackEl = document.getElementById("id_driver_hack");
         const banner = document.getElementById("opp-driver-lookup-banner");
+        const checkingEl = document.getElementById("opp-tlc-checking");
 
         let lastHack = "";
         let hackTimer = null;
@@ -286,9 +280,11 @@
             if (hack.length < 4) return;
             if (!force && hack === lastHack) return;
             lastHack = hack;
+            if (checkingEl) checkingEl.classList.remove("hidden");
             fetch("{% url 'crm:api_lookup_driver' %}?hack=" + encodeURIComponent(hack))
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
+                    if (checkingEl) checkingEl.classList.add("hidden");
                     const res = data.resolved || {};
                     const nameEl = document.getElementById("id_driver_name");
                     const phoneEl = document.getElementById("id_phone");
@@ -341,15 +337,20 @@
                         banner.innerHTML = msgs.join("<br>");
                         banner.classList.remove("hidden");
                     }
+                })
+                .catch(function () {
+                    if (checkingEl) checkingEl.classList.add("hidden");
                 });
         }
-        if (drvBtn) drvBtn.addEventListener("click", function () { doDriverLookup(true); });
         if (hackEl) {
             hackEl.addEventListener("input", function () {
                 clearTimeout(hackTimer);
                 hackTimer = setTimeout(function () { doDriverLookup(false); }, 400);
             });
             hackEl.addEventListener("blur", function () { doDriverLookup(false); });
+            if (hackEl.value.trim().length >= 4) {
+                doDriverLookup(false);
+            }
         }
 
         const medBtn = document.getElementById("btn-opp-lookup-medallion");

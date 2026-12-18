@@ -33,6 +33,8 @@ urlpatterns = [
     path("contacts/<int:pk>/edit/", views.contact_edit, name="contact_edit"),
     path("api/lookup-driver/", views.api_lookup_driver, name="api_lookup_driver"),
     path("api/lookup-medallion/", views.api_lookup_medallion, name="api_lookup_medallion"),
+    path("inventory-report/", views.inventory_report_view, name="inventory_report"),
+    path("inventory-report/send/", views.inventory_report_send_now, name="inventory_report_send"),
     path("export/", views.export_csv, name="export"),
     path("import-workbook/", views.import_workbook_view, name="import_workbook"),
 ]

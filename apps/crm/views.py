@@ -19,16 +19,30 @@ from apps.core.models import AuditLog
 from apps.core.pagination import paginate_items
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
-from apps.crm.forms import CrmCaseForm, CrmContactForm, CrmOpportunityForm, CrmSettingsForm
+from apps.crm.email_services import (
+    render_crm_inventory_email,
+    send_crm_inventory_report_email,
+)
+from apps.crm.forms import (
+    CrmCaseForm,
+    CrmContactForm,
+    CrmInventoryReportEmailConfigForm,
+    CrmOpportunityForm,
+    CrmSettingsForm,
+)
 from apps.crm.importers import import_crm_workbook
 from apps.crm.models import (
     CrmCase,
     CrmContact,
     CrmDropdownOption,
+    CrmInventoryReportEmailConfig,
+    CrmInventoryReportEmailLog,
     CrmOpportunity,
     CrmSettings,
+    CrmTlcStatus,
     normalize_crm_hack,
 )
+from apps.notifications.models import SmtpSettings
 from apps.crm.permissions import (
     crm_access_required,
     crm_edit_required,
@@ -46,6 +60,7 @@ from apps.crm.services import (
     build_return_history_board,
     lookup_driver_combined,
     lookup_medallion_details,
+    lookup_tlc_license,
 )
 
 VALID_TABS = (
@@ -257,7 +272,7 @@ def dashboard(request):
                 "hack": "hack_license",
                 "name": "name",
                 "source": "source_badge",
-                "tlc_exp": "tlc_expiration_date",
+                "tlc_exp": ("tlc_status", "tlc_expiration_date"),
             },
         )
         pg = paginate_items(sorted_rows, request, per_page=50)
@@ -804,6 +819,8 @@ def contact_create(request):
                 action="CRM_CONTACT_CREATED",
                 diff_json={"hack_license": obj.hack_license, "name": obj.full_name},
             )
+        if obj.hack_license and not CrmTlcStatus.objects.filter(hack_license=obj.hack_license).exists():
+            lookup_tlc_license(obj.hack_license, persist=True)
         invalidate_crm_cache()
         messages.success(request, f"Saved CRM contact {obj.full_name or obj.hack_license}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=contacts")
@@ -827,6 +844,7 @@ def contact_edit(request, pk: int):
             {"form": form, "is_edit": True, "contact_obj": contact_obj},
         )
 
+    old_hack = contact_obj.hack_license
     form = CrmContactForm(request.POST, instance=contact_obj)
     if form.is_valid():
         with transaction.atomic():
@@ -838,6 +856,11 @@ def contact_edit(request, pk: int):
                 action="CRM_CONTACT_UPDATED",
                 diff_json={"hack_license": obj.hack_license, "name": obj.full_name},
             )
+        if obj.hack_license and (
+            obj.hack_license != old_hack
+            or not CrmTlcStatus.objects.filter(hack_license=obj.hack_license).exists()
+        ):
+            lookup_tlc_license(obj.hack_license, persist=True)
         invalidate_crm_cache()
         messages.success(request, f"Updated CRM contact {obj.full_name or obj.hack_license}.")
         return redirect(f"{reverse('crm:dashboard')}?tab=contacts")
@@ -856,21 +879,6 @@ def api_lookup_driver(request):
     hack = (request.GET.get("hack") or "").strip()
     force_tlc = (request.GET.get("refresh") or "").strip() in ("1", "true", "yes")
     data = lookup_driver_combined(hack, include_tlc=True, force_tlc=force_tlc)
-
-    # Persist checked TLC expiration onto existing CrmContact cleanly if present
-    hk_norm = normalize_crm_hack(hack)
-    if hk_norm and data.get("tlc", {}).get("found") and data["tlc"].get("expiration_date"):
-        contact = CrmContact.objects.filter(hack_license=hk_norm).first()
-        if contact is not None:
-            from datetime import date as _date
-
-            try:
-                contact.tlc_expiration_date = _date.fromisoformat(data["tlc"]["expiration_date"])
-                contact.tlc_last_checked_at = timezone.now()
-                contact.save(update_fields=["tlc_expiration_date", "tlc_last_checked_at", "updated_at"])
-            except Exception:  # noqa: BLE001
-                pass
-
     return JsonResponse(data)
 
 
@@ -1151,6 +1159,7 @@ def export_csv(request):
                 "Lease Type",
                 "Lead Source",
                 "Owner",
+                "TLC Status",
                 "TLC Expiration",
             ]
         )
@@ -1166,11 +1175,68 @@ def export_csv(request):
                     _sanitize_csv(r["lease_type"]),
                     _sanitize_csv(r["lead_source"]),
                     _sanitize_csv(r["contact_owner"]),
+                    _sanitize_csv(r.get("tlc_status", "")),
                     r["tlc_expiration_date"].isoformat() if r["tlc_expiration_date"] else "",
                 ]
             )
 
     return response
+
+
+# ============================================================================
+# 5b. Executive Inventory Summary Report & On-Demand Email (/ops/crm/inventory-report/)
+# ============================================================================
+
+
+@crm_access_required
+@require_GET
+def inventory_report_view(request):
+    email_cfg = CrmInventoryReportEmailConfig.get_solo()
+    smtp = SmtpSettings.get_solo()
+    smtp_ready = bool(smtp.get_service_account_info())
+    rendered = render_crm_inventory_email(
+        custom_intro=email_cfg.custom_intro,
+        subject_template=email_cfg.subject_template,
+        sender_email=email_cfg.sender_email,
+    )
+    recent_logs = list(
+        CrmInventoryReportEmailLog.objects.select_related("triggered_by")[:15]
+    )
+    return render(
+        request,
+        "crm/inventory_report.html",
+        {
+            "email_cfg": email_cfg,
+            "smtp_ready": smtp_ready,
+            "smtp_master_enabled": smtp.master_enabled,
+            "rendered": rendered,
+            "report": rendered["report"],
+            "recent_logs": recent_logs,
+            "can_edit": user_can_edit_crm(request.user),
+            "is_admin": user_is_crm_admin(request.user),
+        },
+    )
+
+
+@crm_edit_required
+@require_POST
+def inventory_report_send_now(request):
+    override_recipients = (request.POST.get("override_recipients") or "").strip()
+    custom_intro = request.POST.get("custom_intro")
+    res = send_crm_inventory_report_email(
+        recipients=override_recipients or None,
+        custom_intro=custom_intro if custom_intro is not None else None,
+        trigger_type=CrmInventoryReportEmailLog.TriggerType.MANUAL,
+        actor=request.user,
+    )
+    if res.get("sent"):
+        messages.success(
+            request,
+            f"Sent Inventory Summary email ({res['summary_snapshot']}) to {', '.join(res['recipients'])}.",
+        )
+    else:
+        messages.error(request, f"Could not send Inventory Summary email: {res.get('error')}")
+    return redirect("crm:inventory_report")
 
 
 # ============================================================================
@@ -1251,6 +1317,10 @@ def import_workbook_view(request):
 def crm_settings_view(request):
     cfg = CrmSettings.get_solo()
     settings_form = CrmSettingsForm(instance=cfg)
+    inventory_email_cfg = CrmInventoryReportEmailConfig.get_solo()
+    inventory_email_form = CrmInventoryReportEmailConfigForm(instance=inventory_email_cfg)
+    smtp = SmtpSettings.get_solo()
+    smtp_ready = bool(smtp.get_service_account_info())
 
     grouped_categories = []
     opts_by_cat: dict[str, list[CrmDropdownOption]] = {}
@@ -1272,9 +1342,46 @@ def crm_settings_view(request):
         {
             "cfg": cfg,
             "settings_form": settings_form,
+            "inventory_email_cfg": inventory_email_cfg,
+            "inventory_email_form": inventory_email_form,
+            "smtp_ready": smtp_ready,
+            "smtp_master_enabled": smtp.master_enabled,
             "grouped_categories": grouped_categories,
         },
     )
+
+
+@crm_settings_admin_required
+@require_POST
+def crm_inventory_report_settings_save(request):
+    cfg = CrmInventoryReportEmailConfig.get_solo()
+    form = CrmInventoryReportEmailConfigForm(request.POST, instance=cfg)
+    if form.is_valid():
+        with transaction.atomic():
+            obj = form.save(commit=False)
+            obj.updated_by = request.user
+            obj.save()
+            AuditLog.objects.create(
+                actor=request.user,
+                module="crm",
+                record_id="crm_inventory_email_config",
+                action="CRM_INVENTORY_EMAIL_CONFIG_UPDATED",
+                diff_json={
+                    "is_enabled": obj.is_enabled,
+                    "frequency": obj.frequency,
+                    "send_day_of_week": obj.send_day_of_week,
+                    "send_hour_est": obj.send_hour_est,
+                    "sender_email": obj.sender_email,
+                    "recipient_count": len(obj.get_recipient_list()),
+                },
+            )
+        messages.success(
+            request,
+            f"Saved Inventory Report Email schedule ({obj.schedule_summary()}, Auto={'ON' if obj.is_enabled else 'OFF'}).",
+        )
+    else:
+        messages.error(request, "Invalid Inventory Report Email settings input.")
+    return redirect("crm_settings:crm_settings")
 
 
 @crm_settings_admin_required
