@@ -1,6 +1,9 @@
-from decimal import Decimal
+import re
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import models
 
 WAV_KEYWORDS = ("SIENNA", "TRANSIT", "NV200")
@@ -47,9 +50,6 @@ class CsuiteSettings(models.Model):
     )
     medallion_market_value = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("105000.00")
-    )
-    exec_payroll_annual = models.DecimalField(
-        max_digits=12, decimal_places=2, default=Decimal("738400.00")
     )
     goal_margin_low_pct = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal("20.00")
@@ -381,6 +381,7 @@ class RecurringLineItem(models.Model):
         ("Self Insurance Claims", "Self Insurance Claims"),
         ("Excess Medallion Lease over Base", "Excess Medallion Lease over Base"),
         ("Executive Distributions", "Executive Distributions"),
+        ("Add Backs", "Add Backs"),
     ]
 
     sort_order = models.PositiveIntegerField(default=100, db_index=True)
@@ -455,6 +456,12 @@ class CurbSettlementDay(models.Model):
     class Meta:
         ordering = ["-receipt_date", "-id"]
 
+    @property
+    def service_and_disbursement_fee(self) -> Decimal:
+        return (Decimal(self.service_fee or 0) + Decimal(self.disbursement_fee or 0)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
     def __str__(self) -> str:
         return f"{self.receipt_date} ({self.payment_id}): ${self.total}"
 
@@ -507,7 +514,10 @@ class WeeklyFinancialHistory(models.Model):
     self_insurance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     insider_lease_payments = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     exec_distributions = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    # Legacy read-only add-back field retained strictly for pre-Add-Backs locked/archived weeks.
     exec_payroll_weekly = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    # Frozen weekly sum of Run-Rate P&L "Add Backs" lines (stored as negative cash outflow).
+    add_backs_weekly = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     cash_flow = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     meds_paid_out = models.PositiveIntegerField(default=0)
     actual_lease_charged = models.DecimalField(max_digits=10, decimal_places=4, default=Decimal("0.0000"))
@@ -560,3 +570,126 @@ class WeeklyMedallionPnlSnapshot(models.Model):
 
     def __str__(self) -> str:
         return f"Medallion P&L Snapshot {self.week_end} ({self.medallion_count} medallions)"
+
+
+class CsuiteReportEmailConfig(models.Model):
+    """Singleton (pk=1) config for automated & on-demand C-Suite executive report emails."""
+
+    DAY_OF_WEEK_CHOICES = [
+        (0, "Monday"),
+        (1, "Tuesday"),
+        (2, "Wednesday"),
+        (3, "Thursday"),
+        (4, "Friday"),
+        (5, "Saturday"),
+        (6, "Sunday"),
+    ]
+
+    is_enabled = models.BooleanField(default=False)
+    sender_email = models.EmailField(default="kosta@qmltaxi.com")
+    sender_name = models.CharField(
+        max_length=120, default="QML Executive Financials", blank=True
+    )
+    recipients = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline separated executive email addresses",
+    )
+    include_weekly_report = models.BooleanField(default=True)
+    include_driver_health = models.BooleanField(default=True)
+    send_day_of_week = models.PositiveSmallIntegerField(
+        choices=DAY_OF_WEEK_CHOICES, default=1
+    )
+    send_hour_est = models.PositiveSmallIntegerField(default=8)
+    require_locked_week = models.BooleanField(default=True)
+    subject_template = models.CharField(
+        max_length=200,
+        default="QML Weekly Executive & Driver Health Report — Week {week_number} ({week_range})",
+        blank=True,
+    )
+    custom_intro = models.TextField(blank=True, default="")
+    last_sent_week_end = models.DateField(null=True, blank=True)
+    last_sent_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_csuite_email_configs",
+    )
+
+    class Meta:
+        verbose_name = "C-Suite Report Email Config"
+        verbose_name_plural = "C-Suite Report Email Config"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls) -> "CsuiteReportEmailConfig":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def get_recipient_list(self) -> list[str]:
+        """Parse, validate, and case-insensitively deduplicate configured recipient emails."""
+        raw_tokens = re.split(r"[,;\r\n]+", self.recipients or "")
+        seen: set[str] = set()
+        valid: list[str] = []
+        for token in raw_tokens:
+            addr = token.strip()
+            if not addr:
+                continue
+            try:
+                validate_email(addr)
+            except ValidationError:
+                continue
+            lowered = addr.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                valid.append(addr)
+        return valid
+
+    def __str__(self) -> str:
+        return f"C-Suite Report Email Config ({self.sender_email})"
+
+
+class CsuiteReportEmailLog(models.Model):
+    """Append-only delivery log for C-Suite Weekly Executive & Driver Health emails."""
+
+    class TriggerType(models.TextChoices):
+        AUTO = "AUTO", "Scheduled Auto"
+        MANUAL = "MANUAL", "Manual Send"
+
+    class Status(models.TextChoices):
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+        DRY_RUN = "DRY_RUN", "Dry Run"
+
+    week_end = models.DateField(null=True, blank=True, db_index=True)
+    week_number = models.PositiveSmallIntegerField(default=0)
+    trigger_type = models.CharField(
+        max_length=16, choices=TriggerType.choices, default=TriggerType.MANUAL
+    )
+    status = models.CharField(max_length=16, choices=Status.choices)
+    sender_email = models.CharField(max_length=255, blank=True, default="")
+    recipients = models.TextField(blank=True, default="")
+    subject = models.CharField(max_length=255, blank=True, default="")
+    included_reports = models.CharField(max_length=120, blank=True, default="")
+    error_message = models.TextField(blank=True, default="")
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="triggered_csuite_emails",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self) -> str:
+        return f"Week {self.week_number} ({self.week_end}) [{self.status}]"

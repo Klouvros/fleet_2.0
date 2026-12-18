@@ -38,6 +38,8 @@ def _invalidate_on_model_change(sender, **kwargs) -> None:
         return
     app_label = meta.app_label
     if app_label == "csuite":
+        if meta.model_name in ("csuitereportemailconfig", "csuitereportemaillog"):
+            return
         invalidate_csuite_cache()
     elif app_label == "insurance":
         invalidate_insurance_cache()

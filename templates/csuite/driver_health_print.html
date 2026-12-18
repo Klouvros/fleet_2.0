@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Driver Financial Health Report &middot; QML Fleet 2.0</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; margin: 0; padding: 24px; background: #fff; font-size: 12px; }
+        .container { max-width: 960px; margin: 0 auto; }
+        .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 18px; }
+        h1 { margin: 0; font-size: 20px; }
+        h2 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #334155; }
+        .meta { font-size: 11px; color: #475569; margin-top: 4px; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }
+        .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
+        .kpi-net { background: #ecfdf5; border-color: #6ee7b7; }
+        .kpi-label { font-size: 10px; text-transform: uppercase; color: #64748b; font-weight: 600; }
+        .kpi-val { font-size: 15px; font-weight: 700; margin-top: 3px; }
+        .kpi-sub { font-size: 10px; color: #64748b; margin-top: 2px; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
+        th, td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; }
+        th { text-align: left; background: #f1f5f9; font-size: 10px; text-transform: uppercase; color: #475569; }
+        .num { text-align: right; font-variant-numeric: tabular-nums; }
+        .subtotal td { background: #f8fafc; font-weight: 700; border-top: 1px solid #94a3b8; }
+        .net td { background: #ecfdf5; color: #065f46; font-weight: 700; border-top: 2px solid #047857; }
+        .active-wk td { background: #eef2ff; font-weight: 600; }
+        .neg { color: #b91c1c; }
+        .pos { color: #047857; }
+        .no-print { margin-bottom: 14px; display: flex; justify-content: flex-end; gap: 8px; }
+        .btn { padding: 7px 14px; border-radius: 6px; border: 1px solid #0f172a; background: #0f172a; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: none; }
+        .btn-sec { background: #fff; color: #0f172a; }
+        .footer { margin-top: 16px; border-top: 1px solid #cbd5e1; padding-top: 8px; font-size: 10px; color: #64748b; display: flex; justify-content: space-between; }
+        @media print {
+            body { padding: 0; }
+            .no-print { display: none; }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="no-print">
+        <a class="btn btn-sec" href="{% url 'csuite:dashboard' %}?tab=driver_health{% if driver_health.week %}&week_end={{ driver_health.week.week_end|date:'Y-m-d' }}{% endif %}">Back to C-Suite</a>
+        <a class="btn btn-sec" href="{% url 'csuite:weekly_packet_print' %}{% if driver_health.week %}?week_end={{ driver_health.week.week_end|date:'Y-m-d' }}{% endif %}">Combined Packet</a>
+        <button class="btn" onclick="window.print()">Print / Save PDF</button>
+    </div>
+
+    {% with dh=driver_health %}
+    {% if not dh.has_data %}
+        <p>No driver health data available.</p>
+    {% else %}
+        {% with m=dh.metrics w=dh.week %}
+        <div class="header">
+            <div>
+                <h1>Queens Medallion Leasing &middot; Driver Financial Health Report</h1>
+                <div class="meta">Week {{ w.week_number }} &middot; {{ w.week_start|date:"M j, Y" }} &ndash; {{ w.week_end|date:"M j, Y" }} &middot; Avg / Medallion ({{ m.meds_paid_out }} paid out) &middot; {% if w.is_in_progress %}Current Week (Live){% elif w.source == 'LOCKED' %}Locked Snapshot{% elif w.source == 'ARCHIVE' %}Archived Workbook{% else %}Pending Lock{% endif %}</div>
+            </div>
+            <div style="text-align: right;">
+                <div style="font-weight: 700;">CONFIDENTIAL &middot; FINANCE</div>
+                <div class="meta">Printed: {{ printed_at }}</div>
+            </div>
+        </div>
+
+        <div class="kpi-grid">
+            <div class="kpi">
+                <div class="kpi-label">Avg Total Fares / Wk</div>
+                <div class="kpi-val">${{ m.total_fares|floatformat:"2g" }}</div>
+                <div class="kpi-sub">CC {{ m.credit_cards_pct|floatformat:1 }}% &middot; Cash {{ m.cash_pct|floatformat:1 }}%</div>
+            </div>
+            <div class="kpi">
+                <div class="kpi-label">Avg Lease Cost</div>
+                <div class="kpi-val neg">${{ m.lease_cost|floatformat:"2g" }}</div>
+                <div class="kpi-sub">{{ m.lease_cost_pct|floatformat:1 }}% of fares</div>
+            </div>
+            <div class="kpi">
+                <div class="kpi-label">Govt Fees + Tolls + Tix</div>
+                <div class="kpi-val neg">${{ m.govt_fees_tolls_tickets|floatformat:"2g" }}</div>
+                <div class="kpi-sub">Govt ${{ m.govt_fees|floatformat:"2g" }} &middot; EZ ${{ m.ez_pass|floatformat:"2g" }}</div>
+            </div>
+            <div class="kpi kpi-net">
+                <div class="kpi-label">Avg Driver Take-Home</div>
+                <div class="kpi-val pos">${{ m.driver_net|floatformat:"2g" }}</div>
+                <div class="kpi-sub">{{ m.driver_net_pct|floatformat:2 }}% of fares</div>
+            </div>
+        </div>
+
+        <h2>Driver Financial Health Waterfall (Week {{ w.week_number }})</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Component</th>
+                    <th class="num">Weekly Avg / Medallion</th>
+                    <th class="num">% of Total Fares</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in dh.waterfall %}
+                    <tr class="{% if item.kind == 'net' %}net{% elif item.kind == 'subtotal' %}subtotal{% endif %}">
+                        <td>{{ item.label }}</td>
+                        <td class="num {% if item.kind == 'deduction' %}neg{% endif %}">${{ item.amount|floatformat:"2g" }}</td>
+                        <td class="num">{{ item.pct|floatformat:2 }}%</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+
+        <h2>6-Week Driver Take-Home Trend</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Week</th>
+                    <th class="num">Total Fares</th>
+                    <th class="num">Lease Cost</th>
+                    <th class="num">Govt Fees</th>
+                    <th class="num">EZ-Pass</th>
+                    <th class="num">Tickets</th>
+                    <th class="num">Driver Net</th>
+                    <th class="num">Take-Home %</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for tr in dh.trend_rows %}
+                    <tr class="{% if tr.week_end == w.week_end %}active-wk{% endif %}">
+                        <td>Wk {{ tr.week_number }} ({{ tr.week_end|date:"M j, Y" }})</td>
+                        <td class="num">${{ tr.total_fares|floatformat:"2g" }}</td>
+                        <td class="num neg">${{ tr.lease_cost|floatformat:"2g" }}</td>
+                        <td class="num neg">${{ tr.govt_fees|floatformat:"2g" }}</td>
+                        <td class="num neg">${{ tr.ez_pass|floatformat:"2g" }}</td>
+                        <td class="num neg">${{ tr.tickets|floatformat:"2g" }}</td>
+                        <td class="num pos">${{ tr.driver_net|floatformat:"2g" }}</td>
+                        <td class="num">{{ tr.driver_net_pct|floatformat:1 }}%</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+
+        <div class="footer">
+            <span>QML Fleet 2.0 &middot; C-Suite Financials</span>
+            <span>{% if w.is_locked %}Locked Snapshot{% else %}{{ snapshot.baselines.label }}{% endif %} &middot; Printed {{ printed_at }}</span>
+        </div>
+        {% endwith %}
+    {% endif %}
+    {% endwith %}
+</div>
+</body>
+</html>

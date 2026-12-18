@@ -1,5 +1,6 @@
 """C-Suite Financials calculation & master model aggregation engine."""
 
+import re
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -86,6 +87,12 @@ def is_fleet_workers_comp_account(account: str, category: str = "", description:
         "insurance: workers' comp",
         "workers comp",
     ) or ("workers comp" in acct_lower and "insurance" in acct_lower)
+
+
+def is_add_back_category(category: str) -> bool:
+    """Return True for Run-Rate P&L 'Add Backs' category (case/hyphen-insensitive)."""
+    norm = re.sub(r"[^a-z0-9]+", "", (category or "").strip().lower())
+    return norm in ("addback", "addbacks")
 
 
 def _q2(val: Decimal | float | int) -> Decimal:
@@ -872,6 +879,13 @@ def _compute_csuite_snapshot_uncached(
             raw_annual = future_cars_annual
             raw_monthly = raw_annual / TWELVE
 
+        if is_add_back_category(item.category):
+            if raw_annual > ZERO:
+                raw_monthly = -raw_monthly
+                raw_annual = -raw_annual
+            if per_car > ZERO:
+                per_car = -per_car
+
         monthly = _q2(raw_monthly)
         annual = _q2(raw_annual)
         display_per_car = (
@@ -924,10 +938,17 @@ def _compute_csuite_snapshot_uncached(
                 per_car = ref["_raw_per_car"] * factor
                 raw_monthly = per_car * Decimal(current_cars)
                 raw_annual = raw_monthly * TWELVE
+                if is_add_back_category(item.category) and raw_monthly > ZERO:
+                    per_car = -per_car
+                    raw_monthly = -raw_monthly
+                    raw_annual = -raw_annual
                 display_per_car = _q2(per_car)
             else:
                 raw_monthly = ref["_raw_monthly"] * factor
                 raw_annual = raw_monthly * TWELVE
+                if is_add_back_category(item.category) and raw_monthly > ZERO:
+                    raw_monthly = -raw_monthly
+                    raw_annual = -raw_annual
                 display_per_car = (
                     _q2(raw_monthly / Decimal(current_cars)) if current_cars > 0 else ZERO
                 )
@@ -1004,16 +1025,21 @@ def _compute_csuite_snapshot_uncached(
     overhead_annual = _q2(
         sum((r["annual"] for r in budget_rows if r["category"] == "Overhead"), ZERO)
     )
+    add_back_rows = [r for r in budget_rows if is_add_back_category(r["category"])]
+    add_backs_annual = _q2(sum((r["annual"] for r in add_back_rows), ZERO))
+    add_backs_profit_add = _q2(-add_backs_annual)
+    loans_category_annual = _q2(category_totals.get("Loans", ZERO))
+    loans_live_annual = _q2(total_debt_monthly * TWELVE)
+    loan_pnl_variance_annual = _q2(loans_category_annual - loans_live_annual)
 
     # ------------------------------------------------------------------
     # 5. Executive Summary & Per-Medallion Health
     # ------------------------------------------------------------------
-    exec_payroll_annual = _q2(cfg.exec_payroll_annual)
     current_net_profit = _q2(
         excess_cash_flow_yearly
         - exec_distributions_annual
         - excess_lease_annual
-        + exec_payroll_annual
+        - add_backs_annual
     )
     current_margin_pct = (
         _q2((current_net_profit / gross_income_yearly) * HUNDRED)
@@ -1139,6 +1165,12 @@ def _compute_csuite_snapshot_uncached(
             "exec_distributions_annual": exec_distributions_annual,
             "excess_lease_annual": excess_lease_annual,
             "overhead_annual": overhead_annual,
+            "add_back_rows": add_back_rows,
+            "add_backs_annual": add_backs_annual,
+            "add_backs_profit_add": add_backs_profit_add,
+            "add_backs_count": len(add_back_rows),
+            "loan_pnl_variance_annual": loan_pnl_variance_annual,
+            "has_loan_pnl_variance": abs(loan_pnl_variance_annual) > Decimal("1.00"),
             "live_tif_annual": live_tif_annual,
             "live_liability_monthly_net": live_liability_monthly_net,
             "live_wc_annual": live_wc_annual,

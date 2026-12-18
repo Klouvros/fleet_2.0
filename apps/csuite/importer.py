@@ -36,6 +36,7 @@ from apps.csuite.models import (
 from apps.csuite.services import (
     _compute_csuite_snapshot_uncached,
     compute_csuite_snapshot,
+    is_add_back_category,
     is_fleet_liability_account,
     is_fleet_workers_comp_account,
 )
@@ -775,6 +776,16 @@ def _classify_recurring_line(
     else:
         mode = RecurringLineItem.CalcMode.FIXED_MONTHLY
 
+    if is_add_back_category(category):
+        if per_car_val and per_car_val > Decimal("0"):
+            per_car_val = -per_car_val
+        if monthly_val > Decimal("0.00"):
+            monthly_val = -monthly_val
+        if annual_val > Decimal("0.00"):
+            annual_val = -annual_val
+        if weekly_val > Decimal("0.00"):
+            weekly_val = -weekly_val
+
     return {
         "calc_mode": mode,
         "per_car_amount": (per_car_val or Decimal("0")).quantize(
@@ -1010,7 +1021,9 @@ def _extract_settings_and_summary(
         elif "sba loan balance" in label:
             debt_components["sba"] = num
         elif "exec" in label and "payroll" in label and num > 0:
-            settings_updates["exec_payroll_annual"] = num.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+            workbook_summary["legacy_exec_payroll_annual"] = num.quantize(
+                TWO_PLACES, rounding=ROUND_HALF_UP
+            )
 
     if "total_debt_balance" not in workbook_summary and debt_components:
         workbook_summary["total_debt_balance"] = sum(
@@ -1260,6 +1273,7 @@ def _apply_parsed_payload(
     settings_updates: dict,
     curb_settlements: list[dict] | None = None,
     weekly_history: list[dict] | None = None,
+    legacy_exec_payroll_annual: Decimal | None = None,
     actor=None,
 ) -> None:
     """Atomically replace/upsert C-Suite datasets inside an active transaction."""
@@ -1335,9 +1349,16 @@ def _apply_parsed_payload(
             source=WeeklyFinancialHistory.Source.WORKBOOK
         ).delete()
 
-        exec_payroll_wk = _to_q2(
-            Decimal(cfg.exec_payroll_annual or Decimal("0.00")) / Decimal("52")
+        imported_add_backs_annual = sum(
+            (Decimal(r.get("annual_amount") or Decimal("0.00")) for r in recurring_lines if is_add_back_category(r.get("category", ""))),
+            Decimal("0.00"),
         )
+        effective_exec_payroll_annual = (
+            legacy_exec_payroll_annual
+            if legacy_exec_payroll_annual is not None
+            else abs(imported_add_backs_annual)
+        )
+        exec_payroll_wk = _to_q2(effective_exec_payroll_annual / Decimal("52"))
         target_growth_pct = Decimal(cfg.target_growth_rate_pct or Decimal("10.000"))
         default_1yr = int(cfg.medallions_1_year_ago or 550)
         by_week_end: dict[date, int] = {}
@@ -1495,6 +1516,7 @@ def import_csuite_workbook(
             settings_updates=settings_updates,
             curb_settlements=curb_settlements,
             weekly_history=weekly_history,
+            legacy_exec_payroll_annual=workbook_summary.get("legacy_exec_payroll_annual"),
             actor=actor,
         )
         projected = _compute_csuite_snapshot_uncached(use_live_baselines=False)

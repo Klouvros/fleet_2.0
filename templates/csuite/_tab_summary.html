@@ -141,8 +141,19 @@
 
         <div class="rounded-lg border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
             <span>Goal Band ({{ s.goal_low_pct|floatformat:0 }}%&ndash;{{ s.goal_high_pct|floatformat:0 }}%): <strong>${{ s.goal_low_income|floatformat:"0g" }}</strong> &ndash; <strong>${{ s.goal_high_income|floatformat:"0g" }}</strong></span>
-            <span>Exec Payroll Add-Back: <strong>${{ cfg.exec_payroll_annual|floatformat:"2g" }}</strong></span>
+            <span>
+                <a href="{% url 'csuite:dashboard' %}?tab=budget&category=Add+Backs" class="hover:underline">
+                    Total Add-Backs ({{ snapshot.budget.add_backs_count }}): <strong>${{ snapshot.budget.add_backs_profit_add|floatformat:"2g" }}</strong>
+                </a>
+            </span>
         </div>
+        {% if snapshot.budget.has_loan_pnl_variance %}
+            <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                Note: Active loan schedules differ from Run-Rate P&amp;L <strong>Loans</strong> lines by
+                <span class="font-mono font-semibold">${{ snapshot.budget.loan_pnl_variance_annual|floatformat:"2g" }}/yr</span>.
+                Check the Run-Rate P&amp;L <em>Loans</em> category if a lender line item is missing.
+            </div>
+        {% endif %}
     </section>
 </div>
 

@@ -132,7 +132,7 @@
                             </td>
                             <td class="px-3 py-2 text-right font-mono">${{ r.curb_net|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.reimbursements|floatformat:"0g" }}</td>
-                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.ez_pass|add:r.tickets|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.ez_pass_and_tickets|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.total_operating_expenses|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.loans|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono font-semibold {% if r.cash_flow >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
@@ -195,7 +195,7 @@
                             <td class="px-3 py-2 text-right font-mono">${{ s.sub_total|floatformat:"2g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ s.processing_fees|floatformat:"2g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ s.deductions|floatformat:"2g" }}</td>
-                            <td class="px-3 py-2 text-right font-mono text-slate-600">${{ s.service_fee|add:s.disbursement_fee|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-slate-600">${{ s.service_and_disbursement_fee|floatformat:"2g" }}</td>
                             <td class="px-3 py-2 text-right font-mono {% if s.chargebacks < 0 %}text-red-700 font-semibold{% else %}text-slate-500{% endif %}">${{ s.chargebacks|floatformat:"2g" }}</td>
                             <td class="px-3 py-2 text-right font-mono font-semibold text-slate-900">${{ s.total|floatformat:"2g" }}</td>
                             <td class="px-4 py-2 text-right font-mono text-slate-600">{{ s.processing_rate|floatformat:4 }}</td>

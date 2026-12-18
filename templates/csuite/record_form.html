@@ -40,12 +40,22 @@
                             </label>
                             {{ field }}
                         {% endif %}
+                        {% if field.help_text %}
+                            <p class="text-[11px] text-slate-500 mt-1">{{ field.help_text }}</p>
+                        {% endif %}
                         {% for err in field.errors %}
                             <p class="text-xs text-red-600 mt-1">{{ err }}</p>
                         {% endfor %}
                     </div>
                 {% endfor %}
             </div>
+            {% if category_choices %}
+                <datalist id="csuite-category-options">
+                    {% for cat_opt in category_choices %}
+                        <option value="{{ cat_opt }}"></option>
+                    {% endfor %}
+                </datalist>
+            {% endif %}
 
             <div class="pt-3 flex items-center justify-between gap-3 border-t border-slate-100">
                 <div class="flex items-center gap-2">

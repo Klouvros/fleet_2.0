@@ -279,9 +279,22 @@ def _avg_window_rate(win: dict) -> Decimal | None:
     return None
 
 
+def _reconcile_weekly_breakdown(
+    items: list[dict], amount_key: str, target_total: Decimal
+) -> list[dict]:
+    """Adjust the largest line item by any +/-$0.01 rounding delta so lines sum to target_total."""
+    if not items:
+        return items
+    current_sum = _q2(sum((it[amount_key] for it in items), ZERO))
+    delta = _q2(target_total - current_sum)
+    if delta != ZERO:
+        largest = max(items, key=lambda it: abs(it[amount_key]))
+        largest[amount_key] = _q2(largest[amount_key] + delta)
+    return items
+
+
 def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
     """Derive weekly run-rate P&L line components from a Phase 1 snapshot."""
-    cfg = snapshot["settings"]
     budget_rows = snapshot["budget"]["rows"]
     cat_totals = snapshot["budget"]["category_totals"]
 
@@ -297,6 +310,16 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
     medallion_expenses_annual = cat_totals.get("Medallion Expense", ZERO)
     overhead_annual = cat_totals.get("Overhead", ZERO)
     loans_annual = cat_totals.get("Loans", ZERO)
+    loans_weekly = _q2(loans_annual / FIFTY_TWO)
+    loans_breakdown = _reconcile_weekly_breakdown(
+        [
+            {"label": r["account"], "weekly_payment": _q2(r["annual"] / FIFTY_TWO)}
+            for r in budget_rows
+            if (r["category"] or "").strip().lower() == "loans"
+        ],
+        "weekly_payment",
+        loans_weekly,
+    )
     self_insurance_annual = sum(
         (
             r["annual"]
@@ -308,19 +331,30 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
     insider_lease_annual = snapshot["budget"]["excess_lease_annual"]
     exec_distributions_annual = snapshot["budget"]["exec_distributions_annual"]
     curb_category_annual = cat_totals.get("Curb", ZERO)
-    exec_payroll_annual = Decimal(cfg.exec_payroll_annual or ZERO)
+    add_backs_annual = snapshot["budget"]["add_backs_annual"]
+    add_backs_weekly = _q2(add_backs_annual / FIFTY_TWO)
+    add_backs_breakdown = _reconcile_weekly_breakdown(
+        [
+            {"account": r["account"], "weekly_amount": _q2(r["annual"] / FIFTY_TWO)}
+            for r in snapshot["budget"]["add_back_rows"]
+        ],
+        "weekly_amount",
+        add_backs_weekly,
+    )
 
     return {
         "current_medallions": snapshot["growth"]["current_cars"],
         "other_income_weekly": _q2(other_income_annual / FIFTY_TWO),
         "medallion_expenses_weekly": _q2(medallion_expenses_annual / FIFTY_TWO),
         "overhead_weekly": _q2(overhead_annual / FIFTY_TWO),
-        "loans_weekly": _q2(loans_annual / FIFTY_TWO),
+        "loans_weekly": loans_weekly,
+        "loans_breakdown": loans_breakdown,
         "self_insurance_weekly": _q2(self_insurance_annual / FIFTY_TWO),
         "insider_lease_weekly": _q2(insider_lease_annual / FIFTY_TWO),
         "exec_distributions_weekly": _q2(exec_distributions_annual / FIFTY_TWO),
         "curb_category_weekly": _q2(curb_category_annual / FIFTY_TWO),
-        "exec_payroll_weekly": _q2(exec_payroll_annual / FIFTY_TWO),
+        "add_backs_weekly": add_backs_weekly,
+        "add_backs_breakdown": add_backs_breakdown,
     }
 
 
@@ -400,6 +434,18 @@ def _compute_weekly_rows_core(
             self_insurance = _q2(hist.self_insurance)
             insider_lease = _q2(hist.insider_lease_payments)
             cash_flow = _q2(hist.cash_flow)
+            if hist.add_backs_weekly is not None:
+                add_backs_wk = _q2(hist.add_backs_weekly)
+                legacy_exec_payroll_wk = ZERO
+                has_add_backs_snapshot = True
+            else:
+                add_backs_wk = ZERO
+                legacy_exec_payroll_wk = (
+                    _q2(hist.exec_payroll_weekly)
+                    if hist.exec_payroll_weekly is not None
+                    else ZERO
+                )
+                has_add_backs_snapshot = False
             subtotal_no_exec = _q2(
                 curb_net
                 + other_income
@@ -411,17 +457,13 @@ def _compute_weekly_rows_core(
                 + loans
                 + self_insurance
                 + insider_lease
+                + add_backs_wk
             )
             if hist.exec_distributions is not None:
                 exec_dist = _q2(hist.exec_distributions)
             else:
                 inferred_exec = _q2(cash_flow - subtotal_no_exec)
                 exec_dist = inferred_exec if abs(inferred_exec) > Decimal("1.00") else ZERO
-            exec_payroll_wk = (
-                _q2(hist.exec_payroll_weekly)
-                if hist.exec_payroll_weekly is not None
-                else ZERO
-            )
             actual_lease_charged = _q4(hist.actual_lease_charged)
             cc_rate = _q10(hist.cc_rate)
             current_medallions = hist.current_medallions or meds_paid
@@ -479,7 +521,9 @@ def _compute_weekly_rows_core(
             insider_lease = run_rate_weekly["insider_lease_weekly"]
             exec_dist = run_rate_weekly["exec_distributions_weekly"]
             curb_cat_wk = run_rate_weekly["curb_category_weekly"]
-            exec_payroll_wk = run_rate_weekly["exec_payroll_weekly"]
+            add_backs_wk = run_rate_weekly["add_backs_weekly"]
+            legacy_exec_payroll_wk = ZERO
+            has_add_backs_snapshot = True
 
             # Actual Lease Charged = (Curb Net + Reimbursements + EZPass + Tickets - Curb Category Weekly) / Meds Paid Out
             # If Curb category weekly is 0 (e.g., synthetic dataset without recurring Curb line),
@@ -502,6 +546,7 @@ def _compute_weekly_rows_core(
                 + self_insurance
                 + insider_lease
                 + exec_dist
+                + add_backs_wk
             )
 
             # Preserve historical current_medallions from WeeklyFinancialHistory when available
@@ -541,6 +586,18 @@ def _compute_weekly_rows_core(
             self_insurance = _q2(hist.self_insurance)
             insider_lease = _q2(hist.insider_lease_payments)
             cash_flow = _q2(hist.cash_flow)
+            if hist.add_backs_weekly is not None:
+                add_backs_wk = _q2(hist.add_backs_weekly)
+                legacy_exec_payroll_wk = ZERO
+                has_add_backs_snapshot = True
+            else:
+                add_backs_wk = ZERO
+                legacy_exec_payroll_wk = (
+                    _q2(hist.exec_payroll_weekly)
+                    if hist.exec_payroll_weekly is not None
+                    else ZERO
+                )
+                has_add_backs_snapshot = False
             subtotal_no_exec = _q2(
                 curb_net
                 + other_income
@@ -552,17 +609,13 @@ def _compute_weekly_rows_core(
                 + loans
                 + self_insurance
                 + insider_lease
+                + add_backs_wk
             )
             if hist.exec_distributions is not None:
                 exec_dist = _q2(hist.exec_distributions)
             else:
                 inferred_exec = _q2(cash_flow - subtotal_no_exec)
                 exec_dist = inferred_exec if abs(inferred_exec) > Decimal("1.00") else ZERO
-            exec_payroll_wk = (
-                _q2(hist.exec_payroll_weekly)
-                if hist.exec_payroll_weekly is not None
-                else ZERO
-            )
             actual_lease_charged = _q4(hist.actual_lease_charged)
             cc_rate = _q10(hist.cc_rate)
             current_medallions = hist.current_medallions or meds_paid
@@ -584,8 +637,12 @@ def _compute_weekly_rows_core(
         total_medallion_income = _q2(curb_net + other_income + reimbursements + ez_pass + tickets)
         total_operating_expenses = _q2(medallion_expenses + overhead)
         gross_income = _q2(total_medallion_income + total_operating_expenses)
-        total_other = _q2(self_insurance + insider_lease + exec_dist)
-        net_profit = _q2(cash_flow - insider_lease - exec_dist + exec_payroll_wk)
+        total_other = _q2(self_insurance + insider_lease + exec_dist + add_backs_wk)
+        add_backs_profit_add = (
+            _q2(-add_backs_wk) if has_add_backs_snapshot else legacy_exec_payroll_wk
+        )
+        net_profit = _q2(cash_flow - insider_lease - exec_dist + add_backs_profit_add)
+        ez_pass_and_tickets = _q2(ez_pass + tickets)
 
         cc_per_med = _q4(total_curb / Decimal(meds_paid)) if meds_paid > 0 else ZERO
         inv_gap = max(0, current_medallions - meds_paid)
@@ -647,6 +704,7 @@ def _compute_weekly_rows_core(
             "reimbursements": reimbursements,
             "ez_pass": ez_pass,
             "tickets": tickets,
+            "ez_pass_and_tickets": ez_pass_and_tickets,
             "total_medallion_income": total_medallion_income,
             "medallion_expenses": medallion_expenses,
             "overhead": overhead,
@@ -656,9 +714,12 @@ def _compute_weekly_rows_core(
             "self_insurance": self_insurance,
             "insider_lease_payments": insider_lease,
             "exec_distributions": exec_dist,
+            "add_backs_weekly": add_backs_wk,
+            "add_backs_profit_add": add_backs_profit_add,
+            "has_add_backs_snapshot": has_add_backs_snapshot,
             "total_other": total_other,
             "cash_flow": cash_flow,
-            "exec_payroll_weekly": exec_payroll_wk,
+            "exec_payroll_weekly": legacy_exec_payroll_wk,
             "net_profit": net_profit,
             "meds_paid_out": meds_paid,
             "current_medallions": current_medallions,
@@ -703,6 +764,9 @@ def _compute_weekly_rows_core(
         r["avg_cars_running"] = _q2(sum((Decimal(x["meds_paid_out"]) for x in win_trailing), ZERO) / n_tr)
         r["cc_med_avg"] = _q4(sum((x["cc_per_med"] for x in win_trailing), ZERO) / n_tr)
         r["average_inventory"] = _q10(sum((x["inventory_rate"] for x in win_trailing), ZERO) / n_tr)
+        r["average_inventory_of_fleet"] = _q10(
+            sum((x["inventory_rate_of_fleet"] for x in win_trailing), ZERO) / n_tr
+        )
         r["average_cash_flow"] = _q2(sum((x["cash_flow"] for x in win25), ZERO) / n25)
 
     return rows
@@ -836,16 +900,21 @@ def _build_available_weeks_list(all_rows: list[dict]) -> list[dict]:
     ]
 
 
-def _build_report_snapshot_payload(week_row: dict, snap: dict) -> dict:
+def _build_report_snapshot_payload(
+    week_row: dict,
+    snap: dict,
+    run_rate_weekly: dict | None = None,
+) -> dict:
     """Build compact JSON-serializable Weekly Report snapshot payload for a locked week."""
-    loan_breakdown: list[dict] = []
-    for lsum in snap["loans"]["medallion_lender_summaries"]:
-        wk_pmt = _q2((Decimal(lsum["monthly_payment"]) * TWELVE) / FIFTY_TWO)
-        loan_breakdown.append({"label": lsum["lender"], "weekly_payment": str(wk_pmt)})
-    sba_wk = _q2((Decimal(snap["loans"]["total_sba_monthly"]) * TWELVE) / FIFTY_TWO)
-    car_wk = _q2((Decimal(snap["loans"]["total_vehicle_monthly"]) * TWELVE) / FIFTY_TWO)
-    loan_breakdown.append({"label": "SBA", "weekly_payment": str(sba_wk)})
-    loan_breakdown.append({"label": "Car Loans", "weekly_payment": str(car_wk)})
+    rr = run_rate_weekly if run_rate_weekly is not None else _extract_run_rate_weekly_lines(snap)
+    loan_breakdown: list[dict] = [
+        {"label": item["label"], "weekly_payment": str(item["weekly_payment"])}
+        for item in rr["loans_breakdown"]
+    ]
+    add_backs_breakdown: list[dict] = [
+        {"account": item["account"], "weekly_amount": str(item["weekly_amount"])}
+        for item in rr["add_backs_breakdown"]
+    ]
 
     cur_meds = int(week_row["current_medallions"] or snap["growth"]["current_cars"] or 0)
     meds_1yr = int(week_row["medallions_1_year_ago"] or snap["settings"].medallions_1_year_ago or 0)
@@ -855,6 +924,7 @@ def _build_report_snapshot_payload(week_row: dict, snap: dict) -> dict:
 
     return {
         "loan_breakdown": loan_breakdown,
+        "add_backs_breakdown": add_backs_breakdown,
         "growth_panel": {
             "medallions_1_year_ago": meds_1yr,
             "current_medallions": cur_meds,
@@ -992,6 +1062,7 @@ def build_weekly_report_context(
     loan_rows = []
     loans_breakdown_archived = False
     snap_json = week.get("report_snapshot_json") or {}
+    run_rate_wk = None if week["is_locked"] else _extract_run_rate_weekly_lines(snap)
 
     if week["is_locked"]:
         frozen_loans = snap_json.get("loan_breakdown") or []
@@ -1002,34 +1073,62 @@ def build_weekly_report_context(
             loans_breakdown_archived = True
         loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
     else:
-        lender_weekly_total = ZERO
-        for lsum in snap["loans"]["medallion_lender_summaries"]:
-            wk_pmt = _q2((lsum["monthly_payment"] * TWELVE) / FIFTY_TWO)
-            lender_weekly_total = _q2(lender_weekly_total + wk_pmt)
-            loan_rows.append(_pnl_row(lsum["lender"], wk_pmt))
-        sba_wk = _q2((snap["loans"]["total_sba_monthly"] * TWELVE) / FIFTY_TWO)
-        car_wk = _q2((snap["loans"]["total_vehicle_monthly"] * TWELVE) / FIFTY_TWO)
-        loan_rows.append(_pnl_row("SBA", sba_wk))
-        loan_rows.append(_pnl_row("Car Loans", car_wk))
-        loans_breakdown_total = _q2(lender_weekly_total + sba_wk + car_wk)
-        loans_display_total = week["loans"] if week["source"] == "ARCHIVE" else loans_breakdown_total
-        loan_rows.append(_pnl_row("Total Loans", loans_display_total, is_subtotal=True))
+        rr_loans = run_rate_wk["loans_breakdown"]
+        rr_loans_sum = _q2(sum((item["weekly_payment"] for item in rr_loans), ZERO))
+        if week["source"] == "ARCHIVE" and rr_loans_sum != week["loans"]:
+            loans_breakdown_archived = True
+        elif rr_loans:
+            for item in rr_loans:
+                loan_rows.append(_pnl_row(item["label"], item["weekly_payment"]))
+        loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
 
     other_rows = [
         _pnl_row("Self Insurance Claims", week["self_insurance"]),
         _pnl_row("Insider Lease Payments", week["insider_lease_payments"]),
         _pnl_row("Executive Distributions", week["exec_distributions"]),
-        _pnl_row("Total Other", week["total_other"], is_subtotal=True),
-        _pnl_row("Free Cash Flow", week["cash_flow"], is_subtotal=True, is_highlight=True),
     ]
+    if week["has_add_backs_snapshot"] and week["add_backs_weekly"] != ZERO:
+        other_rows.append(_pnl_row("Add-Backs", week["add_backs_weekly"]))
+    other_rows.extend(
+        [
+            _pnl_row("Total Other", week["total_other"], is_subtotal=True),
+            _pnl_row("Free Cash Flow", week["cash_flow"], is_subtotal=True, is_highlight=True),
+        ]
+    )
 
     net_profit_rows = [
-        _pnl_row("Insider Lease Payments", _q2(-week["insider_lease_payments"])),
-        _pnl_row("Executive Payroll", week["exec_payroll_weekly"]),
         _pnl_row("Free Cash Flow", week["cash_flow"]),
+        _pnl_row("Insider Lease Payments", _q2(-week["insider_lease_payments"])),
         _pnl_row("Executive Distributions", _q2(-week["exec_distributions"])),
-        _pnl_row("Total Net Profit", week["net_profit"], is_subtotal=True, is_highlight=True),
     ]
+    frozen_add_backs = snap_json.get("add_backs_breakdown") or []
+    if week["is_locked"] and frozen_add_backs:
+        for item in frozen_add_backs:
+            net_profit_rows.append(
+                _pnl_row(
+                    f"Add-Back: {item['account']}",
+                    _q2(-_q2(item["weekly_amount"])),
+                )
+            )
+    elif (
+        not week["is_locked"]
+        and week["has_add_backs_snapshot"]
+        and run_rate_wk["add_backs_breakdown"]
+    ):
+        for item in run_rate_wk["add_backs_breakdown"]:
+            net_profit_rows.append(
+                _pnl_row(f"Add-Back: {item['account']}", _q2(-item["weekly_amount"]))
+            )
+    elif week["has_add_backs_snapshot"]:
+        if week["add_backs_profit_add"] != ZERO:
+            net_profit_rows.append(_pnl_row("Add-Backs", week["add_backs_profit_add"]))
+    else:
+        net_profit_rows.append(
+            _pnl_row("Executive Payroll (Legacy)", week["exec_payroll_weekly"])
+        )
+    net_profit_rows.append(
+        _pnl_row("Total Net Profit", week["net_profit"], is_subtotal=True, is_highlight=True)
+    )
 
     # Comparative Performance (This Week vs 6-Week Avg)
     if week["is_locked"]:
@@ -1038,7 +1137,7 @@ def build_weekly_report_context(
         cur_meds = week["current_medallions"] or snap["growth"]["current_cars"]
     this_wk_running = min(week["meds_paid_out"], cur_meds) if cur_meds > 0 else week["meds_paid_out"]
     this_wk_inv_pct = _q2(week["inventory_rate_of_fleet"] * HUNDRED)
-    avg6_inv_pct = _q2(week["average_inventory"] * HUNDRED)
+    avg6_inv_pct = _q2(week["average_inventory_of_fleet"] * HUNDRED)
     comparative = {
         "running_avg6": week["avg_cars_running"],
         "running_this_week": Decimal(this_wk_running),
@@ -1195,6 +1294,8 @@ def build_driver_health_context(
             "ez_pass_pct": _q2((ez_pass / denom) * HUNDRED) if total_fares != ZERO else ZERO,
             "tickets": tickets,
             "tickets_pct": _q2((tickets / denom) * HUNDRED) if total_fares != ZERO else ZERO,
+            "govt_fees_tolls_tickets": _q2(govt_fees + ez_pass + tickets),
+            "has_weekly_fares": bool(w.get("avg_total_fares", ZERO) > ZERO),
             "driver_net": driver_net,
             "driver_net_pct": _q2((driver_net / denom) * HUNDRED) if total_fares != ZERO else ZERO,
         }
@@ -1575,7 +1676,7 @@ def lock_week(
         }
 
     all_mp_rows, mp_cc_rate, _ = _compute_live_per_medallion_all_rows(week_end, today, snap)
-    report_snap = _build_report_snapshot_payload(row, snap)
+    report_snap = _build_report_snapshot_payload(row, snap, run_rate_weekly=run_rate_wk)
     now_ts = timezone.now()
 
     before_totals = None
@@ -1606,7 +1707,8 @@ def lock_week(
                 "self_insurance": row["self_insurance"],
                 "insider_lease_payments": row["insider_lease_payments"],
                 "exec_distributions": row["exec_distributions"],
-                "exec_payroll_weekly": row["exec_payroll_weekly"],
+                "exec_payroll_weekly": None,
+                "add_backs_weekly": row["add_backs_weekly"],
                 "cash_flow": row["cash_flow"],
                 "meds_paid_out": row["meds_paid_out"],
                 "actual_lease_charged": row["actual_lease_charged"],

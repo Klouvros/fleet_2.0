@@ -23,7 +23,7 @@
 
 ### Finance Gate (`category = "finance"` — Superuser or `has_finance_access=True` only)
 11. `tif` (`apps/tif/`, `/ops/finance/tif/` or `/ops/tif/`) — WAV TIF hack-up & quarterly tracking, Curb `GET_TRIPS_LOG11` (`IMPTAX > 0`), `Owner Direct TIF`, Bank ACH posting, and C-Suite-linked annual forecast
-12. `csuite` (`apps/csuite/`, `/ops/finance/csuite/`) — Balance sheet, Medallion/Vehicle/SBA loans with live autofill, distributions & ownership, run-rate P&L, immutable locked weekly snapshots (`WeeklyFinancialHistory` / `WeeklyMedallionPnlSnapshot`) across Weekly P&L, Weekly Report, Driver Health, and Per-Medallion P&L, Curb Daily CC Settlements (`Get_Payments` / `Get_Manual_Payments`), and `Fleet Medallions` matrix
+12. `csuite` (`apps/csuite/`, `/ops/finance/csuite/`) — Balance sheet, Medallion/Vehicle/SBA loans with live autofill, distributions & ownership, run-rate P&L with `Add Backs` profit adjustments, immutable locked weekly snapshots (`WeeklyFinancialHistory` / `WeeklyMedallionPnlSnapshot`) across Weekly P&L, Weekly Report, Driver Health, and Per-Medallion P&L, printable Brief / Driver Health / Combined Packet views, editable automated & on-demand executive email delivery (`CsuiteReportEmailConfig` / `CsuiteReportEmailLog` via Gmail REST API), Curb Daily CC Settlements (`Get_Payments` / `Get_Manual_Payments`), and `Fleet Medallions` matrix
 13. `insurance_finance` (`apps/insurance/`, `/ops/finance/insurance/`) — Liability & WC policies, Hereford statements, commission/rate settings, and C-Suite P&L feeds
 14. `tolls` (`apps/tolls/`, `/ops/finance/tolls/` & `/ops/settings/tolls/`) — Unassigned E-ZPass tolls (`v_ez_tran10` / `V_EZPASS_TAG`, `assigndate IS NULL`), lookback window (`TollSettings`, default `30d`), and reconciliation queue
 
@@ -40,5 +40,5 @@
 ## 5. Key Management Commands
 - **Sync & Cache:** `sync_mirror_downstream`, `init_roles`
 - **Workers & Alerts:** `process_sms_queue`, `process_email_queue`, `run_daily_sms_automations`, `check_notifications`, `run_contract_alerts`, `create_weekly_balances` (`deploy/` tracks `fleet2-sms-worker.{service,timer}` via `/tmp/fleet2_sms_worker.lock` and `fleet2-email-worker.{service,timer}` via `/tmp/fleet2_email_worker.lock`, every `30s` with `flock -n` as the sole queue drainers — no Gunicorn background subprocess spawning)
-- **Curb & Bekman's:** `sync_curb_driver_requests`, `reconcile_fleet_curb`, `sync_tif_trips`, `sync_csuite_curb_payments`, `lock_csuite_weeks`, `sync_bekmans_accidents`
+- **Curb & Bekman's:** `sync_curb_driver_requests`, `reconcile_fleet_curb`, `sync_tif_trips`, `sync_csuite_curb_payments`, `lock_csuite_weeks`, `send_csuite_weekly_reports`, `sync_bekmans_accidents`
 - **Workbook Preloaders (Superuser/CLI):** `import_csuite_workbook`, `import_tif_workbook`, `import_insurance_workbook`, `import_wc_workbook`, `import_hack_ups_workbook`, `import_crm_workbook`

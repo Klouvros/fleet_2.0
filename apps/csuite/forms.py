@@ -1,9 +1,13 @@
+import re
 from decimal import Decimal, ROUND_HALF_UP
 
 from django import forms
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 
 from apps.csuite.finance_math import TWO_PLACES, edate
 from apps.csuite.models import (
+    CsuiteReportEmailConfig,
     CsuiteSettings,
     MedallionDistribution,
     MedallionLoan,
@@ -13,6 +17,7 @@ from apps.csuite.models import (
     VehicleLoan,
     detect_wav_vehicle,
 )
+from apps.csuite.services import is_add_back_category
 
 INPUT_CSS = (
     "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm "
@@ -67,7 +72,6 @@ class CsuiteSettingsForm(_StyledModelForm):
             "car_loan_term_months",
             "base_lease_rate_monthly",
             "medallion_market_value",
-            "exec_payroll_annual",
             "goal_margin_low_pct",
             "goal_margin_high_pct",
             "link_live_tif_forecast",
@@ -519,8 +523,122 @@ class RecurringLineItemForm(_StyledModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["category"].widget.attrs["list"] = "csuite-category-options"
+        self.fields["category"].help_text = (
+            "Use 'Add Backs' for executive salaries & discretionary owner expenses "
+            "(auto-saved as negative cash outflows and added back to Net Profit)."
+        )
         self.fields["calc_mode"].help_text = (
             "Use Fixed Monthly / Fixed Annual for Office Liability & Office Workers' Comp. "
             "Live Insurance modes apply strictly to Fleet / Driver policies."
         )
+
+    def clean(self):
+        cleaned = super().clean()
+        if is_add_back_category(cleaned.get("category") or ""):
+            for fname in ("monthly_amount", "annual_amount", "weekly_amount"):
+                val = cleaned.get(fname)
+                if val is not None and val > Decimal("0.00"):
+                    cleaned[fname] = _normalize_outflow(val)
+            per_car = cleaned.get("per_car_amount")
+            if per_car is not None and per_car > Decimal("0.0000"):
+                cleaned["per_car_amount"] = -Decimal(per_car).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_UP
+                )
+        return cleaned
+
+
+HOUR_CHOICES_EST = [
+    (h, f"{12 if h % 12 == 0 else h % 12}:00 {'AM' if h < 12 else 'PM'} EST")
+    for h in range(24)
+]
+
+
+class CsuiteReportEmailConfigForm(_StyledModelForm):
+    send_hour_est = forms.TypedChoiceField(
+        label="Send Hour (EST)",
+        choices=HOUR_CHOICES_EST,
+        coerce=int,
+    )
+
+    class Meta:
+        model = CsuiteReportEmailConfig
+        fields = [
+            "is_enabled",
+            "sender_email",
+            "sender_name",
+            "recipients",
+            "include_weekly_report",
+            "include_driver_health",
+            "send_day_of_week",
+            "send_hour_est",
+            "require_locked_week",
+            "subject_template",
+            "custom_intro",
+        ]
+        widgets = {
+            "recipients": forms.Textarea(
+                attrs={
+                    "rows": 2,
+                    "placeholder": "exec1@qmltaxi.com, exec2@qmltaxi.com",
+                }
+            ),
+            "custom_intro": forms.Textarea(
+                attrs={
+                    "rows": 2,
+                    "placeholder": "Optional executive summary note included at the top of the email...",
+                }
+            ),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["sender_email"].help_text = (
+            "Must be a Google Workspace @qmltaxi.com address authorized under Domain-Wide Delegation."
+        )
+        self.fields["subject_template"].help_text = (
+            "Placeholders: {week_number}, {week_start}, {week_end}, {week_range}"
+        )
+
+    def clean_sender_email(self):
+        email = (self.cleaned_data.get("sender_email") or "").strip()
+        if not email:
+            raise forms.ValidationError("Sender email is required.")
+        validate_email(email)
+        return email
+
+    def clean_recipients(self):
+        raw = self.cleaned_data.get("recipients") or ""
+        tokens = [t.strip() for t in re.split(r"[,;\r\n]+", raw) if t.strip()]
+        invalid: list[str] = []
+        valid: list[str] = []
+        seen: set[str] = set()
+        for tok in tokens:
+            try:
+                validate_email(tok)
+            except ValidationError:
+                invalid.append(tok)
+                continue
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                valid.append(tok)
+        if invalid:
+            raise forms.ValidationError(
+                f"Invalid recipient email(s): {', '.join(invalid)}"
+            )
+        return ", ".join(valid)
+
+    def clean(self):
+        cleaned = super().clean()
+        if not cleaned.get("include_weekly_report") and not cleaned.get("include_driver_health"):
+            raise forms.ValidationError(
+                "Select at least one report (Weekly Executive Report or Driver Health)."
+            )
+        if cleaned.get("is_enabled") and not (cleaned.get("recipients") or "").strip():
+            self.add_error(
+                "recipients",
+                "Enter at least one executive recipient before enabling automated emails.",
+            )
+        return cleaned
 

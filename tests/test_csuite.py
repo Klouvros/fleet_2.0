@@ -1,8 +1,9 @@
 import io
 import zipfile
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.contrib.auth.models import Group
@@ -27,8 +28,15 @@ from apps.csuite.finance_math import (
     excel_pmt,
     excel_pv,
 )
+from apps.csuite.email_services import (
+    run_scheduled_csuite_weekly_email,
+    send_csuite_weekly_report_email,
+)
+from apps.csuite.forms import RecurringLineItemForm
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
+    CsuiteReportEmailConfig,
+    CsuiteReportEmailLog,
     CsuiteSettings,
     CurbChargeback,
     CurbSettlementDay,
@@ -52,7 +60,9 @@ from apps.csuite.weekly_services import (
     build_weekly_report_context,
     build_weekly_series,
     compute_per_medallion_weekly_pnl,
+    lock_week,
 )
+from apps.notifications.models import SmtpSettings
 from apps.driver_requests.models import CurbApiSettings
 
 
@@ -424,6 +434,10 @@ def test_run_rate_pnl_all_calc_modes_and_live_tif_toggle():
         sort_order=130, account="Executive Distributions", category="Executive Distributions",
         calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-5000.00"),
     )
+    RecurringLineItem.objects.create(
+        sort_order=140, account="Executive Salary", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-738400.00"),
+    )
 
     # 1. Static TIF baseline ($2,862,625)
     snap_static = compute_csuite_snapshot(as_of=date(2026, 6, 1))
@@ -434,13 +448,14 @@ def test_run_rate_pnl_all_calc_modes_and_live_tif_toggle():
     assert by_acct["Alma Bank"]["monthly"] == Decimal("-1000.00")
     assert by_acct["SBA Loan"]["monthly"] == Decimal("-500.00")
     assert by_acct["Payroll"]["annual"] == Decimal("-520000.00")
+    assert by_acct["Executive Salary"]["annual"] == Decimal("-738400.00")
 
-    # Verify Net Profit formula: excess_cf - exec_dist - excess_lease + exec_payroll
+    # Verify Net Profit formula: excess_cf - exec_dist - excess_lease - add_backs_annual
     expected_np = (
         snap_static["summary"]["excess_cash_flow_yearly"]
         - snap_static["budget"]["exec_distributions_annual"]
         - snap_static["budget"]["excess_lease_annual"]
-        + cfg.exec_payroll_annual
+        - snap_static["budget"]["add_backs_annual"]
     )
     assert snap_static["summary"]["current_net_profit"] == expected_np
 
@@ -1476,7 +1491,6 @@ def test_week50_end_to_end_reconciliation_curb_offsets_self_insurance_driver_hea
     """
     cfg = CsuiteSettings.get_solo()
     cfg.use_live_weekly_baselines = False
-    cfg.exec_payroll_annual = Decimal("738400.00")
     cfg.save()
 
     # Seed RecurringLineItem categories matching Week 50 exact weekly run-rate figures (annual = weekly * 52)
@@ -2190,7 +2204,6 @@ def test_locked_older_weeks_stay_immutable_while_current_week_updates_live(
 
     cfg = CsuiteSettings.get_solo()
     cfg.use_live_weekly_baselines = False
-    cfg.exec_payroll_annual = Decimal("520000.00")
     cfg.target_growth_rate_pct = Decimal("10.000")
     cfg.medallions_1_year_ago = 10
     cfg.save()
@@ -2262,6 +2275,13 @@ def test_locked_older_weeks_stay_immutable_while_current_week_updates_live(
         category="Executive Distributions",
         calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY,
         weekly_amount=Decimal("-1500.00"),
+    )
+    add_back_item = RecurringLineItem.objects.create(
+        sort_order=45,
+        account="Executive Salary",
+        category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-520000.00"),
     )
     curb_item = RecurringLineItem.objects.create(
         sort_order=50,
@@ -2426,7 +2446,8 @@ def test_locked_older_weeks_stay_immutable_while_current_week_updates_live(
     MedallionDistribution.objects.filter(medallion_no="2B64").update(monthly_distribution=Decimal("2600.00"))
     MedallionOwnership.objects.filter(medallion_no="2B64").update(owner="Changed Owner")
 
-    cfg.exec_payroll_annual = Decimal("1040000.00")
+    add_back_item.annual_amount = Decimal("-1040000.00")
+    add_back_item.save()
     cfg.target_growth_rate_pct = Decimal("25.000")
     cfg.medallions_1_year_ago = 99
     cfg.save()
@@ -2786,10 +2807,15 @@ def test_legacy_workbook_archive_report_does_not_leak_live_loans_or_forward_proj
         interest_rate=Decimal("0.04000"),
     )
     cfg = CsuiteSettings.get_solo()
-    cfg.exec_payroll_annual = Decimal("999999.00")
     cfg.target_growth_rate_pct = Decimal("50.000")
     cfg.medallions_1_year_ago = 100
     cfg.save()
+    RecurringLineItem.objects.create(
+        account="Executive Salary Live Leak Check",
+        category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-999999.00"),
+    )
 
     wr_after = build_weekly_report_context(week_end=date(2025, 11, 30))
     assert wr_after["loan_rows"] == wr_before["loan_rows"]
@@ -2808,6 +2834,407 @@ def test_legacy_workbook_archive_report_does_not_leak_live_loans_or_forward_proj
     assert "Forward-looking run-rate projections were not captured" in html
     print_resp = client.get(reverse("csuite:weekly_report_print"), {"week_end": "2025-11-30"})
     assert print_resp.status_code == 200
+
+
+@pytest.mark.django_db
+def test_add_backs_math_parity_weekly_report_balance_and_discrepancy_fixes(
+    client, seeded_pos_mirror, monkeypatch
+):
+    as_of_wed = date(2026, 12, 16)
+    monkeypatch.setattr("apps.csuite.weekly_services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.views.eastern_today", lambda: as_of_wed)
+
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.save()
+
+    for med in ("2B64", "9F99", "7C11", "4D22"):
+        MedallionDistribution.objects.create(medallion_no=med, monthly_distribution=Decimal("1200.00"))
+        MedallionOwnership.objects.create(medallion_no=med, owner="Billy M", shares=Decimal("1.0000"))
+
+    # Positive entry in Add Backs form auto-normalizes to negative cash outflow (Option A)
+    form = RecurringLineItemForm(
+        data={
+            "sort_order": 135,
+            "account": "Exec Salary - Kosta",
+            "category": "Add Backs",
+            "occurrence": "Annual",
+            "calc_mode": RecurringLineItem.CalcMode.FIXED_ANNUAL,
+            "per_car_amount": "0.0000",
+            "monthly_amount": "0.00",
+            "annual_amount": "520000.00",
+            "weekly_amount": "0.00",
+            "percent_factor": "0.00000",
+            "is_active": True,
+        }
+    )
+    assert form.is_valid(), form.errors
+    assert form.cleaned_data["annual_amount"] == Decimal("-520000.00")
+    form.save()
+
+    # Second Add-Backs item with variant casing/hyphenation and even positive DB value is normalized by engine
+    RecurringLineItem.objects.create(
+        sort_order=136,
+        account="Owner Auto Add-Back",
+        category="add-backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("26000.00"),  # positively stored -> engine must treat as -26,000 outflow
+    )
+
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Other Income", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("520000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Parts", category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-260000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=30, account="Office Payroll", category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-156000.00"),
+    )
+    # Uneven loan amounts /52 to verify penny reconciliation across Loan breakdown & Total Loans
+    RecurringLineItem.objects.create(
+        sort_order=40, account="Alma Bank", category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-100000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=41, account="Vehicle Loans", category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-50000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=50, account="Self Insurance", category="Self Insurance Claims",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-52000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=60, account="Excess Lease", category="Excess Medallion Lease over Base",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-104000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=70, account="Executive Distributions", category="Executive Distributions",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-156000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=80, account="CC Processing", category="Curb",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-10400.00"),
+    )
+
+    # 1. Verify Run-Rate P&L exact math
+    snap = compute_csuite_snapshot(as_of=as_of_wed)
+    assert snap["budget"]["add_backs_annual"] == Decimal("-546000.00")
+    assert snap["budget"]["add_backs_profit_add"] == Decimal("546000.00")
+    assert snap["budget"]["add_backs_count"] == 2
+    # Positive DB add-back must NEVER inflate gross income
+    assert snap["summary"]["gross_income_yearly"] == Decimal("520000.00")
+    assert (
+        snap["summary"]["gross_income_yearly"] + snap["summary"]["total_expenses_yearly"]
+        == snap["summary"]["excess_cash_flow_yearly"]
+    )
+    expected_np = (
+        snap["summary"]["excess_cash_flow_yearly"]
+        - snap["budget"]["exec_distributions_annual"]
+        - snap["budget"]["excess_lease_annual"]
+        - snap["budget"]["add_backs_annual"]
+    )
+    assert snap["summary"]["current_net_profit"] == expected_np
+
+    # Seed two consecutive weeks (W49 & W50) with identical fleet & paid counts + fractional cents
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute("DELETE FROM pos_mirror.pos_weekly_fares;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount
+            ) VALUES
+                (96001, '2026-12-03', '2B64', 'H1', 'D1', -1000.00, 2500.00, 900.00, 30.11, 10.22, 0.00),
+                (96002, '2026-12-04', '9F99', 'H2', 'D2', -1000.00, 2500.00, 900.00, 30.11, 10.22, 0.00),
+                (96003, '2026-12-10', '2B64', 'H1', 'D1', -1100.33, 2600.00, 900.00, 41.22, 10.33, 0.00),
+                (96004, '2026-12-11', '9F99', 'H2', 'D2', -1100.33, 2600.00, 900.00, 41.23, 10.34, 0.00);
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_weekly_fares (week_end, total_amount, medallions_running, avg_total_fares)
+            VALUES
+                ('2026-11-29', 5600.00, 2, 2800.00),
+                ('2026-12-06', 5800.00, 2, 2900.00);
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    for d_str, ded_amt in (
+        ("2026-12-01", "-291.34"),
+        ("2026-12-08", "-291.34"),
+    ):
+        CurbSettlementDay.objects.create(
+            payment_id=f"P-{d_str}",
+            receipt_date=date.fromisoformat(d_str),
+            sub_total=Decimal("5200.00"),
+            processing_fees=Decimal("-176.80"),
+            deductions=Decimal(ded_amt),
+            service_fee=Decimal("-1.25"),
+            disbursement_fee=Decimal("-0.75"),
+            total=Decimal("4731.86"),
+            processing_rate=Decimal("-0.034000"),
+            source=CurbSettlementDay.Source.CURB_API,
+        )
+
+    # 2. Verify Weekly Report exact balancing identities (LIVE week W50)
+    wr = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed, snapshot=snap)
+    w = wr["week"]
+    assert w["add_backs_weekly"] == Decimal("-10500.00")
+    assert w["add_backs_profit_add"] == Decimal("10500.00")
+
+    # Income + Expenses == Gross Income
+    assert w["total_medallion_income"] + w["total_operating_expenses"] == w["gross_income"]
+    # Loan lines sum == Total Loans == week["loans"]
+    loan_lines_sum = sum((r["total"] for r in wr["loan_rows"][:-1]), Decimal("0.00"))
+    total_loans_row = wr["loan_rows"][-1]["total"]
+    assert loan_lines_sum == total_loans_row == w["loans"]
+    # Gross Income + Total Loans + Total Other == Free Cash Flow
+    assert w["gross_income"] + total_loans_row + w["total_other"] == w["cash_flow"]
+    # Net Profit reconciliation lines sum == Total Net Profit
+    np_adj_sum = sum((r["total"] for r in wr["net_profit_rows"][:-1]), Decimal("0.00"))
+    assert np_adj_sum == w["net_profit"] == wr["net_profit_rows"][-1]["total"]
+    # Itemized Add-Backs appear in Net Profit Reconciliation
+    np_labels = [r["label"] for r in wr["net_profit_rows"]]
+    assert "Add-Back: Exec Salary - Kosta" in np_labels
+    assert "Add-Back: Owner Auto Add-Back" in np_labels
+
+    # 3. Comparative Inventory Rate uses identical denominator (inv_gap / current_medallions -> 0.00% diff)
+    assert wr["comparative"]["inv_avg6_pct"] == Decimal("50.00")
+    assert wr["comparative"]["inv_this_week_pct"] == Decimal("50.00")
+    assert wr["comparative"]["inv_diff_pct"] == Decimal("0.00")
+
+    # 4. Driver Health fractional-cent KPI (no Django |add integer truncation)
+    dh = build_driver_health_context(week_end=date(2026, 12, 13), as_of=as_of_wed, snapshot=snap)
+    m = dh["metrics"]
+    expected_gtt = m["govt_fees"] + m["ez_pass"] + m["tickets"]
+    assert m["govt_fees_tolls_tickets"] == expected_gtt
+    assert m["govt_fees_tolls_tickets"] != Decimal(int(m["govt_fees"]) + int(m["ez_pass"]) + int(m["tickets"]))
+
+    # 5. Lock W50 -> frozen Loan & Add-Back breakdown stays exact to $0.00
+    lock_res = lock_week(date(2026, 12, 13), as_of=as_of_wed)
+    assert lock_res["locked"] is True
+    wr_locked = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    assert sum((r["total"] for r in wr_locked["loan_rows"][:-1]), Decimal("0.00")) == wr_locked["week"]["loans"]
+    assert sum((r["total"] for r in wr_locked["net_profit_rows"][:-1]), Decimal("0.00")) == wr_locked["week"]["net_profit"]
+
+    # 6. UI views: Driver Health exact fractional total, Weekly P&L exact EZ/Tix + Svc/Disb + sorting
+    fin_ro = _make_user("cs_math_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    client.force_login(fin_ro)
+    dh_resp = client.get(reverse("csuite:dashboard"), {"tab": "driver_health", "week_end": "2026-12-13"})
+    assert dh_resp.status_code == 200
+    assert f"${m['govt_fees_tolls_tickets']:,.2f}" in dh_resp.content.decode("utf-8")
+
+    for sort_key in ("source", "ez_tix", "meds", "lease_per_med", "ytd_cf"):
+        s_resp = client.get(
+            reverse("csuite:dashboard"),
+            {"tab": "weekly_pnl", "sort": sort_key, "dir": "desc"},
+        )
+        assert s_resp.status_code == 200
+
+    sett_resp = client.get(reverse("csuite:dashboard"), {"tab": "weekly_pnl", "sub": "settlements"})
+    assert sett_resp.status_code == 200
+    assert "$-2.00" in sett_resp.content.decode("utf-8")
+
+
+@pytest.mark.django_db
+def test_printable_driver_health_and_combined_packet_rbac(client, seeded_pos_mirror):
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 12, 7),
+        week_end=date(2026, 12, 13),
+        week_number=50,
+        curb_net=Decimal("50000.00"),
+        total_curb=Decimal("60000.00"),
+        reimbursements=Decimal("-20000.00"),
+        ez_pass=Decimal("-500.00"),
+        tickets=Decimal("-100.00"),
+        medallion_expenses=Decimal("-5000.00"),
+        overhead=Decimal("-4000.00"),
+        loans=Decimal("-3000.00"),
+        self_insurance=Decimal("-500.00"),
+        insider_lease_payments=Decimal("-1000.00"),
+        exec_distributions=Decimal("-2000.00"),
+        add_backs_weekly=Decimal("-1500.00"),
+        cash_flow=Decimal("12400.00"),
+        meds_paid_out=20,
+        actual_lease_charged=Decimal("950.0000"),
+        cc_rate=Decimal("-0.034000"),
+        current_medallions=20,
+        avg_total_fares=Decimal("2800.0000"),
+        govt_fees_per_med=Decimal("-400.0000"),
+        source=WeeklyFinancialHistory.Source.SNAPSHOT,
+        is_locked=True,
+        report_snapshot_json={
+            "loan_breakdown": [{"label": "Alma Bank", "weekly_payment": "-3000.00"}],
+            "add_backs_breakdown": [{"account": "Executive Salary", "weekly_amount": "-1500.00"}],
+        },
+    )
+
+    ops_user = _make_user("ops_no_fin_print", "Operations", has_finance_access=False)
+    fin_ro = _make_user("fin_ro_print", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+
+    client.force_login(ops_user)
+    assert client.get(reverse("csuite:driver_health_print")).status_code == 403
+    assert client.get(reverse("csuite:weekly_packet_print")).status_code == 403
+
+    client.force_login(fin_ro)
+    dh_print = client.get(reverse("csuite:driver_health_print"), {"week_end": "2026-12-13"})
+    assert dh_print.status_code == 200
+    dh_html = dh_print.content.decode("utf-8")
+    assert "Driver Financial Health Report" in dh_html
+    assert "Average Driver Net Take-Home" in dh_html
+
+    pkt_print = client.get(reverse("csuite:weekly_packet_print"), {"week_end": "2026-12-13"})
+    assert pkt_print.status_code == 200
+    pkt_html = pkt_print.content.decode("utf-8")
+    assert "Executive Weekly Financial Brief" in pkt_html
+    assert "Driver Financial Health Report" in pkt_html
+    assert "Add-Back: Executive Salary" in pkt_html
+
+
+@pytest.mark.django_db
+def test_csuite_report_email_config_manual_send_and_scheduled_automation(
+    client, seeded_pos_mirror
+):
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 12, 7),
+        week_end=date(2026, 12, 13),
+        week_number=50,
+        curb_net=Decimal("50000.00"),
+        total_curb=Decimal("60000.00"),
+        reimbursements=Decimal("-20000.00"),
+        ez_pass=Decimal("-500.00"),
+        tickets=Decimal("-100.00"),
+        medallion_expenses=Decimal("-5000.00"),
+        overhead=Decimal("-4000.00"),
+        loans=Decimal("-3000.00"),
+        self_insurance=Decimal("-500.00"),
+        insider_lease_payments=Decimal("-1000.00"),
+        exec_distributions=Decimal("-2000.00"),
+        add_backs_weekly=Decimal("-1500.00"),
+        cash_flow=Decimal("12400.00"),
+        meds_paid_out=20,
+        actual_lease_charged=Decimal("950.0000"),
+        cc_rate=Decimal("-0.034000"),
+        current_medallions=20,
+        avg_total_fares=Decimal("2800.0000"),
+        govt_fees_per_med=Decimal("-400.0000"),
+        source=WeeklyFinancialHistory.Source.SNAPSHOT,
+        is_locked=True,
+        report_snapshot_json={
+            "loan_breakdown": [{"label": "Alma Bank", "weekly_payment": "-3000.00"}],
+            "add_backs_breakdown": [{"account": "Executive Salary", "weekly_amount": "-1500.00"}],
+        },
+    )
+
+    smtp = SmtpSettings.get_solo()
+    smtp.master_enabled = True
+    smtp.from_email = "kosta@qmltaxi.com"
+    smtp.set_service_account_json(
+        '{"type":"service_account","client_email":"sa@test.iam.gserviceaccount.com","private_key":"FAKE_KEY"}'
+    )
+    smtp.save()
+
+    fin_ro = _make_user("fin_ro_email", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    fin_edit = _make_user("fin_edit_email", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT)
+
+    # 1. READ_ONLY blocked from saving settings or sending email
+    client.force_login(fin_ro)
+    assert client.post(reverse("csuite:save_report_email_settings"), {}).status_code == 403
+    assert client.post(reverse("csuite:send_report_email_now"), {}).status_code == 403
+    ro_dash = client.get(reverse("csuite:dashboard"), {"tab": "weekly_report", "week_end": "2026-12-13"})
+    assert "Save Email Schedule" not in ro_dash.content.decode("utf-8")
+
+    # 2. EDIT user configures editable sender, recipients & Tuesday 8 AM EST schedule
+    client.force_login(fin_edit)
+    save_resp = client.post(
+        reverse("csuite:save_report_email_settings"),
+        {
+            "week_end": "2026-12-13",
+            "is_enabled": "on",
+            "sender_email": "finance@qmltaxi.com",
+            "sender_name": "QML Finance Desk",
+            "recipients": "exec1@qmltaxi.com, exec2@qmltaxi.com",
+            "include_weekly_report": "on",
+            "include_driver_health": "on",
+            "send_day_of_week": "1",
+            "send_hour_est": "8",
+            "require_locked_week": "on",
+            "subject_template": "QML Wk {week_number} ({week_range})",
+            "custom_intro": "Weekly numbers attached below.",
+        },
+    )
+    assert save_resp.status_code == 302
+    cfg = CsuiteReportEmailConfig.get_solo()
+    assert cfg.is_enabled is True
+    assert cfg.sender_email == "finance@qmltaxi.com"
+    assert cfg.get_recipient_list() == ["exec1@qmltaxi.com", "exec2@qmltaxi.com"]
+
+    # 3. Manual send passes editable delegated_user & combined HTML payload
+    sent_calls = []
+
+    def _fake_gmail_send(message, **kwargs):
+        sent_calls.append({"message": message, **kwargs})
+        return 1
+
+    with patch("apps.csuite.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        send_resp = client.post(
+            reverse("csuite:send_report_email_now"),
+            {
+                "week_end": "2026-12-13",
+                "next_tab": "weekly_report",
+                "include_weekly_report": "1",
+                "include_driver_health": "1",
+                "sender_email": "finance@qmltaxi.com",
+            },
+        )
+    assert send_resp.status_code == 302
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["delegated_user"] == "finance@qmltaxi.com"
+    msg = sent_calls[0]["message"]
+    assert msg.to == ["exec1@qmltaxi.com", "exec2@qmltaxi.com"]
+    html_alt = msg.alternatives[0][0]
+    assert "Executive Weekly Financial Brief" in html_alt
+    assert "Driver Financial Health Report" in html_alt
+    assert "Add-Back: Executive Salary" in html_alt
+    assert CsuiteReportEmailLog.objects.filter(
+        week_end=date(2026, 12, 13), trigger_type="MANUAL", status="SENT"
+    ).exists()
+    assert AuditLog.objects.filter(module="csuite", action="CSUITE_WEEKLY_EMAIL_SENT").exists()
+
+    # 4. Scheduled automation: respects EST window, sends once, then idempotently skips
+    ny = ZoneInfo("America/New_York")
+    # Tuesday Dec 15, 2026 07:30 AM EST -> before 08:00 AM window -> SKIPPED
+    early_dt = datetime(2026, 12, 15, 7, 30, tzinfo=ny)
+    with patch("apps.csuite.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        early_res = run_scheduled_csuite_weekly_email(now=early_dt)
+    assert early_res["status"] == "SKIPPED"
+    assert len(sent_calls) == 1
+
+    # Tuesday Dec 15, 2026 08:05 AM EST -> inside window -> SENT once
+    due_dt = datetime(2026, 12, 15, 8, 5, tzinfo=ny)
+    with patch("apps.csuite.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        auto_res = run_scheduled_csuite_weekly_email(now=due_dt)
+    assert auto_res["status"] == "SENT"
+    assert auto_res["week_end"] == date(2026, 12, 13)
+    assert len(sent_calls) == 2
+
+    # Second run same week -> SKIPPED (idempotent)
+    with patch("apps.csuite.email_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        dup_res = run_scheduled_csuite_weekly_email(now=due_dt)
+    assert dup_res["status"] == "SKIPPED"
+    assert len(sent_calls) == 2
+
+    # Dry-run management command
+    out = io.StringIO()
+    call_command("send_csuite_weekly_reports", "--dry-run", "--force", "--week-end", "2026-12-13", stdout=out)
+    assert "[DRY-RUN]" in out.getvalue()
 
 
 

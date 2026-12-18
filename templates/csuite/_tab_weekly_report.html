@@ -71,6 +71,12 @@
                class="inline-flex items-center px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
                 Print Executive Brief
             </a>
+            <a href="{% url 'csuite:weekly_packet_print' %}?week_end={{ w.week_end|date:'Y-m-d' }}"
+               target="_blank"
+               rel="noopener"
+               class="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                Print Combined Packet
+            </a>
         </div>
     </div>
 
@@ -108,7 +114,7 @@
             <div class="mt-1 text-xl font-bold {% if w.net_profit >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
                 ${{ w.net_profit|floatformat:"2g" }}
             </div>
-            <div class="text-[11px] text-slate-500">After exec add-backs</div>
+            <div class="text-[11px] text-slate-500">After add-backs</div>
         </div>
     </div>
 
@@ -303,6 +309,203 @@
             </section>
         </div>
     </div>
+
+    <!-- Executive Email Delivery & Automated Schedule -->
+    <section id="executive-email-panel" class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-sm font-semibold text-slate-900">Executive Email Delivery &amp; Automated Schedule</h2>
+                {% if report_email_config.is_enabled %}
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        AUTO ON &middot; {{ report_email_config.get_send_day_of_week_display }} {{ report_email_config.send_hour_est }}:00 EST
+                    </span>
+                {% else %}
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                        AUTO OFF
+                    </span>
+                {% endif %}
+                <span class="text-xs text-slate-500">
+                    From: <strong class="text-slate-700">{{ report_email_config.sender_email }}</strong>
+                    &middot; Recipients: <strong class="text-slate-700">{{ report_email_config.get_recipient_list|length }}</strong>
+                </span>
+            </div>
+            {% if report_email_config.last_sent_week_end %}
+                <span class="text-[11px] text-slate-500">
+                    Last auto/sent week: {{ report_email_config.last_sent_week_end|date:"M j, Y" }}
+                    {% if report_email_config.last_sent_at %}({{ report_email_config.last_sent_at|date:"M j, g:i A T" }}){% endif %}
+                </span>
+            {% endif %}
+        </div>
+
+        {% if not smtp_configured %}
+            <div class="mx-5 mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                Google Workspace Gmail API Service Account JSON is not configured yet in
+                <strong>Settings &rarr; Email Settings</strong>. Configure it there before sending executive emails.
+            </div>
+        {% endif %}
+
+        <div class="p-5 grid grid-cols-1 xl:grid-cols-12 gap-6">
+            {% if can_edit %}
+                <!-- Left 5 Cols: On-Demand Send for Selected Week -->
+                <div class="xl:col-span-5 space-y-4">
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                        <div>
+                            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Email Selected Week Now</h3>
+                            <p class="mt-0.5 text-xs text-slate-500">
+                                Sends Week {{ w.week_number }} ({{ w.week_start|date:"M j" }} &ndash; {{ w.week_end|date:"M j, Y" }}) immediately via Gmail API.
+                            </p>
+                        </div>
+                        <form method="post" action="{% url 'csuite:send_report_email_now' %}" class="space-y-3">
+                            {% csrf_token %}
+                            <input type="hidden" name="week_end" value="{{ w.week_end|date:'Y-m-d' }}">
+                            <input type="hidden" name="next_tab" value="weekly_report">
+                            <div class="flex flex-wrap items-center gap-4 text-xs text-slate-800">
+                                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input type="checkbox" name="include_weekly_report" value="1" {% if report_email_config.include_weekly_report %}checked{% endif %} class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                    <span class="font-medium">Executive Weekly Report</span>
+                                </label>
+                                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input type="checkbox" name="include_driver_health" value="1" {% if report_email_config.include_driver_health %}checked{% endif %} class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                                    <span class="font-medium">Driver Health Report</span>
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                    Sender Override (optional)
+                                </label>
+                                <input type="email"
+                                       name="sender_email"
+                                       value="{{ report_email_config.sender_email }}"
+                                       class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                                    Recipient Override (blank = saved executive list)
+                                </label>
+                                <input type="text"
+                                       name="override_recipients"
+                                       placeholder="Leave blank for {{ report_email_config.recipients|default:'saved recipients' }}"
+                                       class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                            </div>
+                            <button type="submit"
+                                    class="w-full px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                                Send Week {{ w.week_number }} Report Email Now
+                            </button>
+                        </form>
+                    </div>
+
+                    <!-- Recent Delivery Logs -->
+                    <div class="rounded-xl border border-slate-200 overflow-hidden">
+                        <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                            Recent Email Deliveries
+                        </div>
+                        <div class="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
+                            {% for log in report_email_logs %}
+                                <div class="px-3.5 py-2 flex items-start justify-between gap-2">
+                                    <div class="min-w-0">
+                                        <div class="font-medium text-slate-900 truncate">
+                                            Wk {{ log.week_number }} &middot; {{ log.get_trigger_type_display }} &middot; {{ log.included_reports }}
+                                        </div>
+                                        <div class="text-[11px] text-slate-500 truncate">
+                                            From {{ log.sender_email }} &rarr; {{ log.recipients|default:"(none)" }}
+                                        </div>
+                                        {% if log.error_message %}
+                                            <div class="text-[11px] text-red-700 mt-0.5">{{ log.error_message|truncatechars:140 }}</div>
+                                        {% endif %}
+                                    </div>
+                                    <div class="text-right shrink-0">
+                                        <span class="inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold {% if log.status == 'SENT' %}bg-emerald-50 text-emerald-800{% elif log.status == 'FAILED' %}bg-red-50 text-red-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                            {{ log.status }}
+                                        </span>
+                                        <div class="text-[10px] text-slate-400 mt-0.5">{{ log.created_at|date:"M j, g:i A" }}</div>
+                                    </div>
+                                </div>
+                            {% empty %}
+                                <div class="px-3.5 py-4 text-center text-slate-500">No executive emails sent yet.</div>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Right 7 Cols: Editable Schedule, Sender & Executive Recipients -->
+                <div class="xl:col-span-7">
+                    <form method="post" action="{% url 'csuite:save_report_email_settings' %}" class="space-y-4 rounded-xl border border-slate-200 p-4">
+                        {% csrf_token %}
+                        <input type="hidden" name="week_end" value="{{ w.week_end|date:'Y-m-d' }}">
+                        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Automated Weekly Schedule &amp; Sender Settings</h3>
+                            <label class="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-900">
+                                {{ report_email_form.is_enabled }}
+                                <span>Enable Automatic Weekly Emails</span>
+                            </label>
+                        </div>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Sender Email (Editable)</label>
+                                {{ report_email_form.sender_email }}
+                                <p class="text-[11px] text-slate-500 mt-1">{{ report_email_form.sender_email.help_text }}</p>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Sender Display Name</label>
+                                {{ report_email_form.sender_name }}
+                            </div>
+                            <div class="sm:col-span-2">
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Executive Recipients</label>
+                                {{ report_email_form.recipients }}
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Send Day (EST)</label>
+                                {{ report_email_form.send_day_of_week }}
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Send Hour (EST)</label>
+                                {{ report_email_form.send_hour_est }}
+                            </div>
+                            <div class="sm:col-span-2 flex flex-wrap items-center gap-5 pt-1 text-xs">
+                                <label class="inline-flex items-center gap-2 cursor-pointer">
+                                    {{ report_email_form.include_weekly_report }}
+                                    <span class="font-medium text-slate-800">Include Executive Weekly Report</span>
+                                </label>
+                                <label class="inline-flex items-center gap-2 cursor-pointer">
+                                    {{ report_email_form.include_driver_health }}
+                                    <span class="font-medium text-slate-800">Include Driver Health Report</span>
+                                </label>
+                                <label class="inline-flex items-center gap-2 cursor-pointer">
+                                    {{ report_email_form.require_locked_week }}
+                                    <span class="font-medium text-slate-800">Wait until week is Locked</span>
+                                </label>
+                            </div>
+                            <div class="sm:col-span-2">
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Subject Template</label>
+                                {{ report_email_form.subject_template }}
+                                <p class="text-[11px] text-slate-500 mt-1">{{ report_email_form.subject_template.help_text }}</p>
+                            </div>
+                            <div class="sm:col-span-2">
+                                <label class="block text-xs font-semibold text-slate-700 mb-1">Custom Intro Note (Editable)</label>
+                                {{ report_email_form.custom_intro }}
+                            </div>
+                        </div>
+
+                        <div class="pt-1 flex items-center justify-end">
+                            <button type="submit"
+                                    class="px-4 py-2 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold transition">
+                                Save Email Schedule &amp; Recipients
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            {% else %}
+                <div class="xl:col-span-12 space-y-3 text-xs text-slate-600">
+                    <div>
+                        Schedule: <strong>{% if report_email_config.is_enabled %}Enabled ({{ report_email_config.get_send_day_of_week_display }} {{ report_email_config.send_hour_est }}:00 EST){% else %}Disabled{% endif %}</strong>
+                        &middot; Sender: <strong>{{ report_email_config.sender_email }}</strong>
+                        &middot; Recipients: <strong>{{ report_email_config.recipients|default:"None configured" }}</strong>
+                    </div>
+                </div>
+            {% endif %}
+        </div>
+    </section>
     {% endwith %}
 {% endif %}
 {% endwith %}

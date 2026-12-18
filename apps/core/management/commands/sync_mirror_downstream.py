@@ -191,6 +191,21 @@ class Command(BaseCommand):
             errors.append(f"csuite_lock: {exc}")
             parts.append("csuite_lock=ERROR")
 
+        # 0b. Automated C-Suite Weekly Executive & Driver Health Email (idempotent per week_end)
+        if send_emails:
+            try:
+                from apps.csuite.email_services import run_scheduled_csuite_weekly_email
+
+                email_res = run_scheduled_csuite_weekly_email()
+                if email_res.get("status") == "SENT":
+                    parts.append(f"csuite_email=sent(W{email_res.get('week_number')})")
+                elif email_res.get("status") == "FAILED":
+                    errors.append(f"csuite_email: {email_res.get('reason', 'failed')}")
+                    parts.append("csuite_email=FAILED")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"csuite_email: {exc}")
+                parts.append("csuite_email=ERROR")
+
         # 1. C-Suite Medallions
         try:
             from apps.csuite.services import sync_csuite_medallions_from_bekmans

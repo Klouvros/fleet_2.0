@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9;padding:24px 12px;">
+    <tr>
+        <td align="center">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:740px;background-color:#ffffff;border:1px solid #cbd5e1;border-radius:10px;overflow:hidden;">
+                <!-- Banner Header -->
+                <tr>
+                    <td style="background-color:#0f172a;color:#ffffff;padding:20px 24px;">
+                        <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;font-weight:700;">
+                            Queens Medallion Leasing &middot; C-Suite Financials
+                        </div>
+                        <h1 style="margin:6px 0 4px;font-size:20px;line-height:1.25;color:#ffffff;">
+                            Week {{ week.week_number }} Weekly Report &middot; {{ week.week_start|date:"M j" }} &ndash; {{ week.week_end|date:"M j, Y" }}
+                        </h1>
+                        <div style="font-size:12px;color:#cbd5e1;">
+                            {% if week.is_in_progress %}Current Week (Live){% elif week.is_locked and week.source == 'LOCKED' %}Locked Snapshot{% elif week.source == 'ARCHIVE' %}Archived Workbook{% else %}Pending Lock{% endif %}
+                            &middot; Generated {{ generated_at }}
+                        </div>
+                    </td>
+                </tr>
+
+                {% if custom_intro %}
+                <tr>
+                    <td style="padding:16px 24px 0;">
+                        <div style="background-color:#f8fafc;border-left:4px solid #334155;padding:10px 14px;font-size:13px;line-height:1.5;color:#334155;">
+                            {{ custom_intro|linebreaksbr }}
+                        </div>
+                    </td>
+                </tr>
+                {% endif %}
+
+                {% if include_weekly_report and weekly_report.has_data %}
+                {% with wr=weekly_report w=weekly_report.week comp=weekly_report.comparative grp=weekly_report.growth_panel fwd=weekly_report.forward %}
+                <!-- Section 1: Executive Weekly Financial Brief -->
+                <tr>
+                    <td style="padding:20px 24px 12px;">
+                        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;color:#0f172a;border-bottom:2px solid #0f172a;padding-bottom:6px;">
+                            1. Executive Weekly Financial Brief
+                        </h2>
+
+                        <!-- KPI Summary Strip -->
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:16px;">
+                            <tr>
+                                <td width="20%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Meds Paid</div>
+                                    <div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">{{ w.meds_paid_out }} / {{ w.current_medallions }}</div>
+                                </td>
+                                <td width="20%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Avg Lease</div>
+                                    <div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">${{ w.actual_lease_charged|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="20%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">CC / Med</div>
+                                    <div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">${{ w.cc_per_med|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="20%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Free Cash Flow</div>
+                                    <div style="font-size:14px;font-weight:700;margin-top:2px;color:{% if w.cash_flow >= 0 %}#047857{% else %}#b91c1c{% endif %};">${{ w.cash_flow|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="20%" style="padding:6px;border:1px solid #6ee7b7;background:#ecfdf5;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#065f46;font-weight:700;">Net Profit</div>
+                                    <div style="font-size:14px;font-weight:700;margin-top:2px;color:{% if w.net_profit >= 0 %}#047857{% else %}#b91c1c{% endif %};">${{ w.net_profit|floatformat:"2g" }}</div>
+                                </td>
+                            </tr>
+                        </table>
+
+                        <!-- P&L Statement Table -->
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;margin-bottom:16px;">
+                            <thead>
+                                <tr style="background:#f1f5f9;color:#475569;font-size:10px;text-transform:uppercase;">
+                                    <th align="left" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Line Item</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Total</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Per Med</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">% Inc</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Medallion Income</td></tr>
+                                {% for row in wr.income_rows %}
+                                    <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+
+                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Operating Expenses &amp; Gross Income</td></tr>
+                                {% for row in wr.expense_rows %}
+                                    <tr style="{% if row.is_highlight %}background:#ecfdf5;font-weight:700;{% elif row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#065f46{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+
+                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Loans</td></tr>
+                                {% for row in wr.loan_rows %}
+                                    <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+
+                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Other &amp; Free Cash Flow</td></tr>
+                                {% for row in wr.other_rows %}
+                                    <tr style="{% if row.is_highlight %}background:#0f172a;color:#ffffff;font-weight:700;{% elif row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;{% if not row.is_highlight and row.total < 0 %}color:#b91c1c;{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ row.per_med|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ row.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+
+                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Net Profit Reconciliation</td></tr>
+                                {% for row in wr.net_profit_rows %}
+                                    <tr style="{% if row.is_highlight %}background:#ecfdf5;color:#065f46;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;{% if row.total < 0 %}color:#b91c1c;{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ row.per_med|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ row.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+
+                        <!-- Comparative & Forward Tables -->
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;margin-bottom:12px;">
+                            <thead>
+                                <tr style="background:#f1f5f9;color:#475569;font-size:10px;text-transform:uppercase;">
+                                    <th align="left" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Comparative (vs 6-Wk Avg)</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Avg</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">This Wk</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Diff</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">Medallions Running</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ comp.running_avg6|floatformat:1 }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;">{{ comp.running_this_week|floatformat:0 }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if comp.running_diff >= 0 %}#047857{% else %}#b91c1c{% endif %};">{{ comp.running_diff|floatformat:1 }}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">Inventory Rate</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ comp.inv_avg6_pct|floatformat:2 }}%</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;">{{ comp.inv_this_week_pct|floatformat:2 }}%</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if comp.inv_diff_pct >= 0 %}#047857{% else %}#b91c1c{% endif %};">{{ comp.inv_diff_pct|floatformat:2 }}%</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">Lease Charge / Med</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ comp.lease_avg6|floatformat:"2g" }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;">${{ comp.lease_this_week|floatformat:"2g" }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if comp.lease_diff >= 0 %}#047857{% else %}#b91c1c{% endif %};">${{ comp.lease_diff|floatformat:"2g" }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+
+                        {% if wr.has_forward and fwd %}
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;">
+                            <thead>
+                                <tr style="background:#f1f5f9;color:#475569;font-size:10px;text-transform:uppercase;">
+                                    <th align="left" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Forward Run-Rate</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Week</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Month</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Year</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">% Inc</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">Free Cash Flow</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ fwd.fcf_week|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ fwd.fcf_month|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;">${{ fwd.fcf_year|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ fwd.fcf_pct|floatformat:2 }}%</td>
+                                </tr>
+                                <tr style="background:#ecfdf5;font-weight:700;color:#065f46;">
+                                    <td style="padding:5px 8px;">Net Profit</td>
+                                    <td align="right" style="padding:5px 8px;font-family:monospace;">${{ fwd.np_week|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;font-family:monospace;">${{ fwd.np_month|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;font-family:monospace;">${{ fwd.np_year|floatformat:"0g" }}</td>
+                                    <td align="right" style="padding:5px 8px;font-family:monospace;">{{ fwd.np_pct|floatformat:2 }}%</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endwith %}
+                {% endif %}
+
+                {% if include_driver_health and driver_health.has_data %}
+                {% with dh=driver_health m=driver_health.metrics %}
+                <!-- Section 2: Driver Financial Health -->
+                <tr>
+                    <td style="padding:16px 24px 12px;">
+                        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;color:#0f172a;border-bottom:2px solid #0f172a;padding-bottom:6px;">
+                            {% if include_weekly_report %}2. {% endif %}Driver Financial Health Report (Avg / Medallion &middot; {{ m.meds_paid_out }} Paid)
+                        </h2>
+
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:14px;">
+                            <tr>
+                                <td width="25%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Total Fares / Wk</div>
+                                    <div style="font-size:14px;font-weight:700;color:#0f172a;margin-top:2px;">${{ m.total_fares|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="25%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Avg Lease Cost</div>
+                                    <div style="font-size:14px;font-weight:700;color:#b91c1c;margin-top:2px;">${{ m.lease_cost|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="25%" style="padding:6px;border:1px solid #cbd5e1;background:#f8fafc;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:700;">Govt + Tolls + Tix</div>
+                                    <div style="font-size:14px;font-weight:700;color:#b91c1c;margin-top:2px;">${{ m.govt_fees_tolls_tickets|floatformat:"2g" }}</div>
+                                </td>
+                                <td width="25%" style="padding:6px;border:1px solid #6ee7b7;background:#ecfdf5;">
+                                    <div style="font-size:10px;text-transform:uppercase;color:#065f46;font-weight:700;">Driver Take-Home</div>
+                                    <div style="font-size:14px;font-weight:700;color:#065f46;margin-top:2px;">${{ m.driver_net|floatformat:"2g" }} ({{ m.driver_net_pct|floatformat:1 }}%)</div>
+                                </td>
+                            </tr>
+                        </table>
+
+                        <!-- Waterfall -->
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;margin-bottom:14px;">
+                            <thead>
+                                <tr style="background:#f1f5f9;color:#475569;font-size:10px;text-transform:uppercase;">
+                                    <th align="left" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Waterfall Component</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Weekly Avg</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">% of Fares</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for item in dh.waterfall %}
+                                    <tr style="{% if item.kind == 'net' %}background:#ecfdf5;color:#065f46;font-weight:700;{% elif item.kind == 'subtotal' %}background:#f8fafc;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ item.label }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;{% if item.kind == 'deduction' %}color:#b91c1c;{% endif %}">${{ item.amount|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ item.pct|floatformat:2 }}%</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+
+                        <!-- 6-Week Trend -->
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:12px;border:1px solid #e2e8f0;">
+                            <thead>
+                                <tr style="background:#f1f5f9;color:#475569;font-size:10px;text-transform:uppercase;">
+                                    <th align="left" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">6-Week Trend</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Fares</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Lease</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Govt Fees</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Driver Net</th>
+                                    <th align="right" style="padding:6px 8px;border-bottom:1px solid #cbd5e1;">Net %</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for tr in dh.trend_rows %}
+                                    <tr style="{% if tr.week_end == week.week_end %}background:#eef2ff;font-weight:700;{% endif %}">
+                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">Wk {{ tr.week_number }} ({{ tr.week_end|date:"M j" }})</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${{ tr.total_fares|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#b91c1c;">${{ tr.lease_cost|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#b91c1c;">${{ tr.govt_fees|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#047857;font-weight:700;">${{ tr.driver_net|floatformat:"2g" }}</td>
+                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;">{{ tr.driver_net_pct|floatformat:1 }}%</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </td>
+                </tr>
+                {% endwith %}
+                {% endif %}
+
+                <!-- Footer CTA -->
+                <tr>
+                    <td style="padding:16px 24px 22px;border-top:1px solid #e2e8f0;background:#f8fafc;">
+                        <a href="{{ dashboard_url }}" style="display:inline-block;padding:9px 16px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-size:12px;font-weight:700;">
+                            Open C-Suite Financials in Fleet 2.0 &rarr;
+                        </a>
+                        <div style="margin-top:10px;font-size:11px;color:#64748b;">
+                            Confidential &middot; Queens Medallion Leasing &middot; Sent from {{ sender_email }}
+                        </div>
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>
+</table>
+</body>
+</html>

@@ -20,7 +20,9 @@ from apps.core.permissions import require_module_access, require_superuser
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.curb_payments import sync_csuite_curb_payments
+from apps.csuite.email_services import send_csuite_weekly_report_email
 from apps.csuite.forms import (
+    CsuiteReportEmailConfigForm,
     CsuiteSettingsForm,
     MedallionDistributionForm,
     MedallionLoanForm,
@@ -31,6 +33,8 @@ from apps.csuite.forms import (
 )
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
+    CsuiteReportEmailConfig,
+    CsuiteReportEmailLog,
     CsuiteSettings,
     CurbSettlementDay,
     MedallionDistribution,
@@ -40,6 +44,7 @@ from apps.csuite.models import (
     SbaLoan,
     VehicleLoan,
 )
+from apps.notifications.models import SmtpSettings
 from apps.csuite.permissions import csuite_edit_required, user_can_edit_csuite
 from apps.csuite.services import (
     build_medallion_reconciliation_matrix,
@@ -128,10 +133,15 @@ def dashboard(request):
     }
 
     if tab == "weekly_report":
+        email_cfg = CsuiteReportEmailConfig.get_solo()
         context["weekly_report"] = build_weekly_report_context(
             week_end=req_week_end,
             snapshot=snapshot,
         )
+        context["report_email_config"] = email_cfg
+        context["report_email_form"] = CsuiteReportEmailConfigForm(instance=email_cfg)
+        context["report_email_logs"] = list(CsuiteReportEmailLog.objects.all()[:10])
+        context["smtp_configured"] = SmtpSettings.get_solo().is_configured
 
     elif tab == "weekly_pnl":
         sub = (request.GET.get("sub") or "ledger").strip().lower()
@@ -147,16 +157,16 @@ def dashboard(request):
             {
                 "week": ("year", "week_number"),
                 "date": "week_end",
-                "source": "source_label",
+                "source": "source",
                 "curb_net": "curb_net",
                 "reimb": "reimbursements",
-                "ez_tix": "ezpass_tickets",
+                "ez_tix": "ez_pass_and_tickets",
                 "cash_flow": "cash_flow",
                 "net_profit": "net_profit",
-                "meds": "medallion_count",
-                "lease_per_med": "lease_per_med",
+                "meds": "meds_paid_out",
+                "lease_per_med": "actual_lease_charged",
                 "cc_per_med": "cc_per_med",
-                "ytd_cf": "ytd_cash_flow",
+                "ytd_cf": "net_cash_flow_ytd",
             },
         )
         weekly_pnl_pg = paginate_items(ledger_rows, request, per_page=52)
@@ -171,10 +181,15 @@ def dashboard(request):
         )
 
     elif tab == "driver_health":
+        email_cfg = CsuiteReportEmailConfig.get_solo()
         context["driver_health"] = build_driver_health_context(
             week_end=req_week_end,
             snapshot=snapshot,
         )
+        context["report_email_config"] = email_cfg
+        context["report_email_form"] = CsuiteReportEmailConfigForm(instance=email_cfg)
+        context["report_email_logs"] = list(CsuiteReportEmailLog.objects.all()[:10])
+        context["smtp_configured"] = SmtpSettings.get_solo().is_configured
 
     elif tab == "medallion_pnl":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
@@ -403,7 +418,6 @@ def save_settings(request):
                     "retirement_years": str(obj.retirement_years),
                     "base_lease_rate_monthly": str(obj.base_lease_rate_monthly),
                     "medallion_market_value": str(obj.medallion_market_value),
-                    "exec_payroll_annual": str(obj.exec_payroll_annual),
                     "link_live_tif_forecast": obj.link_live_tif_forecast,
                     "use_live_weekly_baselines": obj.use_live_weekly_baselines,
                 },
@@ -608,6 +622,11 @@ def _crud_form_view(
             "back_url": back_url,
             "delete_url": delete_url,
             "is_edit": instance is not None,
+            "category_choices": (
+                [c[0] for c in RecurringLineItem.CATEGORY_CHOICES]
+                if form_class is RecurringLineItemForm
+                else []
+            ),
         },
     )
 
@@ -1292,6 +1311,122 @@ def weekly_report_print_view(request):
             "printed_at": format_est_datetime(timezone.now()),
         },
     )
+
+
+@require_module_access("csuite")
+@require_GET
+def driver_health_print_view(request):
+    """Clean standalone printable Driver Financial Health report."""
+    req_week_end = _parse_iso_date(request.GET.get("week_end"))
+    snapshot = compute_csuite_snapshot()
+    dh = build_driver_health_context(week_end=req_week_end, snapshot=snapshot)
+    return render(
+        request,
+        "csuite/driver_health_print.html",
+        {
+            "snapshot": snapshot,
+            "driver_health": dh,
+            "printed_at": format_est_datetime(timezone.now()),
+        },
+    )
+
+
+@require_module_access("csuite")
+@require_GET
+def weekly_packet_print_view(request):
+    """Combined printable Weekly Executive Brief + Driver Health packet."""
+    req_week_end = _parse_iso_date(request.GET.get("week_end"))
+    snapshot = compute_csuite_snapshot()
+    report = build_weekly_report_context(week_end=req_week_end, snapshot=snapshot)
+    dh = build_driver_health_context(week_end=req_week_end, snapshot=snapshot)
+    return render(
+        request,
+        "csuite/weekly_packet_print.html",
+        {
+            "snapshot": snapshot,
+            "weekly_report": report,
+            "driver_health": dh,
+            "printed_at": format_est_datetime(timezone.now()),
+        },
+    )
+
+
+@csuite_edit_required
+@require_POST
+def save_report_email_settings(request):
+    """Save editable automated executive email schedule, sender, and recipients."""
+    email_cfg = CsuiteReportEmailConfig.get_solo()
+    form = CsuiteReportEmailConfigForm(request.POST, instance=email_cfg)
+    req_week_end = _parse_iso_date(request.POST.get("week_end"))
+    if form.is_valid():
+        with transaction.atomic():
+            obj = form.save(commit=False)
+            obj.updated_by = request.user
+            obj.save()
+            AuditLog.objects.create(
+                actor=request.user,
+                module="csuite",
+                record_id="csuite_report_email_config",
+                action="CSUITE_REPORT_EMAIL_CONFIG_UPDATED",
+                diff_json={
+                    "is_enabled": obj.is_enabled,
+                    "sender_email": obj.sender_email,
+                    "recipients": obj.get_recipient_list(),
+                    "send_day_of_week": int(obj.send_day_of_week),
+                    "send_hour_est": int(obj.send_hour_est),
+                    "include_weekly_report": obj.include_weekly_report,
+                    "include_driver_health": obj.include_driver_health,
+                    "require_locked_week": obj.require_locked_week,
+                },
+            )
+        messages.success(request, "Saved C-Suite executive email schedule and recipients.")
+    else:
+        first_err = next(iter(form.errors.values()))[0]
+        messages.error(request, f"Could not save email settings: {first_err}")
+
+    url = reverse("csuite:dashboard") + "?tab=weekly_report"
+    if req_week_end:
+        url += f"&week_end={req_week_end.isoformat()}"
+    return redirect(url + "#executive-email-panel")
+
+
+@csuite_edit_required
+@require_POST
+def send_report_email_now(request):
+    """Manually email the selected week's Executive Brief / Driver Health report now."""
+    req_week_end = _parse_iso_date(request.POST.get("week_end"))
+    next_tab = (request.POST.get("next_tab") or "weekly_report").strip().lower()
+    if next_tab not in ("weekly_report", "driver_health"):
+        next_tab = "weekly_report"
+
+    inc_wr = request.POST.get("include_weekly_report") in ("1", "true", "on", "yes")
+    inc_dh = request.POST.get("include_driver_health") in ("1", "true", "on", "yes")
+    sender_override = (request.POST.get("sender_email") or "").strip() or None
+    recipient_override = (request.POST.get("override_recipients") or "").strip() or None
+
+    res = send_csuite_weekly_report_email(
+        week_end=req_week_end,
+        recipients=recipient_override,
+        sender_email=sender_override,
+        include_weekly_report=inc_wr,
+        include_driver_health=inc_dh,
+        trigger_type=CsuiteReportEmailLog.TriggerType.MANUAL,
+        actor=request.user,
+    )
+    if res.get("sent"):
+        wk = res["week"]
+        messages.success(
+            request,
+            f"Sent Week {wk['week_number']} ({res['included_reports']}) email from "
+            f"{res['sender_email']} to {', '.join(res['recipients'])}.",
+        )
+    else:
+        messages.error(request, f"Could not send executive email: {res.get('error', 'Unknown error')}")
+
+    url = reverse("csuite:dashboard") + f"?tab={next_tab}"
+    if req_week_end:
+        url += f"&week_end={req_week_end.isoformat()}"
+    return redirect(url + ("#executive-email-panel" if next_tab == "weekly_report" else ""))
 
 
 @require_module_access("csuite")

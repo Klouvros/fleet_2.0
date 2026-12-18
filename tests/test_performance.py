@@ -208,7 +208,6 @@ def test_cache_invalidation_on_writes_and_sync_mirror_downstream(client, seeded_
             "car_loan_term_months": str(cfg.car_loan_term_months),
             "base_lease_rate_monthly": str(cfg.base_lease_rate_monthly),
             "medallion_market_value": str(cfg.medallion_market_value),
-            "exec_payroll_annual": str(cfg.exec_payroll_annual),
             "goal_margin_low_pct": str(cfg.goal_margin_low_pct),
             "goal_margin_high_pct": str(cfg.goal_margin_high_pct),
             "average_lease_weekly": str(cfg.average_lease_weekly),

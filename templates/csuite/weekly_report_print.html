@@ -38,6 +38,7 @@
 <div class="container">
     <div class="no-print">
         <a class="btn btn-sec" href="{% url 'csuite:dashboard' %}?tab=weekly_report{% if weekly_report.week %}&week_end={{ weekly_report.week.week_end|date:'Y-m-d' }}{% endif %}">Back to C-Suite</a>
+        <a class="btn btn-sec" href="{% url 'csuite:weekly_packet_print' %}{% if weekly_report.week %}?week_end={{ weekly_report.week.week_end|date:'Y-m-d' }}{% endif %}">Combined Packet</a>
         <button class="btn" onclick="window.print()">Print / Save PDF</button>
     </div>
 
@@ -121,7 +122,7 @@
                 {% for row in wr.other_rows %}
                     <tr class="{% if row.is_highlight %}highlight{% elif row.is_subtotal %}subtotal{% endif %}">
                         <td>{{ row.label }}</td>
-                        <td class="num">${{ row.total|floatformat:"2g" }}</td>
+                        <td class="num {% if not row.is_highlight and row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
                         <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
                         <td class="num">{{ row.pct|floatformat:2 }}%</td>
                     </tr>
@@ -130,7 +131,7 @@
                 {% for row in wr.net_profit_rows %}
                     <tr class="{% if row.is_highlight %}subtotal{% endif %}">
                         <td>{{ row.label }}</td>
-                        <td class="num">${{ row.total|floatformat:"2g" }}</td>
+                        <td class="num {% if row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
                         <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
                         <td class="num">{{ row.pct|floatformat:2 }}%</td>
                     </tr>

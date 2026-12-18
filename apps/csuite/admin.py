@@ -1,6 +1,8 @@
 from django.contrib import admin
 
 from apps.csuite.models import (
+    CsuiteReportEmailConfig,
+    CsuiteReportEmailLog,
     CsuiteSettings,
     CurbChargeback,
     CurbSettlementDay,
@@ -89,3 +91,22 @@ class WeeklyFinancialHistoryAdmin(admin.ModelAdmin):
 @admin.register(WeeklyMedallionPnlSnapshot)
 class WeeklyMedallionPnlSnapshotAdmin(admin.ModelAdmin):
     list_display = ("week_end", "medallion_count", "cc_rate", "locked_at")
+
+
+@admin.register(CsuiteReportEmailConfig)
+class CsuiteReportEmailConfigAdmin(admin.ModelAdmin):
+    list_display = (
+        "is_enabled",
+        "sender_email",
+        "send_day_of_week",
+        "send_hour_est",
+        "last_sent_week_end",
+        "last_sent_at",
+    )
+
+
+@admin.register(CsuiteReportEmailLog)
+class CsuiteReportEmailLogAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "week_end", "trigger_type", "status", "sender_email", "included_reports")
+    list_filter = ("trigger_type", "status")
+    search_fields = ("recipients", "subject")
