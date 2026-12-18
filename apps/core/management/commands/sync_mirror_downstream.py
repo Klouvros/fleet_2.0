@@ -78,6 +78,12 @@ class Command(BaseCommand):
             action="store_false",
             help="Skip cache pre-warming step.",
         )
+        parser.add_argument(
+            "--flush-caches",
+            action="store_true",
+            default=False,
+            help="Unconditionally bump all shared versioned cache namespaces before pre-warming (use on code deploys).",
+        )
 
     def _warm_hot_caches(self) -> tuple[int, int, list[str]]:
         """Pre-warm all hot shared caches in independent try/except blocks."""
@@ -173,6 +179,7 @@ class Command(BaseCommand):
         started = time.monotonic()
         send_emails = not bool(options.get("no_emails"))
         should_warm = bool(options.get("warm", True))
+        flush_caches = bool(options.get("flush_caches"))
         any_changed = False
         parts: list[str] = []
         errors: list[str] = []
@@ -313,14 +320,17 @@ class Command(BaseCommand):
             except Exception:  # noqa: BLE001
                 pass
 
-        if heartbeat_advanced:
+        if flush_caches or heartbeat_advanced:
             invalidate_csuite_cache()
             invalidate_insurance_cache()
             invalidate_tif_cache()
             invalidate_tolls_cache()
             invalidate_crm_cache()
             invalidate_ops_dashboard_cache()
-            parts.append("heartbeat=advanced(caches_bumped)")
+            if flush_caches:
+                parts.append("caches=flushed")
+            else:
+                parts.append("heartbeat=advanced(caches_bumped)")
         elif any_changed:
             invalidate_ops_dashboard_cache()
             parts.append("caches=bumped")

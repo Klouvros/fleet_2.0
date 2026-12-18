@@ -39,7 +39,7 @@
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
     <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
         <h2 class="text-sm font-semibold text-slate-900">Per-Car Annual Economics</h2>
-        <div class="grid grid-cols-2 gap-3 text-sm">
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
             <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
                 <div class="text-xs text-slate-500">Gross Income / Car</div>
                 <div class="mt-1 font-mono font-bold text-slate-900">${{ g.gross_income_per_car|floatformat:"2g" }}</div>
@@ -47,6 +47,7 @@
             <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
                 <div class="text-xs text-slate-500">Running Costs / Car</div>
                 <div class="mt-1 font-mono font-bold text-red-700">${{ g.running_costs_per_car|floatformat:"2g" }}</div>
+                <div class="text-[10px] text-slate-400">Excl. Ovh &amp; Add-Backs</div>
             </div>
             <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
                 <div class="text-xs text-slate-500">Overhead / Car</div>
@@ -55,6 +56,14 @@
             <div class="rounded-lg bg-emerald-50 border border-emerald-200 p-3">
                 <div class="text-xs text-emerald-800">Net Income / Car</div>
                 <div class="mt-1 font-mono font-bold text-emerald-800">${{ g.net_income_per_car|floatformat:"2g" }}</div>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                <div class="text-xs text-slate-500">Add-Backs / Car</div>
+                <div class="mt-1 font-mono font-bold text-red-700">${{ g.add_backs_per_car|floatformat:"2g" }}</div>
+            </div>
+            <div class="rounded-lg {% if g.fcf_per_car >= 0 %}bg-emerald-50 border-emerald-200{% else %}bg-red-50 border-red-200{% endif %} border p-3">
+                <div class="text-xs {% if g.fcf_per_car >= 0 %}text-emerald-800{% else %}text-red-800{% endif %}">Excess FCF / Car</div>
+                <div class="mt-1 font-mono font-bold {% if g.fcf_per_car >= 0 %}text-emerald-800{% else %}text-red-800{% endif %}">${{ g.fcf_per_car|floatformat:"2g" }}</div>
             </div>
         </div>
     </section>

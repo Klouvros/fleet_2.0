@@ -11,6 +11,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.urls import reverse
 
+from apps.core.cache_utils import CACHE_NS_CSUITE, get_cache_version
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import get_operations_module_keys
 from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
@@ -3461,6 +3462,42 @@ def test_csuite_add_backs_no_double_count_no_repeated_rows_and_filtered_budget_t
     assert w50_row[ab_idx] == "-50184.62"
     sum_cols = sum((Decimal(w50_row[i]) for i in range(4, cf_idx)), Decimal("0.00"))
     assert sum_cols == Decimal(w50_row[cf_idx])
+
+    # Per-Car Annual Economics excludes Add-Backs from Running Costs / Car and renders all 6 cards
+    g = snap["growth"]
+    assert abs(
+        (g["gross_income_per_car"] + g["running_costs_per_car"] + g["overhead_per_car"])
+        - g["net_income_per_car"]
+    ) <= Decimal("0.02")
+    assert abs(
+        (g["net_income_per_car"] + g["add_backs_per_car"]) - g["fcf_per_car"]
+    ) <= Decimal("0.02")
+
+    growth_resp = client.get(reverse("csuite:dashboard"), {"tab": "growth"})
+    assert growth_resp.status_code == 200
+    growth_html = growth_resp.content.decode("utf-8")
+    for label in (
+        "Gross Income / Car",
+        "Running Costs / Car",
+        "Overhead / Car",
+        "Net Income / Car",
+        "Add-Backs / Car",
+        "Excess FCF / Car",
+    ):
+        assert label in growth_html
+
+    # sync_mirror_downstream --flush-caches bumps CACHE_NS_CSUITE unconditionally
+    ver_before = get_cache_version(CACHE_NS_CSUITE)
+    cmd_out = io.StringIO()
+    call_command(
+        "sync_mirror_downstream",
+        "--flush-caches",
+        "--no-warm",
+        "--no-emails",
+        stdout=cmd_out,
+    )
+    assert "caches=flushed" in cmd_out.getvalue()
+    assert get_cache_version(CACHE_NS_CSUITE) > ver_before
 
 
 

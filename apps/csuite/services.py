@@ -1082,18 +1082,33 @@ def _compute_csuite_snapshot_uncached(
     goal_high_income = _q2(gross_income_yearly * (goal_high_pct / HUNDRED))
     goal_avg_income = _q2(gross_income_yearly * (goal_avg_pct / HUNDRED))
 
+    total_add_backs_outflow_yearly = _q2(
+        exec_distributions_annual + excess_lease_annual + add_backs_annual
+    )
     gross_income_per_car = (
         _q2(gross_income_yearly / Decimal(current_cars)) if current_cars > 0 else ZERO
     )
     overhead_per_car = (
         _q2(overhead_annual / Decimal(current_cars)) if current_cars > 0 else ZERO
     )
-    running_costs_yearly = _q2(total_expenses_yearly - overhead_annual)
+    running_costs_yearly = _q2(
+        total_expenses_yearly - overhead_annual - total_add_backs_outflow_yearly
+    )
     running_costs_per_car = (
         _q2(running_costs_yearly / Decimal(current_cars)) if current_cars > 0 else ZERO
     )
     net_income_per_car = (
         _q2(current_net_profit / Decimal(current_cars)) if current_cars > 0 else ZERO
+    )
+    add_backs_per_car = (
+        _q2(total_add_backs_outflow_yearly / Decimal(current_cars))
+        if current_cars > 0
+        else ZERO
+    )
+    fcf_per_car = (
+        _q2(excess_cash_flow_yearly / Decimal(current_cars))
+        if current_cars > 0
+        else ZERO
     )
 
     # Business / Medallion Health (Monthly per medallion)
@@ -1182,6 +1197,8 @@ def _compute_csuite_snapshot_uncached(
             "running_costs_per_car": running_costs_per_car,
             "overhead_per_car": overhead_per_car,
             "net_income_per_car": net_income_per_car,
+            "add_backs_per_car": add_backs_per_car,
+            "fcf_per_car": fcf_per_car,
         },
         "budget": {
             "rows": budget_rows,

@@ -64,6 +64,6 @@ sudo -u fleet2 -H bash -lc '
 '
 sudo systemctl restart fleet2.service
 sudo systemctl restart fleet2-alerts.timer fleet2-mirror-downstream.timer fleet2-sms-worker.timer fleet2-email-worker.timer
-sudo -u fleet2 /opt/fleet_2_0/.venv/bin/python /opt/fleet_2_0/manage.py sync_mirror_downstream
+sudo -u fleet2 /opt/fleet_2_0/.venv/bin/python /opt/fleet_2_0/manage.py sync_mirror_downstream --flush-caches
 ```
 *(Note: Check active unit names on the Droplet with `systemctl list-timers 'fleet2*'` if any timer was added/renamed.)*
