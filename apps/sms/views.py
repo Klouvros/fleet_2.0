@@ -15,6 +15,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.models import AuditLog
+from apps.core.modules import has_module_access
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_csv_datetime, to_eastern
@@ -59,6 +60,8 @@ from apps.sms.permissions import (
     user_is_sms_admin,
 )
 from apps.sms.services import (
+    DUE_FILTER_CHOICES,
+    DUE_FILTER_LABELS,
     call_justcall_api,
     clean_email,
     clean_phone,
@@ -66,7 +69,6 @@ from apps.sms.services import (
     estimate_sms_segments,
     get_active_fleet_sms_drivers,
     get_sms_segments_sent_today,
-    get_upcoming_due_drivers,
     has_recent_duplicate_sms,
     parse_eastern_schedule_datetime,
     parse_pasted_tokens,
@@ -84,7 +86,6 @@ VALID_SMS_TABS = (
     "email",
     "scheduled",
     "direct",
-    "upcoming",
     "templates",
     "automations",
     "logs",
@@ -163,7 +164,8 @@ def _describe_audience_spec(spec: dict | None) -> str:
     if spec.get("role") and spec.get("role") != "ALL":
         parts.append(str(spec["role"]).title())
     if spec.get("due_filter"):
-        parts.append(str(spec["due_filter"]))
+        df_key = str(spec["due_filter"]).strip().upper()
+        parts.append(DUE_FILTER_LABELS.get(df_key, df_key))
     if spec.get("unpaid_only"):
         parts.append("Unpaid Balance")
     return " · ".join(parts) or "Filtered Fleet"
@@ -319,7 +321,27 @@ def _safe_ops_next(request, fallback: str) -> str:
 def dashboard(request):
     """Unified SMS & Email console."""
     tab = (request.GET.get("tab") or "batch").strip().lower()
-    if tab == "optouts":
+    if tab == "upcoming":
+        if has_module_access(request.user, "inspections"):
+            win_param = (request.GET.get("window") or "14").strip().lower()
+            due_param = (request.GET.get("due_type") or "ALL").strip().upper()
+            mapped_status = {
+                "7": "7d",
+                "14": "14d",
+                "30": "30d",
+                "overdue": "overdue",
+            }.get(win_param, "14d")
+            mapped_type = {
+                "TLC_INSPECTION": "tlc",
+                "MILE_RUN": "mile_run",
+                "STATE_INSPECTION": "state",
+                "ALL": "all",
+            }.get(due_param, "all")
+            return redirect(
+                f"{reverse('inspections:dashboard')}?{urlencode({'type': mapped_type, 'status': mapped_status})}"
+            )
+        tab = "batch"
+    elif tab == "optouts":
         tab = "logs"
     elif tab not in VALID_SMS_TABS:
         tab = "batch"
@@ -357,6 +379,7 @@ def dashboard(request):
         "active_jobs_count": active_sms_count + active_email_count,
         "scheduled_count": scheduled_sms_count + scheduled_email_count,
         "lease_type_choices": ("DOV", "WKLY", "MANAGER", "MOD"),
+        "due_filter_choices": DUE_FILTER_CHOICES,
         "scheduled_default_min_et": (
             to_eastern(timezone.now() + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M")
         ),
@@ -365,6 +388,9 @@ def dashboard(request):
     if tab == "batch":
         templates_list = list(SmsTemplate.objects.all())
         preload_meds = (request.GET.get("medallions") or "").strip()
+        preload_due_filter = (request.GET.get("due_filter") or "").strip().upper()
+        if preload_due_filter not in DUE_FILTER_LABELS:
+            preload_due_filter = ""
         context.update(
             {
                 "templates_list": templates_list,
@@ -378,12 +404,16 @@ def dashboard(request):
                     for t in templates_list
                 ],
                 "preload_medallions": preload_meds,
+                "preload_due_filter": preload_due_filter,
             }
         )
         context.update(_recent_batch_jobs_context())
     elif tab == "email":
         email_templates_list = list(EmailTemplate.objects.filter(is_active=True))
         preload_meds = (request.GET.get("medallions") or "").strip()
+        preload_due_filter = (request.GET.get("due_filter") or "").strip().upper()
+        if preload_due_filter not in DUE_FILTER_LABELS:
+            preload_due_filter = ""
         context.update(
             {
                 "email_templates_list": email_templates_list,
@@ -406,6 +436,7 @@ def dashboard(request):
                     for t in email_templates_list
                 ],
                 "preload_medallions": preload_meds,
+                "preload_due_filter": preload_due_filter,
             }
         )
         context.update(_recent_email_campaigns_context())
@@ -539,47 +570,6 @@ def dashboard(request):
             SmsMessageLog.objects.filter(source=SmsMessageLog.Source.DIRECT)
             .select_related("sent_by")
             .order_by("-created_at")[:15]
-        )
-    elif tab == "upcoming":
-        window_param = (request.GET.get("window") or "14").strip().lower()
-        due_type = (request.GET.get("due_type") or "ALL").strip().upper()
-        if due_type not in ("ALL", "TLC_INSPECTION", "MILE_RUN", "STATE_INSPECTION"):
-            due_type = "ALL"
-
-        overdue_only = window_param == "overdue"
-        try:
-            window_days = int(window_param) if not overdue_only else 0
-            if not overdue_only and window_days not in (7, 14, 30):
-                window_days = 14
-        except ValueError:
-            window_days = 14
-
-        upcoming_rows = get_upcoming_due_drivers(
-            window_days=window_days,
-            due_type=due_type,
-            overdue_only=overdue_only,
-        )
-        upcoming_rows, sort_state = apply_table_sort(
-            upcoming_rows,
-            request,
-            {
-                "medallion": "medallion",
-                "driver": "full_name",
-                "phone": "phone",
-                "due_type": "due_type_label",
-                "due_date": "due_date",
-                "status": "days_until",
-            },
-        )
-        unique_meds = list(dict.fromkeys(r["medallion"] for r in upcoming_rows))
-        context.update(
-            {
-                "upcoming_rows": upcoming_rows,
-                "upcoming_window": "overdue" if overdue_only else str(window_days),
-                "upcoming_due_type": due_type,
-                "upcoming_medallions_csv": ",".join(unique_meds),
-                "sort_state": sort_state,
-            }
         )
     elif tab == "templates":
         context["templates_list"] = list(

@@ -38,6 +38,7 @@ from apps.sms.services import (
     has_recent_duplicate_sms,
     preview_daily_automations,
     process_sms_queue,
+    resolve_audience_recipients,
     resolve_sms_template,
     run_daily_automations,
     sanitize_sms_gsm7,
@@ -507,9 +508,58 @@ def test_get_active_fleet_sms_drivers_splits_and_filters(sync_writer_conn, clien
             assert "driver_id" not in row
             assert "owner_id" not in row
 
-        # Upcoming due radar
+        # Upcoming due radar (service preserved for backward compatibility)
         upcoming = get_upcoming_due_drivers(window_days=7, due_type="TLC_INSPECTION", today=today_ny)
         assert any(r["medallion"] == "7S01" and r["days_until"] == 7 for r in upcoming)
+
+        # Expanded due_filter options work uniformly for SMS and Email channels (including *_date parity)
+        with sync_writer_conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE pos_mirror.pos_drivers
+                SET email = 'alice@qmltest.com'
+                WHERE driver_id = 9801;
+                """
+            )
+            cur.execute(
+                """
+                UPDATE pos_mirror.pos_medallions
+                SET state_inspection = NULL,
+                    state_inspection_date = %s
+                WHERE taxi_id = 9801;
+                """,
+                [today_ny - timedelta(days=3)],
+            )
+        sync_writer_conn.commit()
+
+        state_overdue_sms = resolve_audience_recipients(
+            {"mode": "lookup", "due_filter": "STATE_OVERDUE"},
+            channel="sms",
+            today=today_ny,
+        )
+        assert {r["medallion"] for r in state_overdue_sms["recipients"]} == {"7S01"}
+
+        state_overdue_email = resolve_audience_recipients(
+            {"mode": "lookup", "due_filter": "STATE_OVERDUE"},
+            channel="email",
+            today=today_ny,
+        )
+        assert {r["medallion"] for r in state_overdue_email["recipients"]} == {"7S01"}
+        assert state_overdue_email["recipients"][0]["email"] == "alice@qmltest.com"
+
+        any_7d_sms = resolve_audience_recipients(
+            {"mode": "lookup", "due_filter": "ANY_7D"},
+            channel="sms",
+            today=today_ny,
+        )
+        assert {r["medallion"] for r in any_7d_sms["recipients"]} == {"7S01", "7S02"}
+
+        tlc_30d_resp = client.get(
+            reverse("sms:resolve_recipients"),
+            {"mode": "lookup", "channel": "email", "due_filter": "TLC_30D"},
+        )
+        assert tlc_30d_resp.status_code == 200
+        assert {r["medallion"] for r in tlc_30d_resp.json()["matched"]} == {"7S01"}
     finally:
         _cleanup_sms_mirror(sync_writer_conn)
 
@@ -684,17 +734,33 @@ def test_sms_rbac_readonly_no_access_settings_admin_only_and_optout_removed(clie
     assert "Opt-Outs" not in dash_html
     assert "Do-Not-Text" not in dash_html
     assert "sms-opted-out-box" not in dash_html
+    assert "Upcoming Due" not in dash_html
     # Legacy ?tab=optouts falls back cleanly to Delivery Log
     fallback_resp = client.get(reverse("sms:dashboard"), {"tab": "optouts"})
     assert fallback_resp.status_code == 200
     assert fallback_resp.context["active_tab"] == "logs"
+    # Legacy ?tab=upcoming falls back to Batch when user lacks `inspections` access
+    upcoming_fallback = client.get(reverse("sms:dashboard"), {"tab": "upcoming", "window": "7"})
+    assert upcoming_fallback.status_code == 200
+    assert upcoming_fallback.context["active_tab"] == "batch"
 
+    # Legacy ?tab=upcoming redirects to /ops/inspections/ when user has `inspections` access
+    ops_with_insp = _make_user("sms_ops_with_insp", "Operations", modules=["sms", "inspections"])
+    client.force_login(ops_with_insp)
+    upcoming_redir = client.get(
+        reverse("sms:dashboard"),
+        {"tab": "upcoming", "window": "7", "due_type": "TLC_INSPECTION"},
+    )
+    assert upcoming_redir.status_code == 302
+    assert upcoming_redir["Location"] == f"{reverse('inspections:dashboard')}?type=tlc&status=7d"
+
+    client.force_login(ops)
     assert client.get(reverse("sms_settings:justcall_settings")).status_code == 403
     assert client.post(reverse("sms_settings:justcall_settings_test"), {"to_phone": "2125551234", "message": "Hi"}).status_code == 403
 
     # Read-Only gets 200 on all tabs & CSV export, 403 on all POST mutations
     client.force_login(ro)
-    for tab in ("batch", "direct", "upcoming", "templates", "automations", "logs"):
+    for tab in ("batch", "email", "scheduled", "direct", "templates", "automations", "logs"):
         assert client.get(reverse("sms:dashboard"), {"tab": tab}).status_code == 200
     assert client.get(reverse("sms:export_logs")).status_code == 200
     assert client.get(reverse("sms_settings:justcall_settings")).status_code == 403

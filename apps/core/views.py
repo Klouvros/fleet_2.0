@@ -48,9 +48,9 @@ from apps.core.models import (
 )
 from apps.core.services import (
     build_missing_driver_contacts_report,
-    get_fleet_inspection_compliance,
-    user_can_view_inspections,
+    user_can_view_ops_contact_alerts,
 )
+from apps.inspections.services import get_fleet_inspection_compliance
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today
 from apps.core.modules import (
@@ -126,7 +126,8 @@ def ops_dashboard(request):
     can_access_tolls = "tolls" in allowed_set
     can_access_insurance_ops = "insurance_ops" in allowed_set
     can_access_crm = "crm" in allowed_set
-    can_access_inspections = user_can_view_inspections(request.user)
+    can_access_inspections = "inspections" in allowed_set
+    can_access_missing_contacts = user_can_view_ops_contact_alerts(request.user)
     has_any_module = bool(allowed_set)
 
     dash_cfg = DashboardSettings.get_cached_values()
@@ -137,7 +138,7 @@ def ops_dashboard(request):
         f"su={int(bool(request.user.is_superuser))}"
         f"|fin={int(user_has_finance_access(request.user))}"
         f"|so={int(show_ops_cards)}|sf={int(show_fin_cards)}"
-        f"|insp={int(can_access_inspections)}"
+        f"|insp={int(can_access_inspections)}|mc={int(can_access_missing_contacts)}"
         f"|mods={','.join(allowed_keys_sorted)}"
     )
 
@@ -769,7 +770,7 @@ def ops_dashboard(request):
                             f"{total_od_items} overdue item{'s' if total_od_items != 1 else ''} "
                             f"across {distinct_od_cabs} cab{'s' if distinct_od_cabs != 1 else ''}"
                         )
-                        target_url = reverse("inspections_dashboard") + "?type=all&status=overdue"
+                        target_url = reverse("inspections:dashboard") + "?type=all&status=overdue"
                     else:
                         headline_count = total_ds_items
                         severity = "amber"
@@ -777,12 +778,12 @@ def ops_dashboard(request):
                             f"{total_ds_items} due soon across {distinct_ds_cabs} "
                             f"cab{'s' if distinct_ds_cabs != 1 else ''}"
                         )
-                        target_url = reverse("inspections_dashboard") + "?type=all&status=due_soon"
+                        target_url = reverse("inspections:dashboard") + "?type=all&status=due_soon"
 
                     cards.append(
                         {
                             "key": "inspections_combined",
-                            "module_label": "Fleet Inspections",
+                            "module_label": "Inspections & Mile Runs",
                             "title": "Inspections & Mile Runs",
                             "count": headline_count,
                             "subtext": subtext,
@@ -794,24 +795,25 @@ def ops_dashboard(request):
                                     "label": "TLC Inspection",
                                     "overdue": tlc_od,
                                     "due_soon": tlc_ds,
-                                    "url": reverse("inspections_dashboard") + "?type=tlc&status=overdue",
+                                    "url": reverse("inspections:dashboard") + "?type=tlc&status=overdue",
                                 },
                                 {
                                     "label": "Mile Run",
                                     "overdue": mr_od,
                                     "due_soon": mr_ds,
-                                    "url": reverse("inspections_dashboard") + "?type=mile_run&status=overdue",
+                                    "url": reverse("inspections:dashboard") + "?type=mile_run&status=overdue",
                                 },
                                 {
                                     "label": "State Inspection",
                                     "overdue": st_od,
                                     "due_soon": st_ds,
-                                    "url": reverse("inspections_dashboard") + "?type=state&status=overdue",
+                                    "url": reverse("inspections:dashboard") + "?type=state&status=overdue",
                                 },
                             ],
                         }
                     )
 
+        if can_access_missing_contacts and show_ops_cards:
             try:
                 contact_report = build_missing_driver_contacts_report()
             except DatabaseError:
@@ -1707,214 +1709,6 @@ def _sanitize_csv_cell(val) -> str:
     return text
 
 
-def _filter_inspection_rows(request) -> tuple[dict, dict]:
-    """Filter and sort active medallion compliance rows for /ops/inspections/ and CSV export."""
-    req_type = (request.GET.get("type") or "all").strip().lower()
-    if req_type not in ("all", "tlc", "mile_run", "state"):
-        req_type = "all"
-
-    default_status = "overdue"
-    if not request.GET.get("status") and (request.GET.get("q") or "").strip():
-        default_status = "all"
-    req_status = (request.GET.get("status") or default_status).strip().lower()
-    if req_status not in ("overdue", "due_soon", "missing", "all"):
-        req_status = "overdue"
-
-    q = (request.GET.get("q") or "").strip()
-    q_lower = q.lower()
-
-    comp = get_fleet_inspection_compliance()
-    rows = comp["rows"]
-    target_status = {
-        "overdue": "OVERDUE",
-        "due_soon": "DUE_SOON",
-        "missing": "MISSING",
-    }.get(req_status, "")
-
-    filtered: list[dict] = []
-    for row in rows:
-        if req_status == "overdue":
-            if req_type == "all":
-                if not row["any_overdue"]:
-                    continue
-            elif row[f"{req_type}_status"] != "OVERDUE":
-                continue
-        elif req_status == "due_soon":
-            if req_type == "all":
-                if not row["any_due_soon"]:
-                    continue
-            elif row[f"{req_type}_status"] != "DUE_SOON":
-                continue
-        elif req_status == "missing":
-            if req_type == "all":
-                if not row["any_missing"]:
-                    continue
-            elif row[f"{req_type}_status"] != "MISSING":
-                continue
-
-        if q_lower:
-            haystack = " ".join(
-                (
-                    row["medallion_no"],
-                    row["driver_name"],
-                    row["hack_license"],
-                    row["plate"],
-                    row["vin"],
-                    row["vehicle_desc"],
-                )
-            ).lower()
-            if q_lower not in haystack:
-                continue
-
-        if req_type != "all":
-            type_delta = row[req_type]["delta"]
-        else:
-            type_delta = row["worst_delta"]
-
-        item = dict(row)
-        item["active_delta"] = type_delta
-        filtered.append(item)
-
-    if not request.GET.get("sort"):
-        filtered.sort(
-            key=lambda r: (
-                0 if r["active_delta"] is not None else 1,
-                r["active_delta"] if r["active_delta"] is not None else 99999,
-                r["medallion_no"],
-            )
-        )
-
-    filtered, sort_state = apply_table_sort(
-        filtered,
-        request,
-        {
-            "medallion": "medallion_no",
-            "driver": "driver_name",
-            "tlc_date": "tlc_date",
-            "mile_run_date": "mile_run_date",
-            "state_date": "state_date",
-            "days_delta": "active_delta",
-        },
-    )
-
-    filters = {
-        "type": req_type,
-        "status": req_status,
-        "q": q,
-        "target_status": target_status,
-    }
-    return comp, {
-        "filters": filters,
-        "rows": filtered,
-        "sort_state": sort_state,
-    }
-
-
-@staff_required
-@require_GET
-def inspections_dashboard(request):
-    """Sortable, paginated Fleet Inspections & Mile Runs drill-down (/ops/inspections/)."""
-    if not user_can_view_inspections(request.user):
-        return HttpResponseForbidden("Operational module access is required.")
-
-    comp, parsed = _filter_inspection_rows(request)
-    rows = parsed["rows"]
-    filters = parsed["filters"]
-    sort_state = parsed["sort_state"]
-
-    paginator = Paginator(rows, 50)
-    page_obj = paginator.get_page(request.GET.get("page"))
-
-    filtered_meds = list(dict.fromkeys(r["medallion_no"] for r in rows if r["medallion_no"]))
-    filtered_meds_csv = ",".join(filtered_meds)
-    can_access_sms = "sms" in get_user_module_keys(request.user)
-    is_admin = bool(
-        request.user.is_superuser
-        or request.user.groups.filter(name=ADMIN_GROUP_NAME).exists()
-    )
-
-    filter_params = {
-        "type": filters["type"],
-        "status": filters["status"],
-    }
-    if filters["q"]:
-        filter_params["q"] = filters["q"]
-
-    return render(
-        request,
-        "core/inspections_dashboard.html",
-        {
-            "as_of": comp["as_of"],
-            "warn_days": comp["warn_days"],
-            "summary": comp["summary"],
-            "filters": filters,
-            "page_obj": page_obj,
-            "total_filtered": len(rows),
-            "sort_state": sort_state,
-            "filter_qs": urlencode(filter_params),
-            "export_url": f"{reverse('inspections_export_csv')}?{urlencode(filter_params)}",
-            "filtered_medallions_csv": filtered_meds_csv,
-            "can_access_sms": can_access_sms,
-            "is_admin": is_admin,
-        },
-    )
-
-
-@staff_required
-@require_GET
-def inspections_export_csv(request):
-    """Export filtered Fleet Inspections & Mile Runs rows cleanly to CSV."""
-    if not user_can_view_inspections(request.user):
-        return HttpResponseForbidden("Operational module access is required.")
-
-    comp, parsed = _filter_inspection_rows(request)
-    today_str = comp["as_of"].isoformat()
-
-    response = HttpResponse(content_type="text/csv; charset=utf-8")
-    response["Content-Disposition"] = f'attachment; filename="fleet_inspections_{today_str}.csv"'
-    response["X-Content-Type-Options"] = "nosniff"
-
-    writer = csv.writer(response)
-    writer.writerow(
-        [
-            "Medallion",
-            "Plate",
-            "VIN",
-            "Vehicle",
-            "Driver",
-            "Hack License",
-            "Driver Phone",
-            "TLC Inspection Date",
-            "TLC Status",
-            "Mile Run Date",
-            "Mile Run Status",
-            "State Inspection Date",
-            "State Status",
-            "Worst Days Delta",
-        ]
-    )
-    for row in parsed["rows"]:
-        writer.writerow(
-            [
-                _sanitize_csv_cell(row["medallion_no"]),
-                _sanitize_csv_cell(row["plate"]),
-                _sanitize_csv_cell(row["vin"]),
-                _sanitize_csv_cell(row["vehicle_desc"]),
-                _sanitize_csv_cell(row["driver_name"]),
-                _sanitize_csv_cell(row["hack_license"]),
-                _sanitize_csv_cell(row["driver_phone"]),
-                _sanitize_csv_cell(row["tlc_date"].isoformat() if row["tlc_date"] else ""),
-                _sanitize_csv_cell(row["tlc"]["status_label"]),
-                _sanitize_csv_cell(row["mile_run_date"].isoformat() if row["mile_run_date"] else ""),
-                _sanitize_csv_cell(row["mile_run"]["status_label"]),
-                _sanitize_csv_cell(row["state_date"].isoformat() if row["state_date"] else ""),
-                _sanitize_csv_cell(row["state"]["status_label"]),
-                _sanitize_csv_cell(row["active_delta"] if row["active_delta"] is not None else ""),
-            ]
-        )
-    return response
-
-
 def _parse_posted_module_keys(post_data, field_name: str, valid_keys: set[str]) -> list[str]:
     tokens: list[str] = []
     for raw in post_data.getlist(field_name):
@@ -2058,7 +1852,7 @@ def _filter_missing_contacts_rows(request) -> tuple[dict, dict]:
 @require_GET
 def missing_contacts_dashboard(request):
     """Sortable, paginated active drivers missing phone or email drill-down (/ops/missing-contacts/)."""
-    if not user_can_view_inspections(request.user):
+    if not user_can_view_ops_contact_alerts(request.user):
         return HttpResponseForbidden("Operational module access is required.")
 
     report, parsed = _filter_missing_contacts_rows(request)
@@ -2097,7 +1891,7 @@ def missing_contacts_dashboard(request):
 @require_GET
 def missing_contacts_export_csv(request):
     """Export filtered active drivers missing phone or email cleanly to CSV."""
-    if not user_can_view_inspections(request.user):
+    if not user_can_view_ops_contact_alerts(request.user):
         return HttpResponseForbidden("Operational module access is required.")
 
     _, parsed = _filter_missing_contacts_rows(request)

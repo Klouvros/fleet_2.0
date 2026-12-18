@@ -75,6 +75,7 @@ INSTALLED_APPS = [
     "apps.check_ins.apps.CheckInsConfig",
     "apps.driver_requests.apps.DriverRequestsConfig",
     "apps.sms.apps.SmsConfig",
+    "apps.inspections.apps.InspectionsConfig",
     "apps.tif.apps.TifConfig",
     "apps.csuite.apps.CsuiteConfig",
     "apps.insurance.apps.InsuranceConfig",

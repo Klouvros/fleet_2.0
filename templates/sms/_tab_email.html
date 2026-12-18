@@ -62,11 +62,9 @@
                 <div>
                     <label for="email-filter-due" class="block text-[11px] font-semibold text-slate-600 mb-1">Due Soon Filter</label>
                     <select id="email-filter-due" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
-                        <option value="">Any Due Date</option>
-                        <option value="TLC_7D">TLC Inspection (Next 7d)</option>
-                        <option value="MILE_14D">Mile Run (Next 14d)</option>
-                        <option value="STATE_30D">State Inspection (Next 30d)</option>
-                        <option value="OVERDUE">Any Overdue Inspection</option>
+                        {% for df_val, df_label in due_filter_choices %}
+                            <option value="{{ df_val }}" {% if preload_due_filter == df_val %}selected{% endif %}>{{ df_label }}</option>
+                        {% endfor %}
                     </select>
                 </div>
             </div>
@@ -909,7 +907,7 @@
         });
     }
 
-    if ((tokensInput.value || "").trim().length > 0) {
+    if ((tokensInput.value || "").trim().length > 0 || (dueSel && (dueSel.value || "").trim().length > 0)) {
         runEmailLookup("lookup");
     }
 })();

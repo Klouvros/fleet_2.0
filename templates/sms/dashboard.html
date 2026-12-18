@@ -109,10 +109,6 @@
                class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'direct' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Direct / Test
             </a>
-            <a href="{% url 'sms:dashboard' %}?tab=upcoming"
-               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'upcoming' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
-                Upcoming Due
-            </a>
             <a href="{% url 'sms:dashboard' %}?tab=templates"
                class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'templates' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Templates (SMS &amp; Email)
@@ -194,11 +190,9 @@
                         <div>
                             <label for="sms-filter-due" class="block text-[11px] font-semibold text-slate-600 mb-1">Due Soon Filter</label>
                             <select id="sms-filter-due" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
-                                <option value="">Any Due Date</option>
-                                <option value="TLC_7D">TLC Inspection (Next 7d)</option>
-                                <option value="MILE_14D">Mile Run (Next 14d)</option>
-                                <option value="STATE_30D">State Inspection (Next 30d)</option>
-                                <option value="OVERDUE">Any Overdue Inspection</option>
+                                {% for df_val, df_label in due_filter_choices %}
+                                    <option value="{{ df_val }}" {% if preload_due_filter == df_val %}selected{% endif %}>{{ df_label }}</option>
+                                {% endfor %}
                             </select>
                         </div>
                     </div>
@@ -909,8 +903,8 @@
                 recipientsJsonEl.value = JSON.stringify(selected);
             });
 
-            // Auto-resolve if preloaded from Upcoming Due tab
-            if ((tokensInput.value || "").trim().length > 0) {
+            // Auto-resolve if preloaded from Inspections & Mile Runs module
+            if ((tokensInput.value || "").trim().length > 0 || (dueSel && (dueSel.value || "").trim().length > 0)) {
                 runLookup("lookup");
             }
         })();
@@ -1048,112 +1042,6 @@
                     <div class="px-5 py-8 text-center text-sm text-slate-500">No direct SMS messages sent yet.</div>
                 {% endif %}
             </div>
-        </div>
-
-    {% comment %} ==================== TAB 3: UPCOMING DUE ==================== {% endcomment %}
-    {% elif active_tab == "upcoming" %}
-        <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-4">
-                <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-xs font-semibold text-slate-600 mr-1">Window:</span>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=7&due_type={{ upcoming_due_type }}"
-                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '7' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        Next 7 Days
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=14&due_type={{ upcoming_due_type }}"
-                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '14' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        Next 14 Days
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=30&due_type={{ upcoming_due_type }}"
-                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == '30' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        Next 30 Days
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window=overdue&due_type={{ upcoming_due_type }}"
-                       class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_window == 'overdue' %}bg-red-700 text-white border-red-700{% else %}bg-white text-red-700 border-red-300 hover:bg-red-50{% endif %}">
-                        Overdue
-                    </a>
-
-                    <span class="text-xs font-semibold text-slate-600 ml-3 mr-1">Type:</span>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=ALL"
-                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'ALL' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        All
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=TLC_INSPECTION"
-                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'TLC_INSPECTION' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        TLC Inspection
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=MILE_RUN"
-                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'MILE_RUN' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        Mile Run
-                    </a>
-                    <a href="{% url 'sms:dashboard' %}?tab=upcoming&window={{ upcoming_window }}&due_type=STATE_INSPECTION"
-                       class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition {% if upcoming_due_type == 'STATE_INSPECTION' %}bg-slate-800 text-white border-slate-800{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-50{% endif %}">
-                        State Inspection
-                    </a>
-                </div>
-
-                {% if upcoming_medallions_csv %}
-                    <a href="{% url 'sms:dashboard' %}?tab=batch&medallions={{ upcoming_medallions_csv|urlencode }}"
-                       class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
-                        Load Filtered Medallions into Batch Composer &rarr;
-                    </a>
-                {% endif %}
-            </div>
-
-            {% if upcoming_rows %}
-                <div class="overflow-x-auto border border-slate-200 rounded-xl">
-                    <table class="min-w-full divide-y divide-slate-200 text-xs">
-                        <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
-                            <tr>
-                                {% sort_th "Medallion" "medallion" th_class="px-4 py-2.5 text-left font-semibold" %}
-                                {% sort_th "Driver" "driver" th_class="px-4 py-2.5 text-left font-semibold" %}
-                                {% sort_th "Phone" "phone" th_class="px-4 py-2.5 text-left font-semibold" %}
-                                {% sort_th "Due Type" "due_type" th_class="px-4 py-2.5 text-left font-semibold" %}
-                                {% sort_th "Scheduled / Due (ET)" "due_date" th_class="px-4 py-2.5 text-left font-semibold" %}
-                                {% sort_th "Status" "status" th_class="px-4 py-2.5 text-left font-semibold" %}
-                            </tr>
-                        </thead>
-                        <tbody class="divide-y divide-slate-100">
-                            {% for row in upcoming_rows %}
-                                <tr class="hover:bg-slate-50">
-                                    <td class="px-4 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">{{ row.medallion }}</td>
-                                    <td class="px-4 py-2.5 text-slate-800 whitespace-nowrap">
-                                        {{ row.full_name }} <span class="text-slate-400">({{ row.role_label }})</span>
-                                    </td>
-                                    <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                                        {% if row.phone %}
-                                            {{ row.phone }}
-                                        {% else %}
-                                            <span class="text-red-600 font-sans">Missing Phone</span>
-                                        {% endif %}
-                                    </td>
-                                    <td class="px-4 py-2.5 font-semibold text-slate-700 whitespace-nowrap">{{ row.due_type_label }}</td>
-                                    <td class="px-4 py-2.5 font-mono text-slate-800 whitespace-nowrap">{{ row.due_display }}</td>
-                                    <td class="px-4 py-2.5 whitespace-nowrap">
-                                        {% if row.days_until < 0 %}
-                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">
-                                                Overdue
-                                            </span>
-                                        {% elif row.days_until == 0 %}
-                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                                Due Today
-                                            </span>
-                                        {% else %}
-                                            <span class="px-2 py-0.5 rounded-full font-semibold bg-blue-50 text-blue-700 border border-blue-200">
-                                                In {{ row.days_until }} day{{ row.days_until|pluralize }}
-                                            </span>
-                                        {% endif %}
-                                    </td>
-                                </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                </div>
-            {% else %}
-                <div class="py-10 text-center text-sm text-slate-500">
-                    No active drivers have inspections or mile runs matching this window.
-                </div>
-            {% endif %}
         </div>
 
     {% comment %} ==================== TAB 4: TEMPLATES ==================== {% endcomment %}

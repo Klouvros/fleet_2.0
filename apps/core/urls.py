@@ -3,12 +3,14 @@ from django.views.generic import RedirectView
 
 from apps.core import views
 from apps.hack_ups import views as hack_up_views
+from apps.inspections import views as inspections_views
 from apps.insurance import views as insurance_views
 
 urlpatterns = [
     path("", views.ops_dashboard, name="ops_dashboard"),
-    path("inspections/", views.inspections_dashboard, name="inspections_dashboard"),
-    path("inspections/export/", views.inspections_export_csv, name="inspections_export_csv"),
+    path("inspections/", include("apps.inspections.urls")),
+    path("inspections/", inspections_views.inspections_dashboard, name="inspections_dashboard"),
+    path("inspections/export/", inspections_views.inspections_export_csv, name="inspections_export_csv"),
     path("missing-contacts/", views.missing_contacts_dashboard, name="missing_contacts_dashboard"),
     path("missing-contacts/export/", views.missing_contacts_export_csv, name="missing_contacts_export_csv"),
     path("staff/", views.staff_directory, name="staff_directory"),

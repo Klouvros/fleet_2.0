@@ -19,6 +19,7 @@ from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
 from apps.balances.services import normalize_lease_type
 from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
+from apps.inspections.services import _safe_valid_date
 from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosMedallion
 from apps.sms.models import (
     ALLOWED_MMS_CONTENT_TYPES,
@@ -40,6 +41,34 @@ MERGE_TAG_PATTERN = re.compile(
     r"\{(NAME|DRIVER_NAME|FULL_NAME|MEDALLION|HACK|LEASE_TYPE|INSPECTION|MILERUN|STATE_INSPECTION)\}",
     re.IGNORECASE,
 )
+
+DUE_FILTER_CHOICES = (
+    ("", "Any Due Date"),
+    ("OVERDUE", "Any Overdue Inspection"),
+    ("ANY_7D", "Any Inspection (Next 7d)"),
+    ("ANY_14D", "Any Inspection (Next 14d)"),
+    ("ANY_30D", "Any Inspection (Next 30d)"),
+    ("TLC_OVERDUE", "TLC Inspection (Overdue)"),
+    ("TLC_7D", "TLC Inspection (Next 7d)"),
+    ("TLC_14D", "TLC Inspection (Next 14d)"),
+    ("TLC_30D", "TLC Inspection (Next 30d)"),
+    ("MILE_OVERDUE", "Mile Run (Overdue)"),
+    ("MILE_7D", "Mile Run (Next 7d)"),
+    ("MILE_14D", "Mile Run (Next 14d)"),
+    ("MILE_30D", "Mile Run (Next 30d)"),
+    ("STATE_OVERDUE", "State Inspection (Overdue)"),
+    ("STATE_7D", "State Inspection (Next 7d)"),
+    ("STATE_14D", "State Inspection (Next 14d)"),
+    ("STATE_30D", "State Inspection (Next 30d)"),
+)
+DUE_FILTER_LABELS = dict(DUE_FILTER_CHOICES)
+
+_DUE_DATE_FIELDS_BY_PREFIX = {
+    "TLC": ("tlc_inspection_date",),
+    "MILE": ("mile_run_date",),
+    "STATE": ("state_inspection_date",),
+    "ANY": ("tlc_inspection_date", "mile_run_date", "state_inspection_date"),
+}
 
 # 3GPP TS 23.038 GSM-7 character sets
 GSM7_BASIC_CHARS = frozenset(
@@ -640,7 +669,9 @@ def _build_driver_row(
     email_source = "bekmans" if bekmans_email else ("crm" if crm_email else "")
     lease_txt = (drv.lease_type_txt or "").strip() if drv else ""
     tlc_insp_dt = med.tlc_inspection
-    tlc_insp_date = to_eastern(tlc_insp_dt).date() if tlc_insp_dt else None
+    tlc_insp_date = med.tlc_inspection_date or _safe_valid_date(tlc_insp_dt)
+    mile_run_date = med.mile_run_date or _safe_valid_date(med.mile_run)
+    state_insp_date = med.state_inspection_date or _safe_valid_date(med.state_inspection)
 
     return {
         "medallion": med_key,
@@ -662,11 +693,11 @@ def _build_driver_row(
         "is_wav": _is_medallion_wav(med),
         "tlc_inspection_dt": tlc_insp_dt,
         "tlc_inspection_date": tlc_insp_date,
-        "mile_run_date": med.mile_run,
-        "state_inspection_date": med.state_inspection,
-        "inspection": format_inspection_display(tlc_insp_dt),
-        "milerun": format_date_mmddyyyy(med.mile_run),
-        "state_inspection": format_date_mmddyyyy(med.state_inspection),
+        "mile_run_date": mile_run_date,
+        "state_inspection_date": state_insp_date,
+        "inspection": format_inspection_display(tlc_insp_dt or tlc_insp_date),
+        "milerun": format_date_mmddyyyy(mile_run_date),
+        "state_inspection": format_date_mmddyyyy(state_insp_date),
     }
 
 
@@ -760,6 +791,32 @@ def _load_active_medallion_and_driver_rows() -> list[dict]:
         seen_med_hack.add((med_key, hack_clean))
 
     return rows
+
+
+def _row_matches_due_filter(row: dict, due_norm: str, today_ny: date) -> bool:
+    """Return True if a driver row satisfies the structured inspection due_filter code."""
+    if not due_norm:
+        return True
+    if due_norm == "OVERDUE":
+        return any(
+            row[f] is not None and row[f] < today_ny
+            for f in _DUE_DATE_FIELDS_BY_PREFIX["ANY"]
+        )
+    if "_" not in due_norm:
+        return True
+    prefix, suffix = due_norm.split("_", 1)
+    fields = _DUE_DATE_FIELDS_BY_PREFIX.get(prefix)
+    if not fields:
+        return True
+    if suffix == "OVERDUE":
+        return any(row[f] is not None and row[f] < today_ny for f in fields)
+    if suffix in ("7D", "14D", "30D"):
+        max_days = int(suffix[:-1])
+        return any(
+            row[f] is not None and 0 <= (row[f] - today_ny).days <= max_days
+            for f in fields
+        )
+    return True
 
 
 def _parse_spec_token_list(val) -> list[str]:
@@ -881,31 +938,8 @@ def resolve_audience_recipients(
             continue
         if unpaid_only and row["hack_license"] not in unpaid_hacks:
             continue
-
-        if due_norm == "TLC_7D":
-            d = row["tlc_inspection_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 7):
-                continue
-        elif due_norm == "MILE_14D":
-            d = row["mile_run_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 14):
-                continue
-        elif due_norm == "STATE_30D":
-            d = row["state_inspection_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 30):
-                continue
-        elif due_norm == "OVERDUE":
-            dates = [
-                d
-                for d in (
-                    row["tlc_inspection_date"],
-                    row["mile_run_date"],
-                    row["state_inspection_date"],
-                )
-                if d is not None
-            ]
-            if not any(d < today_ny for d in dates):
-                continue
+        if not _row_matches_due_filter(row, due_norm, today_ny):
+            continue
 
         filtered.append(row)
 
@@ -1041,31 +1075,8 @@ def get_active_fleet_sms_drivers(
             continue
         if unpaid_only and row["hack_license"] not in unpaid_hacks:
             continue
-
-        if due_norm == "TLC_7D":
-            d = row["tlc_inspection_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 7):
-                continue
-        elif due_norm == "MILE_14D":
-            d = row["mile_run_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 14):
-                continue
-        elif due_norm == "STATE_30D":
-            d = row["state_inspection_date"]
-            if d is None or not (0 <= (d - today_ny).days <= 30):
-                continue
-        elif due_norm == "OVERDUE":
-            dates = [
-                d
-                for d in (
-                    row["tlc_inspection_date"],
-                    row["mile_run_date"],
-                    row["state_inspection_date"],
-                )
-                if d is not None
-            ]
-            if not any(d < today_ny for d in dates):
-                continue
+        if not _row_matches_due_filter(row, due_norm, today_ny):
+            continue
 
         filtered.append(row)
 

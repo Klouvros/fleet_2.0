@@ -11,11 +11,17 @@ from apps.core.services import (
     build_missing_driver_contacts_report,
     get_fleet_inspection_compliance,
 )
-from apps.core.time_utils import eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.crm.models import CrmContact
 
 
-def _make_user(username: str, role: str, *, modules: list[str] | None = None) -> User:
+def _make_user(
+    username: str,
+    role: str,
+    *,
+    modules: list[str] | None = None,
+    access_level: str = StaffModuleAccess.AccessLevel.EDIT,
+) -> User:
     group, _ = Group.objects.get_or_create(name=role)
     user = User.objects.create_user(
         username=username,
@@ -30,13 +36,22 @@ def _make_user(username: str, role: str, *, modules: list[str] | None = None) ->
         StaffModuleAccess.objects.update_or_create(
             user=user,
             module_key=key,
-            defaults={"access_level": StaffModuleAccess.AccessLevel.EDIT},
+            defaults={"access_level": access_level},
         )
     return user
 
 
 def _seed_inspection_medallions(pg_conn) -> None:
     today = eastern_today()
+    tlc_overdue_dt = datetime(
+        (today - timedelta(days=5)).year,
+        (today - timedelta(days=5)).month,
+        (today - timedelta(days=5)).day,
+        9,
+        30,
+        0,
+        tzinfo=EASTERN_TZ,
+    )
     with pg_conn.cursor() as cur:
         cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no IN ('9I01', '9I02', '9I03');")
         cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9951 AND 9955;")
@@ -46,34 +61,34 @@ def _seed_inspection_medallions(pg_conn) -> None:
             INSERT INTO pos_mirror.pos_medallions (
                 taxi_id, medallion_no, plate, vin, make_year, maker, model,
                 status_id, status, owner_id, owner_name,
-                tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
+                tlc_inspection, tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
             """,
             [
-                # 9I01: TLC overdue (-5d), Mile Run due soon (+10d), State OK (+60d)
+                # 9I01: TLC overdue (-5d at 9:30 AM ET), Mile Run due soon (+10d), State OK (+60d)
                 (
                     9951, "9I01", "Y951C", "VIN9951", "2024", "TOYOTA", "SIENNA",
                     0, "ACTIVE", 501, "Fleet Test Owner",
-                    today - timedelta(days=5), today + timedelta(days=10), today + timedelta(days=60),
+                    tlc_overdue_dt, today - timedelta(days=5), today + timedelta(days=10), today + timedelta(days=60),
                 ),
                 # 9I02: TLC OK (+40d), Mile Run overdue (-2d), State overdue (-10d)
                 (
                     9952, "9I02", "Y952C", "VIN9952", "2023", "TOYOTA", "CAMRY",
                     0, "ACTIVE", 501, "Fleet Test Owner",
-                    today + timedelta(days=40), today - timedelta(days=2), today - timedelta(days=10),
+                    None, today + timedelta(days=40), today - timedelta(days=2), today - timedelta(days=10),
                 ),
                 # 9I03: All dates missing
                 (
                     9953, "9I03", "Y953C", "VIN9953", "2023", "TOYOTA", "RAV4",
                     0, "ACTIVE", 501, "Fleet Test Owner",
-                    None, None, None,
+                    None, None, None, None,
                 ),
                 # 9I04: INACTIVE — must never appear
                 (
                     9954, "9I04", "Y954C", "VIN9954", "2021", "TOYOTA", "CAMRY",
                     2, "INACTIVE", 501, "Fleet Test Owner",
-                    today - timedelta(days=30), today - timedelta(days=30), today - timedelta(days=30),
+                    None, today - timedelta(days=30), today - timedelta(days=30), today - timedelta(days=30),
                 ),
             ],
         )
@@ -88,6 +103,7 @@ def _seed_inspection_medallions(pg_conn) -> None:
             [
                 (9951, "Carlos", "Mendez", "8951001", datetime(2023, 1, 1), "(212) 555-9951", "carlos@test.com", 0, "9I01"),
                 (9952, "Jane", "Doe", "8951002", datetime(2023, 1, 1), "(917) 555-9952", "jane@test.com", 0, "9I02"),
+                (9955, "Elena", "Vega", "8951005", datetime(2024, 1, 1), "(646) 555-9955", "elena@test.com", 1, "9I01"),
             ],
         )
         cur.executemany(
@@ -99,6 +115,7 @@ def _seed_inspection_medallions(pg_conn) -> None:
             """,
             [
                 ("9I01", "8951001", "Carlos Mendez", 0),
+                ("9I01", "8951005", "Elena Vega", 1),
                 ("9I02", "8951002", "Jane Doe", 0),
             ],
         )
@@ -131,8 +148,8 @@ def test_inspections_dashboard_cards_drilldown_sorting_settings_and_rbac(sync_wr
         assert by_med["9I02"]["state_status"] == "OVERDUE"
         assert by_med["9I03"]["tlc_status"] == "MISSING"
 
-        # 2. Operational user sees ONE consolidated Inspections & Mile Runs card on /ops/ with all 3 drill-down links
-        ops = _make_user("insp_ops_user", "Operations", modules=["driver_requests", "sms"])
+        # 2. User with `inspections` module sees sidebar item AND ONE consolidated Inspections & Mile Runs card on /ops/
+        ops = _make_user("insp_ops_user", "Operations", modules=["inspections", "driver_requests", "sms"])
         client.force_login(ops)
         ops_resp = client.get(reverse("ops_dashboard"))
         assert ops_resp.status_code == 200
@@ -146,54 +163,94 @@ def test_inspections_dashboard_cards_drilldown_sorting_settings_and_rbac(sync_wr
         assert combined["count"] == 3
         assert "3 overdue items across 2 cabs" in combined["subtext"]
         sub_urls = [s["url"] for s in combined["sub_links"]]
-        assert reverse("inspections_dashboard") + "?type=tlc&status=overdue" in sub_urls
-        assert reverse("inspections_dashboard") + "?type=mile_run&status=overdue" in sub_urls
-        assert reverse("inspections_dashboard") + "?type=state&status=overdue" in sub_urls
+        assert reverse("inspections:dashboard") + "?type=tlc&status=overdue" in sub_urls
+        assert reverse("inspections:dashboard") + "?type=mile_run&status=overdue" in sub_urls
+        assert reverse("inspections:dashboard") + "?type=state&status=overdue" in sub_urls
         ops_html = ops_resp.content.decode("utf-8")
+        assert 'data-nav-module="inspections"' in ops_html
         assert "Inspections &amp; Mile Runs" in ops_html
         assert "?type=tlc&amp;status=overdue" in ops_html
         assert "?type=mile_run&amp;status=overdue" in ops_html
         assert "?type=state&amp;status=overdue" in ops_html
 
-        # 3. Non-operational Finance-only user does NOT get inspection/contact alerts / gets 403
+        # 3. RBAC isolation: Finance-only user AND Ops user WITHOUT `inspections` get 403 on inspections,
+        # while Ops user with other ops modules STILL retains Missing Contacts access.
         fin_only = _make_user("insp_fin_only", "Read-Only", modules=["tif"])
         client.force_login(fin_only)
-        assert client.get(reverse("inspections_dashboard")).status_code == 403
-        assert client.get(reverse("inspections_export_csv")).status_code == 403
+        assert client.get(reverse("inspections:dashboard")).status_code == 403
+        assert client.get(reverse("inspections:export_csv")).status_code == 403
         assert client.get(reverse("missing_contacts_dashboard")).status_code == 403
         fin_cards = {c["key"]: c for c in client.get(reverse("ops_dashboard")).context["attention_cards"]}
         assert "inspections_combined" not in fin_cards
         assert "missing_driver_contacts" not in fin_cards
 
-        # 4. Operational drill-down filtering, sorting, CSV export & 1-click SMS handoff
+        ops_no_insp = _make_user("insp_no_mod", "Operations", modules=["driver_requests", "sms"])
+        client.force_login(ops_no_insp)
+        assert client.get(reverse("inspections:dashboard")).status_code == 403
+        assert client.get(reverse("inspections:export_csv")).status_code == 403
+        assert client.get(reverse("missing_contacts_dashboard")).status_code == 200
+        no_insp_resp = client.get(reverse("ops_dashboard"))
+        assert "inspections_combined" not in {c["key"]: c for c in no_insp_resp.context["attention_cards"]}
+        assert 'data-nav-module="inspections"' not in no_insp_resp.content.decode("utf-8")
+
+        ro_insp = _make_user(
+            "insp_ro_only",
+            "Read-Only",
+            modules=["inspections"],
+            access_level=StaffModuleAccess.AccessLevel.READ_ONLY,
+        )
+        client.force_login(ro_insp)
+        ro_resp = client.get(reverse("inspections:dashboard"))
+        assert ro_resp.status_code == 200
+        assert "Send SMS" not in ro_resp.content.decode("utf-8")
+
+        # 4. Operational drill-down filtering, window pills, secondary drivers, TLC time, CSV export & SMS/Email handoff
         client.force_login(ops)
-        tlc_overdue = client.get(reverse("inspections_dashboard"), {"type": "tlc", "status": "overdue"})
+        tlc_overdue = client.get(reverse("inspections:dashboard"), {"type": "tlc", "status": "overdue"})
         assert tlc_overdue.status_code == 200
         tlc_html = tlc_overdue.content.decode("utf-8")
         assert "9I01" in tlc_html
         assert "Carlos Mendez" in tlc_html
+        assert "Elena Vega" in tlc_html
+        assert "9:30 AM ET" in tlc_html
         assert "9I02" not in tlc_html
-        assert "/ops/sms/?tab=batch&amp;medallions=" in tlc_html or "/ops/sms/?tab=batch&medallions=" in tlc_html
+        assert "/ops/sms/?tab=batch&amp;due_filter=TLC_OVERDUE" in tlc_html
+        assert "/ops/sms/?tab=email&amp;due_filter=TLC_OVERDUE" in tlc_html
+        assert "/ops/sms/?tab=automations" in tlc_html
 
-        due_soon = client.get(reverse("inspections_dashboard"), {"type": "mile_run", "status": "due_soon"})
+        due_soon = client.get(reverse("inspections:dashboard"), {"type": "mile_run", "status": "due_soon"})
         assert "9I01" in due_soon.content.decode("utf-8")
 
-        missing = client.get(reverse("inspections_dashboard"), {"type": "all", "status": "missing"})
+        win_7d = client.get(reverse("inspections:dashboard"), {"type": "all", "status": "7d"})
+        assert "9I01" not in win_7d.content.decode("utf-8")
+        win_14d = client.get(reverse("inspections:dashboard"), {"type": "mile_run", "status": "14d"})
+        win_14d_html = win_14d.content.decode("utf-8")
+        assert "9I01" in win_14d_html
+        assert "/ops/sms/?tab=batch&amp;due_filter=MILE_14D" in win_14d_html
+
+        sec_search = client.get(reverse("inspections:dashboard"), {"type": "all", "status": "all", "q": "Elena"})
+        sec_html = sec_search.content.decode("utf-8")
+        assert "9I01" in sec_html
+        assert "/ops/sms/?tab=batch&amp;medallions=9I01" in sec_html
+
+        missing = client.get(reverse("inspections:dashboard"), {"type": "all", "status": "missing"})
         assert "9I03" in missing.content.decode("utf-8")
 
         sorted_desc = client.get(
-            reverse("inspections_dashboard"),
+            reverse("inspections:dashboard"),
             {"type": "all", "status": "all", "sort": "medallion", "dir": "desc"},
         )
         assert sorted_desc.status_code == 200
 
-        csv_resp = client.get(reverse("inspections_export_csv"), {"type": "state", "status": "overdue"})
+        csv_resp = client.get(reverse("inspections:export_csv"), {"type": "tlc", "status": "overdue"})
         assert csv_resp.status_code == 200
         csv_body = csv_resp.content.decode("utf-8")
-        assert "9I02" in csv_body and "9I01" not in csv_body
+        assert "9I01" in csv_body and "9I02" not in csv_body
+        assert "9:30 AM ET" in csv_body
+        assert "Elena Vega" in csv_body
 
         # 5. Editing DashboardSettings warn days immediately updates Due Soon counts
-        admin = _make_user("insp_admin_user", "Admin", modules=["driver_requests", "sms"])
+        admin = _make_user("insp_admin_user", "Admin", modules=["inspections", "driver_requests", "sms"])
         client.force_login(admin)
         # Currently mile_run_warn_days=14 so 9I01 (+10d) is DUE_SOON. Change warn days to 5 -> 9I01 becomes OK!
         post_cfg = client.post(
@@ -208,7 +265,7 @@ def test_inspections_dashboard_cards_drilldown_sorting_settings_and_rbac(sync_wr
             },
         )
         assert post_cfg.status_code == 302
-        updated_due = client.get(reverse("inspections_dashboard"), {"type": "mile_run", "status": "due_soon"})
+        updated_due = client.get(reverse("inspections:dashboard"), {"type": "mile_run", "status": "due_soon"})
         assert "9I01" not in updated_due.content.decode("utf-8")
     finally:
         _cleanup_inspection_medallions(sync_writer_conn)
