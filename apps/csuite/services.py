@@ -95,6 +95,46 @@ def is_add_back_category(category: str) -> bool:
     return norm in ("addback", "addbacks")
 
 
+def classify_budget_bucket(category: str, calc_mode: str = "") -> str:
+    """
+    Assign each RecurringLineItem to a single, mutually-exclusive P&L bucket.
+    `Add Backs` always takes precedence over `calc_mode` so moved lines can never be double-counted.
+    """
+    if is_add_back_category(category):
+        return "add_backs"
+    cat_norm = re.sub(r"\s+", " ", (category or "").strip().lower())
+    if cat_norm in ("executive distributions", "exec distributions"):
+        return "exec_distributions"
+    if cat_norm in (
+        "excess medallion lease over base",
+        "excess lease",
+        "insider lease",
+        "insider lease payments",
+    ):
+        return "excess_lease"
+    if cat_norm in ("self insurance claims", "self insurance"):
+        return "self_insurance"
+    if cat_norm == "loans":
+        return "loans"
+    if cat_norm == "overhead":
+        return "overhead"
+    if cat_norm in ("medallion expense", "medallion expenses"):
+        return "medallion_expense"
+    if cat_norm == "medallion income":
+        return (
+            "lease_income"
+            if calc_mode == RecurringLineItem.CalcMode.LINKED_LEASE_INCOME
+            else "other_income"
+        )
+    if cat_norm == "curb":
+        return "curb"
+    if cat_norm == "inventory":
+        return "inventory"
+    if calc_mode == RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE:
+        return "excess_lease"
+    return "other"
+
+
 def _q2(val: Decimal | float | int) -> Decimal:
     if not isinstance(val, Decimal):
         val = Decimal(str(val))
@@ -991,6 +1031,7 @@ def _compute_csuite_snapshot_uncached(
 
     category_totals: dict[str, Decimal] = defaultdict(lambda: ZERO)
     for row in budget_rows:
+        row["bucket"] = classify_budget_bucket(row["category"], row["calc_mode"])
         row["pct_of_gross"] = (
             _q2((row["annual"] / gross_income_yearly) * HUNDRED)
             if gross_income_yearly > ZERO
@@ -1002,33 +1043,20 @@ def _compute_csuite_snapshot_uncached(
         category_totals[row["category"]] = _q2(category_totals[row["category"]] + row["annual"])
 
     exec_distributions_annual = _q2(
-        sum(
-            (
-                r["annual"]
-                for r in budget_rows
-                if r["category"] == "Executive Distributions"
-            ),
-            ZERO,
-        )
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "exec_distributions"), ZERO)
     )
     excess_lease_annual = _q2(
-        sum(
-            (
-                r["annual"]
-                for r in budget_rows
-                if r["category"] == "Excess Medallion Lease over Base"
-                or r["calc_mode"] == RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE
-            ),
-            ZERO,
-        )
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "excess_lease"), ZERO)
     )
     overhead_annual = _q2(
-        sum((r["annual"] for r in budget_rows if r["category"] == "Overhead"), ZERO)
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "overhead"), ZERO)
     )
-    add_back_rows = [r for r in budget_rows if is_add_back_category(r["category"])]
+    add_back_rows = [r for r in budget_rows if r["bucket"] == "add_backs"]
     add_backs_annual = _q2(sum((r["annual"] for r in add_back_rows), ZERO))
     add_backs_profit_add = _q2(-add_backs_annual)
-    loans_category_annual = _q2(category_totals.get("Loans", ZERO))
+    loans_category_annual = _q2(
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "loans"), ZERO)
+    )
     loans_live_annual = _q2(total_debt_monthly * TWELVE)
     loan_pnl_variance_annual = _q2(loans_category_annual - loans_live_annual)
 

@@ -2996,6 +2996,8 @@ def test_add_backs_math_parity_weekly_report_balance_and_discrepancy_fixes(
     total_loans_row = wr["loan_rows"][-1]["total"]
     assert loan_lines_sum == total_loans_row == w["loans"]
     # Gross Income + Total Loans + Total Other == Free Cash Flow
+    other_lines_sum = sum((r["total"] for r in wr["other_rows"][:-2]), Decimal("0.00"))
+    assert other_lines_sum == wr["other_rows"][-2]["total"] == w["total_other"]
     assert w["gross_income"] + total_loans_row + w["total_other"] == w["cash_flow"]
     # Net Profit reconciliation lines sum == Total Net Profit
     np_adj_sum = sum((r["total"] for r in wr["net_profit_rows"][:-1]), Decimal("0.00"))
@@ -3235,6 +3237,230 @@ def test_csuite_report_email_config_manual_send_and_scheduled_automation(
     out = io.StringIO()
     call_command("send_csuite_weekly_reports", "--dry-run", "--force", "--week-end", "2026-12-13", stdout=out)
     assert "[DRY-RUN]" in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_csuite_add_backs_no_double_count_no_repeated_rows_and_filtered_budget_totals(
+    client, seeded_pos_mirror, monkeypatch
+):
+    """
+    Regression test for:
+    1) Moving LINKED_EXCESS_LEASE, Executive Distributions, and Executive Payroll into 'Add Backs'
+       must NEVER double-count Excess Medallion Lease in Run-Rate P&L or Weekly Cash Flow.
+    2) Weekly Report 'Other & Free Cash Flow' and 'Net Profit Reconciliation' must suppress $0.00
+       legacy Insider Lease Payments / Executive Distributions rows and itemize Add-Backs cleanly.
+    3) Legacy archived/locked weeks with non-zero legacy fields still display & reconcile to $0.00.
+    4) Run-Rate P&L (?tab=budget) footer totals dynamically reflect filtered rows.
+    5) Weekly P&L CSV export includes 'Add-Backs' column so rows sum cleanly to Cash Flow.
+    """
+    as_of_wed = date(2026, 12, 16)
+    monkeypatch.setattr("apps.csuite.weekly_services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.services.eastern_today", lambda: as_of_wed)
+    monkeypatch.setattr("apps.csuite.views.eastern_today", lambda: as_of_wed)
+
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.base_lease_rate_monthly = Decimal("600.00")
+    cfg.save()
+
+    # 2 medallions with $1,000/mo distribution each -> over_reg = $400/med = $800/mo = -$9,600/yr
+    for med in ("2B64", "9F99"):
+        MedallionDistribution.objects.create(medallion_no=med, monthly_distribution=Decimal("1000.00"))
+        MedallionOwnership.objects.create(medallion_no=med, owner="Billy M", shares=Decimal("1.0000"))
+
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Other Income", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("20000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Parts", category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-3000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=30, account="Office Payroll", category="Overhead",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-2000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=40, account="Alma Bank", category="Loans",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-1000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=50, account="Self Insurance", category="Self Insurance Claims",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-5000.00"),
+    )
+    # All three moved into "Add Backs" — including LINKED_EXCESS_LEASE!
+    RecurringLineItem.objects.create(
+        sort_order=60, account="Excess Medallion Lease", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=70, account="Executive Distributions", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-36000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=80, account="Executive Payroll", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_WEEKLY, weekly_amount=Decimal("-14000.00"),
+    )
+
+    snap = compute_csuite_snapshot(as_of=as_of_wed)
+
+    # Disjoint bucket partitioning: Excess Lease & Exec Dist buckets MUST be $0.00
+    assert snap["budget"]["excess_lease_annual"] == Decimal("0.00")
+    assert snap["budget"]["exec_distributions_annual"] == Decimal("0.00")
+    assert snap["budget"]["add_backs_count"] == 3
+    buckets = {r["account"]: r["bucket"] for r in snap["budget"]["rows"]}
+    assert buckets["Excess Medallion Lease"] == "add_backs"
+    assert buckets["Executive Distributions"] == "add_backs"
+    assert buckets["Executive Payroll"] == "add_backs"
+
+    # Expected annual excess lease = -$9,600.00 (-800/mo * 12)
+    # Total Add Backs = -9,600 + (-36,000*52) + (-14,000*52) = -9,600 - 1,872,000 - 728,000 = -2,609,600.00
+    assert snap["budget"]["add_backs_annual"] == Decimal("-2609600.00")
+    assert snap["budget"]["add_backs_profit_add"] == Decimal("2609600.00")
+    # Net profit must equal sum of NON-add-back rows (no double add-back of Excess Medallion Lease!)
+    non_ab_sum = sum(
+        (r["annual"] for r in snap["budget"]["rows"] if r["bucket"] != "add_backs"),
+        Decimal("0.00"),
+    )
+    assert snap["summary"]["current_net_profit"] == non_ab_sum
+
+    # Seed receipts + Curb settlements for W50 (ending 2026-12-13)
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount
+            ) VALUES
+                (97001, '2026-12-10', '2B64', 'H1', 'D1', -1000.00, 2500.00, 900.00, 0.00, 0.00, 0.00),
+                (97002, '2026-12-11', '9F99', 'H2', 'D2', -1000.00, 2500.00, 900.00, 0.00, 0.00, 0.00);
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    CurbSettlementDay.objects.create(
+        payment_id="P-2026-12-08",
+        receipt_date=date(2026, 12, 8),
+        sub_total=Decimal("80000.00"),
+        processing_fees=Decimal("-2000.00"),
+        deductions=Decimal("-500.00"),
+        total=Decimal("77500.00"),
+        processing_rate=Decimal("-0.025000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    wr = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed, snapshot=snap)
+    w = wr["week"]
+    assert w["insider_lease_payments"] == Decimal("0.00")
+    assert w["exec_distributions"] == Decimal("0.00")
+    # Weekly add_backs = -2,609,600 / 52 = -50,184.62
+    assert w["add_backs_weekly"] == Decimal("-50184.62")
+    # Total Other = -5000 + (-50184.62) = -55184.62 (NOT double-counted!)
+    assert w["total_other"] == Decimal("-55184.62")
+    assert w["gross_income"] + w["loans"] + w["total_other"] == w["cash_flow"]
+
+    other_labels = [r["label"] for r in wr["other_rows"]]
+    assert "Insider Lease Payments" not in other_labels
+    assert other_labels == [
+        "Self Insurance Claims",
+        "Excess Medallion Lease",
+        "Executive Distributions",
+        "Executive Payroll",
+        "Total Other",
+        "Free Cash Flow",
+    ]
+    assert sum((r["total"] for r in wr["other_rows"][:-2]), Decimal("0.00")) == w["total_other"]
+
+    np_labels = [r["label"] for r in wr["net_profit_rows"]]
+    assert "Insider Lease Payments" not in np_labels
+    assert "Executive Distributions" not in np_labels
+    assert np_labels == [
+        "Free Cash Flow",
+        "Add-Back: Excess Medallion Lease",
+        "Add-Back: Executive Distributions",
+        "Add-Back: Executive Payroll",
+        "Total Net Profit",
+    ]
+    assert sum((r["total"] for r in wr["net_profit_rows"][:-1]), Decimal("0.00")) == w["net_profit"]
+
+    # Lock W50 and verify identical clean output from frozen snapshot
+    lock_res = lock_week(date(2026, 12, 13), as_of=as_of_wed)
+    assert lock_res["locked"] is True
+    wr_locked = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed)
+    assert [r["label"] for r in wr_locked["other_rows"]] == other_labels
+    assert [r["label"] for r in wr_locked["net_profit_rows"]] == np_labels
+    assert sum((r["total"] for r in wr_locked["other_rows"][:-2]), Decimal("0.00")) == wr_locked["week"]["total_other"]
+    assert sum((r["total"] for r in wr_locked["net_profit_rows"][:-1]), Decimal("0.00")) == wr_locked["week"]["net_profit"]
+
+    # Legacy archived week (non-zero insider lease / exec dist / exec payroll) still displays and balances
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 11, 30),
+        week_end=date(2026, 12, 6),
+        week_number=49,
+        curb_net=Decimal("60000.00"),
+        total_curb=Decimal("62000.00"),
+        other_income=Decimal("1000.00"),
+        reimbursements=Decimal("-15000.00"),
+        ez_pass=Decimal("-500.00"),
+        tickets=Decimal("-200.00"),
+        medallion_expenses=Decimal("-4000.00"),
+        overhead=Decimal("-3000.00"),
+        loans=Decimal("-2000.00"),
+        self_insurance=Decimal("-1000.00"),
+        insider_lease_payments=Decimal("-3000.00"),
+        exec_distributions=Decimal("-5000.00"),
+        exec_payroll_weekly=Decimal("4000.00"),
+        add_backs_weekly=None,
+        cash_flow=Decimal("27300.00"),
+        meds_paid_out=20,
+        actual_lease_charged=Decimal("900.0000"),
+        source=WeeklyFinancialHistory.Source.WORKBOOK,
+        is_locked=True,
+    )
+    wr_legacy = build_weekly_report_context(week_end=date(2026, 12, 6), as_of=as_of_wed)
+    assert "Insider Lease Payments" in [r["label"] for r in wr_legacy["other_rows"]]
+    assert "Executive Distributions" in [r["label"] for r in wr_legacy["other_rows"]]
+    assert "Executive Payroll (Legacy)" in [r["label"] for r in wr_legacy["net_profit_rows"]]
+    assert sum((r["total"] for r in wr_legacy["other_rows"][:-2]), Decimal("0.00")) == wr_legacy["week"]["total_other"]
+    assert sum((r["total"] for r in wr_legacy["net_profit_rows"][:-1]), Decimal("0.00")) == wr_legacy["week"]["net_profit"]
+
+    # Budget tab filtered footer totals & Weekly P&L CSV export Add-Backs column
+    fin_ro = _make_user("cs_nobug_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    client.force_login(fin_ro)
+
+    unfiltered_resp = client.get(reverse("csuite:dashboard"), {"tab": "budget"})
+    assert unfiltered_resp.status_code == 200
+    assert unfiltered_resp.context["is_budget_filtered"] is False
+    assert unfiltered_resp.context["budget_filtered_annual"] == snap["budget"]["excess_cash_flow_yearly"]
+    assert "Excess Free Cash Flow (All Active Lines):" in unfiltered_resp.content.decode("utf-8")
+
+    cat_resp = client.get(reverse("csuite:dashboard"), {"tab": "budget", "category": "Add Backs"})
+    assert cat_resp.status_code == 200
+    assert cat_resp.context["is_budget_filtered"] is True
+    assert cat_resp.context["budget_filtered_annual"] == Decimal("-2609600.00")
+    cat_html = cat_resp.content.decode("utf-8")
+    assert "Filtered Total (3 lines" in cat_html
+    assert "$-2,609,600.00" in cat_html
+
+    q_resp = client.get(reverse("csuite:dashboard"), {"tab": "budget", "q": "Executive Payroll"})
+    assert q_resp.status_code == 200
+    assert q_resp.context["is_budget_filtered"] is True
+    assert q_resp.context["budget_filtered_annual"] == Decimal("-728000.00")
+    assert "Filtered Total (1 line):" in q_resp.content.decode("utf-8")
+
+    csv_resp = client.get(reverse("csuite:export_weekly_pnl"))
+    assert csv_resp.status_code == 200
+    csv_lines = [line.split(",") for line in csv_resp.content.decode("utf-8").strip().splitlines()]
+    headers = csv_lines[0]
+    assert "Add-Backs" in headers
+    ab_idx = headers.index("Add-Backs")
+    cf_idx = headers.index("Cash Flow")
+    w50_row = next(r for r in csv_lines[1:] if r[2] == "2026-12-13")
+    assert w50_row[ab_idx] == "-50184.62"
+    sum_cols = sum((Decimal(w50_row[i]) for i in range(4, cf_idx)), Decimal("0.00"))
+    assert sum_cols == Decimal(w50_row[cf_idx])
 
 
 

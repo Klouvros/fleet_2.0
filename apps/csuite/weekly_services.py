@@ -295,42 +295,51 @@ def _reconcile_weekly_breakdown(
 
 def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
     """Derive weekly run-rate P&L line components from a Phase 1 snapshot."""
+    from apps.csuite.services import classify_budget_bucket
+
     budget_rows = snapshot["budget"]["rows"]
-    cat_totals = snapshot["budget"]["category_totals"]
+
+    def _bucket(r: dict) -> str:
+        return r.get("bucket") or classify_budget_bucket(
+            r.get("category", ""), r.get("calc_mode", "")
+        )
 
     other_income_annual = sum(
-        (
-            r["annual"]
-            for r in budget_rows
-            if r["category"] == "Medallion Income"
-            and r["calc_mode"] != RecurringLineItem.CalcMode.LINKED_LEASE_INCOME
-        ),
+        (r["annual"] for r in budget_rows if _bucket(r) == "other_income"),
         ZERO,
     )
-    medallion_expenses_annual = cat_totals.get("Medallion Expense", ZERO)
-    overhead_annual = cat_totals.get("Overhead", ZERO)
-    loans_annual = cat_totals.get("Loans", ZERO)
+    medallion_expenses_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "medallion_expense"),
+        ZERO,
+    )
+    overhead_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "overhead"),
+        ZERO,
+    )
+    loans_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "loans"),
+        ZERO,
+    )
     loans_weekly = _q2(loans_annual / FIFTY_TWO)
     loans_breakdown = _reconcile_weekly_breakdown(
         [
             {"label": r["account"], "weekly_payment": _q2(r["annual"] / FIFTY_TWO)}
             for r in budget_rows
-            if (r["category"] or "").strip().lower() == "loans"
+            if _bucket(r) == "loans"
         ],
         "weekly_payment",
         loans_weekly,
     )
     self_insurance_annual = sum(
-        (
-            r["annual"]
-            for r in budget_rows
-            if (r["category"] or "").strip().lower() in ("self insurance claims", "self insurance")
-        ),
+        (r["annual"] for r in budget_rows if _bucket(r) == "self_insurance"),
         ZERO,
     )
     insider_lease_annual = snapshot["budget"]["excess_lease_annual"]
     exec_distributions_annual = snapshot["budget"]["exec_distributions_annual"]
-    curb_category_annual = cat_totals.get("Curb", ZERO)
+    curb_category_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "curb"),
+        ZERO,
+    )
     add_backs_annual = snapshot["budget"]["add_backs_annual"]
     add_backs_weekly = _q2(add_backs_annual / FIFTY_TWO)
     add_backs_breakdown = _reconcile_weekly_breakdown(
@@ -1082,13 +1091,40 @@ def build_weekly_report_context(
                 loan_rows.append(_pnl_row(item["label"], item["weekly_payment"]))
         loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
 
+    frozen_add_backs = snap_json.get("add_backs_breakdown") or []
+    if week["is_locked"] and frozen_add_backs:
+        add_back_items = [
+            (item["account"], _q2(item["weekly_amount"])) for item in frozen_add_backs
+        ]
+    elif (
+        not week["is_locked"]
+        and week["has_add_backs_snapshot"]
+        and run_rate_wk["add_backs_breakdown"]
+    ):
+        add_back_items = [
+            (item["account"], _q2(item["weekly_amount"]))
+            for item in run_rate_wk["add_backs_breakdown"]
+        ]
+    else:
+        add_back_items = []
+
     other_rows = [
         _pnl_row("Self Insurance Claims", week["self_insurance"]),
-        _pnl_row("Insider Lease Payments", week["insider_lease_payments"]),
-        _pnl_row("Executive Distributions", week["exec_distributions"]),
     ]
+    if week["insider_lease_payments"] != ZERO:
+        other_rows.append(
+            _pnl_row("Insider Lease Payments", week["insider_lease_payments"])
+        )
+    if week["exec_distributions"] != ZERO:
+        other_rows.append(
+            _pnl_row("Executive Distributions", week["exec_distributions"])
+        )
     if week["has_add_backs_snapshot"] and week["add_backs_weekly"] != ZERO:
-        other_rows.append(_pnl_row("Add-Backs", week["add_backs_weekly"]))
+        if add_back_items:
+            for acct, amt in add_back_items:
+                other_rows.append(_pnl_row(acct, amt))
+        else:
+            other_rows.append(_pnl_row("Add-Backs", week["add_backs_weekly"]))
     other_rows.extend(
         [
             _pnl_row("Total Other", week["total_other"], is_subtotal=True),
@@ -1098,34 +1134,26 @@ def build_weekly_report_context(
 
     net_profit_rows = [
         _pnl_row("Free Cash Flow", week["cash_flow"]),
-        _pnl_row("Insider Lease Payments", _q2(-week["insider_lease_payments"])),
-        _pnl_row("Executive Distributions", _q2(-week["exec_distributions"])),
     ]
-    frozen_add_backs = snap_json.get("add_backs_breakdown") or []
-    if week["is_locked"] and frozen_add_backs:
-        for item in frozen_add_backs:
-            net_profit_rows.append(
-                _pnl_row(
-                    f"Add-Back: {item['account']}",
-                    _q2(-_q2(item["weekly_amount"])),
-                )
-            )
-    elif (
-        not week["is_locked"]
-        and week["has_add_backs_snapshot"]
-        and run_rate_wk["add_backs_breakdown"]
-    ):
-        for item in run_rate_wk["add_backs_breakdown"]:
-            net_profit_rows.append(
-                _pnl_row(f"Add-Back: {item['account']}", _q2(-item["weekly_amount"]))
-            )
+    if week["insider_lease_payments"] != ZERO:
+        net_profit_rows.append(
+            _pnl_row("Insider Lease Payments", _q2(-week["insider_lease_payments"]))
+        )
+    if week["exec_distributions"] != ZERO:
+        net_profit_rows.append(
+            _pnl_row("Executive Distributions", _q2(-week["exec_distributions"]))
+        )
+    if add_back_items:
+        for acct, amt in add_back_items:
+            net_profit_rows.append(_pnl_row(f"Add-Back: {acct}", _q2(-amt)))
     elif week["has_add_backs_snapshot"]:
         if week["add_backs_profit_add"] != ZERO:
             net_profit_rows.append(_pnl_row("Add-Backs", week["add_backs_profit_add"]))
     else:
-        net_profit_rows.append(
-            _pnl_row("Executive Payroll (Legacy)", week["exec_payroll_weekly"])
-        )
+        if week["exec_payroll_weekly"] != ZERO:
+            net_profit_rows.append(
+                _pnl_row("Executive Payroll (Legacy)", week["exec_payroll_weekly"])
+            )
     net_profit_rows.append(
         _pnl_row("Total Net Profit", week["net_profit"], is_subtotal=True, is_highlight=True)
     )

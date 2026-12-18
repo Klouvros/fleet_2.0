@@ -2,6 +2,7 @@ import csv
 import uuid
 import zipfile
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from django.conf import settings
@@ -253,11 +254,35 @@ def dashboard(request):
                 "pct_gross": "pct_of_gross",
             },
         )
+        is_budget_filtered = bool(cat_filter or q_lower)
+        two_places = Decimal("0.01")
+        filtered_per_car = sum((r["per_car"] for r in filtered), Decimal("0.00")).quantize(
+            two_places, rounding=ROUND_HALF_UP
+        )
+        filtered_monthly = sum((r["monthly"] for r in filtered), Decimal("0.00")).quantize(
+            two_places, rounding=ROUND_HALF_UP
+        )
+        filtered_annual = sum((r["annual"] for r in filtered), Decimal("0.00")).quantize(
+            two_places, rounding=ROUND_HALF_UP
+        )
+        gross_inc_yr = snapshot["budget"]["gross_income_yearly"]
+        filtered_pct_gross = (
+            ((filtered_annual / gross_inc_yr) * Decimal("100")).quantize(
+                two_places, rounding=ROUND_HALF_UP
+            )
+            if gross_inc_yr > Decimal("0.00")
+            else Decimal("0.00")
+        )
         context.update(
             {
                 "budget_rows": filtered,
                 "budget_categories": categories,
                 "category_filter": cat_filter,
+                "is_budget_filtered": is_budget_filtered,
+                "budget_filtered_per_car": filtered_per_car,
+                "budget_filtered_monthly": filtered_monthly,
+                "budget_filtered_annual": filtered_annual,
+                "budget_filtered_pct_gross": filtered_pct_gross,
                 "sort_state": sort_state,
             }
         )
@@ -1456,6 +1481,7 @@ def export_weekly_pnl_csv(request):
             "Self Insurance",
             "Insider Lease",
             "Exec Distributions",
+            "Add-Backs",
             "Cash Flow",
             "Net Profit",
             "Meds Paid",
@@ -1486,6 +1512,7 @@ def export_weekly_pnl_csv(request):
                 f"{r['self_insurance']:.2f}",
                 f"{r['insider_lease_payments']:.2f}",
                 f"{r['exec_distributions']:.2f}",
+                f"{r['add_backs_weekly']:.2f}",
                 f"{r['cash_flow']:.2f}",
                 f"{r['net_profit']:.2f}",
                 r["meds_paid_out"],

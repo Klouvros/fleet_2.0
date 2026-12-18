@@ -101,11 +101,22 @@
             </tbody>
             <tfoot class="bg-slate-50 border-t border-slate-200 text-xs font-semibold text-slate-900">
                 <tr>
-                    <td colspan="5" class="px-4 py-3 text-right">Excess Free Cash Flow (All Active Lines):</td>
-                    <td class="px-4 py-3 text-right font-mono {% if snapshot.budget.excess_cash_flow_yearly >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
-                        ${{ snapshot.budget.excess_cash_flow_yearly|floatformat:"2g" }}
+                    <td colspan="3" class="px-4 py-3 text-right">
+                        {% if is_budget_filtered %}
+                            Filtered Total ({{ budget_rows|length }} line{{ budget_rows|length|pluralize }}{% if category_filter %} &middot; {{ category_filter }}{% endif %}):
+                        {% else %}
+                            Excess Free Cash Flow (All Active Lines):
+                        {% endif %}
                     </td>
-                    <td colspan="{% if can_edit %}2{% else %}1{% endif %}"></td>
+                    <td class="px-4 py-3 text-right font-mono text-slate-700">${{ budget_filtered_per_car|floatformat:"2g" }}</td>
+                    <td class="px-4 py-3 text-right font-mono {% if budget_filtered_monthly >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                        ${{ budget_filtered_monthly|floatformat:"2g" }}
+                    </td>
+                    <td class="px-4 py-3 text-right font-mono {% if budget_filtered_annual >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
+                        ${{ budget_filtered_annual|floatformat:"2g" }}
+                    </td>
+                    <td class="px-4 py-3 text-right font-mono text-slate-600">{{ budget_filtered_pct_gross|floatformat:2 }}%</td>
+                    {% if can_edit %}<td></td>{% endif %}
                 </tr>
             </tfoot>
         </table>
