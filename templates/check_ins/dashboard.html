@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% load fleet_tables %}
 
-{% block title %}Check-In · Fleet 2.0{% endblock %}
+{% block title %}Office Check-In &middot; Fleet 2.0{% endblock %}
 
 {% block content %}
 <div class="w-full max-w-none space-y-3">
     <!-- Compact Header -->
     <div class="flex flex-wrap items-center justify-between gap-2">
-        <h1 class="text-lg font-bold text-slate-900">Check-In</h1>
+        <h1 class="text-lg font-bold text-slate-900">Office Check-In</h1>
 
         <div class="flex items-center gap-1.5">
             {% if can_write and active_tab != 'new' %}

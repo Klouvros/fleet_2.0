@@ -196,7 +196,7 @@ def test_unified_admin_settings_hub_dashboard_and_operations_settings(
         "TIF Payments",
         "Curb API",
         "JustCall SMS",
-        "Check-In &amp; Slack",
+        "Office Check-In &amp; Slack",
     ):
         assert label in hub_html
 

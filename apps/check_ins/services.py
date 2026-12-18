@@ -359,7 +359,7 @@ def send_test_slack_message(actor) -> tuple[bool, str]:
         return False, err_msg
 
 
-def get_live_queue_kpis() -> dict:
+def get_live_queue_kpis(include_completed_today: bool = True) -> dict:
     """Compute live check-in queue KPIs for /ops/check-ins/ and /ops/ scorecard."""
     now = timezone.now()
     waiting_records = list(
@@ -377,12 +377,14 @@ def get_live_queue_kpis() -> dict:
             if mins > max_wait_minutes:
                 max_wait_minutes = mins
 
-    ny_now = to_eastern(now)
-    start_of_today = ny_now.replace(hour=0, minute=0, second=0, microsecond=0)
-    completed_today_count = CheckInRecord.objects.filter(
-        serviced=True,
-        serviced_at__gte=start_of_today,
-    ).count()
+    completed_today_count = 0
+    if include_completed_today:
+        ny_now = to_eastern(now)
+        start_of_today = ny_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        completed_today_count = CheckInRecord.objects.filter(
+            serviced=True,
+            serviced_at__gte=start_of_today,
+        ).count()
 
     return {
         "waiting_count": waiting_count,

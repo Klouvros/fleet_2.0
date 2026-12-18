@@ -1,0 +1,241 @@
+{% extends "base.html" %}
+
+{% block title %}Garage Check-In Settings &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Settings</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+            Configure Garage Check-In alert thresholds, mechanic roster, and historical workbook import.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- 1. Alert Thresholds -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="border-b border-slate-200 pb-4">
+            <h2 class="text-base font-semibold text-slate-900">Alert Thresholds &amp; Inspection Flags</h2>
+            <p class="text-xs text-slate-500">
+                Both high-balance thresholds are independently editable (default $1,200.00). Set either threshold to $0.00 to disable that balance flag.
+            </p>
+        </div>
+
+        <form method="post" action="{% url 'garage_check_in_settings:settings' %}" class="space-y-4">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="id_high_installments_threshold" class="block text-xs font-semibold text-slate-700 mb-1">
+                        High Installments Flag ($)
+                    </label>
+                    <input type="number"
+                           step="0.01"
+                           min="0"
+                           name="high_installments_threshold"
+                           id="id_high_installments_threshold"
+                           value="{{ form.high_installments_threshold.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.high_installments_threshold.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.high_installments_threshold.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="id_high_balance_threshold" class="block text-xs font-semibold text-slate-700 mb-1">
+                        High Driver Balance Owed Flag ($)
+                    </label>
+                    <input type="number"
+                           step="0.01"
+                           min="0"
+                           name="high_balance_threshold"
+                           id="id_high_balance_threshold"
+                           value="{{ form.high_balance_threshold.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    {% if form.high_balance_threshold.errors %}
+                        <p class="mt-1 text-xs text-red-600">{{ form.high_balance_threshold.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div class="flex items-center pt-5">
+                    <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                        <input type="checkbox"
+                               name="flag_expired_state_inspection"
+                               {% if form.flag_expired_state_inspection.value %}checked{% endif %}
+                               class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                        <span>Flag Expired NY State Inspection</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 pt-1">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Save Thresholds
+                </button>
+                {% if config.updated_at %}
+                    <span class="text-xs text-slate-500">
+                        Last updated {{ config.updated_at|date:"M j, Y g:i A T" }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </form>
+
+        <div class="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
+            <strong>Locked Garage Laptop Account:</strong> In <em>Settings &rarr; Staff &amp; Access</em>, create a staff user with role <strong>Operations</strong> and grant <strong>Edit</strong> access <em>only</em> to <strong>Garage Check-In</strong> (leave every other module as <strong>None</strong>). That account automatically boots into locked full-screen Garage Check-In mode and is blocked from viewing any other module.
+        </div>
+    </div>
+
+    <!-- 2. Mechanic Roster -->
+    <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        <div class="border-b border-slate-200 pb-4">
+            <h2 class="text-base font-semibold text-slate-900">Garage Mechanics</h2>
+            <p class="text-xs text-slate-500">Manage mechanics available for assignment in Garage Check-In.</p>
+        </div>
+
+        <form method="post" action="{% url 'garage_check_in_settings:mechanic_create' %}" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
+                <div class="md:col-span-3">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Mechanic Name</label>
+                    <input type="text"
+                           name="name"
+                           required
+                           placeholder="e.g. Abdoul"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                </div>
+                <div class="md:col-span-1">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Order</label>
+                    <input type="number"
+                           name="sort_order"
+                           value="10"
+                           min="0"
+                           class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    <input type="hidden" name="is_active" value="on">
+                </div>
+                <div class="md:col-span-2">
+                    <button type="submit"
+                            class="w-full px-3 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                        + Add Mechanic
+                    </button>
+                </div>
+            </div>
+        </form>
+
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-3 py-2.5">Name</th>
+                        <th class="px-3 py-2.5">Order</th>
+                        <th class="px-3 py-2.5">Status</th>
+                        <th class="px-3 py-2.5 text-right">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 bg-white">
+                    {% for mech in mechanics %}
+                        <tr class="{% if not mech.is_active %}bg-slate-50/70 opacity-65{% endif %}">
+                            <td class="px-3 py-2.5 font-semibold text-slate-900">{{ mech.name }}</td>
+                            <td class="px-3 py-2.5 font-mono text-xs text-slate-600">{{ mech.sort_order }}</td>
+                            <td class="px-3 py-2.5 text-xs">
+                                {% if mech.is_active %}
+                                    <span class="inline-flex px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">Active</span>
+                                {% else %}
+                                    <span class="inline-flex px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 font-semibold">Inactive</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                                <a href="{% url 'garage_check_in_settings:mechanic_edit' mech.pk %}"
+                                   class="inline-flex px-2.5 py-1 rounded border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                    Edit
+                                </a>
+                                <form method="post" action="{% url 'garage_check_in_settings:mechanic_toggle' mech.pk %}" class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            class="px-2.5 py-1 rounded border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                                        {% if mech.is_active %}Disable{% else %}Enable{% endif %}
+                                    </button>
+                                </form>
+                                <form method="post"
+                                      action="{% url 'garage_check_in_settings:mechanic_delete' mech.pk %}"
+                                      onsubmit="return confirm('Delete mechanic {{ mech.name|escapejs }}? Existing check-in records remain intact.');"
+                                      class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            class="px-2.5 py-1 rounded border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50">
+                                        Delete
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- 3. Superuser Historical Workbook Importer -->
+    {% if request.user.is_superuser %}
+        <div class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div class="border-b border-slate-200 pb-4">
+                <h2 class="text-base font-semibold text-slate-900">Import Historical Garage Check-In Workbook (Superuser Only)</h2>
+                <p class="text-xs text-slate-500">
+                    Upload the <code class="font-mono">.xlsx</code> workbook containing the <strong>Garage Check IN</strong> sheet. Idempotent on Repair ID, automatically recovers Excel scientific-notation medallions (e.g. <code class="font-mono">6.00E+64</code> &rarr; <code class="font-mono">6E64</code>), repairs <code class="font-mono">1899</code> checkout dates, and normalizes mechanic names.
+                </p>
+            </div>
+
+            <form method="post" action="{% url 'garage_check_in_settings:import_workbook' %}" enctype="multipart/form-data" class="flex flex-wrap items-end gap-3">
+                {% csrf_token %}
+                <div>
+                    <label for="id_workbook" class="block text-xs font-semibold text-slate-700 mb-1">Excel Workbook (.xlsx)</label>
+                    <input type="file"
+                           name="workbook"
+                           id="id_workbook"
+                           accept=".xlsx"
+                           class="block text-xs text-slate-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100">
+                </div>
+                <button type="submit"
+                        name="mode"
+                        value="dry_run"
+                        class="px-4 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 transition">
+                    Dry Run Preview
+                </button>
+                <button type="submit"
+                        name="mode"
+                        value="commit"
+                        onclick="return confirm('Commit workbook rows into Garage Check-In history?');"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Import &amp; Commit
+                </button>
+            </form>
+
+            {% if import_preview %}
+                <div class="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-xs font-semibold text-indigo-950">
+                            Dry-Run Preview: {{ import_preview.filename }} (Sheet: {{ import_preview.sheet_name }}) &mdash;
+                            {{ import_preview.total_rows }} rows ({{ import_preview.created }} create, {{ import_preview.updated }} update, {{ import_preview.skipped }} skipped)
+                        </div>
+                        <form method="post" action="{% url 'garage_check_in_settings:import_workbook' %}">
+                            {% csrf_token %}
+                            <input type="hidden" name="staged_token" value="{{ import_preview.staged_token }}">
+                            <input type="hidden" name="mode" value="commit">
+                            <button type="submit"
+                                    class="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition">
+                                Confirm &amp; Commit Import
+                            </button>
+                        </form>
+                    </div>
+                    {% if import_preview.warnings %}
+                        <div class="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5 space-y-0.5 max-h-36 overflow-y-auto">
+                            {% for w in import_preview.warnings %}
+                                <div>{{ w }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                </div>
+            {% endif %}
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

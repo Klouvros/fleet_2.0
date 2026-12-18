@@ -1,0 +1,145 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <title>{% block title %}Garage Check-In &middot; Fleet 2.0{% endblock %}</title>
+    <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
+    <script src="{% static 'js/htmx.min.js' %}" defer></script>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen flex flex-col"
+      hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+    <!-- Dedicated Full-Screen Garage Header (No Sidebar, No External Module Links) -->
+    <header class="bg-slate-900 text-white px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+        <div class="flex items-center gap-3">
+            <div class="h-8 w-8 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center font-bold text-xs tracking-tight">
+                GC
+            </div>
+            <div>
+                <div class="text-sm font-bold tracking-tight leading-tight">Fleet 2.0 &middot; Garage Check-In</div>
+                <div class="text-[11px] text-slate-400 leading-tight">
+                    {% if is_garage_only_user %}
+                        Dedicated Garage Terminal (Locked Mode)
+                    {% else %}
+                        Full-Screen Garage View
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5 text-xs">
+            {% if pos_sync.is_fresh %}
+                <span id="pos-sync-badge"
+                      data-sync-status="fresh"
+                      {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-medium bg-emerald-950/70 text-emerald-300 border border-emerald-700/60">
+                    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                    {{ pos_sync.label }}
+                </span>
+            {% else %}
+                <span id="pos-sync-badge"
+                      data-sync-status="stale"
+                      {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold bg-red-950/80 text-red-200 border border-red-700/70">
+                    <span class="h-2 w-2 rounded-full bg-red-400"></span>
+                    {{ pos_sync.label }}
+                </span>
+            {% endif %}
+
+            <button type="button"
+                    id="kiosk-browser-fullscreen-btn"
+                    class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700 font-semibold transition">
+                Browser Fullscreen
+            </button>
+
+            {% if can_exit_kiosk %}
+                <a href="{% url 'garage_check_in:dashboard' %}?tab={{ active_tab|default:'live' }}&kiosk=0"
+                   class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700 font-semibold transition">
+                    Exit Full Screen
+                </a>
+            {% endif %}
+
+            <span class="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-200 font-medium">
+                {{ request.user.username }}
+            </span>
+
+            <form method="post" action="{% url 'logout' %}" class="inline">
+                {% csrf_token %}
+                <button type="submit"
+                        class="px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 hover:bg-red-900/60 hover:border-red-700 font-semibold transition">
+                    Log Out
+                </button>
+            </form>
+        </div>
+    </header>
+
+    {% if not pos_sync.is_fresh %}
+        <div id="pos-sync-warning-banner"
+             data-sync-warning="true"
+             class="bg-red-600 text-white px-6 py-2 text-xs font-medium flex items-center justify-between">
+            <span>Warning: Bekman's mirror data is stale or unavailable ({{ pos_sync.label }}{% if pos_sync.last_success_at_est %} &middot; Last sync: {{ pos_sync.last_success_at_est }}{% endif %}).</span>
+        </div>
+    {% endif %}
+
+    <main class="flex-1 w-full max-w-none px-4 lg:px-6 py-4">
+        {% if current_module_is_readonly %}
+            <div data-readonly-banner="true"
+                 class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 flex items-center gap-2">
+                <span><strong>Read-Only Access</strong> &mdash; Viewing is enabled, but check-ins and edits are disabled.</span>
+            </div>
+        {% endif %}
+        {% if messages %}
+            <div class="mb-4 space-y-2">
+                {% for message in messages %}
+                    <div class="rounded-lg border px-4 py-3 text-sm font-medium {% if message.tags == 'error' %}bg-red-50 border-red-300 text-red-800{% else %}bg-emerald-50 border-emerald-200 text-emerald-800{% endif %}">
+                        {{ message }}
+                    </div>
+                {% endfor %}
+            </div>
+        {% endif %}
+        {% block content %}{% endblock %}
+    </main>
+
+    <script>
+        (function () {
+            function getCookie(name) {
+                const cookies = document.cookie ? document.cookie.split(";") : [];
+                for (let i = 0; i < cookies.length; i++) {
+                    const part = cookies[i].trim();
+                    if (part.startsWith(name + "=")) {
+                        return decodeURIComponent(part.substring(name.length + 1));
+                    }
+                }
+                return "";
+            }
+            document.body.addEventListener("htmx:configRequest", function (event) {
+                const metaEl = document.querySelector('meta[name="csrf-token"]');
+                const token = getCookie("csrftoken") || (metaEl ? metaEl.getAttribute("content") : "");
+                if (token) {
+                    event.detail.headers["X-CSRFToken"] = token;
+                }
+            });
+
+            const fsBtn = document.getElementById("kiosk-browser-fullscreen-btn");
+            if (fsBtn && document.documentElement.requestFullscreen) {
+                fsBtn.addEventListener("click", function () {
+                    if (!document.fullscreenElement) {
+                        document.documentElement.requestFullscreen().catch(function () {});
+                    } else if (document.exitFullscreen) {
+                        document.exitFullscreen().catch(function () {});
+                    }
+                });
+                document.addEventListener("fullscreenchange", function () {
+                    fsBtn.textContent = document.fullscreenElement ? "Exit Browser Fullscreen" : "Browser Fullscreen";
+                });
+            } else if (fsBtn) {
+                fsBtn.classList.add("hidden");
+            }
+        })();
+    </script>
+    <script src="{% static 'js/autofield.js' %}" defer></script>
+    <script src="{% static 'js/table_sort.js' %}" defer></script>
+</body>
+</html>

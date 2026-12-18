@@ -1,0 +1,45 @@
+<div id="garage-kpi-strip"
+     {% if oob %}hx-swap-oob="true"{% endif %}
+     class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+    <!-- In Garage Now -->
+    <a href="{% url 'garage_check_in:dashboard' %}?tab=live"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if kpis.in_garage_count > 0 %}bg-amber-50/60 border-amber-300 hover:border-amber-400{% else %}bg-white border-emerald-200 hover:border-emerald-400{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.in_garage_count > 0 %}text-amber-800{% else %}text-emerald-700{% endif %} truncate">
+            In Garage Now
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.in_garage_count > 0 %}text-amber-900{% else %}text-emerald-700{% endif %}">
+            {{ kpis.in_garage_count }}
+        </div>
+    </a>
+
+    <!-- Flagged Units -->
+    <div class="rounded-lg border px-3 py-2 shadow-sm {% if kpis.flagged_count > 0 %}bg-red-50/70 border-red-300{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.flagged_count > 0 %}text-red-700{% else %}text-slate-500{% endif %} truncate">
+            Flagged (Expired / Balance)
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.flagged_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+            {{ kpis.flagged_count }}
+        </div>
+    </div>
+
+    <!-- Unassigned Mechanic -->
+    <div class="rounded-lg border px-3 py-2 shadow-sm {% if kpis.unassigned_count > 0 %}bg-amber-50/60 border-amber-300{% else %}bg-white border-slate-200{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider {% if kpis.unassigned_count > 0 %}text-amber-800{% else %}text-slate-500{% endif %} truncate">
+            Unassigned Mechanic
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.unassigned_count > 0 %}text-amber-900{% else %}text-slate-900{% endif %}">
+            {{ kpis.unassigned_count }}
+        </div>
+    </div>
+
+    <!-- Checked Out Today -->
+    <a href="{% url 'garage_check_in:dashboard' %}?tab=history"
+       class="block bg-white rounded-lg border border-slate-200 hover:border-slate-400 hover:shadow px-3 py-2 shadow-sm transition">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+            Checked Out Today
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">
+            {{ kpis.checked_out_today_count }}
+        </div>
+    </a>
+</div>

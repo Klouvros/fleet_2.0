@@ -1,0 +1,200 @@
+<style>
+    .htmx-indicator { display: none; }
+    .htmx-request.htmx-indicator,
+    .htmx-request .htmx-indicator { display: inline-flex; }
+</style>
+<form method="post" action="{% url 'garage_check_in:new' %}" id="new-garage-checkin-form" class="space-y-5">
+    {% csrf_token %}
+
+    {% if form.non_field_errors %}
+        <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            {% for err in form.non_field_errors %}
+                <div>{{ err }}</div>
+            {% endfor %}
+        </div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <!-- Left Column: Medallion Lookup + Reason + Issue -->
+        <div class="lg:col-span-8 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                    <h2 class="text-sm font-semibold text-slate-900">1. Medallion Lookup &amp; Compliance Check</h2>
+                    <p class="text-xs text-slate-500">
+                        Enter Medallion # to inspect live Bekman's status, expired inspections/mile runs, and high balances.
+                    </p>
+                </div>
+            </div>
+
+            {% include "includes/_autofield_legend.html" %}
+
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <label for="id_medallion_no" class="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                    Medallion # (Live Bekman's Lookup)
+                </label>
+                <div class="flex items-center gap-2.5">
+                    <input type="text"
+                           name="medallion_no"
+                           id="id_medallion_no"
+                           required
+                           autofocus
+                           value="{{ form.medallion_no.value|default:'' }}"
+                           placeholder="Enter Medallion # (e.g. 7P60)..."
+                           autocomplete="off"
+                           data-autofield-trigger="Bekman's Lookup"
+                           hx-get="{% url 'garage_check_in:lookup_medallion' %}"
+                           hx-trigger="input changed delay:300ms"
+                           hx-target="#medallion-lookup-result"
+                           hx-include="#id_medallion_no"
+                           hx-indicator="#medallion-lookup-spinner"
+                           class="w-full max-w-xs rounded-lg border border-slate-300 bg-white px-3 py-2 text-base font-mono font-bold uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <span id="medallion-lookup-spinner"
+                          class="htmx-indicator items-center gap-1.5 text-xs text-slate-500">
+                        <svg class="h-4 w-4 animate-spin text-slate-600" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                        </svg>
+                        Checking Medallion Master...
+                    </span>
+                </div>
+                {% if form.medallion_no.errors %}
+                    <p class="text-xs text-red-600">{{ form.medallion_no.errors.0 }}</p>
+                {% endif %}
+
+                <div id="medallion-lookup-result">
+                    {% if initial_lookup %}
+                        {% include "garage_check_in/_medallion_lookup_result.html" with query=initial_lookup.query result=initial_lookup %}
+                    {% endif %}
+                </div>
+            </div>
+
+            <!-- Reason for Visit -->
+            <div>
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-2">
+                    2. Reason for Visit
+                </label>
+                <input type="hidden" name="reason" id="id_reason" value="{{ selected_reason }}">
+                <div class="grid grid-cols-3 gap-2.5" id="garage-reason-grid">
+                    {% for val, label in reason_choices %}
+                        <button type="button"
+                                data-reason-btn="true"
+                                data-reason-value="{{ val }}"
+                                class="rounded-xl border px-3 py-3 text-center text-sm font-bold transition focus:outline-none {% if selected_reason == val %}border-slate-900 bg-slate-900 text-white shadow-sm{% else %}border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-400 hover:bg-white{% endif %}">
+                            {{ label }}
+                        </button>
+                    {% endfor %}
+                </div>
+                {% if form.reason.errors %}
+                    <p class="mt-1.5 text-xs text-red-600">{{ form.reason.errors.0 }}</p>
+                {% endif %}
+            </div>
+
+            <!-- Conditional Accident? (Body Work only) -->
+            <div id="section-accident" class="{% if selected_reason != 'BODY WORK' %}hidden{% endif %} rounded-xl border border-indigo-200 bg-indigo-50/50 p-4">
+                <div class="text-xs font-semibold uppercase tracking-wider text-indigo-900 mb-2">
+                    Accident? (Body Work)
+                </div>
+                <div class="flex flex-wrap items-center gap-4 text-sm font-medium text-slate-800">
+                    <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input type="radio" name="is_accident" value="yes"
+                               {% if form.is_accident.value == 'yes' or form.is_accident.value is True %}checked{% endif %}
+                               class="text-slate-900 focus:ring-slate-900">
+                        <span>Yes (Accident)</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input type="radio" name="is_accident" value="no"
+                               {% if form.is_accident.value == 'no' or form.is_accident.value is False %}checked{% endif %}
+                               class="text-slate-900 focus:ring-slate-900">
+                        <span>No</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 cursor-pointer text-slate-500">
+                        <input type="radio" name="is_accident" value=""
+                               {% if not form.is_accident.value %}checked{% endif %}
+                               class="text-slate-900 focus:ring-slate-900">
+                        <span>Not Specified</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Issue Description -->
+            <div id="section-issue-description">
+                <label for="id_issue_description" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1.5">
+                    3. What's the Issue?
+                </label>
+                <textarea name="issue_description"
+                          id="id_issue_description"
+                          rows="3"
+                          placeholder="Describe repair, TLC fail items, body damage, or return notes..."
+                          class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ form.issue_description.value|default:'' }}</textarea>
+            </div>
+        </div>
+
+        <!-- Right Column: Mechanic & Submit -->
+        <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+            <h2 class="text-sm font-semibold text-slate-900">4. Mechanic &amp; Check-In</h2>
+
+            <div>
+                <label for="id_mechanic" class="block text-xs font-semibold text-slate-700 mb-1">
+                    Mechanic Assigned (Optional)
+                </label>
+                <select name="mechanic"
+                        id="id_mechanic"
+                        class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <option value="">Leave Unassigned (Assign Later)</option>
+                    {% for mech in active_mechanics %}
+                        <option value="{{ mech.pk }}" {% if form.mechanic.value|stringformat:"s" == mech.pk|stringformat:"s" %}selected{% endif %}>
+                            {{ mech.name }}
+                        </option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600 space-y-1">
+                <div class="font-semibold text-slate-800">Automatic Flag Rules</div>
+                <div>&bull; Expired TLC Inspection, Mile Run, or NY State Inspection</div>
+                <div>&bull; Installments &ge; ${{ garage_settings.high_installments_threshold|floatformat:2 }}</div>
+                <div>&bull; Driver Balance Owed &ge; ${{ garage_settings.high_balance_threshold|floatformat:2 }}</div>
+            </div>
+
+            <div class="pt-2 flex flex-col gap-2">
+                <button type="submit"
+                        class="w-full px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Check In Vehicle
+                </button>
+                <a href="{% url 'garage_check_in:dashboard' %}?tab=live"
+                   class="w-full text-center px-4 py-2 rounded-lg border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
+                    Cancel &amp; Return to In Garage
+                </a>
+            </div>
+        </div>
+    </div>
+</form>
+
+<script>
+    (function () {
+        const reasonInput = document.getElementById("id_reason");
+        const reasonBtns = document.querySelectorAll('[data-reason-btn="true"]');
+        const accidentSection = document.getElementById("section-accident");
+
+        function syncReasonUI(val) {
+            if (reasonInput) reasonInput.value = val;
+            reasonBtns.forEach(function (btn) {
+                const active = btn.dataset.reasonValue === val;
+                btn.className = active
+                    ? "rounded-xl border px-3 py-3 text-center text-sm font-bold transition focus:outline-none border-slate-900 bg-slate-900 text-white shadow-sm"
+                    : "rounded-xl border px-3 py-3 text-center text-sm font-bold transition focus:outline-none border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-400 hover:bg-white";
+            });
+            if (accidentSection) {
+                accidentSection.classList.toggle("hidden", val !== "BODY WORK");
+            }
+        }
+
+        reasonBtns.forEach(function (btn) {
+            btn.addEventListener("click", function () {
+                syncReasonUI(btn.dataset.reasonValue);
+            });
+        });
+
+        syncReasonUI(reasonInput ? reasonInput.value : "REPAIR");
+    })();
+</script>

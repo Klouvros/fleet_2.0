@@ -63,11 +63,21 @@ MODULE_REGISTRY = (
     },
     {
         "key": "check_ins",
-        "label": "Check-In",
-        "description": "Visitor check-in, live Bekman's hack lookup, rep/group assignment with Slack alerts, and service completion queue.",
+        "label": "Office Check-In",
+        "description": "Lobby / office visitor check-in, live Bekman's hack lookup, rep/group assignment with Slack alerts, and service completion queue.",
         "url_name": "check_ins:dashboard",
         "active_prefix": "/ops/check-ins/",
         "icon_path": "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01",
+        "category": OPERATIONS_CATEGORY,
+        "is_live": True,
+    },
+    {
+        "key": "garage_check_in",
+        "label": "Garage Check-In",
+        "description": "Dedicated garage intake & checkout queue with live Bekman's inspection, mile run, and balance alerts.",
+        "url_name": "garage_check_in:dashboard",
+        "active_prefix": "/ops/garage-check-in/",
+        "icon_path": "M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z",
         "category": OPERATIONS_CATEGORY,
         "is_live": True,
     },
@@ -420,6 +430,19 @@ def can_manage_toll_settings(user) -> bool:
         and user_has_finance_access(user)
         and can_edit_module(user, "tolls")
     )
+
+
+def is_garage_only_user(user) -> bool:
+    """
+    Return True if `user` is an active non-admin STAFF user whose ONLY allowed module
+    is `garage_check_in`. These accounts are locked into full-screen Garage Check-In
+    mode and blocked from accessing any other module or console route.
+    """
+    if not _is_active_staff(user):
+        return False
+    if getattr(user, "is_superuser", False) or is_admin_user(user):
+        return False
+    return get_allowed_modules(user) == {"garage_check_in"}
 
 
 def get_user_module_keys(user) -> set[str]:

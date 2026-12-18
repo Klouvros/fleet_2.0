@@ -1,0 +1,119 @@
+<tr id="garage-row-{{ record.pk }}"
+    class="border-b border-slate-200 transition {% if record.is_wkly %}bg-red-50/75 hover:bg-red-100/70{% else %}hover:bg-slate-50/80{% endif %}">
+    <!-- Duration -->
+    <td class="px-3 py-3 whitespace-nowrap align-top">
+        <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold font-mono {% if record.duration_hours >= 24 %}bg-red-100 text-red-800 border border-red-200{% elif record.duration_hours >= 4 %}bg-amber-100 text-amber-900 border border-amber-200{% else %}bg-emerald-100 text-emerald-800 border border-emerald-200{% endif %}">
+            {{ record.duration_display }}
+        </span>
+    </td>
+
+    <!-- Checked In -->
+    <td class="px-3 py-3 whitespace-nowrap text-xs text-slate-700 align-top">
+        <div class="font-medium text-slate-900">{{ record.checked_in_at|date:"g:i A T" }}</div>
+        <div class="text-[11px] text-slate-500">{{ record.checked_in_at|date:"M j" }}</div>
+    </td>
+
+    <!-- Medallion & Vehicle -->
+    <td class="px-3 py-3 text-sm align-top whitespace-nowrap">
+        <div class="flex items-center gap-1.5">
+            <span class="font-mono font-extrabold text-slate-900">{{ record.medallion_no }}</span>
+            {% if record.lease_type_snapshot %}
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold {% if record.is_wkly %}bg-red-600 text-white{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                    {{ record.lease_type_snapshot }}
+                </span>
+            {% endif %}
+        </div>
+        {% if record.vehicle_display %}
+            <div class="text-xs text-slate-600 mt-0.5">{{ record.vehicle_display }}</div>
+        {% endif %}
+        {% if record.cell_phone_snapshot %}
+            <div class="text-[11px] text-slate-500 font-mono">{{ record.cell_phone_snapshot }}</div>
+        {% endif %}
+    </td>
+
+    <!-- Alerts & Financials -->
+    <td class="px-3 py-3 text-xs align-top">
+        {% if record.has_any_flag %}
+            <div class="flex flex-wrap gap-1 mb-1">
+                {% if record.flag_expired_tlc %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">EXPIRED TLC</span>
+                {% endif %}
+                {% if record.flag_expired_mile_run %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">EXPIRED MILE RUN</span>
+                {% endif %}
+                {% if record.flag_expired_state %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">EXPIRED STATE</span>
+                {% endif %}
+                {% if record.flag_high_installments %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">HIGH INST</span>
+                {% endif %}
+                {% if record.flag_high_balance %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">HIGH BAL</span>
+                {% endif %}
+            </div>
+        {% else %}
+            <span class="text-[11px] text-emerald-700 font-semibold">Clear</span>
+        {% endif %}
+        <div class="font-mono text-[11px] text-slate-600">
+            Inst: {% if record.installments_snapshot is not None %}${{ record.installments_snapshot|floatformat:2 }}{% else %}-{% endif %}
+            &middot; Bal: {% if record.driver_balance_snapshot is not None %}${{ record.balance_owed|floatformat:2 }}{% else %}-{% endif %}
+        </div>
+    </td>
+
+    <!-- Reason & Issue -->
+    <td class="px-3 py-3 text-xs text-slate-800 align-top max-w-xs">
+        <div class="flex flex-wrap items-center gap-1.5 mb-1">
+            <span class="px-2 py-0.5 rounded font-semibold {% if record.reason == 'BODY WORK' %}bg-indigo-50 text-indigo-800 border border-indigo-200{% elif record.reason == 'RETURN' %}bg-amber-50 text-amber-900 border border-amber-200{% else %}bg-slate-100 text-slate-800 border border-slate-200{% endif %}">
+                {{ record.get_reason_display }}
+            </span>
+            {% if record.is_accident %}
+                <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">ACCIDENT</span>
+            {% endif %}
+        </div>
+        <div class="whitespace-pre-line text-slate-800">{{ record.issue_description|default:"-" }}</div>
+    </td>
+
+    <!-- Mechanic Assigned -->
+    <td class="px-3 py-3 align-top">
+        {% if can_write %}
+            <form hx-post="{% url 'garage_check_in:assign_mechanic' record.pk %}"
+                  hx-target="#garage-row-{{ record.pk }}"
+                  hx-swap="outerHTML"
+                  class="flex items-center gap-1.5">
+                {% csrf_token %}
+                <select name="mechanic"
+                        aria-label="Assign mechanic"
+                        class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <option value="">Unassigned</option>
+                    {% for mech in active_mechanics %}
+                        <option value="{{ mech.pk }}" {% if record.mechanic_id == mech.pk %}selected{% endif %}>
+                            {{ mech.name }}
+                        </option>
+                    {% endfor %}
+                </select>
+                <button type="submit"
+                        class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
+                    Save
+                </button>
+            </form>
+        {% else %}
+            <span class="text-xs font-medium text-slate-700">{{ record.mechanic.name|default:"Unassigned" }}</span>
+        {% endif %}
+    </td>
+
+    <!-- Action -->
+    <td class="px-3 py-3 whitespace-nowrap text-right align-top">
+        {% if can_write %}
+            <button type="button"
+                    hx-post="{% url 'garage_check_in:checkout' record.pk %}"
+                    hx-target="#garage-row-{{ record.pk }}"
+                    hx-swap="outerHTML"
+                    hx-disabled-elt="this"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition">
+                Check Out
+            </button>
+        {% else %}
+            <span class="text-xs text-slate-400">View Only</span>
+        {% endif %}
+    </td>
+</tr>

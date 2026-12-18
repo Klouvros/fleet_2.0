@@ -64,6 +64,13 @@ def test_compiled_tailwind_contains_autofield_classes():
             ],
         ),
         (
+            "garage_check_in:new",
+            [
+                "static/js/autofield.js",
+                "data-autofield-trigger=\"Bekman's Lookup\"",
+            ],
+        ),
+        (
             "crm:case_create",
             [
                 'data-autofield-trigger="Bekman&#x27;s Lookup"',

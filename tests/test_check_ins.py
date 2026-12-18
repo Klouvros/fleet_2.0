@@ -508,7 +508,7 @@ def test_ops_scorecard_check_in_card_visibility_and_severity(client):
     }
     assert 'data-dashboard-state="all-clear"' in resp_none.content.decode()
 
-    # 2. Assigned visitor waiting < 20m -> AMBER card with title "Check-In"
+    # 2. Assigned visitor waiting < 20m -> AMBER card with title "Office Check-In"
     rec = CheckInRecord.objects.create(
         checked_in_at=timezone.now() - timedelta(minutes=5),
         relationship=CheckInRecord.Relationship.CURRENT_QML_DRIVER,
@@ -518,7 +518,7 @@ def test_ops_scorecard_check_in_card_visibility_and_severity(client):
     )
     resp_amber = client.get("/ops/")
     cards_amber = {c["key"]: c for c in resp_amber.context["attention_cards"]}
-    assert cards_amber["check_in"]["title"] == "Check-In"
+    assert cards_amber["check_in"]["title"] == "Office Check-In"
     assert cards_amber["check_in"]["severity"] == "amber"
     assert cards_amber["check_in"]["count"] == 1
     assert cards_amber["check_in"]["url"] == reverse("check_ins:dashboard") + "?tab=live"

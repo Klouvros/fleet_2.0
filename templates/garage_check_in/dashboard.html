@@ -1,0 +1,301 @@
+{% extends base_template %}
+{% load fleet_tables %}
+
+{% block title %}Garage Check-In &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-3">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+            <h1 class="text-lg font-bold text-slate-900">Garage Check-In</h1>
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700">
+                Alerts: Inst &ge; ${{ garage_settings.high_installments_threshold|floatformat:0 }} &middot; Bal &ge; ${{ garage_settings.high_balance_threshold|floatformat:0 }}
+            </span>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+            {% if can_write and active_tab != 'new' %}
+                <a href="{% url 'garage_check_in:new' %}"
+                   class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition shadow-sm">
+                    + New Garage Check-In
+                </a>
+            {% endif %}
+            {% if not is_kiosk_mode and not is_garage_only_user %}
+                <a href="{% url 'garage_check_in:dashboard' %}?tab={{ active_tab }}&kiosk=1"
+                   class="inline-flex items-center px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Full Screen
+                </a>
+            {% endif %}
+            {% if is_admin_staff and not is_garage_only_user %}
+                <a href="{% url 'garage_check_in_settings:settings' %}"
+                   class="inline-flex items-center px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    Garage Settings
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 3 Navigation Tabs -->
+    <div class="border-b border-slate-200">
+        <nav aria-label="Garage Check-In tabs" class="flex flex-wrap items-center gap-1 -mb-px">
+            <a href="{% url 'garage_check_in:dashboard' %}?tab=live"
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 {% if active_tab == 'live' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>In Garage</span>
+                <span class="px-1.5 py-0.5 rounded-full text-[11px] font-semibold {% if kpis.in_garage_count > 0 %}bg-amber-100 text-amber-900{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ kpis.in_garage_count }}
+                </span>
+            </a>
+
+            {% if can_write %}
+                <a href="{% url 'garage_check_in:new' %}"
+                   class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'new' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                    + New Garage Check-In
+                </a>
+            {% endif %}
+
+            <a href="{% url 'garage_check_in:dashboard' %}?tab=history"
+               class="px-3 py-1.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 {% if active_tab == 'history' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                <span>History</span>
+                <span class="px-1.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">
+                    {{ history_count }}
+                </span>
+            </a>
+        </nav>
+    </div>
+
+    {% if active_tab == 'new' %}
+        {% include "garage_check_in/_new_form.html" %}
+
+    {% elif active_tab == 'live' %}
+        {% include "garage_check_in/_live_queue_panel.html" %}
+        <script>
+            document.body.addEventListener("htmx:beforeRequest", function (event) {
+                var target = event.detail && event.detail.elt;
+                if (!target || target.id !== "garage-live-queue-panel") return;
+                var active = document.activeElement;
+                if (active && target.contains(active) && (active.tagName === "SELECT" || active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+                    event.preventDefault();
+                }
+            });
+        </script>
+
+    {% elif active_tab == 'history' %}
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="p-4 border-b border-slate-200 bg-slate-50/70 space-y-3">
+                <form method="get" action="{% url 'garage_check_in:dashboard' %}" class="flex flex-wrap items-end gap-2.5">
+                    <input type="hidden" name="tab" value="history">
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Search</label>
+                        <input type="text"
+                               name="q"
+                               value="{{ history_filters.q }}"
+                               placeholder="Medallion, Issue, Driver..."
+                               class="w-48 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">From</label>
+                        <input type="date"
+                               name="date_from"
+                               value="{{ history_filters.date_from }}"
+                               class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">To</label>
+                        <input type="date"
+                               name="date_to"
+                               value="{{ history_filters.date_to }}"
+                               class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Reason</label>
+                        <select name="reason"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            {% for val, label in reason_choices %}
+                                <option value="{{ val }}" {% if history_filters.reason == val %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Mechanic</label>
+                        <select name="mechanic"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            <option value="unassigned" {% if history_filters.mechanic == 'unassigned' %}selected{% endif %}>Unassigned</option>
+                            {% for m in all_mechanics %}
+                                <option value="{{ m.pk }}" {% if history_filters.mechanic == m.pk|stringformat:"s" %}selected{% endif %}>{{ m.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Lease Type</label>
+                        <select name="lease_type"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            <option value="DOV" {% if history_filters.lease_type == 'DOV' %}selected{% endif %}>DOV</option>
+                            <option value="WKLY" {% if history_filters.lease_type == 'WKLY' %}selected{% endif %}>WKLY</option>
+                            <option value="MANAGER" {% if history_filters.lease_type == 'MANAGER' %}selected{% endif %}>MANAGER</option>
+                            <option value="MOD" {% if history_filters.lease_type == 'MOD' %}selected{% endif %}>MOD</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Accident?</label>
+                        <select name="accident"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900">
+                            <option value="">All</option>
+                            <option value="yes" {% if history_filters.accident == 'yes' %}selected{% endif %}>Yes</option>
+                            <option value="no" {% if history_filters.accident == 'no' %}selected{% endif %}>No</option>
+                        </select>
+                    </div>
+                    <label class="inline-flex items-center gap-1.5 pb-1.5 text-xs font-semibold text-red-700 cursor-pointer">
+                        <input type="checkbox"
+                               name="flagged_only"
+                               value="1"
+                               {% if history_filters.flagged_only %}checked{% endif %}
+                               class="rounded border-slate-300 text-red-600 focus:ring-red-600">
+                        Flagged Only
+                    </label>
+                    <div class="flex items-center gap-2 ml-auto">
+                        <button type="submit"
+                                class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                            Filter
+                        </button>
+                        <a href="{% url 'garage_check_in:dashboard' %}?tab=history"
+                           class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                            Reset
+                        </a>
+                        <a href="{{ history_export_url }}"
+                           class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                            Download CSV
+                        </a>
+                    </div>
+                </form>
+            </div>
+
+            {% if page_obj.object_list %}
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
+                        <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                {% sort_th "Checked In" "checked_in" th_class="px-3 py-2.5" %}
+                                {% sort_th "Checked Out" "checked_out" th_class="px-3 py-2.5" %}
+                                <th class="px-3 py-2.5">Duration</th>
+                                {% sort_th "Medallion" "medallion" th_class="px-3 py-2.5" %}
+                                {% sort_th "Lease" "lease_type" th_class="px-3 py-2.5" %}
+                                {% sort_th "Reason" "reason" th_class="px-3 py-2.5" %}
+                                <th class="px-3 py-2.5">Issue / Alerts</th>
+                                {% sort_th "Inst / Bal" "installments" th_class="px-3 py-2.5" %}
+                                {% sort_th "Mechanic" "mechanic" th_class="px-3 py-2.5" %}
+                                {% if is_garage_admin %}
+                                    <th class="px-3 py-2.5 text-right">Actions</th>
+                                {% endif %}
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-200 bg-white">
+                            {% for rec in page_obj %}
+                                <tr id="garage-history-row-{{ rec.pk }}" class="{% if rec.is_wkly %}bg-red-50/70 hover:bg-red-100/60{% else %}hover:bg-slate-50/70{% endif %}">
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
+                                        <div class="font-medium text-slate-900">{{ rec.checked_in_at|date:"M j, Y" }}</div>
+                                        <div>{{ rec.checked_in_at|date:"g:i A T" }}</div>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
+                                        {% if rec.checked_out_at %}
+                                            <div>{{ rec.checked_out_at|date:"M j, Y" }}</div>
+                                            <div>{{ rec.checked_out_at|date:"g:i A T" }}</div>
+                                        {% else %}-{% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap font-mono text-xs font-semibold text-slate-700">
+                                        {{ rec.duration_display }}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap">
+                                        <div class="font-mono font-bold text-slate-900">{{ rec.medallion_no }}</div>
+                                        {% if rec.vehicle_display %}
+                                            <div class="text-[11px] text-slate-500">{{ rec.vehicle_display }}</div>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs">
+                                        {% if rec.lease_type_snapshot %}
+                                            <span class="px-2 py-0.5 rounded font-semibold {% if rec.is_wkly %}bg-red-100 text-red-800 border border-red-200{% else %}bg-slate-100 text-slate-700{% endif %}">
+                                                {{ rec.lease_type_snapshot }}
+                                            </span>
+                                        {% else %}-{% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs">
+                                        <span class="px-2 py-0.5 rounded font-semibold {% if rec.reason == 'BODY WORK' %}bg-indigo-50 text-indigo-800 border border-indigo-200{% elif rec.reason == 'RETURN' %}bg-amber-50 text-amber-900 border border-amber-200{% else %}bg-slate-100 text-slate-800{% endif %}">
+                                            {{ rec.get_reason_display }}
+                                        </span>
+                                        {% if rec.is_accident %}
+                                            <span class="ml-1 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">ACCIDENT</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 text-xs text-slate-700 max-w-xs">
+                                        <div>{{ rec.issue_description|default:"-" }}</div>
+                                        {% if rec.has_any_flag %}
+                                            <div class="mt-1 flex flex-wrap gap-1">
+                                                {% for label in rec.active_flag_labels %}
+                                                    <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 text-[10px] font-bold">{{ label }}</span>
+                                                {% endfor %}
+                                            </div>
+                                        {% endif %}
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap font-mono text-xs text-slate-700">
+                                        <div>Inst: {% if rec.installments_snapshot is not None %}${{ rec.installments_snapshot|floatformat:2 }}{% else %}-{% endif %}</div>
+                                        <div>Bal: {% if rec.driver_balance_snapshot is not None %}${{ rec.balance_owed|floatformat:2 }}{% else %}-{% endif %}</div>
+                                    </td>
+                                    <td class="px-3 py-2.5 whitespace-nowrap text-xs font-medium text-slate-800">
+                                        {{ rec.mechanic.name|default:"-" }}
+                                    </td>
+                                    {% if is_garage_admin %}
+                                        <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                                            <form method="post"
+                                                  action="{% url 'garage_check_in:delete_record' rec.pk %}"
+                                                  onsubmit="return confirm('Permanently delete this historical garage check-in record?');"
+                                                  class="inline">
+                                                {% csrf_token %}
+                                                <input type="hidden"
+                                                       name="return_qs"
+                                                       value="{{ pagination_qs }}{% if page_obj.number > 1 %}&page={{ page_obj.number }}{% endif %}">
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded-md border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 transition">
+                                                    Delete
+                                                </button>
+                                            </form>
+                                        </td>
+                                    {% endif %}
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                {% if page_obj.paginator.num_pages > 1 %}
+                    <div class="px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600 bg-slate-50/70">
+                        <div>
+                            Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} checked out)
+                        </div>
+                        <div class="flex items-center gap-2">
+                            {% if page_obj.has_previous %}
+                                <a href="?{{ pagination_qs }}&page={{ page_obj.previous_page_number }}"
+                                   class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                                    Previous
+                                </a>
+                            {% endif %}
+                            {% if page_obj.has_next %}
+                                <a href="?{{ pagination_qs }}&page={{ page_obj.next_page_number }}"
+                                   class="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                                    Next
+                                </a>
+                            {% endif %}
+                        </div>
+                    </div>
+                {% endif %}
+            {% else %}
+                <div class="px-6 py-10 text-center text-sm text-slate-500">
+                    No checked-out garage records match the selected filters.
+                </div>
+            {% endif %}
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

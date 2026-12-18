@@ -14,6 +14,7 @@ from apps.core.modules import (
     get_editable_modules,
     get_ordered_modules,
     is_admin_user,
+    is_garage_only_user,
     user_has_finance_access,
 )
 from apps.core.time_utils import format_est_datetime
@@ -97,6 +98,7 @@ def staff_access_context(request):
         "can_manage_tif_settings": False,
         "can_manage_toll_settings": False,
         "is_admin_staff": False,
+        "is_garage_only_user": False,
         "current_module_access_level": module_level,
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
         "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
@@ -112,6 +114,7 @@ def staff_access_context(request):
         allowed_fin = get_allowed_finance_modules(user)
         manage_tif = can_manage_tif_settings(user)
         manage_tolls = can_manage_toll_settings(user)
+        garage_only_flag = is_garage_only_user(user)
         ops_nav = [
             m
             for m in get_ordered_modules(OPERATIONS_CATEGORY)
@@ -141,6 +144,7 @@ def staff_access_context(request):
             "can_manage_tif_settings": manage_tif,
             "can_manage_toll_settings": manage_tolls,
             "is_admin_staff": admin_flag,
+            "is_garage_only_user": garage_only_flag,
         }
     )
     return base_ctx

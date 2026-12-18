@@ -17,6 +17,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from apps.balances.services import get_latest_sheet_ops_summary
 from apps.check_ins.services import get_live_queue_kpis
+from apps.garage_check_in.services import get_garage_live_kpis
 from apps.contracts.models import OwnerContract, OwnerContractExemption
 from apps.contracts.services import get_bekmans_roster_audit
 from apps.core.cache_utils import (
@@ -118,6 +119,7 @@ def ops_dashboard(request):
     can_access_hack_ups = "hack_ups" in allowed_set
     can_access_balances = "balances" in allowed_set
     can_access_check_ins = "check_ins" in allowed_set
+    can_access_garage_check_in = "garage_check_in" in allowed_set
     can_access_driver_requests = "driver_requests" in allowed_set
     can_access_sms = "sms" in allowed_set
     can_access_tif = "tif" in allowed_set
@@ -357,7 +359,7 @@ def ops_dashboard(request):
 
         if can_access_check_ins and show_ops_cards:
             try:
-                ci_kpis = get_live_queue_kpis()
+                ci_kpis = get_live_queue_kpis(include_completed_today=False)
             except DatabaseError:
                 ci_kpis = None
             if ci_kpis is not None and ci_kpis["waiting_count"] > 0:
@@ -372,12 +374,39 @@ def ops_dashboard(request):
                 cards.append(
                     {
                         "key": "check_in",
-                        "module_label": "Check-In",
-                        "title": "Check-In",
+                        "module_label": "Office Check-In",
+                        "title": "Office Check-In",
                         "count": waiting_count,
                         "severity": "red" if (unassigned_count > 0 or max_wait_minutes >= 20) else "amber",
                         "details": ci_details,
                         "url": reverse("check_ins:dashboard") + "?tab=live",
+                        "cta_label": "Review",
+                    }
+                )
+
+        if can_access_garage_check_in and show_ops_cards:
+            try:
+                g_kpis = get_garage_live_kpis(include_checked_out_today=False)
+            except DatabaseError:
+                g_kpis = None
+            if g_kpis is not None and g_kpis["in_garage_count"] > 0:
+                in_garage = g_kpis["in_garage_count"]
+                flagged = g_kpis["flagged_count"]
+                unassigned = g_kpis["unassigned_count"]
+                g_details = [f"{in_garage} in garage"]
+                if flagged > 0:
+                    g_details.append(f"{flagged} flagged (expired/balance)")
+                if unassigned > 0:
+                    g_details.append(f"{unassigned} unassigned mechanic")
+                cards.append(
+                    {
+                        "key": "garage_check_in",
+                        "module_label": "Garage Check-In",
+                        "title": "Garage Check-In",
+                        "count": in_garage,
+                        "severity": "red" if flagged > 0 else "amber",
+                        "details": g_details,
+                        "url": reverse("garage_check_in:dashboard") + "?tab=live",
                         "cta_label": "Review",
                     }
                 )
@@ -1469,6 +1498,7 @@ def account_password_change(request):
 def settings_hub(request):
     """Unified Admin Settings Hub (/ops/settings/) organizing System, Modules, and Integrations."""
     from apps.driver_requests.models import CurbApiSettings
+    from apps.garage_check_in.models import GarageCheckInSettings
     from apps.hack_ups.models import HackUpSettings, VehicleModel
     from apps.insurance.models import InsuranceSettings
     from apps.notifications.models import SmtpSettings
@@ -1479,6 +1509,7 @@ def settings_hub(request):
     dash_cfg = DashboardSettings.get_solo()
     ops_cfg = OpsModuleSettings.get_solo()
     hu_cfg = HackUpSettings.get_solo()
+    garage_cfg = GarageCheckInSettings.get_solo()
     ins_cfg = InsuranceSettings.get_solo()
     curb_cfg = CurbApiSettings.get_solo()
     jc_cfg = JustCallSettings.get_solo()
@@ -1563,6 +1594,13 @@ def settings_hub(request):
             "badge": "Active",
             "badge_tone": "slate",
         },
+        {
+            "title": "Garage Check-In",
+            "description": "Configure editable high-installments & high-balance alert thresholds, mechanic roster, and workbook import.",
+            "url": reverse("garage_check_in_settings:settings"),
+            "badge": f"${int(garage_cfg.high_installments_threshold):,} inst / ${int(garage_cfg.high_balance_threshold):,} bal",
+            "badge_tone": "amber",
+        },
     ]
     if can_tif and tif_cfg is not None:
         module_cards.append(
@@ -1608,7 +1646,7 @@ def settings_hub(request):
             "badge_tone": "emerald" if drv_email_cfg.is_smtp_configured else "amber",
         },
         {
-            "title": "Check-In & Slack",
+            "title": "Office Check-In & Slack",
             "description": "Encrypted Slack webhook alerts and Lobby Check-In representative / group assignments.",
             "url": reverse("check_ins_settings:slack_settings"),
             "badge": "Configured",

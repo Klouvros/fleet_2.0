@@ -63,7 +63,11 @@
         </a>
         <a href="{% url 'check_ins_settings:slack_settings' %}"
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/slack/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
-            Check-In &amp; Slack
+            Office Check-In &amp; Slack
+        </a>
+        <a href="{% url 'garage_check_in_settings:settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/garage-check-in/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Garage Check-In
         </a>
         <a href="{% url 'notifications:email_settings' %}"
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/email/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
