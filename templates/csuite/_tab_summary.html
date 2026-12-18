@@ -35,11 +35,11 @@
         </div>
     </div>
 
-    <a href="{% url 'csuite:dashboard' %}?tab=loans"
+    <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle"
        class="block bg-white rounded-lg border border-slate-200 hover:border-slate-400 hover:shadow px-3 py-2 shadow-sm transition">
-        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Debt Balance</div>
-        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ l.total_debt_balance|floatformat:"2g" }}</div>
-        <div class="mt-0.5 text-[11px] text-slate-500 truncate">${{ l.total_debt_monthly|floatformat:"0g" }}/mo</div>
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Operating Debt</div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">${{ l.operating_debt_balance|floatformat:"2g" }}</div>
+        <div class="mt-0.5 text-[11px] text-slate-500 truncate">${{ l.operating_debt_monthly|floatformat:"0g" }}/mo &middot; Med: ${{ l.total_medallion_balance|floatformat:"0g" }}</div>
     </a>
 </div>
 
@@ -52,7 +52,7 @@
             <a href="{% url 'csuite:dashboard' %}?tab=loans" class="text-xs font-medium text-slate-600 hover:text-slate-900">View Loans &rarr;</a>
         </div>
         <div class="overflow-x-auto">
-            <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
+            <table class="w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                         <th class="px-5 py-2.5">Facility / Lender</th>
@@ -62,14 +62,11 @@
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                    {% for row in l.medallion_lender_summaries %}
-                        <tr class="hover:bg-slate-50">
-                            <td class="px-5 py-2.5 font-medium text-slate-900">Medallion &middot; {{ row.lender }}</td>
-                            <td class="px-4 py-2.5 text-right text-slate-600">{{ row.count }}</td>
-                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
-                            <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.balance|floatformat:"2g" }}</td>
-                        </tr>
-                    {% endfor %}
+                    <tr class="bg-emerald-50/50">
+                        <td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-900">
+                            Operating Company Debt (Vehicle &amp; SBA)
+                        </td>
+                    </tr>
                     <tr class="hover:bg-slate-50">
                         <td class="px-5 py-2.5 font-medium text-slate-900">Vehicle Loans</td>
                         <td class="px-4 py-2.5 text-right text-slate-600">{{ l.vehicle_count }}</td>
@@ -82,10 +79,36 @@
                         <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ l.total_sba_monthly|floatformat:"2g" }}</td>
                         <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ l.total_sba_balance|floatformat:"2g" }}</td>
                     </tr>
+                    <tr class="bg-slate-50/80 font-semibold text-slate-900">
+                        <td class="px-5 py-2 text-xs">Operating Debt Subtotal</td>
+                        <td class="px-4 py-2 text-right text-xs">{{ l.operating_debt_count }}</td>
+                        <td class="px-4 py-2 text-right font-mono text-xs text-red-700">${{ l.operating_debt_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2 text-right font-mono text-xs">${{ l.operating_debt_balance|floatformat:"2g" }}</td>
+                    </tr>
+
+                    <tr class="bg-amber-50/60">
+                        <td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-900">
+                            Owner Personal Medallion Debt (Serviced via Distributions)
+                        </td>
+                    </tr>
+                    {% for row in l.medallion_lender_summaries %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-5 py-2.5 font-medium text-slate-900">Medallion &middot; {{ row.lender }}</td>
+                            <td class="px-4 py-2.5 text-right text-slate-600">{{ row.count }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ row.monthly_payment|floatformat:"2g" }}</td>
+                            <td class="px-5 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.balance|floatformat:"2g" }}</td>
+                        </tr>
+                    {% endfor %}
+                    <tr class="bg-slate-50/80 font-semibold text-slate-900">
+                        <td class="px-5 py-2 text-xs">Owner Medallion Debt Subtotal</td>
+                        <td class="px-4 py-2 text-right text-xs">{{ l.medallion_count }}</td>
+                        <td class="px-4 py-2 text-right font-mono text-xs text-red-700">${{ l.total_medallion_monthly|floatformat:"2g" }}</td>
+                        <td class="px-5 py-2 text-right font-mono text-xs">${{ l.total_medallion_balance|floatformat:"2g" }}</td>
+                    </tr>
                 </tbody>
-                <tfoot class="bg-slate-50 font-semibold text-slate-900 border-t border-slate-200">
+                <tfoot class="bg-slate-100 font-semibold text-slate-900 border-t border-slate-200">
                     <tr>
-                        <td class="px-5 py-2.5">Total Debt</td>
+                        <td class="px-5 py-2.5">Combined Debt Serviced</td>
                         <td class="px-4 py-2.5 text-right">{{ l.medallion_count|add:l.vehicle_count|add:l.sba_count }}</td>
                         <td class="px-4 py-2.5 text-right font-mono text-xs text-red-700">${{ l.total_debt_monthly|floatformat:"2g" }}</td>
                         <td class="px-5 py-2.5 text-right font-mono text-xs">${{ l.total_debt_balance|floatformat:"2g" }}</td>
@@ -141,10 +164,15 @@
 
         <div class="rounded-lg border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
             <span>Goal Band ({{ s.goal_low_pct|floatformat:0 }}%&ndash;{{ s.goal_high_pct|floatformat:0 }}%): <strong>${{ s.goal_low_income|floatformat:"0g" }}</strong> &ndash; <strong>${{ s.goal_high_income|floatformat:"0g" }}</strong></span>
-            <span>
+            <span class="flex flex-wrap items-center gap-3">
                 <a href="{% url 'csuite:dashboard' %}?tab=budget&category=Add+Backs" class="hover:underline">
                     Total Add-Backs ({{ snapshot.budget.add_backs_count }}): <strong>${{ snapshot.budget.add_backs_profit_add|floatformat:"2g" }}</strong>
                 </a>
+                {% if snapshot.budget.medallion_loan_over_base_profit_add != 0 %}
+                    <span>
+                        Owner Med Loans &gt; Base: <strong>${{ snapshot.budget.medallion_loan_over_base_profit_add|floatformat:"2g" }}</strong>
+                    </span>
+                {% endif %}
             </span>
         </div>
         {% if snapshot.budget.has_loan_pnl_variance %}

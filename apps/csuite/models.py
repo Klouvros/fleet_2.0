@@ -375,6 +375,8 @@ class RecurringLineItem(models.Model):
         ("Medallion Income", "Medallion Income"),
         ("Medallion Expense", "Medallion Expense"),
         ("Overhead", "Overhead"),
+        ("Operating Debt Service", "Operating Debt Service"),
+        ("Owner Medallion Loans", "Owner Medallion Loans"),
         ("Loans", "Loans"),
         ("Curb", "Curb"),
         ("Inventory", "Inventory"),
@@ -511,6 +513,11 @@ class WeeklyFinancialHistory(models.Model):
     medallion_expenses = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     overhead = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     loans = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    operating_loans = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    medallion_loans = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    medallion_loan_over_base_weekly = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True
+    )
     self_insurance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     insider_lease_payments = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     exec_distributions = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)

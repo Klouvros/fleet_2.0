@@ -33,16 +33,19 @@
         <!-- Sub-pills -->
         <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=medallion"
-               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'medallion' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Medallion Loans ({{ l.medallion_count }})
+               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'medallion' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                <span>Medallion Loans ({{ l.medallion_count }})</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if loan_sub == 'medallion' %}bg-amber-400/20 text-amber-200{% else %}bg-amber-100 text-amber-800{% endif %}">Owner Personal</span>
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=vehicle"
-               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'vehicle' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                Vehicle Loans ({{ l.vehicle_count }})
+               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'vehicle' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                <span>Vehicle Loans ({{ l.vehicle_count }})</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if loan_sub == 'vehicle' %}bg-emerald-400/20 text-emerald-200{% else %}bg-emerald-100 text-emerald-800{% endif %}">Operating</span>
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub=sba"
-               class="px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'sba' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
-                SBA Loans ({{ l.sba_count }})
+               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition {% if loan_sub == 'sba' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                <span>SBA Loans ({{ l.sba_count }})</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if loan_sub == 'sba' %}bg-emerald-400/20 text-emerald-200{% else %}bg-emerald-100 text-emerald-800{% endif %}">Operating</span>
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=loans&sub={{ loan_sub }}{% if lender_filter %}&lender={{ lender_filter|urlencode }}{% endif %}{% if not maturing_only %}&maturing=1{% endif %}"
                class="px-2.5 py-1 rounded-lg text-xs font-semibold border transition {% if maturing_only %}border-amber-500 bg-amber-100 text-amber-900{% else %}border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100{% endif %}">
@@ -83,6 +86,21 @@
                 Download CSV
             </a>
         </div>
+    </div>
+
+    <div class="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+        {% if loan_sub == 'medallion' %}
+            <span>
+                <strong class="text-amber-900">Owner Personal Debt:</strong> Medallion loans are executive owners&rsquo; personal debt serviced out of monthly medallion distributions. Only the market Base Lease Rate (${{ snapshot.summary.base_lease_rate_monthly|floatformat:"0g" }}/mo per active medallion) is charged to Operating Net Profit.
+            </span>
+        {% else %}
+            <span>
+                <strong class="text-emerald-900">Operating Debt Service:</strong> Vehicle &amp; SBA loans are QML operating liabilities deducted in both Free Cash Flow and Operating Net Profit.
+            </span>
+        {% endif %}
+        <span class="font-mono text-[11px] text-slate-700">
+            Op Debt: ${{ l.operating_debt_balance|floatformat:"0g" }} (${{ l.operating_debt_monthly|floatformat:"0g" }}/mo) &middot; Owner Med: ${{ l.total_medallion_balance|floatformat:"0g" }} (${{ l.total_medallion_monthly|floatformat:"0g" }}/mo)
+        </span>
     </div>
 
     <div class="overflow-x-auto">

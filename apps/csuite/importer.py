@@ -39,6 +39,7 @@ from apps.csuite.services import (
     is_add_back_category,
     is_fleet_liability_account,
     is_fleet_workers_comp_account,
+    is_operating_loan_line,
 )
 
 EXCEL_EPOCH = date(1899, 12, 30)
@@ -851,6 +852,16 @@ def _parse_recurring_expenses(
             known_lenders=known_lenders,
             description=description,
         )
+        if category.strip().lower() == "loans":
+            category = (
+                "Operating Debt Service"
+                if is_operating_loan_line(
+                    account=account,
+                    category=category,
+                    calc_mode=classified["calc_mode"],
+                )
+                else "Owner Medallion Loans"
+            )
         wb_cached_annuals[acct_lower] = _to_q2(_cell_val(cells, col_annual))
         sort_idx += 10
         parsed.append(

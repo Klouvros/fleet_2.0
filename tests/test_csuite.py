@@ -451,12 +451,15 @@ def test_run_rate_pnl_all_calc_modes_and_live_tif_toggle():
     assert by_acct["Payroll"]["annual"] == Decimal("-520000.00")
     assert by_acct["Executive Salary"]["annual"] == Decimal("-738400.00")
 
-    # Verify Net Profit formula: excess_cf - exec_dist - excess_lease - add_backs_annual
+    # Verify Net Profit formula: excess_cf - exec_dist - excess_lease - add_backs - medallion_loan_over_base
+    assert snap_static["budget"]["medallion_loan_base_lease_annual"] == Decimal("-7200.00")
+    assert snap_static["budget"]["medallion_loan_over_base_annual"] == Decimal("-4800.00")
     expected_np = (
         snap_static["summary"]["excess_cash_flow_yearly"]
         - snap_static["budget"]["exec_distributions_annual"]
         - snap_static["budget"]["excess_lease_annual"]
         - snap_static["budget"]["add_backs_annual"]
+        - snap_static["budget"]["medallion_loan_over_base_annual"]
     )
     assert snap_static["summary"]["current_net_profit"] == expected_np
 
@@ -2937,6 +2940,7 @@ def test_add_backs_math_parity_weekly_report_balance_and_discrepancy_fixes(
         - snap["budget"]["exec_distributions_annual"]
         - snap["budget"]["excess_lease_annual"]
         - snap["budget"]["add_backs_annual"]
+        - snap["budget"]["medallion_loan_over_base_annual"]
     )
     assert snap["summary"]["current_net_profit"] == expected_np
 
@@ -2992,10 +2996,16 @@ def test_add_backs_math_parity_weekly_report_balance_and_discrepancy_fixes(
 
     # Income + Expenses == Gross Income
     assert w["total_medallion_income"] + w["total_operating_expenses"] == w["gross_income"]
-    # Loan lines sum == Total Loans == week["loans"]
+    # Operating Debt Service + Owner Medallion Loans == Total Loans == week["loans"]
+    assert wr["has_loan_split"] is True
+    op_lines_sum = sum((r["total"] for r in wr["operating_loan_rows"][:-1]), Decimal("0.00"))
+    med_lines_sum = sum((r["total"] for r in wr["medallion_loan_rows"][:-1]), Decimal("0.00"))
+    assert op_lines_sum == wr["operating_loan_rows"][-1]["total"] == w["operating_loans"]
+    assert med_lines_sum == wr["medallion_loan_rows"][-1]["total"] == w["medallion_loans"]
     loan_lines_sum = sum((r["total"] for r in wr["loan_rows"][:-1]), Decimal("0.00"))
     total_loans_row = wr["loan_rows"][-1]["total"]
     assert loan_lines_sum == total_loans_row == w["loans"]
+    assert w["operating_loans"] + w["medallion_loans"] == w["loans"]
     # Gross Income + Total Loans + Total Other == Free Cash Flow
     other_lines_sum = sum((r["total"] for r in wr["other_rows"][:-2]), Decimal("0.00"))
     assert other_lines_sum == wr["other_rows"][-2]["total"] == w["total_other"]
@@ -3318,12 +3328,12 @@ def test_csuite_add_backs_no_double_count_no_repeated_rows_and_filtered_budget_t
     # Total Add Backs = -9,600 + (-36,000*52) + (-14,000*52) = -9,600 - 1,872,000 - 728,000 = -2,609,600.00
     assert snap["budget"]["add_backs_annual"] == Decimal("-2609600.00")
     assert snap["budget"]["add_backs_profit_add"] == Decimal("2609600.00")
-    # Net profit must equal sum of NON-add-back rows (no double add-back of Excess Medallion Lease!)
+    # Net profit must equal sum of NON-add-back rows minus non-operating medallion loans over base
     non_ab_sum = sum(
         (r["annual"] for r in snap["budget"]["rows"] if r["bucket"] != "add_backs"),
         Decimal("0.00"),
     )
-    assert snap["summary"]["current_net_profit"] == non_ab_sum
+    assert snap["summary"]["current_net_profit"] == non_ab_sum - snap["budget"]["medallion_loan_over_base_annual"]
 
     # Seed receipts + Curb settlements for W50 (ending 2026-12-13)
     with seeded_pos_mirror.cursor() as cur:
@@ -3379,6 +3389,7 @@ def test_csuite_add_backs_no_double_count_no_repeated_rows_and_filtered_budget_t
     assert "Executive Distributions" not in np_labels
     assert np_labels == [
         "Free Cash Flow",
+        "Owner Medallion Loans (Net of Base Lease)",
         "Add-Back: Excess Medallion Lease",
         "Add-Back: Executive Distributions",
         "Add-Back: Executive Payroll",
@@ -3498,6 +3509,268 @@ def test_csuite_add_backs_no_double_count_no_repeated_rows_and_filtered_budget_t
     )
     assert "caches=flushed" in cmd_out.getvalue()
     assert get_cache_version(CACHE_NS_CSUITE) > ver_before
+
+
+@pytest.mark.django_db
+def test_operating_debt_service_vs_personal_medallion_loans_economic_separation(client, seeded_pos_mirror, tmp_path):
+    """
+    Verify Option B economic differentiation in C-Suite Financials:
+    1. Vehicle + SBA loans = Operating Debt Service (100% deducted in FCF & Net Profit).
+    2. Medallion loans = Owner Personal Debt serviced from distributions:
+       - Active medallion w/ loan > $600/mo (-$1,000): Net Profit charges -$600/mo base lease.
+       - Active medallion w/ loan < $600/mo (-$300): Net Profit still charges -$600/mo base lease.
+       - Multiple loans on same active medallion count as 1 medallion ($600/mo base, not $1,200/mo).
+       - Departed medallion w/ open personal loan: 100% added back to Net Profit.
+    3. Zero false loan_pnl_variance regardless of category (Operating Debt Service / Loans / Medallion Expense).
+    4. Importer classifies workbook Loans into Operating Debt Service vs Owner Medallion Loans.
+    5. Summary, Loans, Weekly Report, Weekly P&L, Print, Email & CSV render split sections accurately.
+    """
+    cfg = CsuiteSettings.get_solo()
+    cfg.base_lease_rate_monthly = Decimal("600.00")
+    cfg.use_live_weekly_baselines = False
+    cfg.link_live_tif_forecast = False
+    cfg.save()
+
+    # 3 active medallions:
+    # - 1A01: dist=$1,400, 2 personal medallion loans totaling -$1,000/mo (-$700 + -$300)
+    # - 2B02: dist=$1,000, 1 personal medallion loan of -$300/mo (< $600 base)
+    # - 3C03: dist=$600, Public (no loan)
+    # Plus departed 9Z99: NOT in active distributions, 1 open personal medallion loan of -$500/mo
+    MedallionDistribution.objects.create(medallion_no="1A01", monthly_distribution=Decimal("1400.00"))
+    MedallionDistribution.objects.create(medallion_no="2B02", monthly_distribution=Decimal("1000.00"))
+    MedallionDistribution.objects.create(medallion_no="3C03", monthly_distribution=Decimal("600.00"))
+
+    MedallionOwnership.objects.create(medallion_no="1A01", owner="Billy M", shares=Decimal("1.0000"))
+    MedallionOwnership.objects.create(medallion_no="2B02", owner="Tony G", shares=Decimal("1.0000"))
+    MedallionOwnership.objects.create(medallion_no="3C03", owner="Public", shares=Decimal("1.0000"))
+
+    # Multiple loans on 1A01
+    MedallionLoan.objects.create(
+        medallion_no="1A01", lender="Alma Bank", loan_number="M1",
+        initial_note=Decimal("120000.00"), term_length=60, origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-700.00"), note_a_interest_rate=Decimal("0.04000"),
+    )
+    MedallionLoan.objects.create(
+        medallion_no="1A01", lender="Alma Bank", loan_number="M2",
+        initial_note=Decimal("50000.00"), term_length=60, origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-300.00"), note_a_interest_rate=Decimal("0.04000"),
+    )
+    # Loan < $600 base on 2B02
+    MedallionLoan.objects.create(
+        medallion_no="2B02", lender="Field Point", loan_number="M3",
+        initial_note=Decimal("40000.00"), term_length=60, origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-300.00"), note_a_interest_rate=Decimal("0.04000"),
+    )
+    # Departed medallion loan on 9Z99
+    MedallionLoan.objects.create(
+        medallion_no="9Z99", lender="Field Point", loan_number="M4",
+        initial_note=Decimal("80000.00"), term_length=60, origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-500.00"), note_a_interest_rate=Decimal("0.04000"),
+    )
+
+    # Operating loans: Vehicle ($1,000/mo via manual_payment_override) + SBA ($500/mo)
+    VehicleLoan.objects.create(
+        vin="5TDYRKEC000001A01", lender="Toyota Financial", loan_number="V1",
+        purchase_price=Decimal("50000.00"), loan_amount=Decimal("35000.00"),
+        term_length=36, origination_date=date(2025, 1, 1), interest_rate=Decimal("0.08750"),
+        manual_payment_override=Decimal("-1000.00"),
+    )
+    SbaLoan.objects.create(
+        company="QML SBA", lender="SBA", loan_number="SBA-OP-1",
+        note_a=Decimal("100000.00"), term_length=300, origination_date=date(2021, 1, 1),
+        monthly_payment=Decimal("-500.00"), interest_rate=Decimal("0.03000"),
+    )
+
+    # Run-Rate P&L lines
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Gross Lease", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_MONTHLY, monthly_amount=Decimal("10000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Vehicle Loans", category="Operating Debt Service",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_VEHICLE_LOANS,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=30, account="SBA Loan", category="Operating Debt Service",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_SBA_LOAN,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=40, account="Alma Bank", category="Owner Medallion Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER, linked_lender="Alma Bank",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=50, account="Field Point", category="Owner Medallion Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER, linked_lender="Field Point",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=60, account="Excess Lease", category="Excess Medallion Lease over Base",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=70, account="Base Lease", category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_BASE_LEASE,
+    )
+
+    as_of_wed = date(2026, 12, 16)
+    snap = compute_csuite_snapshot(as_of=as_of_wed)
+
+    # 1. Balance sheet debt split
+    loans = snap["loans"]
+    assert loans["operating_debt_count"] == 2
+    assert loans["operating_debt_monthly"] == Decimal("-1500.00")
+    assert loans["operating_debt_balance"] == loans["total_vehicle_balance"] + loans["total_sba_balance"]
+    assert loans["total_medallion_monthly"] == Decimal("-1800.00")
+    assert loans["total_debt_monthly"] == Decimal("-3300.00")
+
+    # 2. Zero false variance alert
+    b = snap["budget"]
+    assert b["has_loan_pnl_variance"] is False
+    assert b["operating_loans_annual"] == Decimal("-18000.00")
+    assert b["medallion_loans_annual"] == Decimal("-21600.00")
+    # 2 distinct loaned active medallions (1A01 + 2B02; 9Z99 departed) -> 2 * 600 * 12 = -$14,400 base lease
+    assert b["loaned_active_medallion_count"] == 2
+    assert b["medallion_loan_base_lease_annual"] == Decimal("-14400.00")
+    # Over base = -21,600 - (-14,400) = -$7,200 (added back to Net Profit)
+    assert b["medallion_loan_over_base_annual"] == Decimal("-7200.00")
+    assert b["medallion_loan_over_base_profit_add"] == Decimal("7200.00")
+
+    # 3. Verify exact economic Net Profit:
+    # Over Reg: 1A01 = 1400 + (-1000) = 400; 2B02 = 1000 + (-300) = 700; 3C03 = 600 - 600 = 0 -> Total = 1100/mo (-13,200/yr excess lease)
+    # Base Lease 3rd party: -600 (Public) + (-(3000 - 600 + (-1800)) - (-1100)) = -600 + (-600 + 1100) = -100/mo (-1,200/yr)
+    # Wait: base_lease_3rd_party (-$1,200) + medallion_loan_base_lease (-$14,400) = -$15,600/yr = -$1,300/mo!
+    # Check: 1A01 (-$600) + 2B02 (-$600) + 3C03 (-$600) ... wait 2B02 loan is -$300, over_reg is +$700 (which includes $300 loan shortfall vs base + $400 above $1000? No: $1000 - $300 = $700; remaining $300 in base_lease = $600 - $300 = +$300, wait: 1A01 puts $0 into base_lease_3rd_party, 2B02 puts -(1000 - 300) - (-700) = 0, wait:
+    # Total dist = 3000; public = 600; total_med_loan = -1800 (includes -500 departed!).
+    # So total_dist - public + total_med_loan = 2400 - 1800 = 600 -> -600 - (-1100) = +500 -> -600 + 500 = -100/mo (-1200/yr) because departed loan -$500/mo was inside total_med_loan!
+    # And medallion_loan_base_lease (-14,400) + base_lease (-1,200) = -15,600/yr (-1,300/mo = -600*3 + +500 departed!).
+    # Crucially: Gross Income ($120,000) - Operating Loans ($18,000) - Base Lease ($1,200) - Medallion Loan Base ($14,400) = $86,400!
+    assert snap["summary"]["excess_cash_flow_yearly"] == Decimal("66000.00")  # 120000 - 18000 - 21600 - 13200 - 1200
+    assert snap["summary"]["current_net_profit"] == Decimal("86400.00")
+
+    # Growth tab per-car identity still exact
+    g = snap["growth"]
+    assert abs((g["gross_income_per_car"] + g["running_costs_per_car"] + g["overhead_per_car"]) - g["net_income_per_car"]) <= Decimal("0.02")
+    assert abs((g["net_income_per_car"] + g["add_backs_per_car"]) - g["fcf_per_car"]) <= Decimal("0.02")
+
+    # Moving Vehicle Loans to Medallion Expense still keeps zero variance warning
+    veh_line = RecurringLineItem.objects.get(account="Vehicle Loans")
+    veh_line.category = "Medallion Expense"
+    veh_line.save()
+    snap_moved = compute_csuite_snapshot(as_of=as_of_wed)
+    assert snap_moved["budget"]["has_loan_pnl_variance"] is False
+    veh_line.category = "Operating Debt Service"
+    veh_line.save()
+
+    # 4. Seed W50 receipts & Curb for Weekly Report / Print / Email / CSV verification
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_summaries (
+                receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                payment_amount, cc_card_amount, medallion_lease_amount,
+                ez_pass_amount, ticket_amount, savings_amount
+            ) VALUES
+                (98001, '2026-12-10', '1A01', 'H1', 'D1', -1000.00, 2500.00, 900.00, 0.00, 0.00, 0.00),
+                (98002, '2026-12-11', '2B02', 'H2', 'D2', -1000.00, 2500.00, 900.00, 0.00, 0.00, 0.00);
+            """
+        )
+    seeded_pos_mirror.commit()
+    CurbSettlementDay.objects.create(
+        payment_id="P-OP-DEBT",
+        receipt_date=date(2026, 12, 8),
+        sub_total=Decimal("60000.00"),
+        processing_fees=Decimal("-1500.00"),
+        deductions=Decimal("-500.00"),
+        total=Decimal("58000.00"),
+        processing_rate=Decimal("-0.025000"),
+        source=CurbSettlementDay.Source.CURB_API,
+    )
+
+    wr = build_weekly_report_context(week_end=date(2026, 12, 13), as_of=as_of_wed, snapshot=snap)
+    assert wr["has_loan_split"] is True
+    assert [r["label"] for r in wr["operating_loan_rows"]] == [
+        "Vehicle Loans",
+        "SBA Loan",
+        "Total Operating Debt Service",
+    ]
+    assert [r["label"] for r in wr["medallion_loan_rows"]] == [
+        "Alma Bank",
+        "Field Point",
+        "Total Owner Medallion Loans",
+    ]
+    assert sum((r["total"] for r in wr["net_profit_rows"][:-1]), Decimal("0.00")) == wr["week"]["net_profit"]
+    assert "Owner Medallion Loans (Net of Base Lease)" in [r["label"] for r in wr["net_profit_rows"]]
+
+    # Lock W50 and verify persisted split fields on WeeklyFinancialHistory
+    lock_res = lock_week(date(2026, 12, 13), as_of=as_of_wed)
+    assert lock_res["locked"] is True
+    hist = WeeklyFinancialHistory.objects.get(week_end=date(2026, 12, 13))
+    assert hist.operating_loans == wr["week"]["operating_loans"]
+    assert hist.medallion_loans == wr["week"]["medallion_loans"]
+    assert hist.medallion_loan_over_base_weekly == wr["week"]["medallion_loan_over_base_weekly"]
+    assert hist.operating_loans + hist.medallion_loans == hist.loans
+
+    # UI views & CSV export
+    fin_ro = _make_user("cs_split_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    client.force_login(fin_ro)
+
+    sum_html = client.get(reverse("csuite:dashboard"), {"tab": "summary"}).content.decode("utf-8")
+    assert "Operating Company Debt (Vehicle &amp; SBA)" in sum_html
+    assert "Owner Personal Medallion Debt (Serviced via Distributions)" in sum_html
+
+    loans_html = client.get(reverse("csuite:dashboard"), {"tab": "loans", "sub": "medallion"}).content.decode("utf-8")
+    assert "Owner Personal" in loans_html
+    assert "Operating" in loans_html
+
+    wr_html = client.get(reverse("csuite:dashboard"), {"tab": "weekly_report", "week_end": "2026-12-13"}).content.decode("utf-8")
+    assert "Operating Debt Service" in wr_html
+    assert "Owner Personal Medallion Loans" in wr_html
+
+    print_html = client.get(reverse("csuite:weekly_report_print"), {"week_end": "2026-12-13"}).content.decode("utf-8")
+    assert "Operating Debt Service" in print_html
+    assert "Owner Personal Medallion Loans" in print_html
+
+    pkt_html = client.get(reverse("csuite:weekly_packet_print"), {"week_end": "2026-12-13"}).content.decode("utf-8")
+    assert "Operating Debt Service" in pkt_html
+    assert "Owner Personal Medallion Loans" in pkt_html
+
+    csv_resp = client.get(reverse("csuite:export_weekly_pnl"))
+    csv_lines = [line.split(",") for line in csv_resp.content.decode("utf-8").strip().splitlines()]
+    headers = csv_lines[0]
+    assert "Operating Debt Service" in headers
+    assert "Owner Medallion Loans" in headers
+    cf_idx = headers.index("Cash Flow")
+    w50_row = next(r for r in csv_lines[1:] if r[2] == "2026-12-13")
+    assert sum((Decimal(w50_row[i]) for i in range(4, cf_idx)), Decimal("0.00")) == Decimal(w50_row[cf_idx])
+
+    # 5. Workbook importer auto-splits Type='Loans' into Operating Debt Service vs Owner Medallion Loans
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            (
+                "Medallion_Loans",
+                [
+                    [("Medallion", None), ("Lender", None), ("Initial Note", None), ("Term Length", None), ("Monthly Payment", None)],
+                    [("1A01", None), ("Alma Bank", None), (100000, None), (60, None), (-1000, None)],
+                ],
+            ),
+            (
+                "Recurring_Expenses",
+                [
+                    [("Account", None), ("Type", None), ("Occurrence", None), ("Monthly", None), ("Annual", None)],
+                    [("Vehicle Loans", None), ("Loans", None), ("Monthly", None), (-500, None), (-6000, None)],
+                    [("SBA Loan", None), ("Loans", None), ("Monthly", None), (-400, None), (-4800, None)],
+                    [("Alma Bank", None), ("Loans", None), ("Monthly", None), (-1000, None), (-12000, None)],
+                ],
+            ),
+        ]
+    )
+    wb_path = tmp_path / "split_loans.xlsx"
+    wb_path.write_bytes(xlsx_bytes)
+    import_csuite_workbook(wb_path, dry_run=False)
+    assert RecurringLineItem.objects.get(account="Vehicle Loans").category == "Operating Debt Service"
+    assert RecurringLineItem.objects.get(account="SBA Loan").category == "Operating Debt Service"
+    assert RecurringLineItem.objects.get(account="Alma Bank").category == "Owner Medallion Loans"
+
 
 
 

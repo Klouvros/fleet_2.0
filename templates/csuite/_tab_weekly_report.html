@@ -127,7 +127,7 @@
                 <span class="text-xs text-slate-500">{{ w.week_start|date:"M j" }} &ndash; {{ w.week_end|date:"M j, Y" }}</span>
             </div>
             <div class="overflow-x-auto">
-                <table data-client-sort="true" class="w-full divide-y divide-slate-200 text-sm">
+                <table class="w-full divide-y divide-slate-200 text-sm">
                     <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
                             <th class="px-5 py-2.5">Line Item</th>
@@ -157,18 +157,40 @@
                             </tr>
                         {% endfor %}
 
-                        <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Loans</td></tr>
-                        {% if wr.loans_breakdown_archived %}
-                            <tr class="bg-slate-50/40"><td colspan="4" class="px-5 py-1.5 text-xs italic text-slate-500">Archived workbook week &mdash; per-lender breakdown not captured</td></tr>
+                        {% if wr.has_loan_split %}
+                            <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Operating Debt Service</td></tr>
+                            {% for row in wr.operating_loan_rows %}
+                                <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                    <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                    <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                                </tr>
+                            {% endfor %}
+
+                            <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Owner Personal Medallion Loans</td></tr>
+                            {% for row in wr.medallion_loan_rows %}
+                                <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                    <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                    <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                                </tr>
+                            {% endfor %}
+                        {% else %}
+                            <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Loans</td></tr>
+                            {% if wr.loans_breakdown_archived %}
+                                <tr class="bg-slate-50/40"><td colspan="4" class="px-5 py-1.5 text-xs italic text-slate-500">Archived workbook week &mdash; per-lender breakdown not captured</td></tr>
+                            {% endif %}
+                            {% for row in wr.loan_rows %}
+                                <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
+                                    <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                                    <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
+                                    <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
+                                </tr>
+                            {% endfor %}
                         {% endif %}
-                        {% for row in wr.loan_rows %}
-                            <tr class="{% if row.is_subtotal %}bg-slate-50 font-semibold{% endif %}">
-                                <td class="px-5 py-2 text-slate-900">{{ row.label }}</td>
-                                <td class="px-4 py-2 text-right font-mono text-xs {% if row.total < 0 %}text-red-700{% else %}text-slate-900{% endif %}">${{ row.total|floatformat:"2g" }}</td>
-                                <td class="px-4 py-2 text-right font-mono text-xs text-slate-600">${{ row.per_med|floatformat:"2g" }}</td>
-                                <td class="px-5 py-2 text-right font-mono text-xs text-slate-600">{{ row.pct|floatformat:2 }}%</td>
-                            </tr>
-                        {% endfor %}
 
                         <tr class="bg-slate-50/70"><td colspan="4" class="px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">Other &amp; Free Cash Flow</td></tr>
                         {% for row in wr.other_rows %}

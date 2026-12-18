@@ -102,15 +102,37 @@
                                     </tr>
                                 {% endfor %}
 
-                                <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Loans</td></tr>
-                                {% for row in wr.loan_rows %}
-                                    <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
-                                        <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
-                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
-                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
-                                        <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
-                                    </tr>
-                                {% endfor %}
+                                {% if wr.has_loan_split %}
+                                    <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Operating Debt Service</td></tr>
+                                    {% for row in wr.operating_loan_rows %}
+                                        <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                            <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                        </tr>
+                                    {% endfor %}
+
+                                    <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Owner Personal Medallion Loans</td></tr>
+                                    {% for row in wr.medallion_loan_rows %}
+                                        <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                            <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                        </tr>
+                                    {% endfor %}
+                                {% else %}
+                                    <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Loans</td></tr>
+                                    {% for row in wr.loan_rows %}
+                                        <tr style="{% if row.is_subtotal %}background:#f8fafc;font-weight:700;{% endif %}">
+                                            <td style="padding:5px 8px;border-bottom:1px solid #e2e8f0;">{{ row.label }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:{% if row.total < 0 %}#b91c1c{% else %}#0f172a{% endif %};">${{ row.total|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">${{ row.per_med|floatformat:"2g" }}</td>
+                                            <td align="right" style="padding:5px 8px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#475569;">{{ row.pct|floatformat:2 }}%</td>
+                                        </tr>
+                                    {% endfor %}
+                                {% endif %}
 
                                 <tr><td colspan="4" style="padding:5px 8px;background:#e2e8f0;font-size:10px;font-weight:700;text-transform:uppercase;color:#334155;">Other &amp; Free Cash Flow</td></tr>
                                 {% for row in wr.other_rows %}

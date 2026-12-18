@@ -301,7 +301,7 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
 
     def _bucket(r: dict) -> str:
         return r.get("bucket") or classify_budget_bucket(
-            r.get("category", ""), r.get("calc_mode", "")
+            r.get("category", ""), r.get("calc_mode", ""), r.get("account", "")
         )
 
     other_income_annual = sum(
@@ -316,19 +316,46 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
         (r["annual"] for r in budget_rows if _bucket(r) == "overhead"),
         ZERO,
     )
-    loans_annual = sum(
-        (r["annual"] for r in budget_rows if _bucket(r) == "loans"),
+    operating_loans_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "operating_loans"),
         ZERO,
     )
-    loans_weekly = _q2(loans_annual / FIFTY_TWO)
-    loans_breakdown = _reconcile_weekly_breakdown(
+    operating_loans_weekly = _q2(operating_loans_annual / FIFTY_TWO)
+    operating_loans_breakdown = _reconcile_weekly_breakdown(
         [
-            {"label": r["account"], "weekly_payment": _q2(r["annual"] / FIFTY_TWO)}
+            {
+                "label": r["account"],
+                "weekly_payment": _q2(r["annual"] / FIFTY_TWO),
+                "loan_group": "operating",
+            }
             for r in budget_rows
-            if _bucket(r) == "loans"
+            if _bucket(r) == "operating_loans"
         ],
         "weekly_payment",
-        loans_weekly,
+        operating_loans_weekly,
+    )
+    medallion_loans_annual = sum(
+        (r["annual"] for r in budget_rows if _bucket(r) == "medallion_loans"),
+        ZERO,
+    )
+    medallion_loans_weekly = _q2(medallion_loans_annual / FIFTY_TWO)
+    medallion_loans_breakdown = _reconcile_weekly_breakdown(
+        [
+            {
+                "label": r["account"],
+                "weekly_payment": _q2(r["annual"] / FIFTY_TWO),
+                "loan_group": "medallion",
+            }
+            for r in budget_rows
+            if _bucket(r) == "medallion_loans"
+        ],
+        "weekly_payment",
+        medallion_loans_weekly,
+    )
+    loans_weekly = _q2(operating_loans_weekly + medallion_loans_weekly)
+    loans_breakdown = operating_loans_breakdown + medallion_loans_breakdown
+    medallion_loan_over_base_weekly = _q2(
+        snapshot["budget"].get("medallion_loan_over_base_annual", ZERO) / FIFTY_TWO
     )
     self_insurance_annual = sum(
         (r["annual"] for r in budget_rows if _bucket(r) == "self_insurance"),
@@ -356,8 +383,13 @@ def _extract_run_rate_weekly_lines(snapshot: dict) -> dict:
         "other_income_weekly": _q2(other_income_annual / FIFTY_TWO),
         "medallion_expenses_weekly": _q2(medallion_expenses_annual / FIFTY_TWO),
         "overhead_weekly": _q2(overhead_annual / FIFTY_TWO),
+        "operating_loans_weekly": operating_loans_weekly,
+        "operating_loans_breakdown": operating_loans_breakdown,
+        "medallion_loans_weekly": medallion_loans_weekly,
+        "medallion_loans_breakdown": medallion_loans_breakdown,
         "loans_weekly": loans_weekly,
         "loans_breakdown": loans_breakdown,
+        "medallion_loan_over_base_weekly": medallion_loan_over_base_weekly,
         "self_insurance_weekly": _q2(self_insurance_annual / FIFTY_TWO),
         "insider_lease_weekly": _q2(insider_lease_annual / FIFTY_TWO),
         "exec_distributions_weekly": _q2(exec_distributions_annual / FIFTY_TWO),
@@ -440,6 +472,19 @@ def _compute_weekly_rows_core(
             medallion_expenses = _q2(hist.medallion_expenses)
             overhead = _q2(hist.overhead)
             loans = _q2(hist.loans)
+            if hist.operating_loans is not None or hist.medallion_loans is not None:
+                operating_loans = _q2(hist.operating_loans or ZERO)
+                medallion_loans = _q2(hist.medallion_loans or ZERO)
+                has_loan_split = True
+            else:
+                operating_loans = ZERO
+                medallion_loans = loans
+                has_loan_split = False
+            medallion_loan_over_base_wk = (
+                _q2(hist.medallion_loan_over_base_weekly)
+                if hist.medallion_loan_over_base_weekly is not None
+                else ZERO
+            )
             self_insurance = _q2(hist.self_insurance)
             insider_lease = _q2(hist.insider_lease_payments)
             cash_flow = _q2(hist.cash_flow)
@@ -525,7 +570,11 @@ def _compute_weekly_rows_core(
             other_income = run_rate_weekly["other_income_weekly"]
             medallion_expenses = run_rate_weekly["medallion_expenses_weekly"]
             overhead = run_rate_weekly["overhead_weekly"]
-            loans = run_rate_weekly["loans_weekly"]
+            operating_loans = run_rate_weekly["operating_loans_weekly"]
+            medallion_loans = run_rate_weekly["medallion_loans_weekly"]
+            loans = _q2(operating_loans + medallion_loans)
+            has_loan_split = True
+            medallion_loan_over_base_wk = run_rate_weekly["medallion_loan_over_base_weekly"]
             self_insurance = run_rate_weekly["self_insurance_weekly"]
             insider_lease = run_rate_weekly["insider_lease_weekly"]
             exec_dist = run_rate_weekly["exec_distributions_weekly"]
@@ -592,6 +641,19 @@ def _compute_weekly_rows_core(
             medallion_expenses = _q2(hist.medallion_expenses)
             overhead = _q2(hist.overhead)
             loans = _q2(hist.loans)
+            if hist.operating_loans is not None or hist.medallion_loans is not None:
+                operating_loans = _q2(hist.operating_loans or ZERO)
+                medallion_loans = _q2(hist.medallion_loans or ZERO)
+                has_loan_split = True
+            else:
+                operating_loans = ZERO
+                medallion_loans = loans
+                has_loan_split = False
+            medallion_loan_over_base_wk = (
+                _q2(hist.medallion_loan_over_base_weekly)
+                if hist.medallion_loan_over_base_weekly is not None
+                else ZERO
+            )
             self_insurance = _q2(hist.self_insurance)
             insider_lease = _q2(hist.insider_lease_payments)
             cash_flow = _q2(hist.cash_flow)
@@ -650,7 +712,13 @@ def _compute_weekly_rows_core(
         add_backs_profit_add = (
             _q2(-add_backs_wk) if has_add_backs_snapshot else legacy_exec_payroll_wk
         )
-        net_profit = _q2(cash_flow - insider_lease - exec_dist + add_backs_profit_add)
+        net_profit = _q2(
+            cash_flow
+            - insider_lease
+            - exec_dist
+            + add_backs_profit_add
+            - medallion_loan_over_base_wk
+        )
         ez_pass_and_tickets = _q2(ez_pass + tickets)
 
         cc_per_med = _q4(total_curb / Decimal(meds_paid)) if meds_paid > 0 else ZERO
@@ -720,6 +788,10 @@ def _compute_weekly_rows_core(
             "total_operating_expenses": total_operating_expenses,
             "gross_income": gross_income,
             "loans": loans,
+            "operating_loans": operating_loans,
+            "medallion_loans": medallion_loans,
+            "has_loan_split": has_loan_split,
+            "medallion_loan_over_base_weekly": medallion_loan_over_base_wk,
             "self_insurance": self_insurance,
             "insider_lease_payments": insider_lease,
             "exec_distributions": exec_dist,
@@ -845,7 +917,7 @@ def build_weekly_series(
     Build the complete weekly P&L series (ARCHIVE + LIVE) plus year selector metadata.
     Version-cached for 600s in namespace `csuite`.
     """
-    from apps.csuite.services import compute_csuite_snapshot
+    from apps.csuite.services import compute_csuite_snapshot, is_operating_loan_line
 
     today = as_of or eastern_today()
 
@@ -916,6 +988,14 @@ def _build_report_snapshot_payload(
 ) -> dict:
     """Build compact JSON-serializable Weekly Report snapshot payload for a locked week."""
     rr = run_rate_weekly if run_rate_weekly is not None else _extract_run_rate_weekly_lines(snap)
+    operating_loan_breakdown: list[dict] = [
+        {"label": item["label"], "weekly_payment": str(item["weekly_payment"])}
+        for item in rr["operating_loans_breakdown"]
+    ]
+    medallion_loan_breakdown: list[dict] = [
+        {"label": item["label"], "weekly_payment": str(item["weekly_payment"])}
+        for item in rr["medallion_loans_breakdown"]
+    ]
     loan_breakdown: list[dict] = [
         {"label": item["label"], "weekly_payment": str(item["weekly_payment"])}
         for item in rr["loans_breakdown"]
@@ -932,7 +1012,10 @@ def _build_report_snapshot_payload(
     gross_yr = Decimal(snap["summary"]["gross_income_yearly"])
 
     return {
+        "operating_loan_breakdown": operating_loan_breakdown,
+        "medallion_loan_breakdown": medallion_loan_breakdown,
         "loan_breakdown": loan_breakdown,
+        "medallion_loan_over_base_weekly": str(_q2(week_row.get("medallion_loan_over_base_weekly", ZERO))),
         "add_backs_breakdown": add_backs_breakdown,
         "growth_panel": {
             "medallions_1_year_ago": meds_1yr,
@@ -1019,7 +1102,7 @@ def build_weekly_report_context(
     Build the Executive Weekly Report (`WeeklyInfo2` replacement) for a chosen week.
     Locked weeks read strictly from frozen `WeeklyFinancialHistory` + `report_snapshot_json`.
     """
-    from apps.csuite.services import compute_csuite_snapshot
+    from apps.csuite.services import compute_csuite_snapshot, is_operating_loan_line
 
     today = as_of or eastern_today()
     snap = snapshot or compute_csuite_snapshot(as_of=today)
@@ -1068,27 +1151,68 @@ def build_weekly_report_context(
         _pnl_row("Gross Income", week["gross_income"], is_subtotal=True, is_highlight=True),
     ]
 
-    loan_rows = []
+    operating_loan_rows: list[dict] = []
+    medallion_loan_rows: list[dict] = []
+    loan_rows: list[dict] = []
     loans_breakdown_archived = False
+    has_loan_split = False
     snap_json = week.get("report_snapshot_json") or {}
     run_rate_wk = None if week["is_locked"] else _extract_run_rate_weekly_lines(snap)
 
+    op_items: list[dict] = []
+    med_items: list[dict] = []
     if week["is_locked"]:
-        frozen_loans = snap_json.get("loan_breakdown") or []
-        if frozen_loans:
-            for item in frozen_loans:
-                loan_rows.append(_pnl_row(item["label"], _q2(item["weekly_payment"])))
+        if (
+            "operating_loan_breakdown" in snap_json
+            or "medallion_loan_breakdown" in snap_json
+        ):
+            op_items = list(snap_json.get("operating_loan_breakdown") or [])
+            med_items = list(snap_json.get("medallion_loan_breakdown") or [])
+            has_loan_split = True
+        elif snap_json.get("loan_breakdown"):
+            for item in snap_json.get("loan_breakdown") or []:
+                if is_operating_loan_line(account=item.get("label", ""), category="Loans"):
+                    op_items.append(item)
+                else:
+                    med_items.append(item)
+            has_loan_split = True
         else:
             loans_breakdown_archived = True
+            has_loan_split = False
+    else:
+        rr_op = run_rate_wk["operating_loans_breakdown"]
+        rr_med = run_rate_wk["medallion_loans_breakdown"]
+        rr_loans_sum = _q2(
+            sum((item["weekly_payment"] for item in rr_op), ZERO)
+            + sum((item["weekly_payment"] for item in rr_med), ZERO)
+        )
+        if week["source"] == "ARCHIVE" and not week["has_loan_split"] and rr_loans_sum != week["loans"]:
+            loans_breakdown_archived = True
+            has_loan_split = False
+        else:
+            op_items = rr_op
+            med_items = rr_med
+            has_loan_split = True
+
+    if has_loan_split:
+        for item in op_items:
+            operating_loan_rows.append(_pnl_row(item["label"], _q2(item["weekly_payment"])))
+        op_total = _q2(sum((r["total"] for r in operating_loan_rows), ZERO))
+        operating_loan_rows.append(
+            _pnl_row("Total Operating Debt Service", op_total, is_subtotal=True)
+        )
+
+        for item in med_items:
+            medallion_loan_rows.append(_pnl_row(item["label"], _q2(item["weekly_payment"])))
+        med_total = _q2(sum((r["total"] for r in medallion_loan_rows), ZERO))
+        medallion_loan_rows.append(
+            _pnl_row("Total Owner Medallion Loans", med_total, is_subtotal=True)
+        )
+
+        for item in op_items + med_items:
+            loan_rows.append(_pnl_row(item["label"], _q2(item["weekly_payment"])))
         loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
     else:
-        rr_loans = run_rate_wk["loans_breakdown"]
-        rr_loans_sum = _q2(sum((item["weekly_payment"] for item in rr_loans), ZERO))
-        if week["source"] == "ARCHIVE" and rr_loans_sum != week["loans"]:
-            loans_breakdown_archived = True
-        elif rr_loans:
-            for item in rr_loans:
-                loan_rows.append(_pnl_row(item["label"], item["weekly_payment"]))
         loan_rows.append(_pnl_row("Total Loans", week["loans"], is_subtotal=True))
 
     frozen_add_backs = snap_json.get("add_backs_breakdown") or []
@@ -1138,6 +1262,14 @@ def build_weekly_report_context(
     if week["insider_lease_payments"] != ZERO:
         net_profit_rows.append(
             _pnl_row("Insider Lease Payments", _q2(-week["insider_lease_payments"]))
+        )
+    med_loan_over_base_wk = week.get("medallion_loan_over_base_weekly", ZERO)
+    if med_loan_over_base_wk != ZERO:
+        net_profit_rows.append(
+            _pnl_row(
+                "Owner Medallion Loans (Net of Base Lease)",
+                _q2(-med_loan_over_base_wk),
+            )
         )
     if week["exec_distributions"] != ZERO:
         net_profit_rows.append(
@@ -1254,6 +1386,9 @@ def build_weekly_report_context(
         "available_weeks": available_weeks,
         "income_rows": income_rows,
         "expense_rows": expense_rows,
+        "operating_loan_rows": operating_loan_rows,
+        "medallion_loan_rows": medallion_loan_rows,
+        "has_loan_split": has_loan_split,
         "loan_rows": loan_rows,
         "loans_breakdown_archived": loans_breakdown_archived,
         "other_rows": other_rows,
@@ -1276,7 +1411,7 @@ def build_driver_health_context(
     Build the Driver Financial Health waterfall (`DriverWeeklyInfo` replacement)
     plus a 6-week trailing trend table.
     """
-    from apps.csuite.services import compute_csuite_snapshot
+    from apps.csuite.services import compute_csuite_snapshot, is_operating_loan_line
 
     today = as_of or eastern_today()
     snap = snapshot or compute_csuite_snapshot(as_of=today)
@@ -1514,7 +1649,7 @@ def compute_per_medallion_weekly_pnl(
     compute live from `PosReceiptSummary` joined with `VehicleLoan`, `MedallionDistribution`,
     `MedallionOwnership`, and weekly CC processing rate.
     """
-    from apps.csuite.services import compute_csuite_snapshot
+    from apps.csuite.services import compute_csuite_snapshot, is_operating_loan_line
 
     today = as_of or eastern_today()
 
@@ -1664,7 +1799,7 @@ def lock_week(
     Freeze a completed week (`week_end < eastern_today()`) into `WeeklyFinancialHistory`
     (`source=SNAPSHOT`, `is_locked=True`) and `WeeklyMedallionPnlSnapshot`.
     """
-    from apps.csuite.services import compute_csuite_snapshot
+    from apps.csuite.services import compute_csuite_snapshot, is_operating_loan_line
 
     today = as_of or eastern_today()
     if week_end >= today:
@@ -1732,6 +1867,9 @@ def lock_week(
                 "medallion_expenses": row["medallion_expenses"],
                 "overhead": row["overhead"],
                 "loans": row["loans"],
+                "operating_loans": row["operating_loans"],
+                "medallion_loans": row["medallion_loans"],
+                "medallion_loan_over_base_weekly": row["medallion_loan_over_base_weekly"],
                 "self_insurance": row["self_insurance"],
                 "insider_lease_payments": row["insider_lease_payments"],
                 "exec_distributions": row["exec_distributions"],

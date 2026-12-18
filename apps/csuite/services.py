@@ -95,7 +95,26 @@ def is_add_back_category(category: str) -> bool:
     return norm in ("addback", "addbacks")
 
 
-def classify_budget_bucket(category: str, calc_mode: str = "") -> str:
+def is_operating_loan_line(account: str = "", category: str = "", calc_mode: str = "") -> bool:
+    """
+    Return True when a loan line represents QML operating debt service (Vehicle Loans or SBA Loans)
+    rather than executive owners' personal Medallion Loans.
+    """
+    cat_norm = re.sub(r"\s+", " ", (category or "").strip().lower())
+    if cat_norm in ("operating debt service", "operating loans", "operating debt"):
+        return True
+    if calc_mode in (
+        RecurringLineItem.CalcMode.LINKED_VEHICLE_LOANS,
+        RecurringLineItem.CalcMode.LINKED_SBA_LOAN,
+    ):
+        return True
+    if cat_norm == "loans":
+        acct_low = (account or "").strip().lower()
+        return any(kw in acct_low for kw in ("vehicle loan", "car loan", "sba"))
+    return False
+
+
+def classify_budget_bucket(category: str, calc_mode: str = "", account: str = "") -> str:
     """
     Assign each RecurringLineItem to a single, mutually-exclusive P&L bucket.
     `Add Backs` always takes precedence over `calc_mode` so moved lines can never be double-counted.
@@ -114,8 +133,16 @@ def classify_budget_bucket(category: str, calc_mode: str = "") -> str:
         return "excess_lease"
     if cat_norm in ("self insurance claims", "self insurance"):
         return "self_insurance"
+    if cat_norm in ("operating debt service", "operating loans", "operating debt"):
+        return "operating_loans"
+    if cat_norm in ("owner medallion loans", "medallion loans", "personal medallion loans"):
+        return "medallion_loans"
     if cat_norm == "loans":
-        return "loans"
+        return (
+            "operating_loans"
+            if is_operating_loan_line(account=account, category=category, calc_mode=calc_mode)
+            else "medallion_loans"
+        )
     if cat_norm == "overhead":
         return "overhead"
     if cat_norm in ("medallion expense", "medallion expenses"):
@@ -588,6 +615,10 @@ def _compute_csuite_snapshot_uncached(
     total_sba_loan_balance = _q2(total_sba_loan_balance_raw)
     total_sba_loan_monthly = _q2(sum((r["monthly_payment"] for r in sba_loan_rows), ZERO))
 
+    operating_debt_balance = _q2(total_veh_loan_balance_raw + total_sba_loan_balance_raw)
+    operating_debt_monthly = _q2(total_veh_loan_monthly_raw + total_sba_loan_monthly)
+    operating_debt_count = len(veh_loan_rows) + len(sba_loan_rows)
+
     total_debt_balance = _q2(
         total_med_loan_balance_raw + total_veh_loan_balance_raw + total_sba_loan_balance_raw
     )
@@ -640,6 +671,7 @@ def _compute_csuite_snapshot_uncached(
         dist_by_med[dist.medallion_no] = row
 
     current_cars = len(dist_rows)
+    loaned_active_medallion_count = sum(1 for r in dist_rows if r["loan_payment"] != ZERO)
     total_dist_monthly = _q2(sum((r["monthly_distribution"] for r in dist_rows), ZERO))
     total_over_reg_monthly = _q2(sum((r["over_reg"] for r in dist_rows), ZERO))
 
@@ -1031,7 +1063,7 @@ def _compute_csuite_snapshot_uncached(
 
     category_totals: dict[str, Decimal] = defaultdict(lambda: ZERO)
     for row in budget_rows:
-        row["bucket"] = classify_budget_bucket(row["category"], row["calc_mode"])
+        row["bucket"] = classify_budget_bucket(row["category"], row["calc_mode"], row["account"])
         row["pct_of_gross"] = (
             _q2((row["annual"] / gross_income_yearly) * HUNDRED)
             if gross_income_yearly > ZERO
@@ -1054,11 +1086,45 @@ def _compute_csuite_snapshot_uncached(
     add_back_rows = [r for r in budget_rows if r["bucket"] == "add_backs"]
     add_backs_annual = _q2(sum((r["annual"] for r in add_back_rows), ZERO))
     add_backs_profit_add = _q2(-add_backs_annual)
-    loans_category_annual = _q2(
-        sum((r["annual"] for r in budget_rows if r["bucket"] == "loans"), ZERO)
+    operating_loans_annual = _q2(
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "operating_loans"), ZERO)
+    )
+    medallion_loans_annual = _q2(
+        sum((r["annual"] for r in budget_rows if r["bucket"] == "medallion_loans"), ZERO)
+    )
+    loans_category_annual = _q2(operating_loans_annual + medallion_loans_annual)
+    matched_loan_lines_annual = _q2(
+        sum(
+            (
+                r["annual"]
+                for r in budget_rows
+                if r["bucket"] in ("operating_loans", "medallion_loans")
+                or r["calc_mode"]
+                in (
+                    RecurringLineItem.CalcMode.LINKED_VEHICLE_LOANS,
+                    RecurringLineItem.CalcMode.LINKED_SBA_LOAN,
+                    RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER,
+                )
+            ),
+            ZERO,
+        )
     )
     loans_live_annual = _q2(total_debt_monthly * TWELVE)
-    loan_pnl_variance_annual = _q2(loans_category_annual - loans_live_annual)
+    loan_pnl_variance_annual = _q2(matched_loan_lines_annual - loans_live_annual)
+
+    # Economic separation: charge only Base Lease ($600/mo) per mortgaged active medallion
+    # to Operating Net Profit; any excess personal Medallion Loan payment is added back.
+    if medallion_loans_annual != ZERO:
+        medallion_loan_base_lease_annual = _q2(
+            -(Decimal(loaned_active_medallion_count) * base_lease * TWELVE)
+        )
+        medallion_loan_over_base_annual = _q2(
+            medallion_loans_annual - medallion_loan_base_lease_annual
+        )
+    else:
+        medallion_loan_base_lease_annual = ZERO
+        medallion_loan_over_base_annual = ZERO
+    medallion_loan_over_base_profit_add = _q2(-medallion_loan_over_base_annual)
 
     # ------------------------------------------------------------------
     # 5. Executive Summary & Per-Medallion Health
@@ -1068,6 +1134,7 @@ def _compute_csuite_snapshot_uncached(
         - exec_distributions_annual
         - excess_lease_annual
         - add_backs_annual
+        - medallion_loan_over_base_annual
     )
     current_margin_pct = (
         _q2((current_net_profit / gross_income_yearly) * HUNDRED)
@@ -1083,7 +1150,10 @@ def _compute_csuite_snapshot_uncached(
     goal_avg_income = _q2(gross_income_yearly * (goal_avg_pct / HUNDRED))
 
     total_add_backs_outflow_yearly = _q2(
-        exec_distributions_annual + excess_lease_annual + add_backs_annual
+        exec_distributions_annual
+        + excess_lease_annual
+        + add_backs_annual
+        + medallion_loan_over_base_annual
     )
     gross_income_per_car = (
         _q2(gross_income_yearly / Decimal(current_cars)) if current_cars > 0 else ZERO
@@ -1154,6 +1224,9 @@ def _compute_csuite_snapshot_uncached(
             "total_vehicle_monthly": total_veh_loan_monthly,
             "total_sba_balance": total_sba_loan_balance,
             "total_sba_monthly": total_sba_loan_monthly,
+            "operating_debt_count": operating_debt_count,
+            "operating_debt_balance": operating_debt_balance,
+            "operating_debt_monthly": operating_debt_monthly,
             "total_debt_balance": total_debt_balance,
             "total_debt_monthly": total_debt_monthly,
         },
@@ -1214,6 +1287,13 @@ def _compute_csuite_snapshot_uncached(
             "add_backs_annual": add_backs_annual,
             "add_backs_profit_add": add_backs_profit_add,
             "add_backs_count": len(add_back_rows),
+            "operating_loans_annual": operating_loans_annual,
+            "medallion_loans_annual": medallion_loans_annual,
+            "loans_category_annual": loans_category_annual,
+            "loaned_active_medallion_count": loaned_active_medallion_count,
+            "medallion_loan_base_lease_annual": medallion_loan_base_lease_annual,
+            "medallion_loan_over_base_annual": medallion_loan_over_base_annual,
+            "medallion_loan_over_base_profit_add": medallion_loan_over_base_profit_add,
             "loan_pnl_variance_annual": loan_pnl_variance_annual,
             "has_loan_pnl_variance": abs(loan_pnl_variance_annual) > Decimal("1.00"),
             "live_tif_annual": live_tif_annual,

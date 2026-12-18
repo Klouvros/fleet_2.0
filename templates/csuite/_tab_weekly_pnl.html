@@ -78,7 +78,8 @@
                         {% sort_th "Reimb" "reimb" align="right" th_class="px-3 py-2.5 text-right" %}
                         {% sort_th "EZ/Tix" "ez_tix" align="right" th_class="px-3 py-2.5 text-right" %}
                         <th class="px-3 py-2.5 text-right">Med Exp + Ovh</th>
-                        <th class="px-3 py-2.5 text-right">Loans</th>
+                        <th class="px-3 py-2.5 text-right">Op Debt</th>
+                        <th class="px-3 py-2.5 text-right">Med Loans</th>
                         {% sort_th "Cash Flow" "cash_flow" align="right" th_class="px-3 py-2.5 text-right" %}
                         {% sort_th "Net Profit" "net_profit" align="right" th_class="px-3 py-2.5 text-right" %}
                         {% sort_th "Meds" "meds" align="right" th_class="px-3 py-2.5 text-right" %}
@@ -134,7 +135,12 @@
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.reimbursements|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.ez_pass_and_tickets|floatformat:"0g" }}</td>
                             <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.total_operating_expenses|floatformat:"0g" }}</td>
-                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ r.loans|floatformat:"0g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">
+                                {% if r.has_loan_split %}${{ r.operating_loans|floatformat:"0g" }}{% else %}<span class="text-slate-400" title="Archived combined loans">&mdash;</span>{% endif %}
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">
+                                {% if r.has_loan_split %}${{ r.medallion_loans|floatformat:"0g" }}{% else %}<span title="Archived combined loans">${{ r.loans|floatformat:"0g" }}</span>{% endif %}
+                            </td>
                             <td class="px-3 py-2 text-right font-mono font-semibold {% if r.cash_flow >= 0 %}text-emerald-700{% else %}text-red-700{% endif %}">
                                 ${{ r.cash_flow|floatformat:"0g" }}
                             </td>
@@ -150,7 +156,7 @@
                         </tr>
                     {% empty %}
                         <tr>
-                            <td colspan="14" class="px-5 py-8 text-center text-slate-500">
+                            <td colspan="15" class="px-5 py-8 text-center text-slate-500">
                                 No weekly P&amp;L history yet. Import the C-Suite workbook or sync Bekman's receipt summaries.
                             </td>
                         </tr>

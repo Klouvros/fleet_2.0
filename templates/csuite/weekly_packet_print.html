@@ -119,15 +119,36 @@
                         <td class="num">{{ row.pct|floatformat:2 }}%</td>
                     </tr>
                 {% endfor %}
-                <tr class="sec-hdr"><td colspan="4">Loans</td></tr>
-                {% for row in wr.loan_rows %}
-                    <tr class="{% if row.is_subtotal %}subtotal{% endif %}">
-                        <td>{{ row.label }}</td>
-                        <td class="num {% if row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
-                        <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
-                        <td class="num">{{ row.pct|floatformat:2 }}%</td>
-                    </tr>
-                {% endfor %}
+                {% if wr.has_loan_split %}
+                    <tr class="sec-hdr"><td colspan="4">Operating Debt Service</td></tr>
+                    {% for row in wr.operating_loan_rows %}
+                        <tr class="{% if row.is_subtotal %}subtotal{% endif %}">
+                            <td>{{ row.label }}</td>
+                            <td class="num {% if row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                            <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
+                            <td class="num">{{ row.pct|floatformat:2 }}%</td>
+                        </tr>
+                    {% endfor %}
+                    <tr class="sec-hdr"><td colspan="4">Owner Personal Medallion Loans</td></tr>
+                    {% for row in wr.medallion_loan_rows %}
+                        <tr class="{% if row.is_subtotal %}subtotal{% endif %}">
+                            <td>{{ row.label }}</td>
+                            <td class="num {% if row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                            <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
+                            <td class="num">{{ row.pct|floatformat:2 }}%</td>
+                        </tr>
+                    {% endfor %}
+                {% else %}
+                    <tr class="sec-hdr"><td colspan="4">Loans</td></tr>
+                    {% for row in wr.loan_rows %}
+                        <tr class="{% if row.is_subtotal %}subtotal{% endif %}">
+                            <td>{{ row.label }}</td>
+                            <td class="num {% if row.total < 0 %}neg{% endif %}">${{ row.total|floatformat:"2g" }}</td>
+                            <td class="num">${{ row.per_med|floatformat:"2g" }}</td>
+                            <td class="num">{{ row.pct|floatformat:2 }}%</td>
+                        </tr>
+                    {% endfor %}
+                {% endif %}
                 <tr class="sec-hdr"><td colspan="4">Other &amp; Free Cash Flow</td></tr>
                 {% for row in wr.other_rows %}
                     <tr class="{% if row.is_highlight %}highlight{% elif row.is_subtotal %}subtotal{% endif %}">
