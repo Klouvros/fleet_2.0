@@ -26,8 +26,14 @@ class Command(BaseCommand):
         parser.add_argument(
             "--batch-size",
             type=int,
-            default=150,
-            help="Hack licenses per Socrata $where request (default: 150).",
+            default=200,
+            help="Hack licenses per Socrata $where request (default: 200, max: 250).",
+        )
+        parser.add_argument(
+            "--workers",
+            type=int,
+            default=4,
+            help="Concurrent HTTP batch workers (default: 4, max: 6).",
         )
         parser.add_argument(
             "--max-batches",
@@ -42,12 +48,21 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        def _on_progress(batch_idx, total_batches, checked, active, expired, not_found, wave_s):
+            self.stdout.write(
+                f"  [batch {batch_idx}/{total_batches}] checked={checked} "
+                f"(active={active} expired={expired} not_found={not_found}) {wave_s:.2f}s"
+            )
+            self.stdout.flush()
+
         res = sync_crm_tlc_statuses(
             stale_hours=int(options.get("stale_hours") or 24),
-            batch_size=int(options.get("batch_size") or 150),
+            batch_size=int(options.get("batch_size") or 200),
             max_batches_per_run=int(options.get("max_batches") or 0),
+            workers=int(options.get("workers") or 4),
             force=bool(options.get("force")),
             dry_run=bool(options.get("dry_run")),
+            progress_callback=None if options.get("dry_run") else _on_progress,
         )
         if res.get("skipped"):
             self.stdout.write(f"[SKIPPED] {res.get('reason', 'Skipped')}")

@@ -1428,7 +1428,7 @@ def test_crm_auto_tlc_batch_sync_and_no_manual_button(client, seeded_pos_mirror)
         },
     ]
 
-    with patch("apps.crm.services.requests.get", return_value=mock_resp) as mock_get:
+    with patch("apps.crm.services.requests.Session.get", return_value=mock_resp) as mock_get:
         res = sync_crm_tlc_statuses(
             hacks=["5900001", "5900002", "5900003"],
             batch_size=50,
@@ -1436,6 +1436,7 @@ def test_crm_auto_tlc_batch_sync_and_no_manual_button(client, seeded_pos_mirror)
         )
     assert mock_get.call_count == 1
     assert "$where" in mock_get.call_args.kwargs["params"]
+    assert "$select" in mock_get.call_args.kwargs["params"]
     assert res["checked"] == 3
     assert res["active"] == 1
     assert res["expired"] == 1
@@ -1454,7 +1455,7 @@ def test_crm_auto_tlc_batch_sync_and_no_manual_button(client, seeded_pos_mirror)
     assert c_active.tlc_last_checked_at is not None
 
     # API timeout/failure must NOT overwrite existing ACTIVE status
-    with patch("apps.crm.services.requests.get", side_effect=requests.Timeout("timeout")):
+    with patch("apps.crm.services.requests.Session.get", side_effect=requests.Timeout("timeout")):
         err_res = sync_crm_tlc_statuses(hacks=["5900001"], force=True)
     assert len(err_res["errors"]) == 1
     st1.refresh_from_db()
@@ -1791,3 +1792,95 @@ def test_crm_inventory_report_summary_email_rbac_schedule_and_idempotency(client
     cmd_out = StringIO()
     call_command("send_crm_inventory_report", "--dry-run", "--force", stdout=cmd_out)
     assert "[DRY-RUN]" in cmd_out.getvalue()
+
+
+@pytest.mark.django_db
+def test_sync_crm_tlc_statuses_bulk_upsert_query_ceiling_and_no_cache_flood(
+    django_assert_max_num_queries,
+):
+    from django.core.cache import cache
+
+    today = eastern_today()
+    future_exp = (today + timedelta(days=150)).isoformat()
+    past_exp = (today - timedelta(days=10)).isoformat()
+
+    hacks = [f"595{i:04d}" for i in range(60)]
+    CrmContact.objects.bulk_create(
+        [CrmContact(hack_license=hk, first_name=f"Driver{i}", last_name="Test") for i, hk in enumerate(hacks)]
+    )
+    for hk in hacks:
+        cache.delete(f"fleet2:crm:tlc:{hk}")
+
+    # Pre-seed settings so singleton lookup doesn't add create noise inside query assertion
+    CrmSettings.get_solo()
+
+    payload_rows = []
+    for i, hk in enumerate(hacks):
+        if i < 40:
+            payload_rows.append(
+                {
+                    "license_number": hk,
+                    "name": f"TEST,DRIVER{i}",
+                    "expiration_date": f"{future_exp}T00:00:00.000",
+                    "last_updated_date": "2026-12-10T00:00:00.000",
+                }
+            )
+        elif i < 50:
+            payload_rows.append(
+                {
+                    "license_number": hk,
+                    "name": f"TEST,DRIVER{i}",
+                    "expiration_date": f"{past_exp}T00:00:00.000",
+                    "last_updated_date": "2026-12-10T00:00:00.000",
+                }
+            )
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = payload_rows
+
+    # 60 hacks bulk-upserted in <= 12 SQL queries total (zero N+1!)
+    with patch("apps.crm.services.requests.Session.get", return_value=mock_resp):
+        with django_assert_max_num_queries(12):
+            res = sync_crm_tlc_statuses(
+                hacks=hacks,
+                batch_size=200,
+                workers=1,
+            )
+
+    assert res["checked"] == 60
+    assert res["active"] == 40
+    assert res["expired"] == 10
+    assert res["not_found"] == 10
+    assert res["changed"] == 60
+
+    # Zero FileBasedCache flooding from batch sync
+    assert cache.get(f"fleet2:crm:tlc:{hacks[0]}") is None
+
+    # lookup_tlc_license() hits fresh CrmTlcStatus DB cache with 0 HTTP calls!
+    with patch("apps.crm.services.requests.get") as mock_single_get:
+        res_active = lookup_tlc_license(hacks[0])
+        res_not_found = lookup_tlc_license(hacks[55])
+    assert mock_single_get.call_count == 0
+    assert res_active["found"] is True
+    assert res_active["active"] is True
+    assert res_active["expiration_date"] == future_exp
+    assert res_not_found["found"] is False
+    assert res_not_found["active"] is False
+
+    # HTTP 429 circuit breaker stops remaining batches immediately without overwriting ACTIVE rows
+    rate_limit_resp = MagicMock()
+    rate_limit_resp.status_code = 429
+    with patch("apps.crm.services.requests.Session.get", return_value=rate_limit_resp) as mock_rl:
+        rl_res = sync_crm_tlc_statuses(
+            hacks=hacks,
+            batch_size=20,
+            max_batches_per_run=5,
+            workers=1,
+            force=True,
+        )
+    assert mock_rl.call_count == 1
+    assert rl_res["checked"] == 0
+    assert rl_res["remaining"] == 60
+    assert any("429" in e for e in rl_res["errors"])
+    assert CrmTlcStatus.objects.get(hack_license=hacks[0]).status == CrmTlcStatus.Status.ACTIVE

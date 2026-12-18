@@ -10,6 +10,8 @@ CRM Services:
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 import requests
@@ -18,6 +20,7 @@ from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Q
 from django.urls import reverse
 from django.utils import timezone
+from requests.adapters import HTTPAdapter
 
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.time_utils import EASTERN_TZ, eastern_today
@@ -137,6 +140,91 @@ def _persist_tlc_result(hk: str, result: dict, *, now: datetime | None = None) -
     return changed
 
 
+def _bulk_persist_tlc_batch(
+    batch_results: list[tuple[str, dict]],
+    existing_map: dict[str, tuple[str, date | None, datetime | None]],
+    *,
+    now: datetime,
+) -> int:
+    """
+    Persist a batch of verified TLC results in <= 3 SQL queries total (1 bulk upsert on
+    CrmTlcStatus + up to 2 queries to sync matching CrmContacts), without flooding Django cache.
+    Updates `existing_map` in place and returns count of rows with changed status/expiration.
+    """
+    if not batch_results:
+        return 0
+
+    status_objs: list[CrmTlcStatus] = []
+    exp_by_hack: dict[str, date | None] = {}
+    batch_hacks: list[str] = []
+    changed_cnt = 0
+
+    for hk, res in batch_results:
+        if not hk or res.get("error"):
+            continue
+        if res.get("found"):
+            new_status = (
+                CrmTlcStatus.Status.ACTIVE if res.get("active") else CrmTlcStatus.Status.EXPIRED
+            )
+        else:
+            new_status = CrmTlcStatus.Status.NOT_FOUND
+
+        exp_date = _parse_iso_date_prefix(res.get("expiration_date"))
+        upd_date = _parse_iso_date_prefix(res.get("last_updated"))
+        tlc_name = str(res.get("tlc_name") or "").strip()[:150]
+
+        prev = existing_map.get(hk)
+        if prev is None or prev[0] != new_status or prev[1] != exp_date:
+            changed_cnt += 1
+
+        status_objs.append(
+            CrmTlcStatus(
+                hack_license=hk,
+                status=new_status,
+                tlc_name=tlc_name,
+                expiration_date=exp_date,
+                source_last_updated=upd_date,
+                checked_at=now,
+                error_message="",
+            )
+        )
+        exp_by_hack[hk] = exp_date
+        batch_hacks.append(hk)
+        existing_map[hk] = (new_status, exp_date, now)
+
+    if not status_objs:
+        return 0
+
+    CrmTlcStatus.objects.bulk_create(
+        status_objs,
+        update_conflicts=True,
+        unique_fields=["hack_license"],
+        update_fields=[
+            "status",
+            "tlc_name",
+            "expiration_date",
+            "source_last_updated",
+            "checked_at",
+            "error_message",
+        ],
+    )
+
+    contacts = list(CrmContact.objects.filter(hack_license__in=batch_hacks))
+    if contacts:
+        for contact in contacts:
+            contact.tlc_last_checked_at = now
+            contact.updated_at = now
+            exp_date = exp_by_hack.get(contact.hack_license)
+            if exp_date is not None and contact.tlc_expiration_date != exp_date:
+                contact.tlc_expiration_date = exp_date
+        CrmContact.objects.bulk_update(
+            contacts,
+            ["tlc_last_checked_at", "tlc_expiration_date", "updated_at"],
+        )
+
+    return changed_cnt
+
+
 def lookup_tlc_license(
     hack_license: str,
     *,
@@ -145,7 +233,8 @@ def lookup_tlc_license(
 ) -> dict:
     """
     Query NYC Open Data TLC Active Drivers dataset (`jb3k-j3gp`) for `hack_license`.
-    Caches valid results for 24 hours per hack number and fails gracefully without blocking forms.
+    Checks 24h FileBasedCache/LocMemCache first, then fresh DB `CrmTlcStatus` (24h),
+    then live NYC Open Data API with graceful fallback.
     """
     hk = normalize_crm_hack(hack_license)
     if not hk:
@@ -175,6 +264,42 @@ def lookup_tlc_license(
         if isinstance(cached, dict):
             return cached
 
+        stale_cutoff = timezone.now() - timedelta(seconds=TLC_CACHE_TTL)
+        try:
+            db_row = CrmTlcStatus.objects.filter(hack_license=hk).first()
+        except DatabaseError:
+            db_row = None
+        if (
+            db_row is not None
+            and db_row.status != CrmTlcStatus.Status.ERROR
+            and db_row.checked_at is not None
+            and db_row.checked_at >= stale_cutoff
+        ):
+            found = db_row.status in (
+                CrmTlcStatus.Status.ACTIVE,
+                CrmTlcStatus.Status.EXPIRED,
+            )
+            result = {
+                "found": found,
+                "active": bool(
+                    db_row.status == CrmTlcStatus.Status.ACTIVE
+                    and (db_row.expiration_date is None or db_row.expiration_date >= eastern_today())
+                ),
+                "tlc_name": db_row.tlc_name,
+                "expiration_date": (
+                    db_row.expiration_date.isoformat() if db_row.expiration_date else None
+                ),
+                "last_updated": (
+                    db_row.source_last_updated.isoformat() if db_row.source_last_updated else None
+                ),
+                "error": None,
+            }
+            try:
+                cache.set(cache_key, result, timeout=TLC_CACHE_TTL)
+            except Exception:  # noqa: BLE001
+                pass
+            return result
+
     headers = {"Accept": "application/json"}
     if cfg.tlc_api_app_token:
         headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
@@ -182,9 +307,13 @@ def lookup_tlc_license(
     try:
         resp = requests.get(
             NYC_TLC_API_URL,
-            params={"license_number": hk, "$limit": 1},
+            params={
+                "license_number": hk,
+                "$select": "license_number,name,expiration_date,last_updated_date",
+                "$limit": 1,
+            },
             headers=headers,
-            timeout=5,
+            timeout=(4, 8),
         )
         if resp.status_code != 200:
             return {
@@ -246,14 +375,18 @@ def lookup_tlc_license(
 def sync_crm_tlc_statuses(
     *,
     stale_hours: int = 24,
-    batch_size: int = 150,
+    batch_size: int = 200,
     max_batches_per_run: int = 5,
+    workers: int = 4,
     force: bool = False,
     hacks: list[str] | None = None,
     dry_run: bool = False,
+    progress_callback=None,
 ) -> dict:
     """
-    Batch-verify directory hack licenses against NYC Open Data (`jb3k-j3gp`).
+    Batch-verify directory hack licenses against NYC Open Data (`jb3k-j3gp`) using
+    pooled HTTP keep-alive connections, `$select` projection, concurrent waves, and
+    bulk DB upserts (<= 3 SQL queries per batch, zero FileBasedCache flooding).
     Prioritizes unchecked hacks first, then oldest stale checks (> stale_hours).
     Never overwrites existing verified records when the API fails or times out.
     """
@@ -318,11 +451,11 @@ def sync_crm_tlc_statuses(
 
     now = timezone.now()
     stale_cutoff = now - timedelta(hours=max(1, int(stale_hours)))
-    existing_map = {
-        hk: (st, chk)
-        for hk, st, chk in CrmTlcStatus.objects.filter(hack_license__in=target_set).values_list(
-            "hack_license", "status", "checked_at"
-        )
+    existing_map: dict[str, tuple[str, date | None, datetime | None]] = {
+        hk: (st, exp_dt, chk)
+        for hk, st, exp_dt, chk in CrmTlcStatus.objects.filter(
+            hack_license__in=target_set
+        ).values_list("hack_license", "status", "expiration_date", "checked_at")
     }
 
     unchecked: list[str] = []
@@ -335,13 +468,13 @@ def sync_crm_tlc_statuses(
         if rec is None:
             unchecked.append(hk)
         else:
-            st, chk = rec
+            st, _exp_dt, chk = rec
             if st == CrmTlcStatus.Status.ERROR or chk is None or chk < stale_cutoff:
                 stale.append((chk or datetime(2000, 1, 1, tzinfo=EASTERN_TZ), hk))
 
     stale.sort(key=lambda item: item[0])
     due_hacks = unchecked + [hk for _, hk in stale]
-    eff_batch_size = max(1, min(int(batch_size or 150), 250))
+    eff_batch_size = max(1, min(int(batch_size or 200), 250))
     all_batches = [
         due_hacks[i : i + eff_batch_size] for i in range(0, len(due_hacks), eff_batch_size)
     ]
@@ -349,9 +482,6 @@ def sync_crm_tlc_statuses(
         batches_to_run = all_batches[: int(max_batches_per_run)]
     else:
         batches_to_run = all_batches
-
-    planned_count = sum(len(b) for b in batches_to_run)
-    remaining_after = max(0, len(due_hacks) - planned_count)
 
     if dry_run:
         return {
@@ -368,10 +498,7 @@ def sync_crm_tlc_statuses(
             "errors": [],
         }
 
-    headers = {"Accept": "application/json"}
-    if cfg.tlc_api_app_token:
-        headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
-
+    eff_workers = max(1, min(int(workers or 4), 6))
     today = eastern_today()
     checked = 0
     active_cnt = 0
@@ -380,28 +507,49 @@ def sync_crm_tlc_statuses(
     changed_cnt = 0
     errors: list[str] = []
 
-    for idx, batch in enumerate(batches_to_run):
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=eff_workers, pool_maxsize=eff_workers)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"Accept": "application/json"})
+    if cfg.tlc_api_app_token:
+        session.headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
+
+    def _fetch_batch(
+        batch_idx: int, batch: list[str]
+    ) -> tuple[int, list[str], dict[str, dict] | None, str | None, bool]:
         in_clause = ",".join(f"'{hk}'" for hk in batch)
         try:
-            resp = requests.get(
+            resp = session.get(
                 NYC_TLC_API_URL,
                 params={
+                    "$select": "license_number,name,expiration_date,last_updated_date",
                     "$where": f"license_number in ({in_clause})",
                     "$limit": max(500, len(batch) * 2),
                 },
-                headers=headers,
-                timeout=15,
+                timeout=(5, 12),
             )
+            if resp.status_code == 429 or resp.status_code >= 500:
+                return (
+                    batch_idx,
+                    batch,
+                    None,
+                    f"Batch {batch_idx + 1}: HTTP {resp.status_code} (rate limited/server error)",
+                    True,
+                )
             if resp.status_code != 200:
-                errors.append(f"Batch {idx + 1}: HTTP {resp.status_code}")
-                continue
+                return batch_idx, batch, None, f"Batch {batch_idx + 1}: HTTP {resp.status_code}", False
             payload = resp.json()
             if not isinstance(payload, list):
-                errors.append(f"Batch {idx + 1}: unexpected JSON payload")
-                continue
+                return (
+                    batch_idx,
+                    batch,
+                    None,
+                    f"Batch {batch_idx + 1}: unexpected JSON payload",
+                    False,
+                )
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"Batch {idx + 1}: {exc}")
-            continue
+            return batch_idx, batch, None, f"Batch {batch_idx + 1}: {exc}", False
 
         found_by_hack: dict[str, dict] = {}
         for row in payload:
@@ -414,42 +562,84 @@ def sync_crm_tlc_statuses(
             prev = found_by_hack.get(row_hk)
             if prev is None or (parsed["active"] and not prev["active"]):
                 found_by_hack[row_hk] = parsed
+        return batch_idx, batch, found_by_hack, None, False
 
-        for hk in batch:
-            res = found_by_hack.get(
-                hk,
-                {
-                    "found": False,
-                    "active": False,
-                    "tlc_name": "",
-                    "expiration_date": None,
-                    "last_updated": None,
-                    "error": None,
-                },
-            )
-            checked += 1
-            if res["found"]:
-                if res["active"]:
-                    active_cnt += 1
-                else:
-                    expired_cnt += 1
+    consecutive_failures = 0
+    aborted = False
+    empty_res = {
+        "found": False,
+        "active": False,
+        "tlc_name": "",
+        "expiration_date": None,
+        "last_updated": None,
+        "error": None,
+    }
+
+    try:
+        for wave_start in range(0, len(batches_to_run), eff_workers):
+            wave = [
+                (wave_start + offset, b)
+                for offset, b in enumerate(batches_to_run[wave_start : wave_start + eff_workers])
+            ]
+            wave_t0 = time.monotonic()
+            if eff_workers > 1 and len(wave) > 1:
+                with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                    wave_results = list(
+                        executor.map(lambda item: _fetch_batch(item[0], item[1]), wave)
+                    )
             else:
-                not_found_cnt += 1
+                wave_results = [_fetch_batch(idx, b) for idx, b in wave]
 
-            try:
-                if _persist_tlc_result(hk, res, now=now):
-                    changed_cnt += 1
-            except DatabaseError as exc:
-                errors.append(f"{hk}: {exc}")
+            for _batch_idx, batch, found_by_hack, err_msg, is_circuit_trip in wave_results:
+                if err_msg or found_by_hack is None:
+                    errors.append(err_msg or "Batch failed")
+                    consecutive_failures += 1
+                    if is_circuit_trip or consecutive_failures >= 2:
+                        aborted = True
+                    continue
 
-            try:
-                cache.set(f"fleet2:crm:tlc:{hk}", res, timeout=TLC_CACHE_TTL)
-            except Exception:  # noqa: BLE001
-                pass
+                consecutive_failures = 0
+                batch_pairs: list[tuple[str, dict]] = []
+                for hk in batch:
+                    res = found_by_hack.get(hk, empty_res)
+                    checked += 1
+                    if res["found"]:
+                        if res["active"]:
+                            active_cnt += 1
+                        else:
+                            expired_cnt += 1
+                    else:
+                        not_found_cnt += 1
+                    batch_pairs.append((hk, res))
+
+                try:
+                    changed_cnt += _bulk_persist_tlc_batch(
+                        batch_pairs, existing_map, now=now
+                    )
+                except DatabaseError as exc:
+                    errors.append(f"Batch {_batch_idx + 1} DB write: {exc}")
+
+            if progress_callback is not None:
+                wave_end_idx = min(wave_start + len(wave), len(batches_to_run))
+                progress_callback(
+                    wave_end_idx,
+                    len(batches_to_run),
+                    checked,
+                    active_cnt,
+                    expired_cnt,
+                    not_found_cnt,
+                    time.monotonic() - wave_t0,
+                )
+
+            if aborted:
+                break
+    finally:
+        session.close()
 
     if changed_cnt > 0:
         invalidate_crm_cache()
 
+    remaining_after = max(0, len(due_hacks) - checked)
     return {
         "skipped": False,
         "total_hacks": len(target_set),

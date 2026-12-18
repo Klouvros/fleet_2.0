@@ -336,7 +336,11 @@ class Command(BaseCommand):
             try:
                 from apps.crm.services import sync_crm_tlc_statuses
 
-                tlc_res = sync_crm_tlc_statuses(max_batches_per_run=5)
+                tlc_res = sync_crm_tlc_statuses(
+                    batch_size=200,
+                    max_batches_per_run=5,
+                    workers=4,
+                )
                 if not tlc_res.get("skipped") and int(tlc_res.get("checked", 0)) > 0:
                     parts.append(
                         f"crm_tlc=checked:{tlc_res['checked']}(chg:{tlc_res['changed']})"
