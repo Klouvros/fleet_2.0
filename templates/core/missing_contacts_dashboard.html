@@ -86,12 +86,12 @@
             <table class="min-w-full divide-y divide-slate-200 text-xs">
                 <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
                     <tr>
-                        <th class="px-4 py-3 text-left">{% sort_th "Driver Name" "driver" %}</th>
-                        <th class="px-4 py-3 text-left">{% sort_th "Hack License" "hack" %}</th>
-                        <th class="px-4 py-3 text-left">{% sort_th "Medallion(s)" "medallions" %}</th>
-                        <th class="px-4 py-3 text-left">Lease Type(s)</th>
-                        <th class="px-4 py-3 text-left">{% sort_th "Phone Status" "phone_status" %}</th>
-                        <th class="px-4 py-3 text-left">{% sort_th "Email Status" "email_status" %}</th>
+                        {% sort_th "Driver Name" "driver" th_class="px-4 py-3 text-left font-semibold" %}
+                        {% sort_th "Hack License" "hack" th_class="px-4 py-3 text-left font-semibold" %}
+                        {% sort_th "Medallion(s)" "medallions" th_class="px-4 py-3 text-left font-semibold" %}
+                        <th class="px-4 py-3 text-left font-semibold">Lease Type(s)</th>
+                        {% sort_th "Phone Status" "phone_status" th_class="px-4 py-3 text-left font-semibold" %}
+                        {% sort_th "Email Status" "email_status" th_class="px-4 py-3 text-left font-semibold" %}
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 bg-white">

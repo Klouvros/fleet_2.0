@@ -390,7 +390,14 @@ def test_missing_driver_contacts_report_dashboard_card_filters_sorting_csv_and_r
             {"filter": "all", "q": "9M02", "sort": "driver", "dir": "desc"},
         )
         assert sorted_resp.status_code == 200
-        assert "8961001" in sorted_resp.content.decode("utf-8")
+        sorted_html = sorted_resp.content.decode("utf-8")
+        assert "8961001" in sorted_html
+
+        # Regression guard: sort_th already renders <th>; never emit nested <th><th>
+        thead_section = sorted_html.split("<thead", 1)[1].split("</thead>", 1)[0]
+        assert thead_section.count("<th") == 6
+        assert thead_section.count("</th>") == 6
+        assert "<th" not in thead_section.split("<th", 1)[1].split("</th>", 1)[0]
 
         # CSV export sanitizes leading formula character (=Formula Khan -> '=Formula Khan)
         csv_resp = client.get(reverse("missing_contacts_export_csv"), {"filter": "both"})
