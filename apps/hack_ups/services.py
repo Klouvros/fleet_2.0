@@ -1,9 +1,15 @@
 from collections import Counter
 from datetime import date
 
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
+from apps.core.cache_utils import (
+    invalidate_ops_dashboard_cache,
+    invalidate_tif_cache,
+)
+from apps.core.models import AuditLog
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
     RE_HACK_EXCLUDED_MILESTONES,
@@ -190,3 +196,30 @@ def serialize_vehicle_snapshot(vehicle: HackUpVehicle) -> dict:
         dt = getattr(vehicle, date_field)
         data[date_field] = dt.isoformat() if dt else None
     return data
+
+
+def get_hack_ups_purge_counts() -> dict[str, int]:
+    """Return live counts of Hack Ups operational rows eligible for pre-transition purge."""
+    return {
+        "hack_up_vehicles": HackUpVehicle.objects.count(),
+    }
+
+
+def purge_hack_ups_data(*, actor=None) -> dict[str, int]:
+    """
+    Atomically purge all HackUpVehicle rows while preserving VehicleModel catalog
+    and HackUpSettings singleton configuration.
+    """
+    with transaction.atomic():
+        counts = get_hack_ups_purge_counts()
+        HackUpVehicle.objects.all().delete()
+        AuditLog.objects.create(
+            actor=actor,
+            module="hack_ups",
+            record_id="purge_all",
+            action="HACK_UPS_DATA_PURGED",
+            diff_json={"deleted": counts},
+        )
+    invalidate_ops_dashboard_cache()
+    invalidate_tif_cache()
+    return counts

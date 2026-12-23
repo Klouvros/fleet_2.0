@@ -1,0 +1,131 @@
+<div class="overflow-x-auto">
+    <table class="w-full divide-y divide-slate-200 text-xs">
+        <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            <tr>
+                <th class="px-3 py-2">Policy &amp; Insured</th>
+                <th class="px-3 py-2">Medallion</th>
+                <th class="px-3 py-2 text-right">ASOF Due</th>
+                <th class="px-3 py-2 text-right">Total Due</th>
+                <th class="px-3 py-2">Due Date</th>
+                <th class="px-3 py-2">Cancel / Status</th>
+                {% if can_edit %}<th class="px-3 py-2 text-right">Actions</th>{% endif %}
+            </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+            {% for row in items %}
+                <tr class="hover:bg-slate-50 {% if row.has_cancel %}bg-red-50/50{% elif row.is_late_risk %}bg-amber-50/60{% elif row.is_unmatched %}bg-amber-50/35{% endif %}">
+                    <td class="px-3 py-2">
+                        <div class="font-mono font-semibold text-slate-900">
+                            {{ row.policy_number }}
+                            {% if row.managing_co %}<span class="ml-1 text-[10px] font-normal text-slate-400">{{ row.managing_co }}</span>{% endif %}
+                        </div>
+                        <div class="text-slate-700">{{ row.insured_name|default:"—" }}</div>
+                        <div class="text-[10px] text-slate-400">
+                            Eff {{ row.eff_date|date:"M j, Y"|default:"—" }} &middot; Plan {{ row.pay_plan|default:"—" }}
+                            &middot; Ann ${{ row.pol_annual|floatformat:"0g" }} / Paid ${{ row.paid_amt|floatformat:"0g" }}
+                        </div>
+                    </td>
+                    <td class="px-3 py-2">
+                        {% if can_edit %}
+                            <form method="post" action="{% url 'insurance:wc_due_item_update' row.id %}" class="flex flex-col gap-1">
+                                {% csrf_token %}
+                                <div class="flex items-center gap-1">
+                                    <input type="text"
+                                           name="medallion_no"
+                                           value="{{ row.medallion_no }}"
+                                           placeholder="Assign med..."
+                                           class="w-24 rounded border {% if row.is_unmatched %}border-amber-400 bg-amber-50{% else %}border-slate-300 bg-white{% endif %} px-1.5 py-0.5 text-[11px] font-mono uppercase">
+                                    <input type="date"
+                                           name="due_date_override"
+                                           value="{{ row.due_date_override|date:'Y-m-d' }}"
+                                           title="Optional Due Date Override"
+                                           class="w-28 rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px] font-mono">
+                                    {% if draft_batch_choices %}
+                                        <select name="batch_id" class="w-28 rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px]">
+                                            {% for opt in draft_batch_choices %}
+                                                <option value="{{ opt.id }}" {% if row.batch_id == opt.id %}selected{% endif %}>{{ opt.name }}</option>
+                                            {% endfor %}
+                                        </select>
+                                    {% endif %}
+                                    <button type="submit" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-900 text-white text-[10px] font-semibold" title="Save medallion, due date, or batch">
+                                        Save
+                                    </button>
+                                </div>
+                                <div class="flex items-center gap-2 text-[10px]">
+                                    {% if row.is_unmatched %}
+                                        <span class="font-semibold text-amber-800">Unmatched medallion</span>
+                                    {% elif row.medallion_match_source == 'BEKMANS_OWNER' %}
+                                        <span class="text-indigo-700">Matched by Owner</span>
+                                    {% endif %}
+                                    <label class="inline-flex items-center gap-1 text-slate-500 cursor-pointer">
+                                        <input type="checkbox" name="save_medallion_link" value="1" class="h-3 w-3 rounded border-slate-300">
+                                        <span>Save WC link</span>
+                                    </label>
+                                </div>
+                            </form>
+                        {% else %}
+                            <span class="font-mono font-semibold text-slate-900">{{ row.medallion_no|default:"—" }}</span>
+                            {% if row.is_unmatched %}<div class="text-[10px] font-semibold text-amber-700">Unmatched</div>{% endif %}
+                        {% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-right font-mono font-bold text-red-700">${{ row.effective_pay_amount|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono text-slate-700">${{ row.pol_total_due|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 font-mono">
+                        <div class="{% if row.is_late_risk %}font-bold text-red-700{% else %}text-slate-800{% endif %}">
+                            {{ row.effective_due_date|date:"M j, Y"|default:"—" }}
+                        </div>
+                        {% if row.due_date_override %}
+                            <div class="text-[10px] text-indigo-700">Override (calc {{ row.computed_due_date|date:"m/d/y"|default:"—" }})</div>
+                        {% elif row.is_late_risk %}
+                            <div class="text-[10px] font-semibold text-red-700">After batch pay date</div>
+                        {% endif %}
+                    </td>
+                    <td class="px-3 py-2">
+                        {% if row.has_cancel %}
+                            <span class="px-2 py-0.5 rounded bg-red-100 text-red-800 font-semibold">
+                                {{ row.can_date|date:"M j, Y"|default:"Pending" }}{% if row.can_pend %} &middot; {{ row.can_pend }}{% endif %}
+                            </span>
+                            {% if row.can_reason %}<div class="text-[10px] text-red-700 mt-0.5">{{ row.can_reason }}</div>{% endif %}
+                        {% else %}
+                            <span class="text-slate-400">—</span>
+                        {% endif %}
+                    </td>
+                    {% if can_edit %}
+                        <td class="px-3 py-2 text-right whitespace-nowrap">
+                            <div class="inline-flex items-center gap-1">
+                                <form method="post" action="{% url 'insurance:wc_due_resolve' row.id %}" class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit" class="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold">
+                                        Paid
+                                    </button>
+                                </form>
+                                <form method="post" action="{% url 'insurance:wc_due_item_exclude' row.id %}" class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit"
+                                            title="Remove from this payment cycle (Not QML)"
+                                            class="px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold">
+                                        Remove
+                                    </button>
+                                </form>
+                                <form method="post" action="{% url 'insurance:wc_due_item_exclude' row.id %}" class="inline">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="always_exclude_policy" value="1">
+                                    <button type="submit"
+                                            title="Remove AND mark policy Always Excluded on future Hereford uploads"
+                                            onclick="return confirm('Remove {{ row.policy_number }} and mark it Always Excluded on future Hereford uploads?');"
+                                            class="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-semibold">
+                                        Ignore
+                                    </button>
+                                </form>
+                            </div>
+                        </td>
+                    {% endif %}
+                </tr>
+            {% empty %}
+                <tr>
+                    <td colspan="7" class="px-4 py-4 text-center text-xs text-slate-400">No items in this batch.</td>
+                </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>

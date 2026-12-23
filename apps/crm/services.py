@@ -2027,3 +2027,46 @@ def get_crm_ops_scorecard_summary(as_of: date | None = None) -> dict:
             "pending_insurance_handoff_count": 0,
             "total_attention_count": 0,
         }
+
+
+def get_crm_purge_counts() -> dict[str, int]:
+    """Return live row counts of CRM tables eligible for pre-transition purge."""
+    return {
+        "cases": CrmCase.objects.count(),
+        "opportunities": CrmOpportunity.objects.count(),
+        "contacts": CrmContact.objects.count(),
+        "tlc_statuses": CrmTlcStatus.objects.count(),
+    }
+
+
+def purge_crm_data(*, clear_tlc_cache: bool = False, actor=None) -> dict[str, int]:
+    """
+    Atomically purge CRM operational data (CrmCase, CrmOpportunity, CrmContact)
+    while preserving CrmSettings, CrmDropdownOption, CrmInventoryReportEmailConfig/Log,
+    and (by default) CrmTlcStatus lookup cache.
+    """
+    from apps.core.cache_utils import invalidate_crm_cache
+    from apps.core.models import AuditLog
+
+    with transaction.atomic():
+        counts = get_crm_purge_counts()
+        deleted = {
+            "cases": counts["cases"],
+            "opportunities": counts["opportunities"],
+            "contacts": counts["contacts"],
+            "tlc_statuses": counts["tlc_statuses"] if clear_tlc_cache else 0,
+        }
+        CrmCase.objects.all().delete()
+        CrmOpportunity.objects.all().delete()
+        CrmContact.objects.all().delete()
+        if clear_tlc_cache:
+            CrmTlcStatus.objects.all().delete()
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id="purge_all",
+            action="CRM_DATA_PURGED",
+            diff_json={"deleted": deleted, "clear_tlc_cache": clear_tlc_cache},
+        )
+    invalidate_crm_cache()
+    return deleted

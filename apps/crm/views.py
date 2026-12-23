@@ -58,9 +58,11 @@ from apps.crm.services import (
     build_opportunities_board,
     build_price_management_board,
     build_return_history_board,
+    get_crm_purge_counts,
     lookup_driver_combined,
     lookup_medallion_details,
     lookup_tlc_license,
+    purge_crm_data,
 )
 
 VALID_TABS = (
@@ -1304,8 +1306,36 @@ def import_workbook_view(request):
             "preview": preview,
             "staged_token": staged_token,
             "staged_filename": staged_filename,
+            "purge_counts": get_crm_purge_counts(),
         },
     )
+
+
+@crm_superuser_required
+@require_POST
+def purge_crm_data_view(request):
+    """Superuser-only pre-transition purge of CRM Cases, Opportunities, and Contacts."""
+    confirm = (request.POST.get("confirm_phrase") or "").strip().upper()
+    if confirm != "PURGE":
+        messages.error(request, "Purge cancelled: type PURGE exactly to confirm.")
+        return redirect("crm:import_workbook")
+
+    clear_tlc_cache = (request.POST.get("clear_tlc_cache") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+    deleted = purge_crm_data(clear_tlc_cache=clear_tlc_cache, actor=request.user)
+    tlc_note = (
+        f", {deleted['tlc_statuses']} TLC cache rows" if clear_tlc_cache else " (TLC cache preserved)"
+    )
+    messages.success(
+        request,
+        f"Purged CRM data: {deleted['cases']} cases, {deleted['opportunities']} opportunities, "
+        f"{deleted['contacts']} contacts{tlc_note}. Settings and Dropdown Options were preserved.",
+    )
+    return redirect("crm:import_workbook")
 
 
 # ============================================================================

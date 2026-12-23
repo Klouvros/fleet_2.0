@@ -8,6 +8,7 @@ urlpatterns = [
     # Finance-Gated Insurance Financials (/ops/finance/insurance/)
     path("finance/insurance/", views.finance_dashboard, name="finance_dashboard"),
     path("finance/insurance/upload/", views.upload_statements_view, name="upload_statements"),
+    path("finance/insurance/purge-data/", views.purge_insurance_data_view, name="purge_data"),
     path("finance/insurance/settings/save/", views.save_insurance_settings, name="save_settings"),
     path(
         "finance/insurance/settings/toggle-csuite-link/",
@@ -20,7 +21,14 @@ urlpatterns = [
     path("finance/insurance/wc/<int:pk>/edit/", views.wc_policy_edit, name="wc_policy_edit"),
     path("finance/insurance/wc/exemption/<str:medallion_no>/approve/", views.wc_exemption_approve, name="wc_exemption_approve"),
     path("finance/insurance/wc/exemption/<str:medallion_no>/revoke/", views.wc_exemption_revoke, name="wc_exemption_revoke"),
+    path("finance/insurance/wc-due/rebuild-batches/", views.wc_batches_rebuild, name="wc_batches_rebuild"),
+    path("finance/insurance/wc-due/<int:pk>/update/", views.wc_due_item_update, name="wc_due_item_update"),
+    path("finance/insurance/wc-due/<int:pk>/exclude/", views.wc_due_item_exclude, name="wc_due_item_exclude"),
+    path("finance/insurance/wc-due/<int:pk>/restore/", views.wc_due_item_restore, name="wc_due_item_restore"),
     path("finance/insurance/wc-due/<int:pk>/resolve/", views.wc_due_resolve, name="wc_due_resolve"),
+    path("finance/insurance/wc-batches/<int:pk>/mark-paid/", views.wc_batch_mark_paid, name="wc_batch_mark_paid"),
+    path("finance/insurance/wc-batches/<int:pk>/update-date/", views.wc_batch_update_date, name="wc_batch_update_date"),
+    path("finance/insurance/export/wc-batch-xlsx/", views.export_wc_batch_xlsx, name="export_wc_batch_xlsx"),
     path("finance/insurance/export/liability/", views.export_liability_csv, name="export_liability"),
     path(
         "finance/insurance/export/flagged/",

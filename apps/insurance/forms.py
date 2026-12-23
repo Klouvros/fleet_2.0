@@ -49,6 +49,9 @@ class InsuranceSettingsForm(_StyledModelForm):
             "broker_commission_pct",
             "bekmans_surcharge_keywords",
             "surcharge_reason_options",
+            "wc_excluded_managing_cos",
+            "wc_annual_payment_splits",
+            "wc_batch_target_override",
         ]
         widgets = {
             "bekmans_surcharge_keywords": forms.Textarea(
@@ -73,6 +76,9 @@ class InsuranceSettingsForm(_StyledModelForm):
         "base_rate_default_under_2yr",
         "bekmans_surcharge_keywords",
         "surcharge_reason_options",
+        "wc_excluded_managing_cos",
+        "wc_annual_payment_splits",
+        "wc_batch_target_override",
     )
 
     def __init__(self, *args, **kwargs):
@@ -118,6 +124,26 @@ class InsuranceSettingsForm(_StyledModelForm):
             return self.instance.surcharge_reason_options
         return val
 
+    def clean_wc_excluded_managing_cos(self):
+        val = (self.cleaned_data.get("wc_excluded_managing_cos") or "").strip().upper()
+        if not val and "wc_excluded_managing_cos" not in self.data:
+            return self.instance.wc_excluded_managing_cos
+        return val
+
+    def clean_wc_annual_payment_splits(self):
+        val = self._preserve_if_omitted("wc_annual_payment_splits")
+        if val is None:
+            return self.instance.wc_annual_payment_splits or 24
+        if val < 1 or val > 52:
+            raise forms.ValidationError("Annual payment splits must be between 1 and 52.")
+        return val
+
+    def clean_wc_batch_target_override(self):
+        val = self._preserve_if_omitted("wc_batch_target_override")
+        if val is not None and val <= Decimal("0.00"):
+            raise forms.ValidationError("Batch target override must be greater than $0.00.")
+        return val
+
     def clean_broker_commission_pct(self):
         val = self.cleaned_data["broker_commission_pct"]
         if val < Decimal("0.00") or val >= Decimal("100.00"):
@@ -161,6 +187,26 @@ class InsuranceBekmansKeywordsForm(_StyledModelForm):
         val = (self.cleaned_data.get("surcharge_reason_options") or "").strip()
         if not val and "surcharge_reason_options" not in self.data:
             return self.instance.surcharge_reason_options
+        return val
+
+    def clean_wc_excluded_managing_cos(self):
+        val = (self.cleaned_data.get("wc_excluded_managing_cos") or "").strip().upper()
+        if not val and "wc_excluded_managing_cos" not in self.data:
+            return self.instance.wc_excluded_managing_cos
+        return val
+
+    def clean_wc_annual_payment_splits(self):
+        val = self._preserve_if_omitted("wc_annual_payment_splits")
+        if val is None:
+            return self.instance.wc_annual_payment_splits or 24
+        if val < 1 or val > 52:
+            raise forms.ValidationError("Annual payment splits must be between 1 and 52.")
+        return val
+
+    def clean_wc_batch_target_override(self):
+        val = self._preserve_if_omitted("wc_batch_target_override")
+        if val is not None and val <= Decimal("0.00"):
+            raise forms.ValidationError("Batch target override must be greater than $0.00.")
         return val
 
 
@@ -219,12 +265,28 @@ class WorkersCompPolicyForm(_StyledModelForm):
         fields = [
             "policy_number",
             "insured_name",
+            "managing_co",
+            "effective_date",
             "pay_plan",
             "annual_premium",
             "medallion_count_override",
+            "payment_schedule_mode",
+            "fixed_payment_amount",
             "is_active",
             "notes",
         ]
+        widgets = {
+            "effective_date": forms.DateInput(attrs={"type": "date"}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["fixed_payment_amount"].help_text = (
+            "Used for Fixed Weekly policies (e.g., 10000.00 for Elenitsa $10k/week)."
+        )
+        self.fields["managing_co"].help_text = (
+            "Hereford ManagCo code (e.g., QUEEN, EXOWN, SEPTU)."
+        )
 
 
 class MedallionSurchargeForm(_StyledModelForm):

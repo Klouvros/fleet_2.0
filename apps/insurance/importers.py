@@ -22,12 +22,20 @@ from apps.insurance.models import (
     MedallionInsuranceLink,
     MedallionSurcharge,
     NotApprovedDriver,
+    WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
     normalize_derived_policy,
     normalize_hack_license,
     normalize_lease_type,
     normalize_medallion_excel,
+)
+from apps.insurance.wc_batches import (
+    DEFAULT_ELENITSA_WEEKLY_AMOUNT,
+    build_wc_medallion_lookup_maps,
+    plan_wc_due_batches,
+    rebuild_draft_wc_batches,
+    resolve_wc_medallion,
 )
 
 ZERO = Decimal("0.00")
@@ -931,6 +939,7 @@ def _import_liability_rows(
                     "after_total": str(after_total),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "statement_type": "liability",
@@ -965,6 +974,8 @@ def _import_wc_policy_rows(
     col_plan = _find_col(hmap, "pay plan", "plan")
     col_prem = _find_col(hmap, "pol annual", "annual premium", "premium", "annual")
     col_cnt = _find_col(hmap, "medallion count", "medallions", "count", "cabs")
+    col_eff = _find_col(hmap, "eff date", "effective date")
+    col_mgmt = _find_col(hmap, "managco", "managing co", "managing")
 
     if col_pol is None or col_prem is None:
         raise ValueError(
@@ -988,10 +999,17 @@ def _import_wc_policy_rows(
                     med_cnt = c_int
             except ValueError:
                 pass
+        eff_dt = _to_date(_row_val(row, col_eff))
+        prev = parsed.get(pol_no)
+        # For duplicate policy rows across policy years, keep the latest EFF_Date
+        if prev is not None and prev.get("effective_date") and eff_dt and eff_dt < prev["effective_date"]:
+            continue
         parsed[pol_no] = {
             "policy_number": pol_no[:40],
             "insured_name": str(_row_val(row, col_ins) or "").strip()[:150],
             "pay_plan": str(_row_val(row, col_plan) or "").strip().upper()[:30],
+            "effective_date": eff_dt,
+            "managing_co": str(_row_val(row, col_mgmt) or "").strip().upper()[:40],
             "annual_premium": prem,
             "medallion_count_override": med_cnt,
         }
@@ -1027,12 +1045,23 @@ def _import_wc_policy_rows(
             for pno, item in parsed.items():
                 obj = existing.get(pno)
                 if obj is None:
+                    is_elenitsa = "ELENITSA" in item["insured_name"].upper()
                     WorkersCompPolicy.objects.create(
                         policy_number=pno,
                         insured_name=item["insured_name"],
                         pay_plan=item["pay_plan"],
+                        effective_date=item["effective_date"],
+                        managing_co=item["managing_co"],
                         annual_premium=item["annual_premium"],
                         medallion_count_override=item["medallion_count_override"],
+                        payment_schedule_mode=(
+                            WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+                            if is_elenitsa
+                            else WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL
+                        ),
+                        fixed_payment_amount=(
+                            DEFAULT_ELENITSA_WEEKLY_AMOUNT if is_elenitsa else None
+                        ),
                         is_active=True,
                         updated_by=actor,
                     )
@@ -1041,6 +1070,10 @@ def _import_wc_policy_rows(
                         obj.insured_name = item["insured_name"]
                     if item["pay_plan"]:
                         obj.pay_plan = item["pay_plan"]
+                    if item["effective_date"]:
+                        obj.effective_date = item["effective_date"]
+                    if item["managing_co"]:
+                        obj.managing_co = item["managing_co"]
                     obj.annual_premium = item["annual_premium"]
                     if item["medallion_count_override"] is not None:
                         obj.medallion_count_override = item["medallion_count_override"]
@@ -1073,6 +1106,7 @@ def _import_wc_policy_rows(
                     "after_total": str(after_total),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "statement_type": "wc_policy",
@@ -1102,7 +1136,7 @@ def _import_wc_due_rows(
     col_pol = _find_col(hmap, "policy", "policy number")
     col_med = _find_col(hmap, "medallion", "medallion no")
     col_broker = _find_col(hmap, "broker")
-    col_mgmt = _find_col(hmap, "managing co", "managing")
+    col_mgmt = _find_col(hmap, "managco", "managing co", "managing")
     col_ins = _find_col(hmap, "insured name", "insured")
     col_eff = _find_col(hmap, "eff date", "effective date")
     col_plan = _find_col(hmap, "pay plan")
@@ -1120,50 +1154,252 @@ def _import_wc_due_rows(
     if col_pol is None:
         raise ValueError("Workers' Comp Due statement must include a POLICY column.")
 
-    parsed: list[dict] = []
+    cfg = InsuranceSettings.get_solo()
+    excluded_cos = cfg.get_wc_excluded_managing_cos()
+    lookup_maps = build_wc_medallion_lookup_maps()
+
+    all_rows_parsed: list[dict] = []
+    latest_policy_by_num: dict[str, dict] = {}
+    zero_due_skipped = 0
+
     for row in rows[hdr_idx + 1 :]:
         pol_no = str(_row_val(row, col_pol) or "").strip().upper()
         if not pol_no or pol_no in ("TOTAL", "GRAND TOTAL", "POLICY"):
             continue
-        parsed.append(
+        managing_co = str(_row_val(row, col_mgmt) or "").strip().upper()[:40]
+        insured_name = str(_row_val(row, col_ins) or "").strip()[:150]
+        eff_dt = _to_date(_row_val(row, col_eff))
+        pay_plan = str(_row_val(row, col_plan) or "").strip().upper()[:30]
+        pol_annual = _q2(_to_decimal(_row_val(row, col_ann), ZERO))
+        paid_amt = _q2(_to_decimal(_row_val(row, col_paid), ZERO))
+        asof_due_amt = _q2(_to_decimal(_row_val(row, col_asof_due), ZERO))
+        pol_total_due = _q2(_to_decimal(_row_val(row, col_tot_due), ZERO))
+        can_date = _to_date(_row_val(row, col_can_dt))
+        can_reason = str(_row_val(row, col_can_rsn) or "").strip()[:120]
+        can_pend = str(_row_val(row, col_can_pend) or "").strip()[:60]
+        last_inst = _to_date(_row_val(row, col_last_inst))
+        next_inst = _to_date(_row_val(row, col_next_inst))
+        asof_dt = _to_date(_row_val(row, col_asof_dt))
+
+        # Track latest EFF_Date per policy number for WorkersCompPolicy upsert
+        if pol_annual > ZERO and (not managing_co or managing_co not in excluded_cos):
+            prev_pol = latest_policy_by_num.get(pol_no)
+            prev_eff = prev_pol.get("effective_date") if prev_pol else None
+            if prev_pol is None or (eff_dt is not None and (prev_eff is None or eff_dt >= prev_eff)):
+                latest_policy_by_num[pol_no] = {
+                    "policy_number": pol_no[:40],
+                    "insured_name": insured_name,
+                    "pay_plan": pay_plan,
+                    "effective_date": eff_dt,
+                    "managing_co": managing_co,
+                    "annual_premium": pol_annual,
+                }
+
+        # Skip $0.00 / credit rows from open due items (unless there is a pending cancellation flag)
+        if asof_due_amt <= ZERO and not (can_date or can_pend):
+            zero_due_skipped += 1
+            continue
+
+        raw_med = str(_row_val(row, col_med) or "").strip() if col_med is not None else ""
+        resolved_med, match_src = resolve_wc_medallion(
+            pol_no, insured_name, raw_med, lookup_maps
+        )
+
+        all_rows_parsed.append(
             {
                 "policy_number": pol_no[:40],
-                "medallion_no": str(_row_val(row, col_med) or "").strip().upper()[:20],
+                "medallion_no": resolved_med[:20],
+                "medallion_match_source": match_src,
                 "broker": str(_row_val(row, col_broker) or "").strip()[:40],
-                "managing_co": str(_row_val(row, col_mgmt) or "").strip()[:40],
-                "insured_name": str(_row_val(row, col_ins) or "").strip()[:150],
-                "eff_date": _to_date(_row_val(row, col_eff)),
-                "pay_plan": str(_row_val(row, col_plan) or "").strip().upper()[:30],
-                "pol_annual": _q2(_to_decimal(_row_val(row, col_ann), ZERO)),
-                "paid_amt": _q2(_to_decimal(_row_val(row, col_paid), ZERO)),
-                "asof_due_amt": _q2(_to_decimal(_row_val(row, col_asof_due), ZERO)),
-                "pol_total_due": _q2(_to_decimal(_row_val(row, col_tot_due), ZERO)),
-                "can_date": _to_date(_row_val(row, col_can_dt)),
-                "can_reason": str(_row_val(row, col_can_rsn) or "").strip()[:120],
-                "can_pend": str(_row_val(row, col_can_pend) or "").strip()[:60],
-                "last_inst_due_dt": _to_date(_row_val(row, col_last_inst)),
-                "next_inst_due_dt": _to_date(_row_val(row, col_next_inst)),
-                "asof_date": _to_date(_row_val(row, col_asof_dt)),
+                "managing_co": managing_co,
+                "insured_name": insured_name,
+                "eff_date": eff_dt,
+                "pay_plan": pay_plan,
+                "pol_annual": pol_annual,
+                "paid_amt": paid_amt,
+                "asof_due_amt": asof_due_amt,
+                "pol_total_due": pol_total_due,
+                "can_date": can_date,
+                "can_reason": can_reason,
+                "can_pend": can_pend,
+                "last_inst_due_dt": last_inst,
+                "next_inst_due_dt": next_inst,
+                "asof_date": asof_dt,
             }
         )
 
+    # Project WorkersCompPolicy upserts (never deactivate policies omitted from a Due report)
+    existing_wc_policies = {
+        p.policy_number.upper(): p for p in WorkersCompPolicy.objects.all()
+    }
+    policies_created = 0
+    policies_updated = 0
+    projected_policies: dict[str, WorkersCompPolicy] = dict(existing_wc_policies)
+
+    for pno, pdata in latest_policy_by_num.items():
+        existing_obj = existing_wc_policies.get(pno)
+        if existing_obj is None:
+            policies_created += 1
+            is_elenitsa = "ELENITSA" in pdata["insured_name"].upper()
+            projected_policies[pno] = WorkersCompPolicy(
+                policy_number=pno,
+                insured_name=pdata["insured_name"],
+                pay_plan=pdata["pay_plan"],
+                effective_date=pdata["effective_date"],
+                managing_co=pdata["managing_co"],
+                annual_premium=pdata["annual_premium"],
+                payment_schedule_mode=(
+                    WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+                    if is_elenitsa
+                    else WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL
+                ),
+                fixed_payment_amount=(
+                    DEFAULT_ELENITSA_WEEKLY_AMOUNT if is_elenitsa else None
+                ),
+                is_active=True,
+            )
+        else:
+            # Skip updating if existing policy has a newer effective_date on file
+            if (
+                existing_obj.effective_date
+                and pdata["effective_date"]
+                and pdata["effective_date"] < existing_obj.effective_date
+            ):
+                continue
+            changed = (
+                _q2(existing_obj.annual_premium) != pdata["annual_premium"]
+                or (pdata["insured_name"] and existing_obj.insured_name != pdata["insured_name"])
+                or (pdata["pay_plan"] and existing_obj.pay_plan != pdata["pay_plan"])
+                or (pdata["effective_date"] and existing_obj.effective_date != pdata["effective_date"])
+                or (pdata["managing_co"] and existing_obj.managing_co != pdata["managing_co"])
+            )
+            if changed:
+                policies_updated += 1
+            # Build projected copy for dry-run target calculation
+            proj_copy = WorkersCompPolicy(
+                policy_number=existing_obj.policy_number,
+                insured_name=pdata["insured_name"] or existing_obj.insured_name,
+                pay_plan=pdata["pay_plan"] or existing_obj.pay_plan,
+                effective_date=pdata["effective_date"] or existing_obj.effective_date,
+                managing_co=pdata["managing_co"] or existing_obj.managing_co,
+                annual_premium=pdata["annual_premium"],
+                payment_schedule_mode=existing_obj.payment_schedule_mode,
+                fixed_payment_amount=existing_obj.fixed_payment_amount,
+                is_active=existing_obj.is_active,
+            )
+            projected_policies[pno] = proj_copy
+
+    today = eastern_today()
+    preview_entries = []
+    for item in all_rows_parsed:
+        tmp = WorkersCompDueItem(
+            policy_number=item["policy_number"],
+            eff_date=item["eff_date"],
+            pol_annual=item["pol_annual"],
+            paid_amt=item["paid_amt"],
+            next_inst_due_dt=item["next_inst_due_dt"],
+            can_date=item["can_date"],
+        )
+        preview_entries.append(
+            {
+                **item,
+                "pay_amount": item["asof_due_amt"],
+                "effective_due_date": tmp.get_computed_due_date(as_of=today),
+                "is_excluded": False,
+                "excluded_reason": "",
+            }
+        )
+
+    active_projected_policies = {
+        k: v for k, v in projected_policies.items() if v.is_active
+    }
+    batch_plan = plan_wc_due_batches(
+        preview_entries,
+        policies_by_num=active_projected_policies,
+        cfg=cfg,
+        as_of=today,
+    )
+
     before_open = WorkersCompDueItem.objects.filter(is_resolved=False).count()
     preserved_resolved = WorkersCompDueItem.objects.filter(is_resolved=True).count()
-    total_asof_due = _q2(sum((r["asof_due_amt"] for r in parsed), ZERO))
-    pending_cancels = sum(1 for r in parsed if r["can_date"] or r["can_pend"])
+    total_asof_due = _q2(sum((r["asof_due_amt"] for r in all_rows_parsed), ZERO))
+    pending_cancels = sum(1 for r in all_rows_parsed if r["can_date"] or r["can_pend"])
+    unmatched_medallions = sum(
+        1
+        for r in (
+            batch_plan["asap_items"]
+            + [it for b in batch_plan["scheduled_batches"] for it in b["items"]]
+        )
+        if not (r.get("medallion_no") or "").strip()
+    )
 
     if not dry_run:
-        cfg = InsuranceSettings.get_solo()
         with transaction.atomic():
-            # Replace only open unresolved due rows; preserve resolved audit history cleanly
+            # 1. Upsert WorkersCompPolicy records (latest EFF_Date, never deactivating omitted policies)
+            for pno, pdata in latest_policy_by_num.items():
+                obj = existing_wc_policies.get(pno)
+                if obj is None:
+                    is_elenitsa = "ELENITSA" in pdata["insured_name"].upper()
+                    WorkersCompPolicy.objects.create(
+                        policy_number=pno,
+                        insured_name=pdata["insured_name"],
+                        pay_plan=pdata["pay_plan"],
+                        effective_date=pdata["effective_date"],
+                        managing_co=pdata["managing_co"],
+                        annual_premium=pdata["annual_premium"],
+                        payment_schedule_mode=(
+                            WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+                            if is_elenitsa
+                            else WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL
+                        ),
+                        fixed_payment_amount=(
+                            DEFAULT_ELENITSA_WEEKLY_AMOUNT if is_elenitsa else None
+                        ),
+                        is_active=True,
+                        updated_by=actor,
+                    )
+                else:
+                    if (
+                        obj.effective_date
+                        and pdata["effective_date"]
+                        and pdata["effective_date"] < obj.effective_date
+                    ):
+                        continue
+                    if pdata["insured_name"]:
+                        obj.insured_name = pdata["insured_name"]
+                    if pdata["pay_plan"]:
+                        obj.pay_plan = pdata["pay_plan"]
+                    if pdata["effective_date"]:
+                        obj.effective_date = pdata["effective_date"]
+                    if pdata["managing_co"]:
+                        obj.managing_co = pdata["managing_co"]
+                    obj.annual_premium = pdata["annual_premium"]
+                    if actor is not None:
+                        obj.updated_by = actor
+                    obj.save()
+
+            # 2. Replace only open unresolved due rows & DRAFT batches; preserve PAID/resolved history
             WorkersCompDueItem.objects.filter(is_resolved=False).delete()
+            WcPaymentBatch.objects.filter(status=WcPaymentBatch.Status.DRAFT).delete()
             WorkersCompDueItem.objects.bulk_create(
-                [WorkersCompDueItem(**item, is_resolved=False) for item in parsed]
+                [WorkersCompDueItem(**item, is_resolved=False) for item in all_rows_parsed]
             )
+
+            # 3. Auto-build Draft Payment Batches (ASAP + Semi-Monthly + Fixed Weekly + Excluded)
+            rebuild_draft_wc_batches(actor=actor, as_of=today, write_audit=False)
+
             cfg.last_wc_due_upload_at = timezone.now()
+            cfg.last_wc_upload_at = timezone.now()
             if actor is not None:
                 cfg.updated_by = actor
-            cfg.save(update_fields=["last_wc_due_upload_at", "updated_by", "updated_at"])
+            cfg.save(
+                update_fields=[
+                    "last_wc_due_upload_at",
+                    "last_wc_upload_at",
+                    "updated_by",
+                    "updated_at",
+                ]
+            )
 
             AuditLog.objects.create(
                 actor=actor,
@@ -1173,23 +1409,54 @@ def _import_wc_due_rows(
                 diff_json={
                     "filename": filename,
                     "before_open": before_open,
-                    "after_open": len(parsed),
+                    "after_open": len(all_rows_parsed),
+                    "zero_due_skipped": zero_due_skipped,
                     "preserved_resolved": preserved_resolved,
+                    "policies_created": policies_created,
+                    "policies_updated": policies_updated,
                     "total_asof_due": str(total_asof_due),
+                    "scheduled_batches": len(batch_plan["scheduled_batches"]),
+                    "asap_count": len(batch_plan["asap_items"]),
+                    "fixed_weekly_count": len(batch_plan["fixed_weekly_items"]),
+                    "excluded_count": len(batch_plan["excluded_items"]),
                 },
             )
+        invalidate_insurance_cache()
 
     return {
         "statement_type": "wc_due",
-        "statement_label": "Hereford Workers' Comp Due Statement",
+        "statement_label": "Hereford Workers' Comp Due & Batch Invoice Update",
         "dry_run": dry_run,
-        "parsed_count": len(parsed),
+        "parsed_count": len(all_rows_parsed),
+        "zero_due_skipped_count": zero_due_skipped,
         "before_count": before_open,
-        "after_count": len(parsed),
+        "after_count": len(all_rows_parsed),
         "preserved_resolved_count": preserved_resolved,
+        "policies_created_count": policies_created,
+        "policies_updated_count": policies_updated,
         "total_asof_due": total_asof_due,
         "pending_cancellations": pending_cancels,
-        "sample_rows": parsed[:10],
+        "unmatched_medallions_count": unmatched_medallions,
+        "batch_plan": {
+            "target_cap": batch_plan["target_cap"],
+            "asap_count": len(batch_plan["asap_items"]),
+            "asap_total": batch_plan["asap_total"],
+            "scheduled_batches": [
+                {
+                    "name": b["name"],
+                    "pay_date": b["pay_date"],
+                    "count": len(b["items"]),
+                    "total": b["total"],
+                    "late_risk_count": b["late_risk_count"],
+                }
+                for b in batch_plan["scheduled_batches"]
+            ],
+            "fixed_weekly_count": len(batch_plan["fixed_weekly_items"]),
+            "fixed_weekly_total_asof": batch_plan["fixed_weekly_total_asof"],
+            "excluded_count": len(batch_plan["excluded_items"]),
+            "excluded_total_asof": batch_plan["excluded_total_asof"],
+        },
+        "sample_rows": all_rows_parsed[:10],
     }
 
 
@@ -1377,7 +1644,7 @@ def preload_insurance_workbook(
         col_pol = _find_col(hmap, "policy", "policy number")
         col_med = _find_col(hmap, "medallion", "medallion no")
         col_broker = _find_col(hmap, "broker")
-        col_mgmt = _find_col(hmap, "managing co", "managing")
+        col_mgmt = _find_col(hmap, "managco", "managing co", "managing")
         col_ins = _find_col(hmap, "insured name", "insured")
         col_eff = _find_col(hmap, "eff date", "effective date")
         col_plan = _find_col(hmap, "pay plan")
@@ -1400,9 +1667,9 @@ def preload_insurance_workbook(
                 wc_due_parsed.append(
                     {
                         "policy_number": pol_no[:40],
-                        "medallion_no": str(_row_val(row, col_med) or "").strip().upper()[:20],
+                        "medallion_no": normalize_medallion_excel(str(_row_val(row, col_med) or ""))[:20],
                         "broker": str(_row_val(row, col_broker) or "").strip()[:40],
-                        "managing_co": str(_row_val(row, col_mgmt) or "").strip()[:40],
+                        "managing_co": str(_row_val(row, col_mgmt) or "").strip().upper()[:40],
                         "insured_name": str(_row_val(row, col_ins) or "").strip()[:150],
                         "eff_date": _to_date(_row_val(row, col_eff)),
                         "pay_plan": str(_row_val(row, col_plan) or "").strip().upper()[:30],

@@ -143,5 +143,39 @@
             </form>
         </div>
     {% endif %}
+
+    <!-- Superuser Pre-Transition Purge Danger Zone -->
+    <div class="bg-red-50/70 rounded-xl border border-red-200 shadow-sm p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white">DANGER ZONE &middot; SUPERUSER ONLY</span>
+                <h2 class="text-base font-bold text-red-950 mt-1.5">Purge All Hack Ups Vehicles</h2>
+                <p class="text-xs text-red-900/80 mt-0.5">
+                    Permanently deletes all <strong>{{ purge_counts.hack_up_vehicles|default:0 }}</strong> Hack Up vehicle rows so you can upload a fresh workbook right before transition.
+                    Preserves <strong>Vehicle Models</strong> and <strong>Hack Ups Settings</strong>.
+                </p>
+            </div>
+        </div>
+        <form method="post" action="{% url 'hack_ups:purge_data' %}" class="flex flex-wrap items-end gap-3">
+            {% csrf_token %}
+            <div>
+                <label for="id_hackups_purge_confirm" class="block text-[11px] font-semibold uppercase tracking-wider text-red-900 mb-1">
+                    Type <code class="font-mono font-bold">PURGE</code> to confirm
+                </label>
+                <input type="text"
+                       id="id_hackups_purge_confirm"
+                       name="confirm_phrase"
+                       autocomplete="off"
+                       placeholder="PURGE"
+                       required
+                       class="w-40 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-mono uppercase text-red-950 focus:outline-none focus:ring-2 focus:ring-red-600">
+            </div>
+            <button type="submit"
+                    onclick="return confirm('Permanently delete ALL Hack Ups vehicles? This cannot be undone.');"
+                    class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-semibold">
+                Purge Hack Ups Data
+            </button>
+        </form>
+    </div>
 </div>
 {% endblock %}

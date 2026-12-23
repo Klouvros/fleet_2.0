@@ -1,6 +1,6 @@
 import csv
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import uuid
 import zipfile
@@ -53,9 +53,11 @@ from apps.insurance.models import (
     MedallionSurcharge,
     NotApprovedDriver,
     SurchargeReason,
+    WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
     normalize_hack_license,
+    normalize_medallion_excel,
 )
 from apps.insurance.permissions import (
     insurance_finance_access,
@@ -78,9 +80,15 @@ from apps.insurance.services import (
     compute_wc_summary,
     evaluate_wc_compliance,
     get_bekmans_accidents_sync_status,
+    get_insurance_purge_counts,
     get_medallion_drawer_context,
     parse_bekmans_surcharge_note,
+    purge_insurance_data,
     sync_accidents_from_bekmans,
+)
+from apps.insurance.wc_batches import (
+    build_wc_batch_invoice_xlsx,
+    rebuild_draft_wc_batches,
 )
 
 FINANCE_TABS = ("summary", "liability", "flagged", "wc", "settings")
@@ -385,7 +393,11 @@ def upload_statements_view(request):
                 staged_path.unlink(missing_ok=True)
                 request.session.pop("ins_stmt_staged_token", None)
                 request.session.pop("ins_stmt_staged_name", None)
-            target_tab = "liability" if res["statement_type"] == "liability" else "wc"
+            target_tab = (
+                "liability"
+                if res["statement_type"] == "liability"
+                else ("wc&sub=due" if res["statement_type"] == "wc_due" else "wc")
+            )
             return redirect(reverse("insurance:finance_dashboard") + f"?tab={target_tab}")
 
         else:
@@ -440,8 +452,48 @@ def upload_statements_view(request):
             "staged_deactivate": staged_deactivate,
             "is_superuser": bool(request.user.is_superuser),
             "cfg": InsuranceSettings.get_solo(),
+            "purge_counts": get_insurance_purge_counts() if request.user.is_superuser else {},
         },
     )
+
+
+@insurance_finance_edit_required
+@require_POST
+def purge_insurance_data_view(request):
+    """Superuser-only pre-transition purge of Insurance & Surcharges tables (preserves InsuranceSettings)."""
+    if not request.user.is_superuser:
+        return HttpResponseForbidden("Only Superusers may purge Insurance & Surcharges data.")
+
+    confirm = (request.POST.get("confirm_phrase") or "").strip().upper()
+    if confirm != "PURGE":
+        messages.error(request, "Purge cancelled: type PURGE exactly to confirm.")
+        return redirect("insurance:upload_statements")
+
+    preserve_exemptions = (request.POST.get("preserve_exemptions") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+    preserve_bekmans_accidents = (
+        request.POST.get("preserve_bekmans_accidents") or ""
+    ).strip().lower() in ("1", "true", "on", "yes")
+
+    deleted = purge_insurance_data(
+        preserve_exemptions=preserve_exemptions,
+        preserve_bekmans_accidents=preserve_bekmans_accidents,
+        actor=request.user,
+    )
+    messages.success(
+        request,
+        f"Purged Insurance & Surcharges data: {deleted['liability_policies']} Liability, "
+        f"{deleted['wc_policies']} WC Policies, {deleted['wc_due_items']} WC Due, "
+        f"{deleted['medallion_links']} Medallion Links, {deleted['surcharge_reasons']} Surcharge Reasons, "
+        f"{deleted['surcharges']} Surcharges, {deleted['ddc_items']} DDC, "
+        f"{deleted['not_approved_drivers']} Not Approved, {deleted['accidents']} Accidents, "
+        f"{deleted['watch_list_entries']} Watch List. Insurance Settings were preserved.",
+    )
+    return redirect("insurance:upload_statements")
 
 
 @insurance_finance_edit_required
@@ -473,6 +525,13 @@ def save_insurance_settings(request):
                     "broker_commission_pct": str(obj.broker_commission_pct),
                     "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
                     "surcharge_reason_options": obj.surcharge_reason_options,
+                    "wc_excluded_managing_cos": obj.wc_excluded_managing_cos,
+                    "wc_annual_payment_splits": obj.wc_annual_payment_splits,
+                    "wc_batch_target_override": (
+                        str(obj.wc_batch_target_override)
+                        if obj.wc_batch_target_override is not None
+                        else None
+                    ),
                 },
             )
         invalidate_insurance_cache()
@@ -582,6 +641,7 @@ def _finance_policy_form_view(request, *, form_class, instance=None, title, back
                     action=audit_action,
                     diff_json={"label": label_fn(obj)},
                 )
+            invalidate_insurance_cache()
             messages.success(request, f"Saved {label_fn(obj)}.")
             return redirect(back_url)
     else:
@@ -615,8 +675,337 @@ def wc_due_resolve(request, pk: int):
             action="INSURANCE_WC_DUE_RESOLVED",
             diff_json={"policy_number": item.policy_number, "asof_due_amt": str(item.asof_due_amt)},
         )
+    invalidate_insurance_cache()
     messages.success(request, f"Marked WC Due {item.policy_number} as Paid / Resolved.")
     return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_batches_rebuild(request):
+    """Recalculate all DRAFT WC payment batches with optional target $ override and start pay date."""
+    raw_target = (request.POST.get("target_amount") or "").strip().replace("$", "").replace(",", "")
+    raw_start = (request.POST.get("start_pay_date") or "").strip()
+    save_default = (request.POST.get("save_target_default") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+    target_override = None
+    if raw_target:
+        try:
+            target_override = Decimal(raw_target)
+            if target_override <= Decimal("0.00"):
+                messages.error(request, "Target batch amount must be greater than $0.00.")
+                return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+        except (InvalidOperation, ValueError):
+            messages.error(request, "Invalid target batch amount.")
+            return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+    start_pay_date = _parse_iso_date(raw_start)
+    if raw_start and start_pay_date is None:
+        messages.error(request, "Invalid start pay date (expected YYYY-MM-DD).")
+        return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+    if save_default:
+        cfg = InsuranceSettings.get_solo()
+        cfg.wc_batch_target_override = target_override
+        cfg.updated_by = request.user
+        cfg.save(update_fields=["wc_batch_target_override", "updated_by", "updated_at"])
+
+    res = rebuild_draft_wc_batches(
+        start_pay_date=start_pay_date,
+        target_override=target_override,
+        actor=request.user,
+    )
+    plan = res["plan"]
+    messages.success(
+        request,
+        f"Rebuilt WC payment batches (target ${plan['target_cap']:,.2f}): "
+        f"{len(plan['asap_items'])} ASAP, {len(plan['scheduled_batches'])} semi-monthly batch(es), "
+        f"{len(plan['fixed_weekly_items'])} fixed weekly, {len(plan['excluded_items'])} excluded.",
+    )
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_due_item_update(request, pk: int):
+    """Inline update of a WC Due item's medallion, due date override, pay amount, or batch assignment."""
+    item = get_object_or_404(WorkersCompDueItem, pk=pk)
+    raw_med = request.POST.get("medallion_no")
+    raw_due = request.POST.get("due_date_override")
+    raw_pay = request.POST.get("pay_amount_override")
+    raw_batch_id = request.POST.get("batch_id")
+    save_link = (request.POST.get("save_medallion_link") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+    changes: dict = {}
+    with transaction.atomic():
+        if raw_med is not None:
+            new_med = normalize_medallion_excel(raw_med)[:20]
+            if new_med != item.medallion_no:
+                changes["medallion_no"] = {"old": item.medallion_no, "new": new_med}
+                item.medallion_no = new_med
+                item.medallion_match_source = (
+                    WorkersCompDueItem.MedallionMatchSource.MANUAL
+                    if new_med
+                    else WorkersCompDueItem.MedallionMatchSource.NONE
+                )
+            if save_link and new_med and "(" not in new_med:
+                lnk, _ = MedallionInsuranceLink.objects.get_or_create(medallion_no=new_med)
+                lnk.wc_policy_no = item.policy_number
+                lnk.save(update_fields=["wc_policy_no", "updated_at"])
+                changes["medallion_link_saved"] = new_med
+
+        if raw_due is not None:
+            cleaned_due = raw_due.strip()
+            if cleaned_due:
+                parsed_due = _parse_iso_date(cleaned_due)
+                if parsed_due is None:
+                    messages.error(request, "Invalid due date format (expected YYYY-MM-DD).")
+                    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+                if parsed_due != item.due_date_override:
+                    changes["due_date_override"] = {
+                        "old": item.due_date_override.isoformat() if item.due_date_override else None,
+                        "new": parsed_due.isoformat(),
+                    }
+                    item.due_date_override = parsed_due
+            elif item.due_date_override is not None:
+                changes["due_date_override"] = {
+                    "old": item.due_date_override.isoformat(),
+                    "new": None,
+                }
+                item.due_date_override = None
+
+        if raw_pay is not None:
+            cleaned_pay = raw_pay.strip().replace("$", "").replace(",", "")
+            if cleaned_pay:
+                try:
+                    parsed_pay = Decimal(cleaned_pay)
+                except (InvalidOperation, ValueError):
+                    messages.error(request, "Invalid pay amount.")
+                    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+                if parsed_pay != item.pay_amount_override:
+                    changes["pay_amount_override"] = {
+                        "old": str(item.pay_amount_override) if item.pay_amount_override is not None else None,
+                        "new": str(parsed_pay),
+                    }
+                    item.pay_amount_override = parsed_pay
+            elif item.pay_amount_override is not None:
+                changes["pay_amount_override"] = {
+                    "old": str(item.pay_amount_override),
+                    "new": None,
+                }
+                item.pay_amount_override = None
+
+        if raw_batch_id is not None and raw_batch_id.strip().isdigit():
+            target_batch = WcPaymentBatch.objects.filter(
+                pk=int(raw_batch_id.strip()),
+                status=WcPaymentBatch.Status.DRAFT,
+            ).first()
+            if target_batch is not None and target_batch.pk != item.batch_id:
+                changes["batch_id"] = {"old": item.batch_id, "new": target_batch.pk}
+                item.batch = target_batch
+                item.is_excluded = target_batch.batch_type == WcPaymentBatch.BatchType.EXCLUDED
+
+        item.save()
+        if changes:
+            AuditLog.objects.create(
+                actor=request.user,
+                module="insurance_finance",
+                record_id=str(item.pk),
+                action="INSURANCE_WC_DUE_UPDATED",
+                diff_json={"policy_number": item.policy_number, **changes},
+            )
+    invalidate_insurance_cache()
+    messages.success(request, f"Updated WC Due {item.policy_number}.")
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_due_item_exclude(request, pk: int):
+    """Manually remove a non-QML or unwanted WC Due item from active payment batches."""
+    item = get_object_or_404(WorkersCompDueItem, pk=pk)
+    always_exclude = (request.POST.get("always_exclude_policy") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+    reason = (request.POST.get("excluded_reason") or "").strip()[:160] or (
+        "Excluded (Not QML — always ignore)" if always_exclude else "Removed manually (Not QML)"
+    )
+
+    with transaction.atomic():
+        excl_batch, _ = WcPaymentBatch.objects.get_or_create(
+            batch_type=WcPaymentBatch.BatchType.EXCLUDED,
+            status=WcPaymentBatch.Status.DRAFT,
+            defaults={
+                "name": "Excluded / Non-QML",
+                "sort_order": 990,
+                "created_by": request.user,
+            },
+        )
+        item.is_excluded = True
+        item.excluded_reason = reason
+        item.batch = excl_batch
+        item.save(update_fields=["is_excluded", "excluded_reason", "batch"])
+
+        if always_exclude:
+            pol = WorkersCompPolicy.objects.filter(policy_number=item.policy_number).first()
+            if pol is not None:
+                pol.payment_schedule_mode = WorkersCompPolicy.PaymentScheduleMode.EXCLUDED
+                pol.updated_by = request.user
+                pol.save(update_fields=["payment_schedule_mode", "updated_by", "updated_at"])
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_finance",
+            record_id=str(item.pk),
+            action="INSURANCE_WC_DUE_EXCLUDED",
+            diff_json={
+                "policy_number": item.policy_number,
+                "reason": reason,
+                "always_exclude_policy": always_exclude,
+            },
+        )
+    invalidate_insurance_cache()
+    messages.success(
+        request,
+        f"Removed {item.policy_number} ({item.insured_name or 'policy'}) from active payment batches"
+        + (" and marked policy Always Excluded." if always_exclude else "."),
+    )
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_due_item_restore(request, pk: int):
+    """Restore a previously excluded WC Due item back into active payment planning."""
+    item = get_object_or_404(WorkersCompDueItem, pk=pk)
+    with transaction.atomic():
+        item.is_excluded = False
+        item.excluded_reason = ""
+        item.batch = None
+        item.save(update_fields=["is_excluded", "excluded_reason", "batch"])
+
+        pol = WorkersCompPolicy.objects.filter(policy_number=item.policy_number).first()
+        if pol is not None and pol.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.EXCLUDED:
+            pol.payment_schedule_mode = WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL
+            pol.updated_by = request.user
+            pol.save(update_fields=["payment_schedule_mode", "updated_by", "updated_at"])
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_finance",
+            record_id=str(item.pk),
+            action="INSURANCE_WC_DUE_RESTORED",
+            diff_json={"policy_number": item.policy_number},
+        )
+    rebuild_draft_wc_batches(actor=request.user, write_audit=False)
+    messages.success(request, f"Restored {item.policy_number} into active WC payment batches.")
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_batch_mark_paid(request, pk: int):
+    """1-click resolve all unresolved items in a Draft WC payment batch and mark the batch PAID."""
+    batch = get_object_or_404(WcPaymentBatch, pk=pk)
+    now_ts = timezone.now()
+    with transaction.atomic():
+        open_items = list(batch.items.filter(is_resolved=False, is_excluded=False))
+        resolved_count = len(open_items)
+        total_paid = sum((it.effective_pay_amount for it in open_items), Decimal("0.00"))
+        if open_items:
+            WorkersCompDueItem.objects.filter(pk__in=[it.pk for it in open_items]).update(
+                is_resolved=True,
+                resolved_at=now_ts,
+                resolved_by=request.user,
+            )
+        batch.status = WcPaymentBatch.Status.PAID
+        batch.paid_at = now_ts
+        batch.paid_by = request.user
+        batch.save(update_fields=["status", "paid_at", "paid_by"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_finance",
+            record_id=str(batch.pk),
+            action="INSURANCE_WC_BATCH_MARKED_PAID",
+            diff_json={
+                "batch_name": batch.name,
+                "pay_date": batch.pay_date.isoformat() if batch.pay_date else None,
+                "resolved_count": resolved_count,
+                "total_paid": str(total_paid),
+            },
+        )
+    invalidate_insurance_cache()
+    messages.success(
+        request,
+        f"Marked '{batch.name}' Paid ({resolved_count} policies, ${total_paid:,.2f}).",
+    )
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_edit_required
+@require_POST
+def wc_batch_update_date(request, pk: int):
+    """Inline update of a Draft WC batch's pay date (and label)."""
+    batch = get_object_or_404(WcPaymentBatch, pk=pk, status=WcPaymentBatch.Status.DRAFT)
+    raw_date = (request.POST.get("pay_date") or "").strip()
+    parsed = _parse_iso_date(raw_date)
+    if parsed is None:
+        messages.error(request, "Invalid batch pay date (expected YYYY-MM-DD).")
+        return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+    with transaction.atomic():
+        old_dt = batch.pay_date
+        batch.pay_date = parsed
+        if batch.batch_type == WcPaymentBatch.BatchType.SCHEDULED and "—" in batch.name:
+            prefix = batch.name.split("—", 1)[0].strip()
+            batch.name = f"{prefix} — {parsed.strftime('%b %d, %Y')}"
+        batch.save(update_fields=["pay_date", "name"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_finance",
+            record_id=str(batch.pk),
+            action="INSURANCE_WC_BATCH_DATE_UPDATED",
+            diff_json={
+                "old_pay_date": old_dt.isoformat() if old_dt else None,
+                "new_pay_date": parsed.isoformat(),
+            },
+        )
+    invalidate_insurance_cache()
+    messages.success(request, f"Updated batch pay date to {parsed.strftime('%b %d, %Y')}.")
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
+
+
+@insurance_finance_access
+@require_GET
+def export_wc_batch_xlsx(request):
+    """Download formatted Excel (.xlsx) WC Batch Invoice Schedule with text-safe Medallions."""
+    wc = compute_wc_summary(
+        filter_mode=(request.GET.get("filter") or "all").strip().lower(),
+        query=(request.GET.get("q") or "").strip(),
+    )
+    xlsx_bytes = build_wc_batch_invoice_xlsx(wc["batch_board"])
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(
+        xlsx_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = (
+        f'attachment; filename="QML_WC_Batch_Invoice_{today_str}.xlsx"'
+    )
+    return response
 
 
 @insurance_finance_edit_required

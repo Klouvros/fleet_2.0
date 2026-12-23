@@ -8,6 +8,7 @@ urlpatterns = [
     path("", views.hack_ups_dashboard, name="dashboard"),
     path("create/", views.hack_up_create, name="create"),
     path("import-workbook/", views.import_hack_ups_workbook_view, name="import_workbook"),
+    path("purge-data/", views.purge_hack_ups_data_view, name="purge_data"),
     path("export/", views.export_hack_ups_csv, name="export"),
     path("<int:pk>/edit/", views.hack_up_edit, name="edit"),
     path("<int:pk>/tlc-appt/", views.update_tlc_appt, name="update_tlc_appt"),

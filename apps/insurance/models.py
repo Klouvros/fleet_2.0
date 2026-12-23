@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+import math
 import re
 import uuid
 
@@ -114,6 +115,15 @@ class InsuranceSettings(models.Model):
         blank=True,
         default=DEFAULT_SURCHARGE_REASON_OPTIONS,
     )
+    wc_excluded_managing_cos = models.CharField(
+        max_length=200,
+        blank=True,
+        default="SEPTU",
+    )
+    wc_annual_payment_splits = models.PositiveSmallIntegerField(default=24)
+    wc_batch_target_override = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
 
     last_liability_upload_at = models.DateTimeField(null=True, blank=True)
     last_wc_upload_at = models.DateTimeField(null=True, blank=True)
@@ -193,6 +203,14 @@ class InsuranceSettings(models.Model):
                 options.append(cleaned)
         return options
 
+    def get_wc_excluded_managing_cos(self) -> set[str]:
+        raw = self.wc_excluded_managing_cos or ""
+        return {
+            token.strip().upper()
+            for token in re.split(r"[,;\s]+", raw)
+            if token and token.strip()
+        }
+
     def __str__(self) -> str:
         return "Insurance Settings"
 
@@ -263,13 +281,29 @@ class LiabilityPolicy(models.Model):
 class WorkersCompPolicy(models.Model):
     """Workers' Compensation policy record (sourced from WC WORKSHEET / Hereford WC statement)."""
 
+    class PaymentScheduleMode(models.TextChoices):
+        SEMI_MONTHLY_POOL = "SEMI_MONTHLY_POOL", "Semi-Monthly Pool (24/yr)"
+        FIXED_WEEKLY = "FIXED_WEEKLY", "Fixed Weekly Payment"
+        EXCLUDED = "EXCLUDED", "Excluded / Not QML"
+
     policy_number = models.CharField(max_length=40, unique=True)
     insured_name = models.CharField(max_length=150, blank=True, default="")
     pay_plan = models.CharField(max_length=30, blank=True, default="")
+    effective_date = models.DateField(null=True, blank=True)
+    managing_co = models.CharField(max_length=40, blank=True, default="", db_index=True)
     annual_premium = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("0.00")
     )
     medallion_count_override = models.PositiveIntegerField(null=True, blank=True)
+    payment_schedule_mode = models.CharField(
+        max_length=24,
+        choices=PaymentScheduleMode.choices,
+        default=PaymentScheduleMode.SEMI_MONTHLY_POOL,
+        db_index=True,
+    )
+    fixed_payment_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
     is_active = models.BooleanField(default=True, db_index=True)
     notes = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
@@ -289,6 +323,7 @@ class WorkersCompPolicy(models.Model):
     def save(self, *args, **kwargs):
         self.policy_number = (self.policy_number or "").strip().upper()
         self.pay_plan = (self.pay_plan or "").strip().upper()
+        self.managing_co = (self.managing_co or "").strip().upper()[:40]
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:
@@ -364,11 +399,92 @@ class MedallionInsuranceLink(models.Model):
         return f"{self.medallion_no} (Liab: {self.liability_policy_no or '-'} / WC: {self.wc_policy_no or '-'})"
 
 
+class WcPaymentBatch(models.Model):
+    """Grouped Workers' Comp payment batch (ASAP, semi-monthly scheduled, fixed weekly, or excluded)."""
+
+    class BatchType(models.TextChoices):
+        ASAP = "ASAP", "ASAP / Overdue"
+        SCHEDULED = "SCHEDULED", "Scheduled Semi-Monthly"
+        FIXED_WEEKLY = "FIXED_WEEKLY", "Fixed Weekly"
+        EXCLUDED = "EXCLUDED", "Excluded / Removed"
+
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        PAID = "PAID", "Paid"
+
+    name = models.CharField(max_length=120)
+    batch_type = models.CharField(
+        max_length=20,
+        choices=BatchType.choices,
+        default=BatchType.SCHEDULED,
+        db_index=True,
+    )
+    pay_date = models.DateField(null=True, blank=True, db_index=True)
+    target_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    asof_date = models.DateField(null=True, blank=True)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    sort_order = models.PositiveSmallIntegerField(default=0)
+    notes = models.CharField(max_length=255, blank=True, default="")
+    paid_at = models.DateTimeField(null=True, blank=True)
+    paid_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="paid_wc_batches",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_wc_batches",
+    )
+
+    class Meta:
+        ordering = ["status", "sort_order", "pay_date", "id"]
+        verbose_name = "Workers' Comp Payment Batch"
+        verbose_name_plural = "Workers' Comp Payment Batches"
+
+    def __str__(self) -> str:
+        dt = f" ({self.pay_date})" if self.pay_date else ""
+        return f"{self.name}{dt} [{self.status}]"
+
+
 class WorkersCompDueItem(models.Model):
     """Installment due & pending cancellation tracker (sourced from Hereford WC Due statement)."""
 
+    class MedallionMatchSource(models.TextChoices):
+        NONE = "", "Unmatched"
+        BEKMANS_POLICY = "BEKMANS_POLICY", "Bekman's WC Policy"
+        LINK_POLICY = "LINK_POLICY", "Medallion Link"
+        BEKMANS_OWNER = "BEKMANS_OWNER", "Bekman's Owner Name"
+        UPLOAD = "UPLOAD", "Uploaded Sheet"
+        MANUAL = "MANUAL", "Manual Override"
+
+    batch = models.ForeignKey(
+        WcPaymentBatch,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="items",
+    )
     policy_number = models.CharField(max_length=40, db_index=True)
     medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    medallion_match_source = models.CharField(
+        max_length=20,
+        choices=MedallionMatchSource.choices,
+        blank=True,
+        default=MedallionMatchSource.NONE,
+    )
     broker = models.CharField(max_length=40, blank=True, default="")
     managing_co = models.CharField(max_length=40, blank=True, default="")
     insured_name = models.CharField(max_length=150, blank=True, default="")
@@ -383,6 +499,9 @@ class WorkersCompDueItem(models.Model):
     asof_due_amt = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("0.00")
     )
+    pay_amount_override = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
     pol_total_due = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("0.00")
     )
@@ -391,7 +510,10 @@ class WorkersCompDueItem(models.Model):
     can_pend = models.CharField(max_length=60, blank=True, default="")
     last_inst_due_dt = models.DateField(null=True, blank=True)
     next_inst_due_dt = models.DateField(null=True, blank=True)
+    due_date_override = models.DateField(null=True, blank=True)
     asof_date = models.DateField(null=True, blank=True)
+    is_excluded = models.BooleanField(default=False, db_index=True)
+    excluded_reason = models.CharField(max_length=160, blank=True, default="")
     is_resolved = models.BooleanField(default=False, db_index=True)
     resolved_at = models.DateTimeField(null=True, blank=True)
     resolved_by = models.ForeignKey(
@@ -403,31 +525,46 @@ class WorkersCompDueItem(models.Model):
     )
 
     class Meta:
-        ordering = ["is_resolved", "can_date", "next_inst_due_dt", "policy_number"]
+        ordering = ["is_resolved", "is_excluded", "can_date", "next_inst_due_dt", "policy_number"]
         verbose_name = "Workers' Comp Due Item"
         verbose_name_plural = "Workers' Comp Due Items"
 
     def save(self, *args, **kwargs):
         self.policy_number = (self.policy_number or "").strip().upper()
-        self.medallion_no = (self.medallion_no or "").strip().upper()
+        self.medallion_no = normalize_medallion_excel(self.medallion_no)
+        self.managing_co = (self.managing_co or "").strip().upper()[:40]
         super().save(*args, **kwargs)
 
-    @property
-    def computed_due_date(self):
+    def get_computed_due_date(self, *, as_of=None):
         """
         Match exact workbook formula:
-          - eff_date - 1 day if eff_date > today
-          - else eff_date + int((paid_amt / pol_annual) * -365) - 15 days
+          =IF(EFF_Date > TODAY(), EFF_Date - 1, FLOOR(((PAID_AMT / POL_ANNUAL) * -365) + EFF_Date - 15))
         """
         if self.eff_date is None:
             return self.next_inst_due_dt or self.can_date
-        today = eastern_today()
+        today = as_of or eastern_today()
         if self.eff_date > today:
             return self.eff_date - timedelta(days=1)
         if not self.pol_annual or self.pol_annual == ZERO:
             return self.eff_date - timedelta(days=15)
-        days_offset = int((Decimal(self.paid_amt) / Decimal(self.pol_annual)) * Decimal("-365"))
+        days_offset = math.floor(
+            (Decimal(self.paid_amt) / Decimal(self.pol_annual)) * Decimal("-365")
+        )
         return self.eff_date + timedelta(days=days_offset - 15)
+
+    @property
+    def computed_due_date(self):
+        return self.get_computed_due_date()
+
+    @property
+    def effective_due_date(self):
+        return self.due_date_override or self.computed_due_date
+
+    @property
+    def effective_pay_amount(self) -> Decimal:
+        if self.pay_amount_override is not None:
+            return Decimal(self.pay_amount_override)
+        return Decimal(self.asof_due_amt)
 
     def __str__(self) -> str:
         return f"{self.policy_number} (Due: ${self.asof_due_amt})"

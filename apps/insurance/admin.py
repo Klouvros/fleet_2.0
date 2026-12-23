@@ -10,6 +10,7 @@ from apps.insurance.models import (
     MedallionSurcharge,
     NotApprovedDriver,
     SurchargeReason,
+    WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
@@ -46,12 +47,29 @@ class WorkersCompPolicyAdmin(admin.ModelAdmin):
     list_display = (
         "policy_number",
         "insured_name",
+        "managing_co",
+        "effective_date",
         "pay_plan",
+        "payment_schedule_mode",
         "annual_premium",
         "is_active",
     )
-    list_filter = ("is_active", "pay_plan")
-    search_fields = ("policy_number", "insured_name")
+    list_filter = ("is_active", "payment_schedule_mode", "managing_co", "pay_plan")
+    search_fields = ("policy_number", "insured_name", "managing_co")
+
+
+@admin.register(WcPaymentBatch)
+class WcPaymentBatchAdmin(admin.ModelAdmin):
+    list_display = (
+        "name",
+        "batch_type",
+        "pay_date",
+        "target_amount",
+        "status",
+        "asof_date",
+    )
+    list_filter = ("status", "batch_type")
+    search_fields = ("name", "notes")
 
 
 @admin.register(MedallionInsuranceLink)
@@ -72,12 +90,15 @@ class WorkersCompDueItemAdmin(admin.ModelAdmin):
     list_display = (
         "policy_number",
         "medallion_no",
+        "managing_co",
         "insured_name",
         "asof_due_amt",
+        "batch",
         "can_date",
+        "is_excluded",
         "is_resolved",
     )
-    list_filter = ("is_resolved", "pay_plan")
+    list_filter = ("is_resolved", "is_excluded", "managing_co", "pay_plan")
     search_fields = ("policy_number", "medallion_no", "insured_name")
 
 

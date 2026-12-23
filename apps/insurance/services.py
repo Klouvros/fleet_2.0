@@ -26,6 +26,7 @@ from apps.insurance.models import (
     MedallionSurcharge,
     NotApprovedDriver,
     SurchargeReason,
+    WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
     normalize_derived_policy,
@@ -1024,7 +1025,12 @@ def _compute_wc_summary_uncached(
                 "id": pol.pk,
                 "policy_number": pnum,
                 "insured_name": pol.insured_name,
+                "managing_co": pol.managing_co,
+                "effective_date": pol.effective_date,
                 "pay_plan": pol.pay_plan,
+                "payment_schedule_mode": pol.payment_schedule_mode,
+                "payment_schedule_label": pol.get_payment_schedule_mode_display(),
+                "fixed_payment_amount": pol.fixed_payment_amount,
                 "annual_premium": prem,
                 "linked_medallion_count": med_count,
                 "linked_medallions": linked_meds,
@@ -1084,18 +1090,27 @@ def _compute_wc_summary_uncached(
     )
     avg_per_med_monthly = _q2(avg_per_med_annual / TWELVE) if avg_per_med_annual > ZERO else ZERO
 
-    # Open WC Due & Cancellations
-    open_due_qs = list(WorkersCompDueItem.objects.filter(is_resolved=False))
+    # Open WC Due, Cancellations & Batch Invoice Board
+    from apps.insurance.wc_batches import (
+        DEFAULT_ELENITSA_WEEKLY_AMOUNT,
+        compute_wc_batch_target,
+        next_semi_monthly_date,
+    )
+
+    today = eastern_today()
+    cfg = InsuranceSettings.get_solo()
+    target_info = compute_wc_batch_target(cfg, policies=active_policies)
+    open_due_qs = list(
+        WorkersCompDueItem.objects.filter(is_resolved=False).select_related("batch")
+    )
     resolved_due_count = WorkersCompDueItem.objects.filter(is_resolved=True).count()
     due_rows: list[dict] = []
     total_asof_due = ZERO
     pending_cancellations_count = 0
+    unmatched_medallions_count = 0
 
     for item in open_due_qs:
-        total_asof_due += _q2(item.asof_due_amt)
         has_cancel = bool(item.can_date or (item.can_pend or "").strip())
-        if has_cancel:
-            pending_cancellations_count += 1
         linked_med = item.medallion_no
         if not linked_med:
             meds_on_pol = meds_by_wc_pol.get(item.policy_number.upper(), [])
@@ -1103,18 +1118,66 @@ def _compute_wc_summary_uncached(
                 linked_med = meds_on_pol[0]
             elif len(meds_on_pol) > 1:
                 linked_med = f"{meds_on_pol[0]} (+{len(meds_on_pol) - 1})"
+        eff_due = item.due_date_override or item.get_computed_due_date(as_of=today)
+        eff_pay = _q2(item.effective_pay_amount)
+        pol_obj = wc_policy_by_num.get(item.policy_number.upper())
+        is_fixed_weekly = bool(
+            (item.batch and item.batch.batch_type == WcPaymentBatch.BatchType.FIXED_WEEKLY)
+            or (
+                pol_obj is not None
+                and pol_obj.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+            )
+        )
+        is_excluded = bool(
+            item.is_excluded
+            or (item.batch and item.batch.batch_type == WcPaymentBatch.BatchType.EXCLUDED)
+        )
+        if not is_excluded:
+            total_asof_due += _q2(item.asof_due_amt)
+            if has_cancel:
+                pending_cancellations_count += 1
+            if not is_fixed_weekly and not linked_med:
+                unmatched_medallions_count += 1
+
+        pay_dt = item.batch.pay_date if item.batch else None
+        is_late_risk = bool(
+            item.batch
+            and item.batch.batch_type == WcPaymentBatch.BatchType.SCHEDULED
+            and pay_dt is not None
+            and eff_due is not None
+            and pay_dt > eff_due
+        )
+        fixed_wk_amt = (
+            _q2(pol_obj.fixed_payment_amount)
+            if (pol_obj and pol_obj.fixed_payment_amount and pol_obj.fixed_payment_amount > ZERO)
+            else DEFAULT_ELENITSA_WEEKLY_AMOUNT
+        )
+        est_weeks = (
+            round(float(item.pol_total_due) / float(fixed_wk_amt), 1)
+            if is_fixed_weekly and fixed_wk_amt > ZERO and item.pol_total_due > ZERO
+            else None
+        )
+
         due_rows.append(
             {
                 "obj": item,
                 "id": item.pk,
+                "batch_id": item.batch_id,
+                "batch_name": item.batch.name if item.batch else "",
+                "batch_type": item.batch.batch_type if item.batch else "",
                 "policy_number": item.policy_number,
+                "managing_co": item.managing_co,
                 "medallion_no": linked_med,
+                "medallion_match_source": item.medallion_match_source,
+                "is_unmatched": not bool(linked_med),
                 "insured_name": item.insured_name,
                 "pay_plan": item.pay_plan,
                 "eff_date": item.eff_date,
                 "pol_annual": _q2(item.pol_annual),
                 "paid_amt": _q2(item.paid_amt),
                 "asof_due_amt": _q2(item.asof_due_amt),
+                "effective_pay_amount": eff_pay,
+                "pay_amount_override": item.pay_amount_override,
                 "pol_total_due": _q2(item.pol_total_due),
                 "can_date": item.can_date,
                 "can_reason": item.can_reason,
@@ -1122,7 +1185,15 @@ def _compute_wc_summary_uncached(
                 "has_cancel": has_cancel,
                 "last_inst_due_dt": item.last_inst_due_dt,
                 "next_inst_due_dt": item.next_inst_due_dt,
-                "computed_due_date": item.computed_due_date,
+                "computed_due_date": item.get_computed_due_date(as_of=today),
+                "due_date_override": item.due_date_override,
+                "effective_due_date": eff_due,
+                "is_late_risk": is_late_risk,
+                "is_fixed_weekly": is_fixed_weekly,
+                "fixed_payment_amount": fixed_wk_amt,
+                "est_weeks_remaining": est_weeks,
+                "is_excluded": is_excluded,
+                "excluded_reason": item.excluded_reason,
                 "asof_date": item.asof_date,
             }
         )
@@ -1131,7 +1202,7 @@ def _compute_wc_summary_uncached(
         key=lambda r: (
             0 if r["has_cancel"] else 1,
             r["can_date"] or date(2099, 12, 31),
-            r["computed_due_date"] or date(2099, 12, 31),
+            r["effective_due_date"] or date(2099, 12, 31),
             r["policy_number"],
         )
     )
@@ -1160,6 +1231,7 @@ def _compute_wc_summary_uncached(
             for r in filtered_policies
             if q_low in r["policy_number"].lower()
             or q_low in r["insured_name"].lower()
+            or q_low in (r.get("managing_co") or "").lower()
             or any(q_low in m.lower() for m in r["linked_medallions"])
         ]
         filtered_allocations = [
@@ -1177,10 +1249,106 @@ def _compute_wc_summary_uncached(
             if q_low in r["policy_number"].lower()
             or q_low in r["medallion_no"].lower()
             or q_low in r["insured_name"].lower()
+            or q_low in r["managing_co"].lower()
             or q_low in r["can_reason"].lower()
         ]
 
+    # Build grouped Batch Invoice Board from filtered_due
+    draft_batches = list(
+        WcPaymentBatch.objects.filter(status=WcPaymentBatch.Status.DRAFT).order_by(
+            "sort_order", "pay_date", "id"
+        )
+    )
+    paid_batches_qs = list(
+        WcPaymentBatch.objects.filter(status=WcPaymentBatch.Status.PAID)
+        .select_related("paid_by")
+        .annotate(item_count=Count("items"))
+        .order_by("-paid_at", "-id")[:10]
+    )
+
+    rows_by_batch_id: dict[int, list[dict]] = defaultdict(list)
+    unassigned_rows: list[dict] = []
+    fixed_weekly_rows: list[dict] = []
+    excluded_rows: list[dict] = []
+
+    for r in filtered_due:
+        if r["is_excluded"]:
+            excluded_rows.append(r)
+        elif r["is_fixed_weekly"]:
+            fixed_weekly_rows.append(r)
+        elif r["batch_id"] is not None:
+            rows_by_batch_id[r["batch_id"]].append(r)
+        else:
+            unassigned_rows.append(r)
+
+    asap_batches: list[dict] = []
+    scheduled_batches: list[dict] = []
+    draft_batch_choices: list[dict] = []
+
+    for b in draft_batches:
+        if b.batch_type in (WcPaymentBatch.BatchType.ASAP, WcPaymentBatch.BatchType.SCHEDULED):
+            draft_batch_choices.append({"id": b.pk, "name": b.name, "pay_date": b.pay_date})
+        b_items = rows_by_batch_id.get(b.pk, [])
+        if b.batch_type == WcPaymentBatch.BatchType.ASAP:
+            b_items.sort(
+                key=lambda e: (
+                    0 if e["has_cancel"] else 1,
+                    e["can_date"] or date(2099, 12, 31),
+                    e["effective_due_date"] or date(2099, 12, 31),
+                    e["policy_number"],
+                )
+            )
+            if b_items or not q_low:
+                asap_batches.append(
+                    {
+                        "id": b.pk,
+                        "name": b.name,
+                        "pay_date": b.pay_date,
+                        "target_amount": b.target_amount,
+                        "items": b_items,
+                        "total": _q2(sum((e["effective_pay_amount"] for e in b_items), ZERO)),
+                        "unmatched_count": sum(1 for e in b_items if e["is_unmatched"]),
+                        "late_risk_count": 0,
+                    }
+                )
+        elif b.batch_type == WcPaymentBatch.BatchType.SCHEDULED:
+            b_items.sort(
+                key=lambda e: (
+                    e["effective_due_date"] or date(2099, 12, 31),
+                    e["policy_number"],
+                )
+            )
+            if b_items or not q_low:
+                scheduled_batches.append(
+                    {
+                        "id": b.pk,
+                        "name": b.name,
+                        "pay_date": b.pay_date,
+                        "target_amount": b.target_amount,
+                        "items": b_items,
+                        "total": _q2(sum((e["effective_pay_amount"] for e in b_items), ZERO)),
+                        "unmatched_count": sum(1 for e in b_items if e["is_unmatched"]),
+                        "late_risk_count": sum(1 for e in b_items if e["is_late_risk"]),
+                    }
+                )
+
+    batch_board = {
+        "target_info": target_info,
+        "default_start_pay_date": next_semi_monthly_date(today),
+        "asap_batches": asap_batches,
+        "scheduled_batches": scheduled_batches,
+        "unassigned_items": unassigned_rows,
+        "fixed_weekly_items": fixed_weekly_rows,
+        "fixed_weekly_total_asof": _q2(sum((e["asof_due_amt"] for e in fixed_weekly_rows), ZERO)),
+        "excluded_items": excluded_rows,
+        "excluded_total_asof": _q2(sum((e["asof_due_amt"] for e in excluded_rows), ZERO)),
+        "paid_batches": paid_batches_qs,
+        "draft_batch_choices": draft_batch_choices,
+        "unmatched_count": unmatched_medallions_count,
+    }
+
     exemption_violation_rows = [r for r in allocation_rows if r["is_exemption_violation"]]
+    active_open_due_count = sum(1 for r in due_rows if not r["is_excluded"])
 
     return {
         "active_count": len(active_policies),
@@ -1195,13 +1363,15 @@ def _compute_wc_summary_uncached(
         "exemption_violation_rows": exemption_violation_rows,
         "avg_per_medallion_annual": avg_per_med_annual,
         "avg_per_medallion_monthly": avg_per_med_monthly,
-        "open_due_count": len(open_due_qs),
+        "open_due_count": active_open_due_count,
         "resolved_due_count": resolved_due_count,
         "total_asof_due": _q2(total_asof_due),
         "pending_cancellations_count": pending_cancellations_count,
+        "unmatched_medallions_count": unmatched_medallions_count,
         "policy_rows": filtered_policies,
         "allocation_rows": filtered_allocations,
-        "due_rows": filtered_due,
+        "due_rows": [r for r in filtered_due if not r["is_excluded"]],
+        "batch_board": batch_board,
     }
 
 
@@ -2979,3 +3149,119 @@ def get_insurance_ops_scorecard_summary() -> dict:
             "open_ddc_count": 0,
             "watch_list_new_accidents_count": 0,
         }
+
+
+def get_insurance_purge_counts() -> dict[str, int]:
+    """Return live row counts across all Insurance & Surcharges tables eligible for pre-transition purge."""
+    return {
+        "liability_policies": LiabilityPolicy.objects.count(),
+        "wc_policies": WorkersCompPolicy.objects.count(),
+        "wc_due_items": WorkersCompDueItem.objects.count(),
+        "wc_batches": WcPaymentBatch.objects.count(),
+        "medallion_links": MedallionInsuranceLink.objects.count(),
+        "surcharges": MedallionSurcharge.objects.count(),
+        "surcharge_reasons": SurchargeReason.objects.count(),
+        "ddc_items": DdcComplianceItem.objects.count(),
+        "not_approved_drivers": NotApprovedDriver.objects.count(),
+        "accidents": AccidentRecord.objects.count(),
+        "accidents_bekmans": AccidentRecord.objects.filter(
+            source=AccidentRecord.Source.BEKMANS
+        ).count(),
+        "watch_list_entries": DriverWatchListEntry.objects.count(),
+    }
+
+
+def purge_insurance_data(
+    *,
+    preserve_exemptions: bool = False,
+    preserve_bekmans_accidents: bool = False,
+    actor=None,
+) -> dict[str, int]:
+    """
+    Atomically purge Insurance & Surcharges operational/financial tables before fresh workbook preload,
+    preserving InsuranceSettings (base rates, commission %, Bekman's keywords, reason options, WC batch settings).
+    """
+    with transaction.atomic():
+        counts = get_insurance_purge_counts()
+        deleted = {
+            "liability_policies": counts["liability_policies"],
+            "wc_policies": counts["wc_policies"],
+            "wc_due_items": counts["wc_due_items"],
+            "wc_batches": counts["wc_batches"],
+            "medallion_links": 0,
+            "surcharges": counts["surcharges"],
+            "surcharge_reasons": counts["surcharge_reasons"],
+            "ddc_items": counts["ddc_items"],
+            "not_approved_drivers": counts["not_approved_drivers"],
+            "accidents": 0,
+            "watch_list_entries": counts["watch_list_entries"],
+        }
+
+        WorkersCompDueItem.objects.all().delete()
+        WcPaymentBatch.objects.all().delete()
+        LiabilityPolicy.objects.all().delete()
+        WorkersCompPolicy.objects.all().delete()
+        MedallionSurcharge.objects.all().delete()
+        SurchargeReason.objects.all().delete()
+        DdcComplianceItem.objects.all().delete()
+        NotApprovedDriver.objects.all().delete()
+        DriverWatchListEntry.objects.all().delete()
+
+        if preserve_bekmans_accidents:
+            acc_qs = AccidentRecord.objects.exclude(source=AccidentRecord.Source.BEKMANS)
+            deleted["accidents"] = acc_qs.count()
+            acc_qs.delete()
+        else:
+            deleted["accidents"] = counts["accidents"]
+            AccidentRecord.objects.all().delete()
+
+        if preserve_exemptions:
+            keep_q = (
+                Q(wc_exempt_approved=True)
+                | Q(surcharge_exempt=True)
+                | ~Q(staff_notes="")
+            )
+            drop_qs = MedallionInsuranceLink.objects.exclude(keep_q)
+            deleted["medallion_links"] = drop_qs.count()
+            drop_qs.delete()
+            MedallionInsuranceLink.objects.filter(keep_q).update(
+                liability_policy_no="",
+                liability_effective_date=None,
+                wc_policy_no="",
+                bekmans_lease_note="",
+                bekmans_primary_driver_name="",
+                bekmans_primary_hack="",
+            )
+        else:
+            deleted["medallion_links"] = counts["medallion_links"]
+            MedallionInsuranceLink.objects.all().delete()
+
+        cfg = InsuranceSettings.get_solo()
+        cfg.last_liability_upload_at = None
+        cfg.last_wc_upload_at = None
+        cfg.last_wc_due_upload_at = None
+        if actor is not None:
+            cfg.updated_by = actor
+        cfg.save(
+            update_fields=[
+                "last_liability_upload_at",
+                "last_wc_upload_at",
+                "last_wc_due_upload_at",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+
+        AuditLog.objects.create(
+            actor=actor,
+            module="insurance_finance",
+            record_id="purge_all",
+            action="INSURANCE_DATA_PURGED",
+            diff_json={
+                "deleted": deleted,
+                "preserve_exemptions": preserve_exemptions,
+                "preserve_bekmans_accidents": preserve_bekmans_accidents,
+            },
+        )
+    invalidate_insurance_cache()
+    return deleted

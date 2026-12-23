@@ -41,6 +41,8 @@ from apps.hack_ups.services import (
     compute_active_duplicate_reasons,
     filter_hack_up_rows,
     get_hack_ups_kpis,
+    get_hack_ups_purge_counts,
+    purge_hack_ups_data,
     sanitize_csv_cell,
     serialize_vehicle_snapshot,
     sort_active_rows,
@@ -817,5 +819,28 @@ def import_hack_ups_workbook_view(request):
             "staged_token": staged_token,
             "staged_filename": staged_filename,
             "include_all_agents": include_all_agents,
+            "purge_counts": get_hack_ups_purge_counts(),
         },
     )
+
+
+@require_POST
+def purge_hack_ups_data_view(request):
+    """Superuser-only pre-transition purge of HackUpVehicle rows (preserves VehicleModel & Settings)."""
+    if not request.user.is_authenticated:
+        return redirect("login")
+    if not (request.user.is_superuser and getattr(request.user, "is_staff_user", True)):
+        return HttpResponseForbidden("Superuser access is required to purge Hack Ups data.")
+
+    confirm = (request.POST.get("confirm_phrase") or "").strip().upper()
+    if confirm != "PURGE":
+        messages.error(request, "Purge cancelled: type PURGE exactly to confirm.")
+        return redirect("hack_ups:import_workbook")
+
+    deleted = purge_hack_ups_data(actor=request.user)
+    messages.success(
+        request,
+        f"Purged Hack Ups data: {deleted['hack_up_vehicles']} vehicles removed. "
+        "Vehicle Models and Hack Ups Settings were preserved.",
+    )
+    return redirect("hack_ups:import_workbook")

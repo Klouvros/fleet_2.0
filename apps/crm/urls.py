@@ -37,4 +37,5 @@ urlpatterns = [
     path("inventory-report/send/", views.inventory_report_send_now, name="inventory_report_send"),
     path("export/", views.export_csv, name="export"),
     path("import-workbook/", views.import_workbook_view, name="import_workbook"),
+    path("purge-data/", views.purge_crm_data_view, name="purge_data"),
 ]
