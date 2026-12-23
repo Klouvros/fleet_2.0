@@ -1,0 +1,177 @@
+{% load fleet_tables %}
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-3.5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-rose-50/40">
+        <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                {{ liab.no_reason_count }} Flagged
+            </span>
+            <span class="text-xs font-semibold text-slate-800">
+                Policies Surcharged Without a Reason
+            </span>
+            <span class="text-xs text-slate-500">
+                &middot; Total Carrier Surcharge: <span class="font-mono font-semibold text-rose-800">${{ liab.total_no_reason_surcharge_annual|floatformat:"2g" }}/yr</span>
+                &middot; Excludes Admin Exempt policies &amp; policies with an active Driver or Medallion reason
+            </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+            <form method="get" action="{% url 'insurance:finance_dashboard' %}" class="flex items-center gap-1.5">
+                <input type="hidden" name="tab" value="flagged">
+                <select name="lease_type" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs">
+                    <option value="">All Lease Types</option>
+                    <option value="DOV" {% if lease_type_filter == 'DOV' %}selected{% endif %}>DOV</option>
+                    <option value="WKLY" {% if lease_type_filter == 'WKLY' %}selected{% endif %}>WKLY</option>
+                    <option value="MANAGER" {% if lease_type_filter == 'MANAGER' %}selected{% endif %}>MANAGER</option>
+                    <option value="MOD" {% if lease_type_filter == 'MOD' %}selected{% endif %}>MOD</option>
+                </select>
+                <input type="search" name="q" value="{{ query }}" placeholder="Search med, policy, insured, driver..."
+                       class="w-52 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Search
+                </button>
+            </form>
+            {% if can_view_ops_surcharges %}
+                <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&filter=no_reason"
+                   class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Add Reasons in Ops &rarr;
+                </a>
+            {% endif %}
+            <a href="{% url 'insurance:export_flagged_liability' %}?lease_type={{ lease_type_filter|urlencode }}&q={{ query|urlencode }}"
+               class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Download CSV
+            </a>
+        </div>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    {% sort_th "Policy / Medallion" "medallion" th_class="px-4 py-2.5" %}
+                    {% sort_th "Insured" "insured" th_class="px-4 py-2.5" %}
+                    {% sort_th "Lease / Longevity" "hire_date" th_class="px-4 py-2.5" %}
+                    <th class="px-4 py-2.5">Current Drivers (Bekman's)</th>
+                    {% sort_th "Annual Premium" "annual" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Regular Base" "regular" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Carrier Surcharge" "surcharge" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Bekman's Billed / Wk" "billed" align="right" th_class="px-4 py-2.5 text-right" %}
+                    <th class="px-4 py-2.5 text-right">Action</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in flagged_pg.items %}
+                    <tr class="hover:bg-rose-50/30 bg-rose-50/15">
+                        <td class="px-4 py-2.5 align-top">
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-mono font-bold text-slate-900">{{ row.medallion_no|default:"—" }}</span>
+                                <span class="text-xs font-mono text-slate-500">{{ row.derived_policy }}</span>
+                            </div>
+                            {% if row.policy_number != row.derived_policy %}
+                                <div class="text-[11px] font-mono text-slate-400">{{ row.policy_number }}</div>
+                            {% endif %}
+                            {% if row.effective_date %}
+                                <div class="text-[10px] text-slate-400">Eff {{ row.effective_date|date:"m/d/Y" }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs text-slate-700">{{ row.insured_name|default:"—" }}</td>
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            <div class="flex flex-wrap items-center gap-1">
+                                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">{{ row.lease_type|default:"DEFAULT" }}</span>
+                                {% if row.is_rate_overridden %}
+                                    <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold">Override</span>
+                                {% elif row.has_longevity %}
+                                    <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold"
+                                          title="{% if row.hire_date %}Hired {{ row.hire_date|date:'m/d/Y' }} (2+ yrs as of {{ row.longevity_anchor|date:'m/d/Y' }}){% else %}No hire date in Bekman's &rarr; defaults to 2+ yr rate{% endif %}">
+                                        2+ Yr
+                                    </span>
+                                {% else %}
+                                    <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-semibold"
+                                          title="Hired {{ row.hire_date|date:'m/d/Y' }} (< 2 yrs as of {{ row.longevity_anchor|date:'m/d/Y' }})">
+                                        &lt; 2 Yr
+                                    </span>
+                                {% endif %}
+                            </div>
+                            <div class="text-[10px] text-slate-400 mt-0.5">
+                                {% if row.hire_date %}Hired {{ row.hire_date|date:"m/d/Y" }}{% else %}Hire date blank (&rarr; 2+ yr){% endif %}
+                            </div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-xs">
+                            {% for d in row.drivers %}
+                                <div class="text-slate-700">
+                                    <span class="font-medium">{{ d.name|default:d.hack }}</span>
+                                    {% if d.hack %}<span class="font-mono text-slate-400">({{ d.hack }})</span>{% endif %}
+                                    {% if d.role %}<span class="text-[10px] text-slate-400">{{ d.role }}</span>{% endif %}
+                                </div>
+                            {% empty %}
+                                <span class="text-slate-400">No active driver</span>
+                            {% endfor %}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono text-xs font-semibold text-slate-900">
+                            ${{ row.annual_premium|floatformat:"2g" }}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono text-xs text-slate-500">
+                            ${{ row.regular_rate|floatformat:"2g" }}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono text-xs font-bold text-rose-800">
+                            +${{ row.carrier_surcharge_annual|floatformat:"2g" }}/yr
+                            <div class="text-[11px] font-normal text-rose-600">${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</div>
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right font-mono text-xs text-slate-800">
+                            ${{ row.billed_weekly|floatformat:2 }}
+                        </td>
+                        <td class="px-4 py-2.5 align-top text-right text-xs min-w-[175px]">
+                            <div class="flex flex-col items-end gap-1">
+                                <div class="flex items-center gap-2">
+                                    {% if can_view_ops_surcharges and row.medallion_no %}
+                                        <a href="{% url 'insurance:ops_dashboard' %}?tab=surcharges&q={{ row.medallion_no|urlencode }}"
+                                           class="font-semibold text-indigo-700 hover:text-indigo-900 underline">
+                                            Add Reason
+                                        </a>
+                                    {% endif %}
+                                    {% if can_edit %}
+                                        <a href="{% url 'insurance:liability_policy_edit' row.id %}"
+                                           class="font-semibold text-slate-600 hover:text-slate-900 underline">
+                                            Edit
+                                        </a>
+                                    {% endif %}
+                                </div>
+                                {% if can_manage_surcharge_exemption and row.medallion_no %}
+                                    <details class="text-left w-full">
+                                        <summary class="cursor-pointer text-right text-[11px] font-semibold text-emerald-700 hover:text-emerald-900">
+                                            + Admin Exempt
+                                        </summary>
+                                        <form method="post"
+                                              action="{% url 'insurance:finance_medallion_exemption_toggle' row.medallion_no %}"
+                                              class="mt-1.5 flex items-center gap-1">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="grant">
+                                            <input type="hidden" name="next_tab" value="flagged">
+                                            <input type="hidden" name="next_lease_type" value="{{ lease_type_filter }}">
+                                            <input type="hidden" name="next_q" value="{{ query }}">
+                                            <input type="text"
+                                                   name="surcharge_exempt_note"
+                                                   maxlength="255"
+                                                   placeholder="Exemption note..."
+                                                   class="flex-1 min-w-0 rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-600">
+                                            <button type="submit"
+                                                    class="px-2 py-0.5 rounded bg-emerald-700 text-white text-[10px] font-semibold hover:bg-emerald-800 whitespace-nowrap">
+                                                Exempt
+                                            </button>
+                                        </form>
+                                    </details>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="9" class="px-5 py-10 text-center text-sm text-emerald-700 font-medium">
+                            All surcharged Liability policies have an active surcharge reason or an Admin Exemption.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "includes/_pagination_bar.html" with pg=flagged_pg label="flagged policies" %}
+</section>

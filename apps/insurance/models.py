@@ -16,6 +16,12 @@ DEFAULT_BEKMANS_SURCHARGE_KEYWORDS = (
     "2 OR 3 DRIV, 2+ DRIV, MULTI-DRIV, PROBATION, MANAGER, PKD, BKD"
 )
 
+DEFAULT_SURCHARGE_REASON_OPTIONS = (
+    "Inexperienced Driver, At-Fault Accident, PKD, BKD, No DDC, "
+    "Excessive Points, Probation, 2+ Drivers, Manager Surcharge, "
+    "No Workers' Comp, Other"
+)
+
 
 def normalize_medallion_excel(raw: str | None) -> str:
     """
@@ -81,12 +87,32 @@ class InsuranceSettings(models.Model):
     base_rate_default = models.DecimalField(
         max_digits=10, decimal_places=2, default=Decimal("12325.00")
     )
+    # Non-longevity base rates for medallions with < 2 years tenure as of policy effective date
+    base_rate_mod_under_2yr = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("5551.00")
+    )
+    base_rate_dov_under_2yr = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("9671.00")
+    )
+    base_rate_manager_under_2yr = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("9671.00")
+    )
+    base_rate_wkly_under_2yr = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("11102.00")
+    )
+    base_rate_default_under_2yr = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("12325.00")
+    )
     broker_commission_pct = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal("9.00")
     )
     bekmans_surcharge_keywords = models.TextField(
         blank=True,
         default=DEFAULT_BEKMANS_SURCHARGE_KEYWORDS,
+    )
+    surcharge_reason_options = models.TextField(
+        blank=True,
+        default=DEFAULT_SURCHARGE_REASON_OPTIONS,
     )
 
     last_liability_upload_at = models.DateTimeField(null=True, blank=True)
@@ -116,17 +142,32 @@ class InsuranceSettings(models.Model):
         """Commission-removed multiplier: 1 - (broker_commission_pct / 100), default 0.91."""
         return Decimal("1") - (Decimal(self.broker_commission_pct) / HUNDRED)
 
-    def get_regular_rate_for_lease_type(self, lease_type: str | None) -> Decimal:
+    def get_regular_rate_for_lease_type(
+        self,
+        lease_type: str | None,
+        *,
+        has_longevity: bool = True,
+    ) -> Decimal:
         lt = normalize_lease_type(lease_type)
+        if has_longevity:
+            if lt == "MOD":
+                return Decimal(self.base_rate_mod)
+            if lt == "DOV":
+                return Decimal(self.base_rate_dov)
+            if lt == "MANAGER":
+                return Decimal(self.base_rate_manager)
+            if lt == "WKLY":
+                return Decimal(self.base_rate_wkly)
+            return Decimal(self.base_rate_default)
         if lt == "MOD":
-            return Decimal(self.base_rate_mod)
+            return Decimal(self.base_rate_mod_under_2yr)
         if lt == "DOV":
-            return Decimal(self.base_rate_dov)
+            return Decimal(self.base_rate_dov_under_2yr)
         if lt == "MANAGER":
-            return Decimal(self.base_rate_manager)
+            return Decimal(self.base_rate_manager_under_2yr)
         if lt == "WKLY":
-            return Decimal(self.base_rate_wkly)
-        return Decimal(self.base_rate_default)
+            return Decimal(self.base_rate_wkly_under_2yr)
+        return Decimal(self.base_rate_default_under_2yr)
 
     def get_bekmans_surcharge_keywords(self) -> list[str]:
         raw = self.bekmans_surcharge_keywords or DEFAULT_BEKMANS_SURCHARGE_KEYWORDS
@@ -139,6 +180,18 @@ class InsuranceSettings(models.Model):
                 seen.add(key)
                 terms.append(cleaned)
         return terms
+
+    def get_surcharge_reason_options(self) -> list[str]:
+        raw = self.surcharge_reason_options or DEFAULT_SURCHARGE_REASON_OPTIONS
+        seen: set[str] = set()
+        options: list[str] = []
+        for token in re.split(r"[,;\n\r]+", raw):
+            cleaned = re.sub(r"\s+", " ", (token or "").strip())
+            key = cleaned.upper()
+            if cleaned and key not in seen:
+                seen.add(key)
+                options.append(cleaned)
+        return options
 
     def __str__(self) -> str:
         return "Insurance Settings"
@@ -186,12 +239,21 @@ class LiabilityPolicy(models.Model):
         self.lease_type = normalize_lease_type(self.lease_type)
         super().save(*args, **kwargs)
 
-    def resolve_regular_rate(self, cfg: InsuranceSettings | None = None, lease_type_override: str | None = None) -> Decimal:
+    def resolve_regular_rate(
+        self,
+        cfg: InsuranceSettings | None = None,
+        lease_type_override: str | None = None,
+        *,
+        has_longevity: bool = True,
+    ) -> Decimal:
         if self.regular_rate_override is not None:
             return Decimal(self.regular_rate_override)
         settings_obj = cfg or InsuranceSettings.get_solo()
         effective_lt = lease_type_override if lease_type_override is not None else self.lease_type
-        return settings_obj.get_regular_rate_for_lease_type(effective_lt)
+        return settings_obj.get_regular_rate_for_lease_type(
+            effective_lt,
+            has_longevity=has_longevity,
+        )
 
     def __str__(self) -> str:
         med = f" ({self.medallion_no})" if self.medallion_no else ""
@@ -459,6 +521,83 @@ class MedallionSurcharge(models.Model):
     def __str__(self) -> str:
         who = self.driver_name or self.driver_hack or "Medallion-Level"
         return f"{self.medallion_no} - {who}: ${self.weekly_amount}/wk ({self.status})"
+
+
+class SurchargeReason(models.Model):
+    """
+    Editable surcharge reason scoped strictly to either a specific active Bekman's driver
+    on a medallion OR at the medallion level.
+    Driver-scoped reasons automatically disappear/end if that driver leaves or moves medallions.
+    """
+
+    class Scope(models.TextChoices):
+        DRIVER = "DRIVER", "Specific Driver"
+        MEDALLION = "MEDALLION", "Medallion-Level"
+
+    medallion_no = models.CharField(max_length=20, db_index=True)
+    scope = models.CharField(
+        max_length=16, choices=Scope.choices, default=Scope.MEDALLION, db_index=True
+    )
+    driver_hack = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    driver_name = models.CharField(max_length=150, blank=True, default="")
+    reason_label = models.CharField(max_length=120)
+    reason_note = models.CharField(max_length=255, blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_reason = models.CharField(max_length=160, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_surcharge_reasons",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_surcharge_reasons",
+    )
+
+    class Meta:
+        ordering = ["medallion_no", "-is_active", "scope", "driver_name", "id"]
+        verbose_name = "Surcharge Reason"
+        verbose_name_plural = "Surcharge Reasons"
+
+    def save(self, *args, **kwargs):
+        self.medallion_no = (self.medallion_no or "").strip().upper()[:20]
+        if self.scope != self.Scope.DRIVER:
+            self.scope = self.Scope.MEDALLION
+            self.driver_hack = ""
+            self.driver_name = ""
+        else:
+            self.driver_hack = normalize_hack_license(self.driver_hack)
+            self.driver_name = (self.driver_name or "").strip()[:150]
+        self.reason_label = (self.reason_label or "").strip()[:120]
+        self.reason_note = (self.reason_note or "").strip()[:255]
+        super().save(*args, **kwargs)
+
+    @property
+    def target_label(self) -> str:
+        if self.scope == self.Scope.DRIVER:
+            if self.driver_name and self.driver_hack:
+                return f"{self.driver_name} ({self.driver_hack})"
+            return self.driver_name or self.driver_hack or "Driver"
+        return "Medallion-Level"
+
+    @property
+    def summary_text(self) -> str:
+        base = f"{self.target_label}: {self.reason_label}"
+        if self.reason_note:
+            return f"{base} — {self.reason_note}"
+        return base
+
+    def __str__(self) -> str:
+        status = "Active" if self.is_active else "Ended"
+        return f"{self.medallion_no} [{self.target_label}] {self.reason_label} ({status})"
 
 
 # ============================================================================

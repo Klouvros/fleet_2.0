@@ -14,7 +14,7 @@ from apps.core.cache_utils import (
     invalidate_insurance_cache,
 )
 from apps.core.models import AuditLog
-from apps.core.time_utils import EASTERN_TZ, eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
 from apps.insurance.models import (
     AccidentRecord,
     DEFAULT_BEKMANS_SURCHARGE_KEYWORDS,
@@ -25,6 +25,7 @@ from apps.insurance.models import (
     MedallionInsuranceLink,
     MedallionSurcharge,
     NotApprovedDriver,
+    SurchargeReason,
     WorkersCompDueItem,
     WorkersCompPolicy,
     normalize_derived_policy,
@@ -54,6 +55,156 @@ def _q2(val) -> Decimal:
 
 def _q4(val) -> Decimal:
     return Decimal(val or ZERO).quantize(FOUR_PLACES, rounding=ROUND_HALF_UP)
+
+
+def _add_years_safe(d: date, years: int) -> date:
+    """Add calendar years cleanly, clamping Feb 29 -> Feb 28 on non-leap target years."""
+    try:
+        return d.replace(year=d.year + years)
+    except ValueError:
+        return d.replace(year=d.year + years, day=28)
+
+
+def _coerce_eastern_date(raw) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, date) and not hasattr(raw, "hour"):
+        return raw
+    dt_et = to_eastern(raw)
+    return dt_et.date() if dt_et is not None else None
+
+
+def resolve_medallion_longevity(
+    date_hire,
+    *,
+    effective_date: date | None = None,
+    fallback_as_of: date | None = None,
+    min_years: int = 2,
+) -> tuple[bool, date | None, date]:
+    """
+    Determine whether a medallion qualifies for the 2+ year longevity base rate discount.
+    Rule:
+      - Compare medallion `date_hire` (`V_MEDALLIONS.DATEHIRE`) against policy `effective_date`
+        (falling back to `eastern_today()` when `effective_date` is blank).
+      - If `date_hire` is blank/NULL, default to longevity-eligible (> 2 years).
+    Returns `(has_longevity, hire_date_et, anchor_date)`.
+    """
+    anchor = effective_date or fallback_as_of or eastern_today()
+    hire_d = _coerce_eastern_date(date_hire)
+    if hire_d is None:
+        return True, None, anchor
+    cutoff = _add_years_safe(hire_d, min_years)
+    return (anchor >= cutoff), hire_d, anchor
+
+
+def _load_valid_surcharge_reasons_by_med(
+    drivers_by_med: dict[str, list[dict]],
+    *,
+    has_live_mirror: bool,
+) -> dict[str, list[SurchargeReason]]:
+    """
+    Bulk-load active SurchargeReason rows grouped by medallion_no.
+    - MEDALLION-scoped reasons remain active on the medallion until edited/removed.
+    - DRIVER-scoped reasons are returned ONLY while that driver_hack is currently
+      an active Bekman's driver on that exact medallion. If the driver left the fleet
+      or moved to another medallion, the reason disappears immediately.
+    """
+    grouped: dict[str, list[SurchargeReason]] = defaultdict(list)
+    active_reasons = list(
+        SurchargeReason.objects.filter(is_active=True).order_by(
+            "medallion_no", "scope", "driver_name", "id"
+        )
+    )
+    if not active_reasons:
+        return grouped
+
+    hacks_by_med: dict[str, set[str]] = {
+        med: {d["hack"].upper() for d in drvs if d.get("hack")}
+        for med, drvs in drivers_by_med.items()
+    }
+    for sr in active_reasons:
+        med = sr.medallion_no.upper()
+        if sr.scope == SurchargeReason.Scope.MEDALLION:
+            grouped[med].append(sr)
+            continue
+        # DRIVER-scoped reason: require driver to still be active on this exact medallion
+        if not has_live_mirror:
+            grouped[med].append(sr)
+            continue
+        hk = normalize_hack_license(sr.driver_hack)
+        if hk and hk in hacks_by_med.get(med, set()):
+            grouped[med].append(sr)
+    return grouped
+
+
+def reconcile_departed_driver_surcharge_reasons(*, actor=None) -> dict:
+    """
+    Background reconciliation (called from `sync_mirror_downstream`) that permanently ends
+    active DRIVER-scoped SurchargeReason rows whose driver has left the fleet or moved
+    to another medallion, so historical reasons never resurrect if the driver returns later.
+    Guarded against empty/unavailable `pos_mirror`.
+    """
+    active_driver_reasons = list(
+        SurchargeReason.objects.filter(
+            is_active=True,
+            scope=SurchargeReason.Scope.DRIVER,
+        )
+    )
+    if not active_driver_reasons:
+        return {"skipped": False, "ended_count": 0}
+
+    maps = _load_bekmans_insurance_maps()
+    if not maps.get("has_live_mirror"):
+        return {"skipped": True, "reason": "pos_mirror unavailable or empty", "ended_count": 0}
+
+    drivers_by_med = maps["drivers_by_med"]
+    hacks_by_med: dict[str, set[str]] = {
+        med: {d["hack"].upper() for d in drvs if d.get("hack")}
+        for med, drvs in drivers_by_med.items()
+    }
+
+    now_ts = timezone.now()
+    to_end: list[SurchargeReason] = []
+    ended_details: list[dict] = []
+    for sr in active_driver_reasons:
+        med = sr.medallion_no.upper()
+        hk = normalize_hack_license(sr.driver_hack)
+        if not hk or hk not in hacks_by_med.get(med, set()):
+            sr.is_active = False
+            sr.ended_at = now_ts
+            sr.ended_reason = "Driver left or moved medallion"
+            sr.updated_at = now_ts
+            to_end.append(sr)
+            ended_details.append(
+                {
+                    "id": sr.pk,
+                    "medallion_no": med,
+                    "driver_hack": hk,
+                    "driver_name": sr.driver_name,
+                    "reason_label": sr.reason_label,
+                }
+            )
+
+    if to_end:
+        with transaction.atomic():
+            SurchargeReason.objects.bulk_update(
+                to_end,
+                fields=["is_active", "ended_at", "ended_reason", "updated_at"],
+                batch_size=500,
+            )
+            AuditLog.objects.create(
+                actor=actor,
+                module="insurance_ops",
+                record_id="surcharge_reasons_reconcile",
+                action="INSURANCE_SURCHARGE_REASONS_AUTO_ENDED",
+                diff_json={
+                    "ended_count": len(to_end),
+                    "items": ended_details[:50],
+                },
+            )
+        invalidate_insurance_cache()
+
+    return {"skipped": False, "ended_count": len(to_end)}
 
 
 # ============================================================================
@@ -408,9 +559,21 @@ def _load_bekmans_insurance_maps() -> dict:
             wc_policy_candidates_by_med[med] = wc_cands
             wc_policy_no_by_med[med] = wc_cands[0]
 
+    hire_date_by_med: dict[str, date | None] = {}
+    for med, pm in all_pos_meds.items():
+        hire_d = _coerce_eastern_date(pm.date_hire)
+        if hire_d is not None:
+            hire_date_by_med[med] = hire_d
+    for med, pm in active_pos_meds.items():
+        hire_d = _coerce_eastern_date(pm.date_hire)
+        if hire_d is not None:
+            hire_date_by_med[med] = hire_d
+
     return {
         "active_pos_meds": active_pos_meds,
         "all_pos_meds": all_pos_meds,
+        "has_live_mirror": bool(active_pos_meds or drivers_by_med),
+        "hire_date_by_med": hire_date_by_med,
         "link_by_med": link_by_med,
         "drivers_by_med": drivers_by_med,
         "active_meds_by_hack": active_meds_by_hack,
@@ -493,13 +656,21 @@ def _compute_liability_summary_uncached(
     active_policies = list(LiabilityPolicy.objects.filter(is_active=True))
     med_by_derived = maps["med_by_derived_liab"]
     lt_by_med = maps["lease_type_by_med"]
+    hire_date_by_med = maps.get("hire_date_by_med", {})
+    drivers_by_med = maps.get("drivers_by_med", {})
+    reasons_by_med = _load_valid_surcharge_reasons_by_med(
+        drivers_by_med,
+        has_live_mirror=bool(maps.get("has_live_mirror")),
+    )
 
     rows: list[dict] = []
     total_annual = ZERO
     total_carrier_surcharge_annual = ZERO
     total_unrecovered_surcharge_annual = ZERO
+    total_no_reason_surcharge_annual = ZERO
     surcharged_count = 0
     under_billed_count = 0
+    no_reason_count = 0
     covered_meds: set[str] = set()
     covered_derived: set[str] = set()
 
@@ -510,7 +681,16 @@ def _compute_liability_summary_uncached(
         if resolved_med:
             covered_meds.add(resolved_med)
         resolved_lt = pol.lease_type or (lt_by_med.get(resolved_med, "") if resolved_med else "")
-        regular_rate = pol.resolve_regular_rate(settings_obj, lease_type_override=resolved_lt)
+        med_hire_date = hire_date_by_med.get(resolved_med) if resolved_med else None
+        has_longevity, hire_date_et, longevity_anchor = resolve_medallion_longevity(
+            med_hire_date,
+            effective_date=pol.effective_date,
+        )
+        regular_rate = pol.resolve_regular_rate(
+            settings_obj,
+            lease_type_override=resolved_lt,
+            has_longevity=has_longevity,
+        )
         premium = _q2(pol.annual_premium)
         carrier_surcharge_annual = _q2(premium - regular_rate)
         carrier_surcharge_weekly = (
@@ -524,8 +704,14 @@ def _compute_liability_summary_uncached(
         billed_yr = _q2(billed_wk * FIFTY_TWO)
         gap_annual = _q2(carrier_surcharge_annual - billed_yr) if carrier_surcharge_annual > ZERO else ZERO
         is_surcharged = carrier_surcharge_annual > Decimal("100.00")
+        is_surcharged_any = carrier_surcharge_annual > ZERO
         is_under_billed = bool(
             not surcharge_exempt and carrier_surcharge_annual > billed_yr + Decimal("52.00")
+        )
+        active_reasons = reasons_by_med.get(resolved_med, []) if resolved_med else []
+        has_reason = bool(active_reasons)
+        surcharged_no_reason = bool(
+            is_surcharged_any and not has_reason and not surcharge_exempt
         )
 
         total_annual += premium
@@ -536,6 +722,9 @@ def _compute_liability_summary_uncached(
         if is_under_billed:
             under_billed_count += 1
             total_unrecovered_surcharge_annual += max(ZERO, gap_annual)
+        if surcharged_no_reason:
+            no_reason_count += 1
+            total_no_reason_surcharge_annual += carrier_surcharge_annual
 
         rows.append(
             {
@@ -547,6 +736,11 @@ def _compute_liability_summary_uncached(
                 "insured_name": pol.insured_name,
                 "lease_type": resolved_lt,
                 "effective_date": pol.effective_date,
+                "hire_date": hire_date_et,
+                "has_longevity": has_longevity,
+                "longevity_anchor": longevity_anchor,
+                "is_rate_overridden": pol.regular_rate_override is not None,
+                "drivers": drivers_by_med.get(resolved_med, []) if resolved_med else [],
                 "annual_premium": premium,
                 "regular_rate": regular_rate,
                 "carrier_surcharge_annual": carrier_surcharge_annual,
@@ -555,7 +749,11 @@ def _compute_liability_summary_uncached(
                 "billed_annual": billed_yr,
                 "gap_annual": gap_annual,
                 "is_surcharged": is_surcharged,
+                "is_surcharged_any": is_surcharged_any,
                 "is_under_billed": is_under_billed,
+                "active_reasons": active_reasons,
+                "has_reason": has_reason,
+                "surcharged_no_reason": surcharged_no_reason,
                 "surcharge_exempt": surcharge_exempt,
                 "surcharge_exempt_note": surcharge_exempt_note,
                 "statement_as_of": pol.statement_as_of,
@@ -598,6 +796,8 @@ def _compute_liability_summary_uncached(
         filtered = [r for r in filtered if r["is_surcharged"]]
     elif ff == "under_billed":
         filtered = [r for r in filtered if r["is_under_billed"]]
+    elif ff == "no_reason":
+        filtered = [r for r in filtered if r["surcharged_no_reason"]]
     q_low = (query or "").strip().lower()
     if q_low:
         filtered = [
@@ -607,6 +807,25 @@ def _compute_liability_summary_uncached(
             or q_low in r["derived_policy"].lower()
             or q_low in r["policy_number"].lower()
             or q_low in r["insured_name"].lower()
+            or any(q_low in (d["name"].lower() + " " + d["hack"].lower()) for d in r["drivers"])
+            or any(
+                q_low in (sr.reason_label.lower() + " " + sr.reason_note.lower() + " " + sr.driver_name.lower())
+                for sr in r["active_reasons"]
+            )
+        ]
+
+    flagged_no_reason_rows = [r for r in rows if r["surcharged_no_reason"]]
+    if lt_f:
+        flagged_no_reason_rows = [r for r in flagged_no_reason_rows if r["lease_type"] == lt_f]
+    if q_low:
+        flagged_no_reason_rows = [
+            r
+            for r in flagged_no_reason_rows
+            if q_low in r["medallion_no"].lower()
+            or q_low in r["derived_policy"].lower()
+            or q_low in r["policy_number"].lower()
+            or q_low in r["insured_name"].lower()
+            or any(q_low in (d["name"].lower() + " " + d["hack"].lower()) for d in r["drivers"])
         ]
 
     return {
@@ -621,11 +840,14 @@ def _compute_liability_summary_uncached(
         "monthly_net_per_car": monthly_net_per_car,
         "surcharged_count": surcharged_count,
         "under_billed_count": under_billed_count,
+        "no_reason_count": no_reason_count,
         "total_carrier_surcharge_annual": _q2(total_carrier_surcharge_annual),
         "total_unrecovered_surcharge_annual": _q2(total_unrecovered_surcharge_annual),
+        "total_no_reason_surcharge_annual": _q2(total_no_reason_surcharge_annual),
         "missing_liability_medallions": missing_liability_meds,
         "missing_liability_count": len(missing_liability_meds),
         "rows": filtered,
+        "flagged_no_reason_rows": flagged_no_reason_rows,
         "all_rows_count": active_count,
     }
 
@@ -1119,6 +1341,12 @@ def _build_surcharge_medallion_board_base(
     drivers_by_med = maps["drivers_by_med"]
     lt_by_med = maps["lease_type_by_med"]
     note_by_med = maps["combined_note_by_med"]
+    hire_date_by_med = maps.get("hire_date_by_med", {})
+    reasons_by_med = _load_valid_surcharge_reasons_by_med(
+        drivers_by_med,
+        has_live_mirror=bool(maps.get("has_live_mirror")),
+    )
+    reason_options = settings_obj.get_surcharge_reason_options()
 
     # Phase 2 cross-linked signals (zero N+1 bulk queries)
     open_ddc_meds: set[str] = set()
@@ -1167,6 +1395,7 @@ def _build_surcharge_medallion_board_base(
         "under_charged_count": 0,
         "under_charged_gap_annual": ZERO,
         "should_not_count": 0,
+        "no_reason_count": 0,
         "admin_exempt_count": 0,
     }
 
@@ -1192,7 +1421,16 @@ def _build_surcharge_medallion_board_base(
                 if lease_type in canonical_lts
                 else (liab_pol.lease_type or lease_type)
             )
-            regular_rate = liab_pol.resolve_regular_rate(settings_obj, lease_type_override=eff_lt)
+            has_longevity, _, _ = resolve_medallion_longevity(
+                hire_date_by_med.get(med),
+                effective_date=liab_pol.effective_date,
+                fallback_as_of=today,
+            )
+            regular_rate = liab_pol.resolve_regular_rate(
+                settings_obj,
+                lease_type_override=eff_lt,
+                has_longevity=has_longevity,
+            )
             carrier_surcharge_annual = max(ZERO, _q2(Decimal(liab_pol.annual_premium) - regular_rate))
         else:
             eff_lt = lease_type
@@ -1213,6 +1451,11 @@ def _build_surcharge_medallion_board_base(
         surcharge_exempt = bool(lnk and lnk.surcharge_exempt)
         surcharge_exempt_note = (lnk.surcharge_exempt_note or "").strip() if lnk else ""
         surcharge_exempt_at = lnk.surcharge_exempt_at if lnk else None
+        active_reasons = reasons_by_med.get(med, [])
+        has_reason = bool(active_reasons)
+        surcharged_no_reason = bool(
+            carrier_surcharge_annual > ZERO and not has_reason and not surcharge_exempt
+        )
 
         # Compare Carrier Surcharge vs Bekman's Primary Driver Note Surcharge
         under_charged = bool(
@@ -1255,6 +1498,8 @@ def _build_surcharge_medallion_board_base(
             kpis["under_charged_gap_annual"] = _q2(kpis["under_charged_gap_annual"] + under_charged_gap)
         if should_not_be_surcharged:
             kpis["should_not_count"] += 1
+        if surcharged_no_reason:
+            kpis["no_reason_count"] += 1
         if surcharge_exempt:
             kpis["admin_exempt_count"] += 1
 
@@ -1291,6 +1536,9 @@ def _build_surcharge_medallion_board_base(
                 "under_charged": under_charged,
                 "under_charged_gap": under_charged_gap,
                 "should_not_be_surcharged": should_not_be_surcharged,
+                "active_reasons": active_reasons,
+                "has_reason": has_reason,
+                "surcharged_no_reason": surcharged_no_reason,
                 "staff_notes": staff_notes,
                 "surcharge_exempt": surcharge_exempt,
                 "surcharge_exempt_note": surcharge_exempt_note,
@@ -1307,6 +1555,7 @@ def _build_surcharge_medallion_board_base(
         "all_rows": all_rows,
         "kpis": kpis,
         "today": today,
+        "reason_options": reason_options,
     }
 
 
@@ -1337,6 +1586,7 @@ def build_surcharge_medallion_board(
     all_rows = base["all_rows"]
     kpis = base["kpis"]
     today = base["today"]
+    reason_options = base.get("reason_options") or InsuranceSettings.get_solo().get_surcharge_reason_options()
 
     mode = (filter_mode or "all").strip().lower()
     if mode == "active":
@@ -1345,6 +1595,8 @@ def build_surcharge_medallion_board(
         filtered = [r for r in all_rows if r["under_charged"]]
     elif mode == "should_not":
         filtered = [r for r in all_rows if r["should_not_be_surcharged"]]
+    elif mode == "no_reason":
+        filtered = [r for r in all_rows if r["surcharged_no_reason"]]
     elif mode == "admin_exempt":
         filtered = [r for r in all_rows if r["surcharge_exempt"]]
     else:
@@ -1362,6 +1614,10 @@ def build_surcharge_medallion_board(
             or q_low in r["raw_bekmans_note"].lower()
             or q_low in r["staff_notes"].lower()
             or q_low in r["surcharge_exempt_note"].lower()
+            or any(
+                q_low in (sr.reason_label.lower() + " " + sr.reason_note.lower() + " " + sr.driver_name.lower() + " " + sr.driver_hack.lower())
+                for sr in r.get("active_reasons", [])
+            )
             or any(q_low in (d["name"].lower() + " " + d["hack"].lower()) for d in r["drivers"])
         ]
 
@@ -1370,6 +1626,7 @@ def build_surcharge_medallion_board(
         "kpis": kpis,
         "filter_mode": mode,
         "today": today,
+        "reason_options": reason_options,
     }
 
 

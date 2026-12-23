@@ -22,9 +22,34 @@ urlpatterns = [
     path("finance/insurance/wc/exemption/<str:medallion_no>/revoke/", views.wc_exemption_revoke, name="wc_exemption_revoke"),
     path("finance/insurance/wc-due/<int:pk>/resolve/", views.wc_due_resolve, name="wc_due_resolve"),
     path("finance/insurance/export/liability/", views.export_liability_csv, name="export_liability"),
+    path(
+        "finance/insurance/export/flagged/",
+        views.export_flagged_liability_csv,
+        name="export_flagged_liability",
+    ),
+    path(
+        "finance/insurance/medallion/<str:medallion_no>/exemption/",
+        views.finance_medallion_exemption_toggle,
+        name="finance_medallion_exemption_toggle",
+    ),
     path("finance/insurance/export/wc/", views.export_wc_csv, name="export_wc"),
     # Operations-Safe Insurance & Surcharges (/ops/insurance/)
     path("insurance/", views.ops_dashboard, name="ops_dashboard"),
+    path(
+        "insurance/medallion/<str:medallion_no>/reasons/add/",
+        views.surcharge_reason_create,
+        name="surcharge_reason_create",
+    ),
+    path(
+        "insurance/reasons/<int:pk>/edit/",
+        views.surcharge_reason_update,
+        name="surcharge_reason_update",
+    ),
+    path(
+        "insurance/reasons/<int:pk>/remove/",
+        views.surcharge_reason_remove,
+        name="surcharge_reason_remove",
+    ),
     path(
         "insurance/medallion/<str:medallion_no>/notes/",
         views.medallion_staff_notes_save,

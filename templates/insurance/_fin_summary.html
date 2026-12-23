@@ -81,7 +81,12 @@
 
     <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
         <h2 class="text-base font-semibold text-slate-900">Coverage Gaps &amp; Freshness</h2>
-        <div class="grid grid-cols-3 gap-3">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=flagged"
+               class="rounded-lg border p-3 hover:border-rose-400 transition {% if liab.no_reason_count > 0 %}bg-rose-50 border-rose-200{% else %}bg-slate-50 border-slate-200{% endif %}">
+                <div class="text-[11px] font-semibold text-slate-600">Surcharged (No Reason)</div>
+                <div class="mt-1 text-xl font-bold {% if liab.no_reason_count > 0 %}text-rose-800{% else %}text-emerald-700{% endif %}">{{ liab.no_reason_count }}</div>
+            </a>
             <a href="{% url 'insurance:finance_dashboard' %}?tab=wc&sub=allocation&filter=missing_wc"
                class="rounded-lg border p-3 hover:border-slate-400 transition {% if wc.missing_wc_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-slate-50 border-slate-200{% endif %}">
                 <div class="text-[11px] font-semibold text-slate-600">Missing WC Policies</div>

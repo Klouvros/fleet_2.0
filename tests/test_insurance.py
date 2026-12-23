@@ -41,6 +41,7 @@ from apps.insurance.models import (
     MedallionInsuranceLink,
     MedallionSurcharge,
     NotApprovedDriver,
+    SurchargeReason,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
@@ -54,6 +55,8 @@ from apps.insurance.services import (
     compute_wc_summary,
     get_not_approved_driver_alert,
     parse_bekmans_surcharge_note,
+    reconcile_departed_driver_surcharge_reasons,
+    resolve_medallion_longevity,
     sync_accidents_from_bekmans,
 )
 
@@ -1624,6 +1627,344 @@ def test_surcharge_policy_display_search_and_editable_keywords(client, seeded_po
     ).content.decode("utf-8")
     assert "1A32" in ops_board_html
     assert "CAP-POL123" in ops_board_html
+
+
+@pytest.mark.django_db
+def test_longevity_base_rates_medallion_date_hire_and_sync_normalization(client, seeded_pos_mirror):
+    from zoneinfo import ZoneInfo
+    from sync_worker.sync_pos import normalize_medallion_row
+
+    # 1. sync_pos.normalize_medallion_row attaches Eastern TZ to naive DATEHIRE and drops sentinel years
+    raw_med = (
+        8801, "9L01", "Y901L", "VIN901", "2024", "TOYOTA", "CAMRY",
+        0, "EZ901", 0, "ACTIVE", 701, "Owner One", None, None, None, None, None, None,
+        None, None, None, None, 0, "0.00", "", 0, None,
+        None, None, None, None, None, None, None, None, None, None, "",
+        None, None, None,
+        datetime(2025, 3, 15, 0, 0),
+    )
+    norm_med = normalize_medallion_row(raw_med)
+    assert norm_med[45] == datetime(2025, 3, 15, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+
+    raw_sentinel = raw_med[:-1] + (datetime(1900, 1, 1, 0, 0),)
+    assert normalize_medallion_row(raw_sentinel)[45] is None
+
+    # 2. Unit test resolve_medallion_longevity boundaries (blank -> >2yr, leap year Feb 29)
+    assert resolve_medallion_longevity(None, effective_date=date(2026, 6, 1))[0] is True
+    assert resolve_medallion_longevity(date(2024, 6, 2), effective_date=date(2026, 6, 1))[0] is False
+    assert resolve_medallion_longevity(date(2024, 6, 1), effective_date=date(2026, 6, 1))[0] is True
+    # Leap year hire 2024-02-29 -> 2-year cutoff clamps to 2026-02-28
+    assert resolve_medallion_longevity(date(2024, 2, 29), effective_date=date(2026, 2, 27))[0] is False
+    assert resolve_medallion_longevity(date(2024, 2, 29), effective_date=date(2026, 2, 28))[0] is True
+
+    # 3. Configure distinct 2+ yr vs < 2 yr base rates for all lease types
+    cfg = InsuranceSettings.get_solo()
+    cfg.base_rate_mod = Decimal("5551.00")
+    cfg.base_rate_dov = Decimal("9671.00")
+    cfg.base_rate_manager = Decimal("9671.00")
+    cfg.base_rate_wkly = Decimal("11102.00")
+    cfg.base_rate_default = Decimal("12325.00")
+    cfg.base_rate_mod_under_2yr = Decimal("6100.00")
+    cfg.base_rate_dov_under_2yr = Decimal("10800.00")
+    cfg.base_rate_manager_under_2yr = Decimal("10800.00")
+    cfg.base_rate_wkly_under_2yr = Decimal("12200.00")
+    cfg.base_rate_default_under_2yr = Decimal("13500.00")
+    cfg.save()
+
+    # Seed date_hire on 3 medallions (matching their Bekman's lease types: 1A32=DOV, 2B14=WKLY, 3C47=DOV):
+    # - 1A32: hired 2025-05-01 (< 2 yrs as of effective_date 2026-06-01) -> uses DOV <2yr ($10,800)
+    # - 2B14: hired 2023-01-01 (>= 2 yrs as of effective_date 2026-06-01) -> uses WKLY 2+yr ($11,102)
+    # - 3C47: date_hire IS NULL (blank -> > 2 yrs!) -> uses DOV 2+yr ($9,671)
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            "UPDATE pos_mirror.pos_medallions SET date_hire = '2025-05-01 00:00:00-04' WHERE medallion_no = '1A32';"
+        )
+        cur.execute(
+            "UPDATE pos_mirror.pos_medallions SET date_hire = '2023-01-01 00:00:00-05' WHERE medallion_no = '2B14';"
+        )
+        cur.execute(
+            "UPDATE pos_mirror.pos_medallions SET date_hire = NULL WHERE medallion_no = '3C47';"
+        )
+    seeded_pos_mirror.commit()
+
+    LiabilityPolicy.objects.create(
+        policy_number="CA1A32LONG-01",
+        medallion_no="1A32",
+        lease_type="DOV",
+        effective_date=date(2026, 6, 1),
+        annual_premium=Decimal("10800.00"),  # Exact DOV <2yr base -> $0 surcharge!
+    )
+    LiabilityPolicy.objects.create(
+        policy_number="CA2B14LONG-01",
+        medallion_no="2B14",
+        lease_type="WKLY",
+        effective_date=date(2026, 6, 1),
+        annual_premium=Decimal("12200.00"),  # WKLY 2+yr base is $11,102 -> $1,098 surcharge!
+    )
+    LiabilityPolicy.objects.create(
+        policy_number="CA3C47LONG-01",
+        medallion_no="3C47",
+        lease_type="DOV",
+        effective_date=date(2026, 6, 1),
+        annual_premium=Decimal("9721.00"),  # Blank hire -> 2+yr DOV $9,671 -> $50 surcharge!
+    )
+
+    try:
+        invalidate_insurance_cache()
+        fin = compute_liability_summary(cfg)
+        fin_by_med = {r["medallion_no"]: r for r in fin["rows"]}
+
+        assert fin_by_med["1A32"]["has_longevity"] is False
+        assert fin_by_med["1A32"]["regular_rate"] == Decimal("10800.00")
+        assert fin_by_med["1A32"]["carrier_surcharge_annual"] == Decimal("0.00")
+        assert fin_by_med["1A32"]["surcharged_no_reason"] is False
+
+        assert fin_by_med["2B14"]["has_longevity"] is True
+        assert fin_by_med["2B14"]["regular_rate"] == Decimal("11102.00")
+        assert fin_by_med["2B14"]["carrier_surcharge_annual"] == Decimal("1098.00")
+        assert fin_by_med["2B14"]["surcharged_no_reason"] is True
+
+        # Blank date_hire defaults to >2 yr longevity discount, and $50 surcharge (> $0) IS flagged!
+        assert fin_by_med["3C47"]["has_longevity"] is True
+        assert fin_by_med["3C47"]["regular_rate"] == Decimal("9671.00")
+        assert fin_by_med["3C47"]["carrier_surcharge_annual"] == Decimal("50.00")
+        assert fin_by_med["3C47"]["surcharged_no_reason"] is True
+
+        # Ops Surcharges board matches Finance carrier surcharge math exactly
+        ops_board = build_surcharge_medallion_board()
+        ops_by_med = {r["medallion_no"]: r for r in ops_board["rows"]}
+        assert ops_by_med["1A32"]["carrier_surcharge_annual"] == Decimal("0.00")
+        assert ops_by_med["2B14"]["carrier_surcharge_annual"] == Decimal("1098.00")
+        assert ops_by_med["3C47"]["carrier_surcharge_annual"] == Decimal("50.00")
+
+        # Manual regular_rate_override takes precedence over longevity rates
+        pol_2b14 = LiabilityPolicy.objects.get(medallion_no="2B14")
+        pol_2b14.regular_rate_override = Decimal("12200.00")
+        pol_2b14.save()
+        invalidate_insurance_cache()
+        fin_override = compute_liability_summary(cfg)
+        fin_ov_2b14 = next(r for r in fin_override["rows"] if r["medallion_no"] == "2B14")
+        assert fin_ov_2b14["regular_rate"] == Decimal("12200.00")
+        assert fin_ov_2b14["carrier_surcharge_annual"] == Decimal("0.00")
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("UPDATE pos_mirror.pos_medallions SET date_hire = NULL WHERE medallion_no IN ('1A32', '2B14', '3C47');")
+        seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_scoped_surcharge_reasons_auto_clear_and_flagged_analysis(client, seeded_pos_mirror):
+    ops_ro = _make_user("sr_ops_ro", "Read-Only", module_levels={"insurance_ops": ACCESS_READ_ONLY})
+    ops_edit = _make_user("sr_ops_edit", "Operations", module_levels={"insurance_ops": ACCESS_EDIT})
+    ops_admin = _make_user("sr_ops_admin", "Admin", module_levels={"insurance_ops": ACCESS_EDIT})
+    fin_edit = _make_user(
+        "sr_fin_edit",
+        "Operations",
+        has_finance_access=True,
+        module_levels={"insurance_finance": ACCESS_EDIT},
+    )
+    fin_admin = _make_user(
+        "sr_fin_admin",
+        "Admin",
+        has_finance_access=True,
+        module_levels={"insurance_finance": ACCESS_EDIT, "insurance_ops": ACCESS_EDIT},
+    )
+
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards (medallion_no, hack_license, driver_name, status_id)
+            VALUES
+                ('1A32', '5410001', 'Marcus Alvarez', 0),
+                ('2B14', '5410002', 'Priya Patel', 0)
+            ON CONFLICT (medallion_no, hack_license) DO UPDATE SET status_id = EXCLUDED.status_id;
+            """
+        )
+    seeded_pos_mirror.commit()
+
+    # 1A32: surcharged by $25/yr (> $0 -> "flag any"!), 2B14: surcharged by $500/yr
+    LiabilityPolicy.objects.create(
+        policy_number="CA1A32FLG-01",
+        medallion_no="1A32",
+        lease_type="DOV",
+        annual_premium=Decimal("9696.00"),  # +$25 over $9,671
+    )
+    LiabilityPolicy.objects.create(
+        policy_number="CA2B14FLG-01",
+        medallion_no="2B14",
+        lease_type="DOV",
+        annual_premium=Decimal("10171.00"),  # +$500 over $9,671
+    )
+
+    try:
+        invalidate_insurance_cache()
+
+        # Both 1A32 ($25) and 2B14 ($500) start flagged in Flagged Analysis & Ops No Reason
+        fin_init = compute_liability_summary()
+        assert fin_init["no_reason_count"] == 2
+        assert {r["medallion_no"] for r in fin_init["flagged_no_reason_rows"]} == {"1A32", "2B14"}
+
+        # RBAC: Ops-only cannot view Finance Flagged tab; Read-Only cannot add reasons
+        client.force_login(ops_edit)
+        assert client.get(reverse("insurance:finance_dashboard") + "?tab=flagged").status_code == 403
+        assert client.get(reverse("insurance:export_flagged_liability")).status_code == 403
+
+        client.force_login(ops_ro)
+        assert (
+            client.post(
+                reverse("insurance:surcharge_reason_create", args=["1A32"]),
+                {"target": "DRIVER:5410001", "reason_label": "Probation"},
+            ).status_code
+            == 403
+        )
+
+        # Non-Finance Admin can edit editable surcharge reason options catalog
+        client.force_login(ops_admin)
+        resp_cat = client.post(
+            reverse("insurance_admin_settings"),
+            {
+                "section": "keywords",
+                "bekmans_surcharge_keywords": "SURCHARGE, PROBATION",
+                "surcharge_reason_options": "Probation, Custom Risk, 2+ Drivers, Other",
+            },
+            follow=True,
+        )
+        assert resp_cat.status_code == 200
+        assert "Custom Risk" in InsuranceSettings.get_solo().get_surcharge_reason_options()
+
+        # Ops EDIT adds a DRIVER-scoped reason on 1A32 (Marcus Alvarez 5410001) and MEDALLION-level reason on 2B14
+        client.force_login(ops_edit)
+        r_add_1 = client.post(
+            reverse("insurance:surcharge_reason_create", args=["1A32"]),
+            {
+                "target": "DRIVER:5410001",
+                "reason_label": "Custom Risk",
+                "reason_note": "Recent points",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_add_1.status_code == 200
+        assert "Custom Risk" in r_add_1.content.decode("utf-8")
+        sr_1 = SurchargeReason.objects.get(medallion_no="1A32", is_active=True)
+        assert sr_1.scope == SurchargeReason.Scope.DRIVER
+        assert sr_1.driver_hack == "5410001"
+
+        # Edit existing reason inline via HTMX
+        r_upd = client.post(
+            reverse("insurance:surcharge_reason_update", args=[sr_1.pk]),
+            {
+                "target": "DRIVER:5410001",
+                "reason_label": "Probation",
+                "reason_note": "Updated probation note",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_upd.status_code == 200
+        sr_1.refresh_from_db()
+        assert sr_1.reason_label == "Probation"
+        assert sr_1.reason_note == "Updated probation note"
+
+        # Staff notes still preserved alongside reasons
+        r_note = client.post(
+            reverse("insurance:medallion_staff_notes_save", args=["1A32"]),
+            {"staff_notes": "Keep this note"},
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_note.status_code == 200
+        assert "Keep this note" in r_note.content.decode("utf-8")
+
+        # 1A32 is now unflagged; only 2B14 remains flagged
+        fin_mid = compute_liability_summary()
+        assert fin_mid["no_reason_count"] == 1
+        assert [r["medallion_no"] for r in fin_mid["flagged_no_reason_rows"]] == ["2B14"]
+
+        # Finance Flagged Analysis tab & CSV export render cleanly; non-Admin Finance cannot exempt (403)
+        client.force_login(fin_edit)
+        resp_flag_tab = client.get(reverse("insurance:finance_dashboard") + "?tab=flagged")
+        assert resp_flag_tab.status_code == 200
+        assert "2B14" in resp_flag_tab.content.decode("utf-8")
+        assert "1A32" not in resp_flag_tab.content.decode("utf-8")
+        resp_flag_csv = client.get(reverse("insurance:export_flagged_liability"))
+        assert resp_flag_csv.status_code == 200
+        csv_text = resp_flag_csv.content.decode("utf-8")
+        assert "2B14" in csv_text and "1A32" not in csv_text
+        assert (
+            client.post(
+                reverse("insurance:finance_medallion_exemption_toggle", args=["2B14"]),
+                {"action": "grant", "surcharge_exempt_note": "Blocked"},
+            ).status_code
+            == 403
+        )
+
+        # Finance Admin marks 2B14 as Admin Exempt -> Flagged Analysis drops to 0!
+        client.force_login(fin_admin)
+        resp_ex = client.post(
+            reverse("insurance:finance_medallion_exemption_toggle", args=["2B14"]),
+            {"action": "grant", "surcharge_exempt_note": "Approved waiver"},
+        )
+        assert resp_ex.status_code == 302
+        assert compute_liability_summary()["no_reason_count"] == 0
+
+        # Now Marcus Alvarez (5410001) MOVES from 1A32 to 2B14!
+        # -> Driver-scoped reason on 1A32 MUST immediately disappear (and NOT follow him to 2B14)
+        # -> 1A32 immediately becomes flagged again!
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no = '1A32' AND hack_license = '5410001';"
+            )
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET medallion_no = '2B14' WHERE hack_license = '5410001';"
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards (medallion_no, hack_license, driver_name, status_id)
+                VALUES ('2B14', '5410001', 'Marcus Alvarez', 1)
+                ON CONFLICT (medallion_no, hack_license) DO UPDATE SET status_id = EXCLUDED.status_id;
+                """
+            )
+        seeded_pos_mirror.commit()
+        invalidate_insurance_cache()
+
+        ops_after_move = build_surcharge_medallion_board(filter_mode="no_reason")
+        assert [r["medallion_no"] for r in ops_after_move["rows"]] == ["1A32"]
+        ops_all_after = {r["medallion_no"]: r for r in build_surcharge_medallion_board()["rows"]}
+        assert ops_all_after["1A32"]["active_reasons"] == []
+        assert ops_all_after["2B14"]["active_reasons"] == []  # did NOT follow driver to 2B14!
+
+        fin_after_move = compute_liability_summary()
+        assert [r["medallion_no"] for r in fin_after_move["flagged_no_reason_rows"]] == ["1A32"]
+
+        # Background reconciliation ends the stale driver reason in DB so it never resurrects if driver returns
+        rec_res = reconcile_departed_driver_surcharge_reasons()
+        assert rec_res["ended_count"] == 1
+        sr_1.refresh_from_db()
+        assert sr_1.is_active is False
+        assert sr_1.ended_reason == "Driver left or moved medallion"
+
+        # Add a MEDALLION-level reason on 1A32 -> persists even with 0 active drivers and clears the flag!
+        client.force_login(ops_edit)
+        r_med_reason = client.post(
+            reverse("insurance:surcharge_reason_create", args=["1A32"]),
+            {"target": "MEDALLION", "reason_label": "2+ Drivers"},
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_med_reason.status_code == 200
+        assert compute_liability_summary()["no_reason_count"] == 0
+
+        # Removing the medallion-level reason re-flags 1A32
+        sr_med = SurchargeReason.objects.get(medallion_no="1A32", is_active=True)
+        r_rem = client.post(
+            reverse("insurance:surcharge_reason_remove", args=[sr_med.pk]),
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_rem.status_code == 200
+        assert [r["medallion_no"] for r in compute_liability_summary()["flagged_no_reason_rows"]] == ["1A32"]
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE medallion_no IN ('1A32', '2B14');")
+            cur.execute("UPDATE pos_mirror.pos_drivers SET medallion_no = '1A32' WHERE hack_license = '5410001';")
+        seeded_pos_mirror.commit()
+
 
 
 

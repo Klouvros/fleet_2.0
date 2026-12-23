@@ -52,7 +52,7 @@
         <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div class="text-xs font-semibold text-slate-600">
-                    {% if board.filter_mode == 'active' %}Bekman's Surcharged{% elif board.filter_mode == 'under_charged' %}Under-Charged{% elif board.filter_mode == 'should_not' %}Should Not Be Surcharged{% elif board.filter_mode == 'admin_exempt' %}Admin Exempt{% else %}All Medallions{% endif %}
+                    {% if board.filter_mode == 'active' %}Bekman's Surcharged{% elif board.filter_mode == 'no_reason' %}Surcharged — No Reason{% elif board.filter_mode == 'under_charged' %}Under-Charged{% elif board.filter_mode == 'should_not' %}Should Not Be Surcharged{% elif board.filter_mode == 'admin_exempt' %}Admin Exempt{% else %}All Medallions{% endif %}
                     <span class="text-slate-400 font-normal">({{ surcharges_pg.total_count }})</span>
                     <span class="text-[11px] font-normal text-slate-400 ml-1.5">&middot; Surcharges read from Bekman's Primary driver notes</span>
                 </div>
@@ -84,7 +84,7 @@
                             {% sort_th "Carrier Surcharge" "carrier" align="right" th_class="px-4 py-2.5 text-right" %}
                             {% sort_th "Bekman's Primary Surcharge" "bekmans" th_class="px-4 py-2.5" %}
                             <th class="px-4 py-2.5">Exceptions &amp; Signals</th>
-                            <th class="px-4 py-2.5">Notes &amp; Exemption</th>
+                            <th class="px-4 py-2.5">Surcharge Reasons, Notes &amp; Exemption</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">

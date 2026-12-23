@@ -284,9 +284,12 @@ class Command(BaseCommand):
             errors.append(f"tif: {exc}")
             parts.append("tif=ERROR")
 
-        # 3. Insurance Accidents
+        # 3. Insurance Accidents + Departed-Driver Surcharge Reasons cleanup
         try:
-            from apps.insurance.services import sync_accidents_from_bekmans
+            from apps.insurance.services import (
+                reconcile_departed_driver_surcharge_reasons,
+                sync_accidents_from_bekmans,
+            )
 
             a_res = sync_accidents_from_bekmans(write_audit=False)
             if a_res.get("skipped"):
@@ -304,6 +307,12 @@ class Command(BaseCommand):
                 if a_changed > 0:
                     invalidate_insurance_cache()
                     any_changed = True
+
+            sr_res = reconcile_departed_driver_surcharge_reasons()
+            if not sr_res.get("skipped") and int(sr_res.get("ended_count", 0)) > 0:
+                parts.append(f"surcharge_reasons=-{sr_res['ended_count']}")
+                invalidate_insurance_cache()
+                any_changed = True
         except Exception as exc:  # noqa: BLE001
             errors.append(f"accidents: {exc}")
             parts.append("accidents=ERROR")

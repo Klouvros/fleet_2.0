@@ -132,7 +132,8 @@ SELECT
     NOTE,
     TLC_INSPECTION AS tlc_inspection,
     CAST(MILERUN AS date) AS mile_run,
-    CAST(STATEINSPDT AS date) AS state_inspection
+    CAST(STATEINSPDT AS date) AS state_inspection,
+    DATEHIRE
 FROM dbo.V_MEDALLIONS WITH (NOLOCK)
 """.strip()
 
@@ -503,7 +504,8 @@ ALTER TABLE pos_mirror.pos_medallions
     ADD COLUMN IF NOT EXISTS state_inspection DATE,
     ADD COLUMN IF NOT EXISTS tlc_inspection_date DATE,
     ADD COLUMN IF NOT EXISTS mile_run_date DATE,
-    ADD COLUMN IF NOT EXISTS state_inspection_date DATE;
+    ADD COLUMN IF NOT EXISTS state_inspection_date DATE,
+    ADD COLUMN IF NOT EXISTS date_hire TIMESTAMPTZ;
 """
 
 DDL_ENSURE_DRIVER_LEASE_CARDS = """
@@ -729,7 +731,7 @@ def _clean_valid_date(value: Any) -> date | None:
 
 
 def ensure_pos_medallions_inspection_columns(cur) -> None:
-    """Idempotently add inspection & date columns to pos_medallions."""
+    """Idempotently add inspection, date, and hire-date columns to pos_medallions."""
     cur.execute(
         """
         SELECT column_name
@@ -742,12 +744,13 @@ def ensure_pos_medallions_inspection_columns(cur) -> None:
               'state_inspection',
               'tlc_inspection_date',
               'mile_run_date',
-              'state_inspection_date'
+              'state_inspection_date',
+              'date_hire'
           );
         """
     )
     existing = {row[0] for row in cur.fetchall()}
-    if len(existing) == 6:
+    if len(existing) == 7:
         return
     cur.execute(DDL_ENSURE_MEDALLION_INSPECTION_COLUMNS)
 
@@ -757,10 +760,14 @@ def normalize_medallion_row(row: Iterable[Any]) -> tuple:
     raw_tlc_insp = vals[39] if len(vals) > 39 else vals[28]
     raw_mile_run = vals[40] if len(vals) > 40 else vals[29]
     raw_state_insp = vals[41] if len(vals) > 41 else vals[30]
+    raw_date_hire = vals[42] if len(vals) > 42 else None
     tlc_insp_tz = _attach_eastern_tz(raw_tlc_insp)
     tlc_insp_date = _clean_valid_date(tlc_insp_tz if tlc_insp_tz is not None else raw_tlc_insp)
     mile_run_valid = _clean_valid_date(raw_mile_run)
     state_insp_valid = _clean_valid_date(raw_state_insp)
+    date_hire_tz = _attach_eastern_tz(raw_date_hire)
+    if date_hire_tz is not None and (date_hire_tz.year < 1950 or date_hire_tz.year > 2099):
+        date_hire_tz = None
     return (
         _clean_int(vals[0]),                                   # taxi_id
         _clean_str(vals[1], 20, default="") or "",             # medallion_no
@@ -807,6 +814,7 @@ def normalize_medallion_row(row: Iterable[Any]) -> tuple:
         tlc_insp_date,                                         # tlc_inspection_date (DATE)
         mile_run_valid,                                        # mile_run_date (DATE)
         state_insp_valid,                                      # state_inspection_date (DATE)
+        date_hire_tz,                                          # date_hire (TIMESTAMPTZ)
     )
 
 
@@ -1713,7 +1721,7 @@ def upsert_pos_mirror(
                     ins_company, ins_policy, ins_policy_to, wcomp_company,
                     wcomp_policy, wcomp_policy_to, pos_note,
                     tlc_inspection, mile_run, state_inspection,
-                    tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
+                    tlc_inspection_date, mile_run_date, state_inspection_date, date_hire, synced_at
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s,
@@ -1725,7 +1733,7 @@ def upsert_pos_mirror(
                     %s, %s, %s, %s,
                     %s, %s, %s,
                     %s, %s, %s,
-                    %s, %s, %s, NOW()
+                    %s, %s, %s, %s, NOW()
                 )
                 ON CONFLICT (taxi_id) DO UPDATE SET
                     medallion_no = EXCLUDED.medallion_no,
@@ -1772,6 +1780,7 @@ def upsert_pos_mirror(
                     tlc_inspection_date = EXCLUDED.tlc_inspection_date,
                     mile_run_date = EXCLUDED.mile_run_date,
                     state_inspection_date = EXCLUDED.state_inspection_date,
+                    date_hire = EXCLUDED.date_hire,
                     synced_at = NOW()
                 WHERE (
                     pos_medallions.medallion_no,
@@ -1817,7 +1826,8 @@ def upsert_pos_mirror(
                     pos_medallions.state_inspection,
                     pos_medallions.tlc_inspection_date,
                     pos_medallions.mile_run_date,
-                    pos_medallions.state_inspection_date
+                    pos_medallions.state_inspection_date,
+                    pos_medallions.date_hire
                 ) IS DISTINCT FROM (
                     EXCLUDED.medallion_no,
                     EXCLUDED.plate,
@@ -1862,7 +1872,8 @@ def upsert_pos_mirror(
                     EXCLUDED.state_inspection,
                     EXCLUDED.tlc_inspection_date,
                     EXCLUDED.mile_run_date,
-                    EXCLUDED.state_inspection_date
+                    EXCLUDED.state_inspection_date,
+                    EXCLUDED.date_hire
                 );
                 """,
                 medallions,

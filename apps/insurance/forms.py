@@ -41,8 +41,14 @@ class InsuranceSettingsForm(_StyledModelForm):
             "base_rate_manager",
             "base_rate_wkly",
             "base_rate_default",
+            "base_rate_mod_under_2yr",
+            "base_rate_dov_under_2yr",
+            "base_rate_manager_under_2yr",
+            "base_rate_wkly_under_2yr",
+            "base_rate_default_under_2yr",
             "broker_commission_pct",
             "bekmans_surcharge_keywords",
+            "surcharge_reason_options",
         ]
         widgets = {
             "bekmans_surcharge_keywords": forms.Textarea(
@@ -51,16 +57,65 @@ class InsuranceSettingsForm(_StyledModelForm):
                     "placeholder": "Comma or newline-separated keywords (e.g. SURCHARGE, EXTRA INS, PROBATION, SAFETY FEE)",
                 }
             ),
+            "surcharge_reason_options": forms.Textarea(
+                attrs={
+                    "rows": 3,
+                    "placeholder": "Comma or newline-separated surcharge reasons (e.g. Inexperienced Driver, At-Fault Accident, PKD, Probation)",
+                }
+            ),
         }
+
+    _OPTIONAL_PRESERVE_FIELDS = (
+        "base_rate_mod_under_2yr",
+        "base_rate_dov_under_2yr",
+        "base_rate_manager_under_2yr",
+        "base_rate_wkly_under_2yr",
+        "base_rate_default_under_2yr",
+        "bekmans_surcharge_keywords",
+        "surcharge_reason_options",
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["bekmans_surcharge_keywords"].required = False
+        for fname in self._OPTIONAL_PRESERVE_FIELDS:
+            self.fields[fname].required = False
+
+    def _preserve_if_omitted(self, field_name: str):
+        val = self.cleaned_data.get(field_name)
+        if val in (None, "") and field_name not in self.data:
+            return getattr(self.instance, field_name)
+        return val
+
+    def clean_base_rate_mod_under_2yr(self):
+        val = self._preserve_if_omitted("base_rate_mod_under_2yr")
+        return self.instance.base_rate_mod_under_2yr if val is None else val
+
+    def clean_base_rate_dov_under_2yr(self):
+        val = self._preserve_if_omitted("base_rate_dov_under_2yr")
+        return self.instance.base_rate_dov_under_2yr if val is None else val
+
+    def clean_base_rate_manager_under_2yr(self):
+        val = self._preserve_if_omitted("base_rate_manager_under_2yr")
+        return self.instance.base_rate_manager_under_2yr if val is None else val
+
+    def clean_base_rate_wkly_under_2yr(self):
+        val = self._preserve_if_omitted("base_rate_wkly_under_2yr")
+        return self.instance.base_rate_wkly_under_2yr if val is None else val
+
+    def clean_base_rate_default_under_2yr(self):
+        val = self._preserve_if_omitted("base_rate_default_under_2yr")
+        return self.instance.base_rate_default_under_2yr if val is None else val
 
     def clean_bekmans_surcharge_keywords(self):
         val = (self.cleaned_data.get("bekmans_surcharge_keywords") or "").strip()
         if not val and "bekmans_surcharge_keywords" not in self.data:
             return self.instance.bekmans_surcharge_keywords
+        return val
+
+    def clean_surcharge_reason_options(self):
+        val = (self.cleaned_data.get("surcharge_reason_options") or "").strip()
+        if not val and "surcharge_reason_options" not in self.data:
+            return self.instance.surcharge_reason_options
         return val
 
     def clean_broker_commission_pct(self):
@@ -71,11 +126,11 @@ class InsuranceSettingsForm(_StyledModelForm):
 
 
 class InsuranceBekmansKeywordsForm(_StyledModelForm):
-    """Non-finance Admin form for editing Bekman's lease-note surcharge keywords only."""
+    """Non-finance Admin form for editing Bekman's lease-note surcharge keywords & editable surcharge reasons."""
 
     class Meta:
         model = InsuranceSettings
-        fields = ["bekmans_surcharge_keywords"]
+        fields = ["bekmans_surcharge_keywords", "surcharge_reason_options"]
         widgets = {
             "bekmans_surcharge_keywords": forms.Textarea(
                 attrs={
@@ -83,7 +138,30 @@ class InsuranceBekmansKeywordsForm(_StyledModelForm):
                     "placeholder": "Comma or newline-separated keywords (e.g. SURCHARGE, EXTRA INS, PROBATION, SAFETY FEE)",
                 }
             ),
+            "surcharge_reason_options": forms.Textarea(
+                attrs={
+                    "rows": 3,
+                    "placeholder": "Comma or newline-separated surcharge reasons (e.g. Inexperienced Driver, At-Fault Accident, PKD, Probation)",
+                }
+            ),
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["bekmans_surcharge_keywords"].required = False
+        self.fields["surcharge_reason_options"].required = False
+
+    def clean_bekmans_surcharge_keywords(self):
+        val = (self.cleaned_data.get("bekmans_surcharge_keywords") or "").strip()
+        if not val and "bekmans_surcharge_keywords" not in self.data:
+            return self.instance.bekmans_surcharge_keywords
+        return val
+
+    def clean_surcharge_reason_options(self):
+        val = (self.cleaned_data.get("surcharge_reason_options") or "").strip()
+        if not val and "surcharge_reason_options" not in self.data:
+            return self.instance.surcharge_reason_options
+        return val
 
 
 class LiabilityPolicyForm(_StyledModelForm):

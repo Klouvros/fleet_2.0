@@ -9,6 +9,7 @@ from apps.insurance.models import (
     MedallionInsuranceLink,
     MedallionSurcharge,
     NotApprovedDriver,
+    SurchargeReason,
     WorkersCompDueItem,
     WorkersCompPolicy,
 )
@@ -92,6 +93,21 @@ class MedallionSurchargeAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "is_new_quote_pending")
     search_fields = ("medallion_no", "driver_name", "driver_hack", "reason_detail")
+
+
+@admin.register(SurchargeReason)
+class SurchargeReasonAdmin(admin.ModelAdmin):
+    list_display = (
+        "medallion_no",
+        "scope",
+        "driver_name",
+        "driver_hack",
+        "reason_label",
+        "is_active",
+        "updated_at",
+    )
+    list_filter = ("is_active", "scope")
+    search_fields = ("medallion_no", "driver_name", "driver_hack", "reason_label", "reason_note")
 
 
 @admin.register(DdcComplianceItem)
