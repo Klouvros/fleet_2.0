@@ -190,8 +190,6 @@ def test_tolls_finance_gate_rbac_workflows_settings_and_query_ceiling(client, se
 
     dash_url = reverse("tolls:dashboard")
     sync_url = reverse("tolls:sync_now")
-    resolve_url = reverse("tolls:update_toll_status", args=[rec_1.pk])
-    bulk_url = reverse("tolls:bulk_update_tolls")
     csv_url = reverse("tolls:export_csv")
     settings_url = reverse("tolls_settings:toll_settings")
 
@@ -214,10 +212,11 @@ def test_tolls_finance_gate_rbac_workflows_settings_and_query_ceiling(client, se
     assert "00815339086" in html_ro
     assert "Sync Mirror Now" not in html_ro
     assert "Bulk Apply Selected" not in html_ro
+    assert "Reconcile" not in html_ro
     assert client.get(dash_url, {"tab": "by_tag"}).status_code == 200
+    assert "Quick Tag Action" not in client.get(dash_url, {"tab": "by_tag"}).content.decode("utf-8")
     assert client.get(dash_url, {"tab": "resolved"}).status_code == 200
     assert client.post(sync_url).status_code == 403
-    assert client.post(resolve_url, {"status": "IN_REVIEW"}).status_code == 403
     assert client.get(settings_url).status_code == 403
     ops_ro = client.get(reverse("ops_dashboard")).content.decode("utf-8")
     assert "Unassigned Tolls" in ops_ro
@@ -227,41 +226,38 @@ def test_tolls_finance_gate_rbac_workflows_settings_and_query_ceiling(client, se
         assert client.get(dash_url).status_code == 200
     assert len(qctx) <= 15
 
-    # 4. Finance EDIT (non-admin) -> can resolve, bulk update, sync, and export Eastern CSV, but not Admin settings
+    # 4. Finance EDIT (non-admin) -> can sync & export Eastern CSV (no manual reconcile/notes/save UI), not Admin settings
     client.force_login(fin_edit_ops)
     resp_edit = client.get(dash_url)
     assert resp_edit.status_code == 200
-    assert "Sync Mirror Now" in resp_edit.content.decode("utf-8")
+    html_edit = resp_edit.content.decode("utf-8")
+    assert "Sync Mirror Now" in html_edit
+    assert "Reconcile" not in html_edit
+    assert "resolution_notes" not in html_edit
+    assert "Bulk Apply Selected" not in html_edit
     assert client.get(settings_url).status_code == 403
 
-    r_upd = client.post(
-        resolve_url,
-        {
-            "status": TollReconciliation.Status.COMPANY_EXPENSE,
-            "assigned_medallion": "1K12",
-            "resolution_notes": "Approved office runner crossing",
-        },
+    # Sync from mirror auto-clears toll once removed from Bekman's unassigned view
+    _seed_pos_unassigned_tolls(
+        seeded_pos_mirror,
+        normalize_unassigned_toll_rows(
+            [
+                ("00811722191", "OSWALDO", Decimal("14.79"), dt2, dt2.date()),
+            ]
+        ),
     )
-    assert r_upd.status_code == 302
+    r_sync = client.post(sync_url, {"next_tab": "unresolved"})
+    assert r_sync.status_code == 302
     rec_1.refresh_from_db()
-    assert rec_1.status == TollReconciliation.Status.COMPANY_EXPENSE
-    assert rec_1.assigned_medallion == "1K12"
-    assert rec_1.resolved_by == fin_edit_ops
-    assert AuditLog.objects.filter(module="tolls", action="TOLL_STATUS_UPDATED").exists()
-
-    # Bulk update remaining tag
-    r_bulk = client.post(
-        bulk_url,
-        {"tag": "00811722191", "status": TollReconciliation.Status.DISPUTED, "resolution_notes": "Disputed EZPass"},
-    )
-    assert r_bulk.status_code == 302
-    rec_2 = TollReconciliation.objects.get(tag="00811722191")
-    assert rec_2.status == TollReconciliation.Status.DISPUTED
+    assert rec_1.status == TollReconciliation.Status.RESOLVED_BEKMANS
+    assert rec_1.still_unassigned_in_bekmans is False
+    assert AuditLog.objects.filter(module="tolls", action="TOLLS_SYNCED_FROM_MIRROR").exists()
 
     csv_resp = client.get(csv_url, {"tab": "resolved"})
     assert csv_resp.status_code == 200
     csv_text = csv_resp.content.decode("utf-8")
     assert "00815339086" in csv_text
+    assert "Resolution Notes" not in csv_text
     assert "EST" in csv_text or "EDT" in csv_text
 
     # 5. Finance Admin -> can edit lookback_days via /ops/settings/tolls/

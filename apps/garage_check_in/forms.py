@@ -72,6 +72,7 @@ class GarageCheckInSettingsForm(forms.ModelForm):
         fields = [
             "high_installments_threshold",
             "high_balance_threshold",
+            "wkly_history_duration_hours",
             "flag_expired_state_inspection",
         ]
 
@@ -85,6 +86,12 @@ class GarageCheckInSettingsForm(forms.ModelForm):
         val = self.cleaned_data.get("high_balance_threshold")
         if val is None or val < Decimal("0.00"):
             raise forms.ValidationError("Threshold must be $0.00 or greater.")
+        return val.quantize(Decimal("0.01"))
+
+    def clean_wkly_history_duration_hours(self):
+        val = self.cleaned_data.get("wkly_history_duration_hours")
+        if val is None or val < Decimal("0.00"):
+            raise forms.ValidationError("WKLY history duration threshold must be 0 or greater.")
         return val.quantize(Decimal("0.01"))
 
 

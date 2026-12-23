@@ -279,14 +279,14 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     ).status_code == 403
     assert client.post(reverse("hack_ups:delete", kwargs={"pk": vehicle.pk})).status_code == 403
 
-    # 3. Operations WITH hack_ups -> can create, edit, toggle; 403 on delete
+    # 3. Operations WITH hack_ups -> can create, edit, toggle, inline-edit TLC appt; 403 on delete
     client.logout()
     assert client.login(username=ops_user.username, password="StrongPass#2026!")
     create_resp = client.post(
         reverse("hack_ups:create"),
         {
             "medallion_no": "9T99",
-            "hack_type": "Re-Hack",
+            "hack_type": "New Car",
             "vehicle_type": "HYB",
             "vehicle_year": "2025",
             "vehicle_model": "RAV 4",
@@ -305,7 +305,7 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
         reverse("hack_ups:edit", kwargs={"pk": created.pk}),
         {
             "medallion_no": "9T99",
-            "hack_type": "Re-Hack",
+            "hack_type": "New Car",
             "vehicle_type": "HYB",
             "vehicle_year": "2025",
             "vehicle_model": "RAV 4",
@@ -318,6 +318,70 @@ def test_hack_ups_rbac_for_readonly_operations_no_access_and_admin(client, seede
     created.refresh_from_db()
     assert created.ordered_date == date(2026, 1, 10)
     assert created.notes == "Updated by ops"
+
+    # Inline HTMX TLC Appt update works for EDIT, updates DB + AuditLog + OOB KPIs, and is 403 for READ_ONLY
+    appt_url = reverse("hack_ups:update_tlc_appt", kwargs={"pk": created.pk})
+    appt_resp = client.post(
+        appt_url,
+        {"tlc_appt_date": "2026-05-20", "tab": "active"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert appt_resp.status_code == 200
+    created.refresh_from_db()
+    assert created.tlc_appt_date == date(2026, 5, 20)
+    assert 'id="hackups-kpi-strip"' in appt_resp.content.decode()
+    assert AuditLog.objects.filter(
+        module="hack_ups", record_id=str(created.pk), action="HACK_UP_TLC_APPT_UPDATED"
+    ).exists()
+    assert client.post(appt_url, {"tlc_appt_date": "bad-date"}).status_code == 400
+
+    # Re-Hack excludes Ord & Del and calculates Days from rehack_start_date
+    rehack_resp = client.post(
+        reverse("hack_ups:create"),
+        {
+            "medallion_no": "9R11",
+            "hack_type": "Re-Hack",
+            "vehicle_type": "WAV",
+            "vehicle_year": "2025",
+            "vehicle_model": "SIENNA",
+            "rehack_start_date": "2026-04-01",
+            "ordered": "on",
+            "delivered_or_rehack": "on",
+        },
+    )
+    assert rehack_resp.status_code == 302
+    rehack = HackUpVehicle.objects.get(medallion_no="9R11")
+    assert rehack.ordered is False
+    assert rehack.delivered_or_rehack is False
+    assert rehack.rehack_start_date == date(2026, 4, 1)
+    assert rehack.get_days_to_hack_up(as_of=date(2026, 4, 15)) == 14
+    rehack.hack_up = True
+    rehack.hack_up_date = date(2026, 4, 10)
+    assert rehack.get_days_to_hack_up(as_of=date(2026, 4, 15)) == 9
+    assert client.post(
+        reverse("hack_ups:toggle_milestone", kwargs={"pk": rehack.pk, "milestone": "ordered"}),
+        {"value": "1"},
+    ).status_code == 400
+    assert client.post(
+        reverse("hack_ups:toggle_milestone", kwargs={"pk": rehack.pk, "milestone": "delivered_or_rehack"}),
+        {"value": "1"},
+    ).status_code == 400
+    # Other milestones (e.g. paint) still toggle normally on Re-Hack
+    assert client.post(
+        reverse("hack_ups:toggle_milestone", kwargs={"pk": rehack.pk, "milestone": "paint"}),
+        {"value": "1"},
+        HTTP_HX_REQUEST="true",
+    ).status_code == 200
+    rehack.refresh_from_db()
+    assert rehack.paint is True
+
+    # Read-Only blocked from inline TLC Appt update
+    client.logout()
+    assert client.login(username=ro_user.username, password="StrongPass#2026!")
+    assert client.post(appt_url, {"tlc_appt_date": "2026-06-01"}).status_code == 403
+    client.logout()
+    assert client.login(username=ops_user.username, password="StrongPass#2026!")
+
     assert client.post(reverse("hack_ups:delete", kwargs={"pk": created.pk})).status_code == 403
 
     # 4. Admin -> automatic access + can delete with AuditLog snapshot

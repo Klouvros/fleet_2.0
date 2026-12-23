@@ -4,6 +4,8 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from apps.core.time_utils import to_eastern
+
 DEFAULT_VEHICLE_MODELS = (
     ("SIENNA", 10),
     ("RAV 4", 20),
@@ -32,6 +34,8 @@ MILESTONE_MAP = {
     bool_field: (date_field, short_label, full_label)
     for bool_field, date_field, short_label, full_label in MILESTONE_DEFINITIONS
 }
+
+RE_HACK_EXCLUDED_MILESTONES = frozenset({"ordered", "delivered_or_rehack"})
 
 
 class VehicleModel(models.Model):
@@ -95,6 +99,7 @@ class HackUpVehicle(models.Model):
     vehicle_year = models.PositiveSmallIntegerField(null=True, blank=True)
     vehicle_model = models.CharField(max_length=40, blank=True, default="")
     tlc_appt_date = models.DateField(null=True, blank=True, db_index=True)
+    rehack_start_date = models.DateField(null=True, blank=True)
     notes = models.TextField(blank=True, default="")
 
     # 10 Workflow Milestones (Boolean + Auto-Stamped Date Pair Each)
@@ -168,7 +173,31 @@ class HackUpVehicle(models.Model):
     def time_to_tlc(self) -> int | None:
         return self.get_time_to_tlc()
 
+    @property
+    def is_rehack(self) -> bool:
+        return self.hack_type == self.HackType.RE_HACK
+
+    def get_rehack_start_date(self) -> date | None:
+        if self.rehack_start_date:
+            return self.rehack_start_date
+        if self.delivered_or_rehack_date:
+            return self.delivered_or_rehack_date
+        if self.created_at:
+            return to_eastern(self.created_at).date()
+        return None
+
     def get_days_to_hack_up(self, as_of: date | None = None) -> int | None:
+        if self.is_rehack:
+            start = self.get_rehack_start_date()
+            if start is None:
+                return None
+            if self.hack_up:
+                if self.hack_up_date:
+                    return (self.hack_up_date - start).days
+                return None
+            today = as_of or timezone.localdate()
+            return (today - start).days
+
         if self.delivered_or_rehack and self.hack_up:
             if self.delivered_or_rehack_date and self.hack_up_date:
                 return (self.hack_up_date - self.delivered_or_rehack_date).days

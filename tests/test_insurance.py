@@ -10,6 +10,7 @@ from django.core.management import call_command
 from django.urls import reverse
 
 from apps.check_ins.models import CheckInRecord
+from apps.core.cache_utils import invalidate_insurance_cache
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import get_operations_module_keys
 from apps.core.permissions import ACCESS_EDIT, ACCESS_READ_ONLY
@@ -443,7 +444,7 @@ def test_parse_bekmans_surcharge_note_patterns_and_stacked_amounts():
 
 
 @pytest.mark.django_db
-def test_surcharge_board_exception_filters_and_embedded_date_extraction(seeded_pos_mirror):
+def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, seeded_pos_mirror):
     today = eastern_today()
 
     # Embedded date & reason extraction
@@ -454,63 +455,175 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(seeded_p
     assert "PROBATION" in codes2
     assert dt2 == date(2026, 12, 12)
 
-    # 1A32: carrier surcharged ($13,000 vs $9,671 DOV -> +$3,329/yr), QML bills only $20/wk ($1,040/yr) -> under_charged
-    #       Also Bekman's note has $0 -> MISSING_IN_BEKMANS; expiration in 10 days -> expiring_soon
+    # Seed Primary vs Secondary driver notes + medallion pos_note in pos_mirror:
+    # - 1A32: Primary driver (status_id=0) has NO surcharge note; Secondary driver (status_id=1) has $50 SURCHARGE,
+    #         and pos_medallions.pos_note has $40 SURCHARGE -> MUST BE IGNORED (primary only!).
+    #         Carrier is $13,000 vs $9,671 DOV (+$3,329/yr) -> under_charged!
+    # - 2B14: Primary driver has "$50 INSURANCE SURCHARGE" on active preset, Carrier is $9,671 (base) -> should_not_be_surcharged!
+    # - 3C47: Primary driver has "$35 MANAGER INSURANCE SURCHARGE" -> non-carrier reason, NOT flagged should_not!
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            "UPDATE pos_mirror.pos_medallions SET pos_note = 'INCLUDES $40 INSURANCE SURCHARGE' WHERE medallion_no = '1A32';"
+        )
+        # Ensure 1001 (1A32), 1002 (2B14), 1003 (3C47) are Primary (status_id=0) in pos_drivers + lease cards
+        cur.execute(
+            "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = '' WHERE driver_id = 1001;"
+        )
+        cur.execute(
+            "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = '' WHERE driver_id = 1002;"
+        )
+        cur.execute(
+            "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = 'INCLUDES $35 MANAGER INSURANCE SURCHARGE' WHERE driver_id = 1003;"
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards (
+                medallion_no, hack_license, driver_name, status_id
+            ) VALUES
+                ('1A32', '5410001', 'Marcus Alvarez', 0),
+                ('2B14', '5410002', 'Priya Patel', 0),
+                ('3C47', '5410003', 'David Mensah', 0)
+            ON CONFLICT (medallion_no, hack_license) DO UPDATE SET status_id = EXCLUDED.status_id;
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, hack_license, status_id, medallion_no, lease_type_txt, pos_note
+            ) VALUES (
+                99101, 'Secondary', 'Driver', '5499101', 1, '1A32', 'DOV', 'INCLUDES $50 INSURANCE SURCHARGE'
+            ) ON CONFLICT (driver_id) DO UPDATE SET pos_note = EXCLUDED.pos_note;
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards (
+                medallion_no, hack_license, driver_name, status_id
+            ) VALUES ('1A32', '5499101', 'Secondary Driver', 1)
+            ON CONFLICT (medallion_no, hack_license) DO UPDATE SET status_id = EXCLUDED.status_id;
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_presets (
+                driver_preset_id, driver_id, expense_type_id, expense_type, per_type, pause, deleted, note
+            ) VALUES (
+                99201, 1002, 1, 'MEDALLION LEASE', 'WEEKLY', FALSE, FALSE, 'INCLUDES $50 INSURANCE SURCHARGE'
+            ) ON CONFLICT (driver_preset_id) DO UPDATE SET note = EXCLUDED.note;
+            """
+        )
+    seeded_pos_mirror.commit()
+
     LiabilityPolicy.objects.create(
         policy_number="CA1A320001-01",
         medallion_no="1A32",
         lease_type="DOV",
         annual_premium=Decimal("13000.00"),
     )
-    MedallionSurcharge.objects.create(
-        medallion_no="1A32",
-        driver_hack="5410001",
-        driver_name="Marcus Alvarez",
-        reason_codes=["INEXPERIENCED"],
-        weekly_amount=Decimal("20.00"),
-        expiration_date=today + timedelta(days=10),
-    )
-
-    # 2B14: carrier NOT surcharged ($9,671 base), QML bills $50/wk for AT_FAULT_ACCIDENT -> should_not_be_surcharged
-    #       Tag a driver hack who switched to 3C47 (5410003) -> driver_switched_or_left!
     LiabilityPolicy.objects.create(
         policy_number="CA2B140001-01",
         medallion_no="2B14",
         lease_type="DOV",
         annual_premium=Decimal("9671.00"),
     )
-    MedallionSurcharge.objects.create(
-        medallion_no="2B14",
-        driver_hack="5410003",
-        driver_name="David Mensah",
-        reason_codes=["AT_FAULT_ACCIDENT"],
-        weekly_amount=Decimal("50.00"),
-    )
-
-    # 3C47: Bekman's note has $50 surcharge, Fleet 2.0 has 0 -> UNLOGGED_IN_FLEET2
-    MedallionInsuranceLink.objects.create(
+    LiabilityPolicy.objects.create(
+        policy_number="CA3C470001-01",
         medallion_no="3C47",
-        bekmans_lease_note="INCLUDES $50 INSURANCE SURCHARGE",
+        lease_type="DOV",
+        annual_premium=Decimal("9671.00"),
     )
 
-    board_all = build_surcharge_medallion_board(filter_mode="all", as_of=today)
-    by_med = {r["medallion_no"]: r for r in board_all["rows"]}
+    try:
+        invalidate_insurance_cache()
+        board_all = build_surcharge_medallion_board(filter_mode="all", as_of=today)
+        by_med = {r["medallion_no"]: r for r in board_all["rows"]}
 
-    assert by_med["1A32"]["under_charged"] is True
-    assert by_med["1A32"]["expiring_soon"] is True
-    assert by_med["1A32"]["cross_check_status"] == "MISSING_IN_BEKMANS"
+        # 1A32 ignored Secondary driver ($50) & medallion note ($40) -> $0 from Primary -> under_charged
+        assert by_med["1A32"]["bekmans_weekly"] == Decimal("0.00")
+        assert by_med["1A32"]["under_charged"] is True
 
-    assert by_med["2B14"]["should_not_be_surcharged"] is True
-    assert by_med["2B14"]["driver_switched_or_left"] is True
-    assert any("3C47" in msg for msg in by_med["2B14"]["driver_switch_alerts"])
+        # 2B14 picked up Primary active preset ($50) -> should_not_be_surcharged
+        assert by_med["2B14"]["bekmans_weekly"] == Decimal("50.00")
+        assert by_med["2B14"]["should_not_be_surcharged"] is True
 
-    assert by_med["3C47"]["cross_check_status"] == "UNLOGGED_IN_FLEET2"
-    assert by_med["3C47"]["bekmans_mismatch"] is True
+        # 3C47 picked up Primary pos_note ($35 MANAGER) -> non-carrier surcharge -> NOT should_not
+        assert by_med["3C47"]["bekmans_weekly"] == Decimal("35.00")
+        assert by_med["3C47"]["should_not_be_surcharged"] is False
 
-    # Filter modes return exact subsets
-    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="under_charged", as_of=today)["rows"]] == ["1A32"]
-    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="driver_switched", as_of=today)["rows"]] == ["2B14"]
-    assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="expiring", as_of=today)["rows"]] == ["1A32"]
+        # Filter modes return exact subsets
+        assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="under_charged", as_of=today)["rows"]] == ["1A32"]
+        assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="should_not", as_of=today)["rows"]] == ["2B14"]
+
+        # Finance Liability uses Primary Bekman's note surcharge too
+        fin_liab = compute_liability_summary()
+        fin_by_med = {r["medallion_no"]: r for r in fin_liab["rows"]}
+        assert fin_by_med["1A32"]["billed_weekly"] == Decimal("0.00")
+        assert fin_by_med["1A32"]["is_under_billed"] is True
+        assert fin_by_med["2B14"]["billed_weekly"] == Decimal("50.00")
+
+        # UI check: Watch List renamed (no "Peter's Watch List"), no Manage/+ Surcharge column
+        staff_ro = _make_user("ins_ro_notes", "Read-Only", module_levels={"insurance_ops": ACCESS_READ_ONLY})
+        staff_edit = _make_user("ins_edit_notes", "Operations", module_levels={"insurance_ops": ACCESS_EDIT})
+        ops_admin = _make_user("ins_admin_exempt", "Admin", module_levels={"insurance_ops": ACCESS_EDIT})
+
+        client.force_login(staff_edit)
+        dash_html = client.get(reverse("insurance:ops_dashboard")).content.decode("utf-8")
+        assert "Watch List" in dash_html
+        assert "Peter's Watch List" not in dash_html
+        assert "+ Surcharge" not in dash_html
+        assert "Notes &amp; Exemption" in dash_html
+
+        # Legacy tab=peters_list still routes cleanly to Watch List
+        assert client.get(reverse("insurance:ops_dashboard") + "?tab=peters_list").status_code == 200
+        assert client.get(reverse("insurance:ops_dashboard") + "?tab=watch_list").status_code == 200
+
+        # Staff (EDIT) can save notes, CANNOT toggle Admin Exemption (403)
+        notes_url = reverse("insurance:medallion_staff_notes_save", args=["1A32"])
+        exempt_url = reverse("insurance:medallion_admin_exemption_toggle", args=["1A32"])
+        r_note = client.post(notes_url, {"staff_notes": "Spoke with primary driver"}, HTTP_HX_REQUEST="true")
+        assert r_note.status_code == 200
+        assert "Spoke with primary driver" in r_note.content.decode("utf-8")
+        assert MedallionInsuranceLink.objects.get(medallion_no="1A32").staff_notes == "Spoke with primary driver"
+        assert client.post(exempt_url, {"action": "grant", "surcharge_exempt_note": "Nope"}).status_code == 403
+
+        # Read-Only blocked from saving notes (403)
+        client.force_login(staff_ro)
+        assert client.post(notes_url, {"staff_notes": "Blocked"}).status_code == 403
+
+        # Admin marks 1A32 as Admin Exempt -> clears under_charged on Ops AND Finance Liability
+        client.force_login(ops_admin)
+        r_ex = client.post(
+            exempt_url,
+            {"action": "grant", "surcharge_exempt_note": "Owner-approved waiver"},
+            HTTP_HX_REQUEST="true",
+        )
+        assert r_ex.status_code == 200
+        assert "Admin Exempt" in r_ex.content.decode("utf-8")
+        assert "Owner-approved waiver" in r_ex.content.decode("utf-8")
+
+        board_after = build_surcharge_medallion_board(filter_mode="all", as_of=today)
+        by_med_after = {r["medallion_no"]: r for r in board_after["rows"]}
+        assert by_med_after["1A32"]["surcharge_exempt"] is True
+        assert by_med_after["1A32"]["under_charged"] is False
+        assert board_after["kpis"]["admin_exempt_count"] == 1
+        assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="admin_exempt", as_of=today)["rows"]] == ["1A32"]
+
+        fin_after = compute_liability_summary()
+        fin_after_by_med = {r["medallion_no"]: r for r in fin_after["rows"]}
+        assert fin_after_by_med["1A32"]["surcharge_exempt"] is True
+        assert fin_after_by_med["1A32"]["is_under_billed"] is False
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id = 99201;")
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license IN ('5499101', '5410001', '5410002', '5410003');"
+            )
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 99101;")
+            cur.execute("UPDATE pos_mirror.pos_medallions SET pos_note = '' WHERE medallion_no = '1A32';")
+            cur.execute(
+                "UPDATE pos_mirror.pos_drivers SET status_id = 1, pos_note = '' WHERE driver_id IN (1001, 1002, 1003);"
+            )
+        seeded_pos_mirror.commit()
 
 
 # ============================================================================

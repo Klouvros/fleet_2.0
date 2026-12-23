@@ -650,7 +650,7 @@ def ops_dashboard(request):
                         f"{watch_new} watch-list driver{'s' if watch_new != 1 else ''} with new accidents"
                     )
                 target_url = (
-                    reverse("insurance:ops_dashboard") + "?tab=peters_list&filter=new_accidents"
+                    reverse("insurance:ops_dashboard") + "?tab=watch_list&filter=new_accidents"
                     if watch_new > 0
                     else reverse("insurance:ops_dashboard") + "?tab=ddc&filter=open"
                 )

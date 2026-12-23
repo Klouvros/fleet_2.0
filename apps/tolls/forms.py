@@ -1,8 +1,8 @@
-"""Forms for Admin Toll Settings and manual reconciliation updates."""
+"""Forms for Admin Toll Settings."""
 
 from django import forms
 
-from apps.tolls.models import TollReconciliation, TollSettings
+from apps.tolls.models import TollSettings
 
 
 class TollSettingsForm(forms.ModelForm):
@@ -21,15 +21,3 @@ class TollSettingsForm(forms.ModelForm):
         labels = {
             "lookback_days": "Unassigned Tolls Lookback Window (Days)",
         }
-
-
-class TollResolutionForm(forms.ModelForm):
-    class Meta:
-        model = TollReconciliation
-        fields = ["status", "assigned_medallion", "resolution_notes"]
-
-    def clean_assigned_medallion(self):
-        return (self.cleaned_data.get("assigned_medallion") or "").strip().upper()
-
-    def clean_resolution_notes(self):
-        return (self.cleaned_data.get("resolution_notes") or "").strip()

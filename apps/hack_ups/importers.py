@@ -43,6 +43,7 @@ ALL_SYNCED_FIELDS = (
     "old_med",
     "notes",
     "tlc_appt_date",
+    "rehack_start_date",
     "vehicle_type",
     "vin",
     "vehicle_year",
@@ -177,6 +178,12 @@ def parse_hack_ups_row(row: tuple) -> dict | None:
         for idx, field in enumerate(DATE_MILESTONE_FIELDS)
     }
 
+    rehack_start_date = (
+        delivered_or_rehack_date
+        if hack_type == HackUpVehicle.HackType.RE_HACK
+        else None
+    )
+
     payload = {
         "agent": agent,
         "medallion_no": medallion_no,
@@ -184,6 +191,7 @@ def parse_hack_ups_row(row: tuple) -> dict | None:
         "old_med": old_med,
         "notes": notes,
         "tlc_appt_date": tlc_appt_date,
+        "rehack_start_date": rehack_start_date,
         "vehicle_type": vehicle_type,
         "vin": vin,
         "vehicle_year": vehicle_year,

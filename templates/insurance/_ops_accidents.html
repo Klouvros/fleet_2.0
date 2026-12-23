@@ -31,7 +31,7 @@
         <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Unique Drivers</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.unique_drivers }}</div>
     </a>
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=new_accidents"
        class="block rounded-lg border px-3 py-2 shadow-sm transition hover:border-amber-400 hover:shadow {% if k.watch_list_new_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-amber-800 truncate">Watch List New Acc</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-amber-900">{{ k.watch_list_new_count }}</div>
@@ -255,16 +255,6 @@
                                     {% if not d.on_peters_list %}
                                         <a href="{% url 'insurance:watch_list_create' %}?hack={{ d.driver_hack|urlencode }}&name={{ d.driver_name|urlencode }}&baseline={{ d.total_accidents }}"
                                            class="px-2 py-1 rounded bg-slate-900 text-white font-semibold hover:bg-slate-800">+ Watch List</a>
-                                    {% endif %}
-                                    {% if d.current_medallion %}
-                                        <button type="button"
-                                                hx-get="{% url 'insurance:surcharge_drawer' d.current_medallion %}"
-                                                hx-target="#surcharge-drawer-body"
-                                                hx-swap="innerHTML"
-                                                onclick="window.openSurchargeDrawer()"
-                                                class="px-2 py-1 rounded border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50">
-                                            + Surcharge
-                                        </button>
                                     {% endif %}
                                 </td>
                             {% endif %}

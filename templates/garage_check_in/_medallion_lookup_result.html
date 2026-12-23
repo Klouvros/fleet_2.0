@@ -31,7 +31,7 @@
 
         {% if result.found %}
             <!-- Live Medallion Master Summary Card -->
-            <div class="rounded-xl border {% if result.is_wkly %}border-red-300 bg-red-50/40{% elif result.has_red_alerts %}border-red-300 bg-white{% else %}border-emerald-300 bg-emerald-50/40{% endif %} p-4 space-y-3">
+            <div class="rounded-xl border {% if result.has_red_alerts %}border-red-300 bg-white{% else %}border-emerald-300 bg-emerald-50/40{% endif %} p-4 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
                         <span class="font-mono text-base font-extrabold text-slate-900">{{ result.medallion_no }}</span>
@@ -42,7 +42,7 @@
                             <span class="px-2 py-0.5 rounded bg-slate-100 font-mono text-[11px] text-slate-700">Plate {{ result.plate }}</span>
                         {% endif %}
                         {% if result.lease_type %}
-                            <span class="px-2 py-0.5 rounded text-[11px] font-bold {% if result.is_wkly %}bg-red-600 text-white{% else %}bg-slate-200 text-slate-800{% endif %}">
+                            <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-slate-200 text-slate-800">
                                 {{ result.lease_type }}
                             </span>
                         {% endif %}

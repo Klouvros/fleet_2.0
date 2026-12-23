@@ -10,7 +10,7 @@
         <div class="flex items-center gap-2.5">
             <h1 class="text-lg font-bold text-slate-900">Garage Check-In</h1>
             <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700">
-                Alerts: Inst &ge; ${{ garage_settings.high_installments_threshold|floatformat:0 }} &middot; Bal &ge; ${{ garage_settings.high_balance_threshold|floatformat:0 }}
+                Alerts: Inst &ge; ${{ garage_settings.high_installments_threshold|floatformat:0 }} &middot; Bal &ge; ${{ garage_settings.high_balance_threshold|floatformat:0 }}{% if garage_settings.wkly_history_duration_hours > 0 %} &middot; WKLY History &gt; {{ wkly_duration_label }}{% endif %}
             </span>
         </div>
 
@@ -194,7 +194,7 @@
                         </thead>
                         <tbody class="divide-y divide-slate-200 bg-white">
                             {% for rec in page_obj %}
-                                <tr id="garage-history-row-{{ rec.pk }}" class="{% if rec.is_wkly %}bg-red-50/70 hover:bg-red-100/60{% else %}hover:bg-slate-50/70{% endif %}">
+                                <tr id="garage-history-row-{{ rec.pk }}" class="{% if rec.wkly_duration_flagged %}bg-red-50/70 hover:bg-red-100/60{% else %}hover:bg-slate-50/70{% endif %}">
                                     <td class="px-3 py-2.5 whitespace-nowrap text-xs text-slate-700">
                                         <div class="font-medium text-slate-900">{{ rec.checked_in_at|date:"M j, Y" }}</div>
                                         <div>{{ rec.checked_in_at|date:"g:i A T" }}</div>
@@ -216,7 +216,7 @@
                                     </td>
                                     <td class="px-3 py-2.5 whitespace-nowrap text-xs">
                                         {% if rec.lease_type_snapshot %}
-                                            <span class="px-2 py-0.5 rounded font-semibold {% if rec.is_wkly %}bg-red-100 text-red-800 border border-red-200{% else %}bg-slate-100 text-slate-700{% endif %}">
+                                            <span class="px-2 py-0.5 rounded font-semibold {% if rec.wkly_duration_flagged %}bg-red-100 text-red-800 border border-red-200{% else %}bg-slate-100 text-slate-700{% endif %}">
                                                 {{ rec.lease_type_snapshot }}
                                             </span>
                                         {% else %}-{% endif %}
@@ -231,8 +231,11 @@
                                     </td>
                                     <td class="px-3 py-2.5 text-xs text-slate-700 max-w-xs">
                                         <div>{{ rec.issue_description|default:"-" }}</div>
-                                        {% if rec.has_any_flag %}
+                                        {% if rec.has_any_flag or rec.wkly_duration_flagged %}
                                             <div class="mt-1 flex flex-wrap gap-1">
+                                                {% if rec.wkly_duration_flagged %}
+                                                    <span class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">WKLY &gt; {{ wkly_duration_label }}</span>
+                                                {% endif %}
                                                 {% for label in rec.active_flag_labels %}
                                                     <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 text-[10px] font-bold">{{ label }}</span>
                                                 {% endfor %}

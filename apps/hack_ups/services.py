@@ -4,7 +4,11 @@ from datetime import date
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from apps.hack_ups.models import MILESTONE_DEFINITIONS, HackUpVehicle
+from apps.hack_ups.models import (
+    MILESTONE_DEFINITIONS,
+    RE_HACK_EXCLUDED_MILESTONES,
+    HackUpVehicle,
+)
 
 STAGE_FILTER_CHOICES = (
     ("1.0", "On-Site + Not Reserved"),
@@ -65,6 +69,7 @@ def build_vehicle_row(
     days_to_hack_up = vehicle.get_days_to_hack_up(as_of=today)
 
     milestones = []
+    is_rehack = vehicle.is_rehack
     for bool_field, date_field, short_label, full_label in MILESTONE_DEFINITIONS:
         checked = bool(getattr(vehicle, bool_field))
         dt = getattr(vehicle, date_field)
@@ -77,6 +82,7 @@ def build_vehicle_row(
                 "checked": checked,
                 "date": dt,
                 "date_str": dt.strftime("%Y-%m-%d") if dt else "",
+                "not_applicable": is_rehack and bool_field in RE_HACK_EXCLUDED_MILESTONES,
             }
         )
 
@@ -176,6 +182,7 @@ def serialize_vehicle_snapshot(vehicle: HackUpVehicle) -> dict:
         "vehicle_year": vehicle.vehicle_year,
         "vehicle_model": vehicle.vehicle_model,
         "tlc_appt_date": vehicle.tlc_appt_date.isoformat() if vehicle.tlc_appt_date else None,
+        "rehack_start_date": vehicle.rehack_start_date.isoformat() if vehicle.rehack_start_date else None,
         "notes": vehicle.notes,
     }
     for bool_field, date_field, _, _ in MILESTONE_DEFINITIONS:

@@ -239,6 +239,7 @@ def _load_bekmans_insurance_maps() -> dict:
     CANONICAL_LEASE_TYPES = frozenset({"DOV", "WKLY", "MANAGER", "MOD"})
     driver_by_hack: dict[str, PosDriver] = {}
     driver_by_id: dict[int, PosDriver] = {}
+    primary_drivers_by_med: dict[str, list[PosDriver]] = defaultdict(list)
     try:
         with transaction.atomic():
             active_drivers = list(
@@ -258,12 +259,13 @@ def _load_bekmans_insurance_maps() -> dict:
                         cand_lt in CANONICAL_LEASE_TYPES and existing_lt not in CANONICAL_LEASE_TYPES
                     ):
                         lease_type_by_med[med] = cand_lt
-                if drv.pos_note and drv.pos_note.strip():
-                    notes_by_med[med].append(drv.pos_note.strip())
+                if drv.status_id == 0:
+                    primary_drivers_by_med[med].append(drv)
     except DatabaseError:
         pass
 
-    # Active lease preset notes (expense_type_id=1 MEDALLION LEASE or any active note mentioning surcharge)
+    # Active lease preset notes indexed by driver_id (non-deleted, non-paused)
+    presets_by_driver_id: dict[int, list[str]] = defaultdict(list)
     try:
         if driver_by_id:
             with transaction.atomic():
@@ -273,17 +275,24 @@ def _load_bekmans_insurance_maps() -> dict:
                     .exclude(pause=True)
                 )
             for p in presets:
-                if not p.note or not p.note.strip():
-                    continue
-                drv = driver_by_id.get(p.driver_id)
-                med = (drv.medallion_no or "").strip().upper() if drv else ""
-                if med:
-                    notes_by_med[med].append(p.note.strip())
+                if p.note and p.note.strip():
+                    presets_by_driver_id[p.driver_id].append(p.note.strip())
     except DatabaseError:
         pass
 
+    def _collect_primary_driver_notes(med_key: str, drv: PosDriver | None) -> None:
+        if drv is None:
+            return
+        if drv.pos_note and drv.pos_note.strip():
+            notes_by_med[med_key].append(drv.pos_note.strip())
+        for p_note in presets_by_driver_id.get(drv.driver_id, ()):
+            notes_by_med[med_key].append(p_note)
+
     # Primary source of truth for currently driving drivers: pos_driver_lease_cards
+    # Bekman's surcharge notes are read STRICTLY from Primary drivers (status_id == 0)
+    # and their active lease presets (never Secondary drivers or medallion notes).
     seen_med_hack: set[tuple[str, str]] = set()
+    primary_found_meds: set[str] = set()
     try:
         with transaction.atomic():
             lease_cards = list(PosDriverLeaseCard.objects.all().order_by("medallion_no", "status_id", "driver_name"))
@@ -299,8 +308,9 @@ def _load_bekmans_insurance_maps() -> dict:
             drv = driver_by_hack.get(hk)
             if drv and drv.lease_type_txt and med not in lease_type_by_med:
                 lease_type_by_med[med] = normalize_lease_type(drv.lease_type_txt)
-            if drv and drv.pos_note and drv.pos_note.strip():
-                notes_by_med[med].append(drv.pos_note.strip())
+            if lc.status_id == 0:
+                primary_found_meds.add(med)
+                _collect_primary_driver_notes(med, drv)
             drivers_by_med[med].append(
                 {
                     "hack": hk,
@@ -313,15 +323,14 @@ def _load_bekmans_insurance_maps() -> dict:
     except DatabaseError:
         pass
 
-    # Fallback: if lease_cards didn't populate a medallion's drivers, use active pos_drivers on that medallion
+    # Fallback: if lease_cards didn't populate a medallion's drivers or primary notes,
+    # use active pos_drivers on that medallion (notes strictly from status_id == 0 Primary drivers).
     for drv in driver_by_id.values():
         med = (drv.medallion_no or "").strip().upper()
         hk = _norm_hack(drv.hack_license)
         if not med:
             continue
-        if (med, hk) in seen_med_hack:
-            continue
-        if not drivers_by_med.get(med):
+        if (med, hk) not in seen_med_hack and not drivers_by_med.get(med):
             seen_med_hack.add((med, hk))
             drivers_by_med[med].append(
                 {
@@ -333,10 +342,11 @@ def _load_bekmans_insurance_maps() -> dict:
             if hk:
                 active_meds_by_hack[hk].add(med)
 
-    # Also append medallion pos_note if it carries surcharge hints
-    for med, pm in active_pos_meds.items():
-        if pm.pos_note and pm.pos_note.strip():
-            notes_by_med[med].append(pm.pos_note.strip())
+    for med, prim_list in primary_drivers_by_med.items():
+        if med not in primary_found_meds:
+            primary_found_meds.add(med)
+            for p_drv in prim_list:
+                _collect_primary_driver_notes(med, p_drv)
 
     # Load MedallionInsuranceLink fallback map
     link_by_med: dict[str, MedallionInsuranceLink] = {
@@ -345,10 +355,13 @@ def _load_bekmans_insurance_maps() -> dict:
     for med, lnk in link_by_med.items():
         if not lease_type_by_med.get(med) and lnk.lease_type:
             lease_type_by_med[med] = normalize_lease_type(lnk.lease_type)
-        if lnk.bekmans_lease_note and lnk.bekmans_lease_note.strip():
-            existing_text = " | ".join(notes_by_med.get(med, []))
-            if not existing_text or not parse_bekmans_surcharge_note(existing_text)["detected"]:
-                notes_by_med[med].append(lnk.bekmans_lease_note.strip())
+        if (
+            lnk.bekmans_lease_note
+            and lnk.bekmans_lease_note.strip()
+            and med not in primary_found_meds
+            and not drivers_by_med.get(med)
+        ):
+            notes_by_med[med].append(lnk.bekmans_lease_note.strip())
         if not drivers_by_med.get(med) and (lnk.bekmans_primary_driver_name or lnk.bekmans_primary_hack):
             hk = _norm_hack(lnk.bekmans_primary_hack)
             drivers_by_med[med].append(
@@ -461,11 +474,21 @@ def _compute_liability_summary_uncached(
 ) -> dict:
     settings_obj = cfg or InsuranceSettings.get_solo()
     maps = bekmans_maps or _load_bekmans_insurance_maps()
+    compiled_keywords = compile_bekmans_keyword_patterns(
+        settings_obj.get_bekmans_surcharge_keywords()
+    )
 
-    # Pre-aggregate active MedallionSurcharge weekly amounts per medallion
-    billed_weekly_by_med: dict[str, Decimal] = defaultdict(lambda: ZERO)
-    for sc in MedallionSurcharge.objects.filter(status=MedallionSurcharge.Status.ACTIVE):
-        billed_weekly_by_med[sc.medallion_no.upper()] += Decimal(sc.weekly_amount or ZERO)
+    # Surcharges are managed in Bekman's Primary driver notes (not Fleet 2.0 MedallionSurcharge).
+    note_by_med = maps["combined_note_by_med"]
+    link_by_med = maps["link_by_med"]
+    billed_weekly_by_med: dict[str, Decimal] = {}
+    for med, raw_note in note_by_med.items():
+        if raw_note:
+            parsed = parse_bekmans_surcharge_note(
+                raw_note, _compiled_keywords=compiled_keywords
+            )
+            if parsed["total_weekly"] > ZERO:
+                billed_weekly_by_med[med] = parsed["total_weekly"]
 
     active_policies = list(LiabilityPolicy.objects.filter(is_active=True))
     med_by_derived = maps["med_by_derived_liab"]
@@ -494,11 +517,16 @@ def _compute_liability_summary_uncached(
             _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
         )
 
+        lnk = link_by_med.get(resolved_med) if resolved_med else None
+        surcharge_exempt = bool(lnk and lnk.surcharge_exempt)
+        surcharge_exempt_note = (lnk.surcharge_exempt_note or "") if lnk else ""
         billed_wk = _q2(billed_weekly_by_med.get(resolved_med, ZERO)) if resolved_med else ZERO
         billed_yr = _q2(billed_wk * FIFTY_TWO)
         gap_annual = _q2(carrier_surcharge_annual - billed_yr) if carrier_surcharge_annual > ZERO else ZERO
         is_surcharged = carrier_surcharge_annual > Decimal("100.00")
-        is_under_billed = bool(carrier_surcharge_annual > billed_yr + Decimal("52.00"))
+        is_under_billed = bool(
+            not surcharge_exempt and carrier_surcharge_annual > billed_yr + Decimal("52.00")
+        )
 
         total_annual += premium
         if carrier_surcharge_annual > ZERO:
@@ -528,6 +556,8 @@ def _compute_liability_summary_uncached(
                 "gap_annual": gap_annual,
                 "is_surcharged": is_surcharged,
                 "is_under_billed": is_under_billed,
+                "surcharge_exempt": surcharge_exempt,
+                "surcharge_exempt_note": surcharge_exempt_note,
                 "statement_as_of": pol.statement_as_of,
                 "notes": pol.notes,
             }
@@ -1055,28 +1085,23 @@ def get_wc_exemption_violation_summary() -> dict:
 # 5. Medallion-First Surcharges Board (Operations-Safe — Zero Finance Secrets)
 # ============================================================================
 
+_NON_CARRIER_NOTE_RE = re.compile(
+    r"(?:\bMANAGER\b|2\s*OR\s*3\s*DRIV\w*|2\+\s*DRIV\w*|MULTI[- ]?DRIV\w*|\bNO\s+WC\b)",
+    re.IGNORECASE,
+)
+
+
 def _build_surcharge_medallion_board_base(
     today: date,
     *,
     bekmans_maps: dict | None = None,
 ) -> dict:
-    """Uncached builder for the full Medallion-First Surcharges dataset."""
-    exp_cutoff = today + timedelta(days=30)
+    """Uncached builder for the Medallion-First Surcharges dataset driven by Bekman's Primary driver notes."""
     settings_obj = InsuranceSettings.get_solo()
     compiled_keywords = compile_bekmans_keyword_patterns(
         settings_obj.get_bekmans_surcharge_keywords()
     )
     maps = bekmans_maps or _load_bekmans_insurance_maps()
-
-    # Load all surcharges grouped by medallion
-    active_sc_by_med: dict[str, list[MedallionSurcharge]] = defaultdict(list)
-    ended_sc_by_med: dict[str, list[MedallionSurcharge]] = defaultdict(list)
-    for sc in MedallionSurcharge.objects.all().order_by("medallion_no", "-created_at"):
-        m_key = sc.medallion_no.upper()
-        if sc.status == MedallionSurcharge.Status.ACTIVE:
-            active_sc_by_med[m_key].append(sc)
-        else:
-            ended_sc_by_med[m_key].append(sc)
 
     # Map active liability policies cleanly (carrier surcharge ONLY — never expose fleet financials)
     liab_by_derived: dict[str, LiabilityPolicy] = {}
@@ -1089,13 +1114,11 @@ def _build_surcharge_medallion_board_base(
     active_pos_meds = maps["active_pos_meds"]
     link_by_med = maps["link_by_med"]
     base_universe = set(active_pos_meds.keys()) if active_pos_meds else set(link_by_med.keys())
-    universe = sorted(base_universe | set(active_sc_by_med.keys()))
+    universe = sorted(base_universe)
 
-    active_meds_by_hack = maps["active_meds_by_hack"]
     drivers_by_med = maps["drivers_by_med"]
     lt_by_med = maps["lease_type_by_med"]
     note_by_med = maps["combined_note_by_med"]
-    liab_pol_no_by_med = maps["liab_policy_no_by_med"]
 
     # Phase 2 cross-linked signals (zero N+1 bulk queries)
     open_ddc_meds: set[str] = set()
@@ -1139,13 +1162,12 @@ def _build_surcharge_medallion_board_base(
     kpis = {
         "active_fleet": len(base_universe),
         "carrier_surcharged": 0,
+        "bekmans_surcharged": 0,
         "qml_surcharged": 0,
         "under_charged_count": 0,
         "under_charged_gap_annual": ZERO,
         "should_not_count": 0,
-        "bekmans_mismatch_count": 0,
-        "driver_switched_count": 0,
-        "expiring_soon_count": 0,
+        "admin_exempt_count": 0,
     }
 
     for med in universe:
@@ -1153,6 +1175,7 @@ def _build_surcharge_medallion_board_base(
         lease_type = lt_by_med.get(med, "")
         drivers = drivers_by_med.get(med, [])
         current_hacks_on_med = {d["hack"] for d in drivers if d.get("hack")}
+        lnk = link_by_med.get(med)
 
         pol_cands = maps.get("liab_policy_candidates_by_med", {}).get(med, [])
         liab_pol = None
@@ -1173,117 +1196,67 @@ def _build_surcharge_medallion_board_base(
             carrier_surcharge_annual = max(ZERO, _q2(Decimal(liab_pol.annual_premium) - regular_rate))
         else:
             eff_lt = lease_type
-            regular_rate = settings_obj.get_regular_rate_for_lease_type(eff_lt)
             carrier_surcharge_annual = ZERO
         carrier_surcharge_weekly = (
             _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
         )
 
-        active_scs = active_sc_by_med.get(med, [])
-        ended_scs = ended_sc_by_med.get(med, [])
-        qml_weekly = _q2(sum((Decimal(s.weekly_amount or ZERO) for s in active_scs), ZERO))
-        qml_annual = _q2(qml_weekly * FIFTY_TWO)
-
-        # Pending carrier quote extra (if a surcharge carries is_new_quote_pending & new_quote_annual)
-        pending_quote_extra_annual = ZERO
-        has_pending_quote = False
-        for s in active_scs:
-            if s.is_new_quote_pending:
-                has_pending_quote = True
-                if s.new_quote_annual is not None:
-                    quote_extra = max(ZERO, _q2(Decimal(s.new_quote_annual) - regular_rate))
-                    if quote_extra > pending_quote_extra_annual:
-                        pending_quote_extra_annual = quote_extra
-        pending_quote_extra_weekly = (
-            _q2(pending_quote_extra_annual / FIFTY_TWO) if pending_quote_extra_annual > ZERO else ZERO
-        )
-
+        # Bekman's Primary driver note is the source of truth for active QML surcharges
         raw_note = note_by_med.get(med, "")
         parsed_note = parse_bekmans_surcharge_note(
             raw_note, _compiled_keywords=compiled_keywords
         )
         bekmans_weekly = parsed_note["total_weekly"]
+        bekmans_annual = _q2(bekmans_weekly * FIFTY_TWO)
 
-        # Cross-check status between Fleet 2.0 active surcharges and Bekman's lease note
-        if qml_weekly > ZERO and bekmans_weekly > ZERO:
-            if abs(qml_weekly - bekmans_weekly) <= Decimal("1.00"):
-                cross_check_status = "MATCHED"
+        staff_notes = (lnk.staff_notes or "").strip() if lnk else ""
+        surcharge_exempt = bool(lnk and lnk.surcharge_exempt)
+        surcharge_exempt_note = (lnk.surcharge_exempt_note or "").strip() if lnk else ""
+        surcharge_exempt_at = lnk.surcharge_exempt_at if lnk else None
+
+        # Compare Carrier Surcharge vs Bekman's Primary Driver Note Surcharge
+        under_charged = bool(
+            not surcharge_exempt and carrier_surcharge_annual > bekmans_annual + Decimal("52.00")
+        )
+        under_charged_gap = (
+            max(ZERO, _q2(carrier_surcharge_annual - bekmans_annual)) if under_charged else ZERO
+        )
+
+        has_non_carrier_note = bool(_NON_CARRIER_NOTE_RE.search(raw_note))
+        should_not_be_surcharged = bool(
+            not surcharge_exempt
+            and bekmans_weekly > ZERO
+            and carrier_surcharge_annual <= Decimal("100.00")
+            and not has_non_carrier_note
+        )
+
+        if surcharge_exempt:
+            cross_check_status = "ADMIN_EXEMPT"
+        elif carrier_surcharge_annual > Decimal("100.00") and bekmans_weekly > ZERO:
+            if under_charged:
+                cross_check_status = "UNDER_CHARGED"
             else:
-                cross_check_status = "AMOUNT_MISMATCH"
-        elif qml_weekly > ZERO and bekmans_weekly == ZERO:
-            cross_check_status = "MISSING_IN_BEKMANS"
-        elif qml_weekly == ZERO and bekmans_weekly > ZERO:
-            cross_check_status = "UNLOGGED_IN_FLEET2"
+                cross_check_status = "MATCHED"
+        elif carrier_surcharge_annual > Decimal("100.00") and bekmans_weekly == ZERO:
+            cross_check_status = "UNDER_CHARGED"
+        elif bekmans_weekly > ZERO:
+            cross_check_status = "SHOULD_NOT_SURCHARGE" if should_not_be_surcharged else "BEKMANS_ONLY"
         else:
             cross_check_status = "NONE"
-
-        # Exception flags
-        effective_carrier_annual = max(carrier_surcharge_annual, pending_quote_extra_annual)
-        under_charged = bool(effective_carrier_annual > qml_annual + Decimal("52.00"))
-        under_charged_gap = max(ZERO, _q2(effective_carrier_annual - qml_annual)) if under_charged else ZERO
-
-        all_reason_codes = {code for s in active_scs for code in (s.reason_codes or [])}
-        has_non_carrier_reason = bool(all_reason_codes & {"MANAGER", "MULTI_DRIVER", "NO_WC"})
-        all_past_expiration = bool(
-            active_scs and all(s.expiration_date is not None and s.expiration_date < today for s in active_scs)
-        )
-        should_not_be_surcharged = bool(
-            (qml_weekly > ZERO or bekmans_weekly > ZERO)
-            and (
-                (
-                    carrier_surcharge_annual <= Decimal("100.00")
-                    and not has_pending_quote
-                    and not has_non_carrier_reason
-                )
-                or all_past_expiration
-            )
-        )
-        bekmans_mismatch = cross_check_status in (
-            "MISSING_IN_BEKMANS",
-            "AMOUNT_MISMATCH",
-            "UNLOGGED_IN_FLEET2",
-        )
-
-        # Driver switched or left fleet check (only for driver-tagged surcharges)
-        driver_switch_alerts: list[str] = []
-        for s in active_scs:
-            hk = _norm_hack(s.driver_hack)
-            if not hk:
-                continue
-            if hk not in current_hacks_on_med:
-                other_meds = sorted(active_meds_by_hack.get(hk, set()) - {med})
-                who = s.driver_name or hk
-                if other_meds:
-                    driver_switch_alerts.append(f"{who} switched to {', '.join(other_meds)}")
-                else:
-                    driver_switch_alerts.append(f"{who} no longer on medallion (left fleet)")
-        driver_switched_or_left = bool(driver_switch_alerts)
-
-        expiring_soon = any(
-            s.expiration_date is not None and s.expiration_date <= exp_cutoff
-            for s in active_scs
-        )
-        earliest_expiration = min(
-            (s.expiration_date for s in active_scs if s.expiration_date is not None),
-            default=None,
-        )
 
         # Roll up KPIs
         if carrier_surcharge_annual > Decimal("100.00"):
             kpis["carrier_surcharged"] += 1
-        if qml_weekly > ZERO:
+        if bekmans_weekly > ZERO:
+            kpis["bekmans_surcharged"] += 1
             kpis["qml_surcharged"] += 1
         if under_charged:
             kpis["under_charged_count"] += 1
             kpis["under_charged_gap_annual"] = _q2(kpis["under_charged_gap_annual"] + under_charged_gap)
         if should_not_be_surcharged:
             kpis["should_not_count"] += 1
-        if bekmans_mismatch:
-            kpis["bekmans_mismatch_count"] += 1
-        if driver_switched_or_left:
-            kpis["driver_switched_count"] += 1
-        if expiring_soon:
-            kpis["expiring_soon_count"] += 1
+        if surcharge_exempt:
+            kpis["admin_exempt_count"] += 1
 
         liab_policy_no = (
             (liab_pol.policy_number if liab_pol else "")
@@ -1308,26 +1281,20 @@ def _build_surcharge_medallion_board_base(
                 "drivers": drivers,
                 "carrier_surcharge_annual": carrier_surcharge_annual,
                 "carrier_surcharge_weekly": carrier_surcharge_weekly,
-                "has_pending_quote": has_pending_quote,
-                "pending_quote_extra_annual": pending_quote_extra_annual,
-                "pending_quote_extra_weekly": pending_quote_extra_weekly,
-                "active_surcharges": active_scs,
-                "ended_surcharges": ended_scs,
-                "qml_weekly": qml_weekly,
-                "qml_annual": qml_annual,
+                "qml_weekly": bekmans_weekly,
+                "qml_annual": bekmans_annual,
                 "raw_bekmans_note": raw_note,
                 "parsed_bekmans_note": parsed_note,
                 "bekmans_weekly": bekmans_weekly,
+                "bekmans_annual": bekmans_annual,
                 "cross_check_status": cross_check_status,
                 "under_charged": under_charged,
                 "under_charged_gap": under_charged_gap,
                 "should_not_be_surcharged": should_not_be_surcharged,
-                "bekmans_mismatch": bekmans_mismatch,
-                "driver_switched_or_left": driver_switched_or_left,
-                "driver_switch_alerts": driver_switch_alerts,
-                "expiring_soon": expiring_soon,
-                "earliest_expiration": earliest_expiration,
-                "reason_labels": sorted({lbl for s in active_scs for lbl in s.reason_labels}),
+                "staff_notes": staff_notes,
+                "surcharge_exempt": surcharge_exempt,
+                "surcharge_exempt_note": surcharge_exempt_note,
+                "surcharge_exempt_at": surcharge_exempt_at,
                 "has_open_ddc": bool(
                     med in open_ddc_meds or bool(current_hacks_on_med & open_ddc_hacks)
                 ),
@@ -1373,17 +1340,13 @@ def build_surcharge_medallion_board(
 
     mode = (filter_mode or "all").strip().lower()
     if mode == "active":
-        filtered = [r for r in all_rows if r["qml_weekly"] > ZERO]
+        filtered = [r for r in all_rows if r["bekmans_weekly"] > ZERO]
     elif mode == "under_charged":
         filtered = [r for r in all_rows if r["under_charged"]]
     elif mode == "should_not":
         filtered = [r for r in all_rows if r["should_not_be_surcharged"]]
-    elif mode == "bekmans_mismatch":
-        filtered = [r for r in all_rows if r["bekmans_mismatch"]]
-    elif mode == "driver_switched":
-        filtered = [r for r in all_rows if r["driver_switched_or_left"]]
-    elif mode == "expiring":
-        filtered = [r for r in all_rows if r["expiring_soon"]]
+    elif mode == "admin_exempt":
+        filtered = [r for r in all_rows if r["surcharge_exempt"]]
     else:
         filtered = all_rows
 
@@ -1397,19 +1360,9 @@ def build_surcharge_medallion_board(
             or q_low in r.get("liability_policy_no", "").lower()
             or q_low in r.get("derived_liability_policy", "").lower()
             or q_low in r["raw_bekmans_note"].lower()
+            or q_low in r["staff_notes"].lower()
+            or q_low in r["surcharge_exempt_note"].lower()
             or any(q_low in (d["name"].lower() + " " + d["hack"].lower()) for d in r["drivers"])
-            or any(
-                q_low in (
-                    (s.driver_name or "").lower()
-                    + " "
-                    + (s.driver_hack or "").lower()
-                    + " "
-                    + (s.reason_detail or "").lower()
-                    + " "
-                    + " ".join(s.reason_labels).lower()
-                )
-                for s in r["active_surcharges"]
-            )
         ]
 
     return {

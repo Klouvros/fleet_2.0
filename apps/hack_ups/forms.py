@@ -3,6 +3,7 @@ from django.utils import timezone
 
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
+    RE_HACK_EXCLUDED_MILESTONES,
     HackUpSettings,
     HackUpVehicle,
     VehicleModel,
@@ -23,6 +24,7 @@ class HackUpVehicleForm(forms.ModelForm):
             "vehicle_year",
             "vehicle_model",
             "tlc_appt_date",
+            "rehack_start_date",
             "notes",
             "ordered",
             "ordered_date",
@@ -47,6 +49,7 @@ class HackUpVehicleForm(forms.ModelForm):
         ]
         widgets = {
             "tlc_appt_date": forms.DateInput(attrs={"type": "date"}),
+            "rehack_start_date": forms.DateInput(attrs={"type": "date"}),
             "ordered_date": forms.DateInput(attrs={"type": "date"}),
             "delivered_or_rehack_date": forms.DateInput(attrs={"type": "date"}),
             "upholstery_date": forms.DateInput(attrs={"type": "date"}),
@@ -89,7 +92,18 @@ class HackUpVehicleForm(forms.ModelForm):
     def clean(self):
         cleaned = super().clean()
         today = timezone.localdate()
+        is_rehack = cleaned.get("hack_type") == HackUpVehicle.HackType.RE_HACK
+        if is_rehack and not cleaned.get("rehack_start_date"):
+            if self.instance and self.instance.pk and self.instance.delivered_or_rehack_date:
+                cleaned["rehack_start_date"] = self.instance.delivered_or_rehack_date
+            else:
+                cleaned["rehack_start_date"] = today
+
         for bool_field, date_field, _, _ in MILESTONE_DEFINITIONS:
+            if is_rehack and bool_field in RE_HACK_EXCLUDED_MILESTONES:
+                cleaned[bool_field] = False
+                cleaned[date_field] = None
+                continue
             is_checked = bool(cleaned.get(bool_field))
             dt = cleaned.get(date_field)
             if is_checked and dt is None:
@@ -104,10 +118,12 @@ class HackUpVehicleForm(forms.ModelForm):
         for bool_field, date_field, short_label, full_label in MILESTONE_DEFINITIONS:
             pairs.append(
                 {
+                    "field": bool_field,
                     "bool_field": self[bool_field],
                     "date_field": self[date_field],
                     "short": short_label,
                     "label": full_label,
+                    "rehack_excluded": bool_field in RE_HACK_EXCLUDED_MILESTONES,
                 }
             )
         return pairs

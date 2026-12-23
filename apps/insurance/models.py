@@ -264,6 +264,25 @@ class MedallionInsuranceLink(models.Model):
     )
     wc_exempt_approved_at = models.DateTimeField(null=True, blank=True)
     wc_exempt_notes = models.CharField(max_length=255, blank=True, default="")
+    staff_notes = models.TextField(blank=True, default="")
+    staff_notes_updated_at = models.DateTimeField(null=True, blank=True)
+    staff_notes_updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    surcharge_exempt = models.BooleanField(default=False, db_index=True)
+    surcharge_exempt_note = models.CharField(max_length=255, blank=True, default="")
+    surcharge_exempt_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    surcharge_exempt_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

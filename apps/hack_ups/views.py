@@ -1,4 +1,5 @@
 import csv
+from datetime import date
 import tempfile
 import uuid
 from pathlib import Path
@@ -13,6 +14,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.core.cache_utils import invalidate_ops_dashboard_cache
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
@@ -21,6 +23,7 @@ from apps.hack_ups.importers import import_hack_ups_workbook
 from apps.hack_ups.models import (
     MILESTONE_DEFINITIONS,
     MILESTONE_MAP,
+    RE_HACK_EXCLUDED_MILESTONES,
     HackUpSettings,
     HackUpVehicle,
     VehicleModel,
@@ -256,12 +259,83 @@ def hack_up_edit(request, pk: int):
 @require_module_access("hack_ups")
 @hack_ups_write_required
 @require_POST
+def update_tlc_appt(request, pk: int):
+    """Inline HTMX update for HackUpVehicle.tlc_appt_date (accepts YYYY-MM-DD or blank to clear)."""
+    raw_date = (request.POST.get("tlc_appt_date") or "").strip()
+    if raw_date:
+        try:
+            new_date = date.fromisoformat(raw_date)
+        except ValueError:
+            return HttpResponse("Invalid TLC appointment date format (expected YYYY-MM-DD).", status=400)
+    else:
+        new_date = None
+
+    with transaction.atomic():
+        vehicle = get_object_or_404(HackUpVehicle.objects.select_for_update(), pk=pk)
+        old_date = vehicle.tlc_appt_date
+        if old_date != new_date:
+            vehicle.tlc_appt_date = new_date
+            vehicle.updated_by = request.user
+            vehicle.save(update_fields=["tlc_appt_date", "updated_by", "updated_at"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="hack_ups",
+                record_id=str(vehicle.pk),
+                action="HACK_UP_TLC_APPT_UPDATED",
+                diff_json={
+                    "tlc_appt_date": {
+                        "old": old_date.isoformat() if old_date else None,
+                        "new": new_date.isoformat() if new_date else None,
+                    }
+                },
+            )
+    invalidate_ops_dashboard_cache()
+
+    if request.headers.get("HX-Request") == "true":
+        tab = (request.POST.get("tab") or "active").strip().lower()
+        if tab not in ("active", "leased"):
+            tab = "active"
+        kpis = get_hack_ups_kpis()
+        active_vehicles = list(HackUpVehicle.objects.filter(leased=False))
+        dup_reasons = compute_active_duplicate_reasons(active_vehicles)
+        row = build_vehicle_row(
+            vehicle,
+            duplicate_reason=dup_reasons.get(vehicle.pk, ""),
+        )
+        cur_qs = parse_qs(urlparse(request.headers.get("HX-Current-URL") or "").query)
+        cur_stage = (cur_qs.get("stage") or [""])[0].strip()
+        if cur_stage not in VALID_STAGE_KEYS:
+            cur_stage = ""
+        return render(
+            request,
+            "hack_ups/_toggle_response.html",
+            {
+                "row": row,
+                "kpis": kpis,
+                "can_write": True,
+                "tab": tab,
+                "filters": {"stage": cur_stage},
+                "remove_row": False,
+            },
+        )
+
+    return redirect("hack_ups:dashboard")
+
+
+@require_module_access("hack_ups")
+@hack_ups_write_required
+@require_POST
 def toggle_milestone(request, pk: int, milestone: str):
     if milestone not in MILESTONE_MAP:
         raise Http404("Unknown milestone")
 
     with transaction.atomic():
         vehicle = get_object_or_404(HackUpVehicle.objects.select_for_update(), pk=pk)
+        if vehicle.is_rehack and milestone in RE_HACK_EXCLUDED_MILESTONES:
+            return HttpResponse(
+                "Ordered and Delivered milestones do not apply to Re-Hack vehicles.",
+                status=400,
+            )
         if "value" in request.POST:
             raw = str(request.POST.get("value") or "").strip().lower()
             target_value = raw in ("1", "true", "on", "yes")

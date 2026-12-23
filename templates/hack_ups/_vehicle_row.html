@@ -59,9 +59,26 @@
 
     <!-- TLC Appt + Time to TLC -->
     <td class="px-3 py-2.5 whitespace-nowrap align-top">
-        {% if row.vehicle.tlc_appt_date %}
-            <div class="font-mono text-xs font-medium text-slate-800">{{ row.vehicle.tlc_appt_date|date:"Y-m-d" }}</div>
-            {% if not row.vehicle.hack_up and not row.vehicle.leased and row.time_to_tlc is not None %}
+        {% if can_write %}
+            <input type="date"
+                   name="tlc_appt_date"
+                   aria-label="TLC appointment date for {{ row.vehicle.medallion_no|default:'Unassigned' }}"
+                   value="{{ row.vehicle.tlc_appt_date|date:'Y-m-d'|default:'' }}"
+                   hx-post="{% url 'hack_ups:update_tlc_appt' row.vehicle.pk %}"
+                   hx-trigger="change"
+                   hx-target="#hackup-row-{{ row.vehicle.pk }}"
+                   hx-swap="outerHTML"
+                   hx-vals='{"tab": "{{ tab }}"}'
+                   class="w-32 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-xs text-slate-800 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900">
+        {% else %}
+            {% if row.vehicle.tlc_appt_date %}
+                <div class="font-mono text-xs font-medium text-slate-800">{{ row.vehicle.tlc_appt_date|date:"Y-m-d" }}</div>
+            {% else %}
+                <span class="text-xs text-slate-400">-</span>
+            {% endif %}
+        {% endif %}
+        {% if row.vehicle.tlc_appt_date and not row.vehicle.hack_up and not row.vehicle.leased and row.time_to_tlc is not None %}
+            <div>
                 {% if row.time_to_tlc < 0 %}
                     <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-semibold">
                         {{ row.time_to_tlc }}d overdue
@@ -75,17 +92,17 @@
                         {{ row.time_to_tlc }}d
                     </span>
                 {% endif %}
-            {% endif %}
-        {% else %}
-            <span class="text-xs text-slate-400">-</span>
+            </div>
         {% endif %}
     </td>
 
     <!-- 10 Workflow Milestone Cells (Server-Driven HTMX Buttons) -->
     {% for m in row.milestones %}
         <td class="px-1.5 py-2.5 text-center align-top"
-            title="{{ m.label }}{% if m.date_str %}: {{ m.date_str }}{% endif %}">
-            {% if can_write %}
+            title="{% if m.not_applicable %}{{ m.label }} (Not applicable for Re-Hack){% else %}{{ m.label }}{% if m.date_str %}: {{ m.date_str }}{% endif %}{% endif %}">
+            {% if m.not_applicable %}
+                <span class="text-slate-300 text-xs select-none" aria-label="{{ m.label }} not applicable">&mdash;</span>
+            {% elif can_write %}
                 <button type="button"
                         aria-label="{{ m.label }} for {{ row.vehicle.medallion_no|default:'Unassigned' }}"
                         aria-pressed="{% if m.checked %}true{% else %}false{% endif %}"
@@ -114,7 +131,7 @@
                     <span class="text-slate-300 text-xs">&ndash;</span>
                 {% endif %}
             {% endif %}
-            {% if m.date_str %}
+            {% if not m.not_applicable and m.date_str %}
                 <div class="text-[9px] font-mono text-slate-400 leading-none mt-0.5">{{ m.date|date:"m/d" }}</div>
             {% endif %}
         </td>

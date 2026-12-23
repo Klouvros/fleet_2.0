@@ -53,7 +53,7 @@
                     {% sort_th "Annual Premium" "annual" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% sort_th "Regular Base" "regular" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% sort_th "Carrier Surcharge" "surcharge" align="right" th_class="px-4 py-2.5 text-right" %}
-                    {% sort_th "QML Billed / Wk" "billed" align="right" th_class="px-4 py-2.5 text-right" %}
+                    {% sort_th "Bekman's Billed / Wk" "billed" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% sort_th "Gap / Yr" "gap" align="right" th_class="px-4 py-2.5 text-right" %}
                     {% if can_edit %}<th class="px-4 py-2.5 text-right">Action</th>{% endif %}
                 </tr>
@@ -82,7 +82,12 @@
                                 <div class="text-[11px] text-slate-400">${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</div>
                             {% endif %}
                         </td>
-                        <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-800">${{ row.billed_weekly|floatformat:2 }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-800">
+                            ${{ row.billed_weekly|floatformat:2 }}
+                            {% if row.surcharge_exempt %}
+                                <div class="font-sans text-[10px] font-semibold text-emerald-700" {% if row.surcharge_exempt_note %}title="{{ row.surcharge_exempt_note }}"{% endif %}>Admin Exempt</div>
+                            {% endif %}
+                        </td>
                         <td class="px-4 py-2.5 text-right font-mono text-xs {% if row.is_under_billed %}text-red-700 font-bold{% else %}text-emerald-700{% endif %}">
                             ${{ row.gap_annual|floatformat:"2g" }}
                         </td>

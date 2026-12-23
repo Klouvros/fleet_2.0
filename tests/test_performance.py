@@ -27,7 +27,7 @@ from apps.csuite.models import (
     WeeklyFinancialHistory,
 )
 from apps.csuite.weekly_services import build_weekly_series
-from apps.insurance.models import AccidentRecord, MedallionSurcharge
+from apps.insurance.models import AccidentRecord, MedallionInsuranceLink, MedallionSurcharge
 from apps.tif.models import TifEnrollment
 
 
@@ -314,111 +314,142 @@ def test_pagination_50_per_page_preserves_filters_kpis_and_show_all(client, seed
     superuser = _make_user("perf_pg_super", "Admin", is_superuser=True)
     client.force_login(superuser)
 
-    # Seed 60 medallions across Distributions, Surcharges, TIF Enrollments, and Per-Medallion Receipts
-    for i in range(1, 61):
-        med = f"{i:02d}P1"
-        MedallionDistribution.objects.create(
-            medallion_no=med,
-            corporation=f"Corp {i}",
-            monthly_distribution=Decimal("1000.00"),
-            is_active=True,
-            needs_setup=False,
-        )
-        MedallionOwnership.objects.create(
-            medallion_no=med,
-            owner="Billy M",
-            shares=Decimal("1.0000"),
-        )
-        MedallionSurcharge.objects.create(
-            medallion_no=med,
-            driver_hack=f"5900{i:03d}",
-            driver_name=f"Driver {i}",
-            reason_codes=["PROBATION"],
-            weekly_amount=Decimal("25.00"),
-            status=MedallionSurcharge.Status.ACTIVE,
-        )
-        TifEnrollment.objects.create(
-            medallion_no=med,
-            vehicle_model="2024 Toyota Sienna",
-            status=TifEnrollment.Status.ACTIVE,
-            initial_hack_up_date=date(2025, 1, 15),
-        )
-
-    # 1. /ops/insurance/?tab=surcharges&filter=active -> 50 rows on page 1, 10 on page 2, KPI still 60
-    r_sc_1 = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active"})
-    assert r_sc_1.status_code == 200
-    assert len(r_sc_1.context["surcharges_pg"]["items"]) == 50
-    assert r_sc_1.context["surcharges_pg"]["total_count"] == 60
-    assert r_sc_1.context["board"]["kpis"]["qml_surcharged"] == 60
-    assert "filter=active" in r_sc_1.content.decode("utf-8")
-
-    r_sc_2 = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active", "page": "2"})
-    assert len(r_sc_2.context["surcharges_pg"]["items"]) == 10
-
-    r_sc_all = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active", "show_all": "1"})
-    assert len(r_sc_all.context["surcharges_pg"]["items"]) == 60
-
-    # 2. /ops/tif/?tab=tracker -> 50 rows on page 1, 10 on page 2, Show All = 60
-    r_tif_1 = client.get(reverse("tif:dashboard"), {"tab": "tracker"})
-    assert r_tif_1.status_code == 200
-    assert len(r_tif_1.context["tracker_rows"]) == 50
-    assert r_tif_1.context["tracker_pg"]["total_count"] == 60
-
-    r_tif_2 = client.get(reverse("tif:dashboard"), {"tab": "tracker", "page": "2"})
-    assert len(r_tif_2.context["tracker_rows"]) == 10
-
-    # 3. /ops/finance/csuite/?tab=medallion_pnl -> 50 on page 1, totals cover all 60
+    # Seed 60 medallions across Distributions, Bekman's Primary Surcharges, TIF Enrollments, and Per-Medallion Receipts
     with seeded_pos_mirror.cursor() as cur:
-        cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
         for i in range(1, 61):
+            med = f"{i:02d}P1"
             cur.execute(
                 """
-                INSERT INTO pos_mirror.pos_receipt_summaries (
-                    receipt_id, receipt_date, medallion_no, hack_license, driver_name,
-                    payment_amount, cc_card_amount, medallion_lease_amount,
-                    ez_pass_amount, ticket_amount, savings_amount, synced_at
-                ) VALUES (%s, '2026-12-09', %s, %s, 'Test',
-                          -500.00, 1500.00, 900.00, 50.00, 0.00, 0.00, NOW());
+                INSERT INTO pos_mirror.pos_medallions (
+                    taxi_id, medallion_no, plate, vin, make_year, maker, model, wav_accessible,
+                    ezpass_num, status_id, status, owner_id, owner_name, synced_at
+                ) VALUES (
+                    %s, %s, %s, %s, '2024', 'TOYOTA', 'CAMRY', FALSE,
+                    '', 0, 'ACTIVE', 501, 'Arthur Pendelton', NOW()
+                ) ON CONFLICT (taxi_id) DO NOTHING;
                 """,
-                (910000 + i, f"{i:02d}P1", f"5900{i:03d}"),
+                (9000 + i, med, f"YP{i:04d}C", f"VINPERF{i:010d}"),
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers (
+                    driver_id, first_name, last_name, hack_license, status_id,
+                    medallion_no, lease_type_txt, pos_note, synced_at
+                ) VALUES (
+                    %s, 'Driver', %s, %s, 0, %s, 'DOV', 'INCLUDES $25 INSURANCE SURCHARGE', NOW()
+                ) ON CONFLICT (driver_id) DO NOTHING;
+                """,
+                (90000 + i, str(i), f"5900{i:03d}", med),
             )
     seeded_pos_mirror.commit()
 
-    r_mp_1 = client.get(reverse("csuite:dashboard"), {"tab": "medallion_pnl", "week_end": "2026-12-13"})
-    assert r_mp_1.status_code == 200
-    assert len(r_mp_1.context["medallion_pnl_pg"]["items"]) == 50
-    assert r_mp_1.context["medallion_pnl_pg"]["total_count"] == 60
-    assert r_mp_1.context["medallion_pnl"]["totals"]["cc_card_amount"] == Decimal("90000.00")
+    try:
+        for i in range(1, 61):
+            med = f"{i:02d}P1"
+            MedallionDistribution.objects.create(
+                medallion_no=med,
+                corporation=f"Corp {i}",
+                monthly_distribution=Decimal("1000.00"),
+                is_active=True,
+                needs_setup=False,
+            )
+            MedallionOwnership.objects.create(
+                medallion_no=med,
+                owner="Billy M",
+                shares=Decimal("1.0000"),
+            )
+            TifEnrollment.objects.create(
+                medallion_no=med,
+                vehicle_model="2024 Toyota Sienna",
+                status=TifEnrollment.Status.ACTIVE,
+                initial_hack_up_date=date(2025, 1, 15),
+            )
 
-    # 4. /ops/finance/csuite/?tab=weekly_pnl -> 52 weeks per page
-    start_wk = date(2025, 1, 5)
-    for w in range(60):
-        we = start_wk + timedelta(days=w * 7)
-        WeeklyFinancialHistory.objects.create(
-            week_start=we - timedelta(days=6),
-            week_end=we,
-            week_number=we.isocalendar()[1],
-            meds_paid_out=500,
-            curb_net=Decimal("1000000.00"),
-            total_curb=Decimal("1200000.00"),
-            actual_lease_charged=Decimal("950.0000"),
-            cc_rate=Decimal("-0.034000"),
-            current_medallions=545,
-            cash_flow=Decimal("10000.00"),
-        )
-    r_wp_1 = client.get(reverse("csuite:dashboard"), {"tab": "weekly_pnl", "sub": "ledger"})
-    assert r_wp_1.status_code == 200
-    assert len(r_wp_1.context["weekly_pnl_pg"]["items"]) == 52
-    assert r_wp_1.context["weekly_pnl_pg"]["total_count"] >= 60
+        # 1. /ops/insurance/?tab=surcharges&filter=active -> 50 rows on page 1, 10 on page 2, KPI still 60
+        r_sc_1 = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active"})
+        assert r_sc_1.status_code == 200
+        assert len(r_sc_1.context["surcharges_pg"]["items"]) == 50
+        assert r_sc_1.context["surcharges_pg"]["total_count"] == 60
+        assert r_sc_1.context["board"]["kpis"]["bekmans_surcharged"] == 60
+        assert "filter=active" in r_sc_1.content.decode("utf-8")
 
-    # 5. /ops/finance/csuite/?tab=medallions&filter=departed -> 50 on page 1, 10 on page 2, filter preserved
-    r_med_1 = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "filter": "departed"})
-    assert r_med_1.status_code == 200
-    assert len(r_med_1.context["medallions_pg"]["items"]) == 50
-    assert r_med_1.context["medallions_pg"]["total_count"] == 60
-    assert "filter=departed" in r_med_1.content.decode("utf-8")
-    r_med_2 = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "filter": "departed", "page": "2"})
-    assert len(r_med_2.context["medallions_pg"]["items"]) == 10
+        r_sc_2 = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active", "page": "2"})
+        assert len(r_sc_2.context["surcharges_pg"]["items"]) == 10
+
+        r_sc_all = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "filter": "active", "show_all": "1"})
+        assert len(r_sc_all.context["surcharges_pg"]["items"]) == 60
+
+        # 2. /ops/tif/?tab=tracker -> 50 rows on page 1, 10 on page 2, Show All = 60
+        r_tif_1 = client.get(reverse("tif:dashboard"), {"tab": "tracker"})
+        assert r_tif_1.status_code == 200
+        assert len(r_tif_1.context["tracker_rows"]) == 50
+        assert r_tif_1.context["tracker_pg"]["total_count"] == 60
+
+        r_tif_2 = client.get(reverse("tif:dashboard"), {"tab": "tracker", "page": "2"})
+        assert len(r_tif_2.context["tracker_rows"]) == 10
+
+        # 3. /ops/finance/csuite/?tab=medallion_pnl -> 50 on page 1, totals cover all 60
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_receipt_summaries;")
+            for i in range(1, 61):
+                cur.execute(
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_summaries (
+                        receipt_id, receipt_date, medallion_no, hack_license, driver_name,
+                        payment_amount, cc_card_amount, medallion_lease_amount,
+                        ez_pass_amount, ticket_amount, savings_amount, synced_at
+                    ) VALUES (%s, '2026-12-09', %s, %s, 'Test',
+                              -500.00, 1500.00, 900.00, 50.00, 0.00, 0.00, NOW());
+                    """,
+                    (910000 + i, f"{i:02d}P1", f"5900{i:03d}"),
+                )
+        seeded_pos_mirror.commit()
+
+        r_mp_1 = client.get(reverse("csuite:dashboard"), {"tab": "medallion_pnl", "week_end": "2026-12-13"})
+        assert r_mp_1.status_code == 200
+        assert len(r_mp_1.context["medallion_pnl_pg"]["items"]) == 50
+        assert r_mp_1.context["medallion_pnl_pg"]["total_count"] == 60
+        assert r_mp_1.context["medallion_pnl"]["totals"]["cc_card_amount"] == Decimal("90000.00")
+
+        # 4. /ops/finance/csuite/?tab=weekly_pnl -> 52 weeks per page
+        start_wk = date(2025, 1, 5)
+        for w in range(60):
+            we = start_wk + timedelta(days=w * 7)
+            WeeklyFinancialHistory.objects.create(
+                week_start=we - timedelta(days=6),
+                week_end=we,
+                week_number=we.isocalendar()[1],
+                meds_paid_out=500,
+                curb_net=Decimal("1000000.00"),
+                total_curb=Decimal("1200000.00"),
+                actual_lease_charged=Decimal("950.0000"),
+                cc_rate=Decimal("-0.034000"),
+                current_medallions=545,
+                cash_flow=Decimal("10000.00"),
+            )
+        r_wp_1 = client.get(reverse("csuite:dashboard"), {"tab": "weekly_pnl", "sub": "ledger"})
+        assert r_wp_1.status_code == 200
+        assert len(r_wp_1.context["weekly_pnl_pg"]["items"]) == 52
+        assert r_wp_1.context["weekly_pnl_pg"]["total_count"] >= 60
+
+        # 5. /ops/finance/csuite/?tab=medallions&filter=departed -> 50 on page 1, 10 on page 2, filter preserved
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9001 AND 9060;")
+        seeded_pos_mirror.commit()
+        bump_cache_version(CACHE_NS_CSUITE)
+
+        r_med_1 = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "filter": "departed"})
+        assert r_med_1.status_code == 200
+        assert len(r_med_1.context["medallions_pg"]["items"]) == 50
+        assert r_med_1.context["medallions_pg"]["total_count"] == 60
+        assert "filter=departed" in r_med_1.content.decode("utf-8")
+        r_med_2 = client.get(reverse("csuite:dashboard"), {"tab": "medallions", "filter": "departed", "page": "2"})
+        assert len(r_med_2.context["medallions_pg"]["items"]) == 10
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 90001 AND 90060;")
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9001 AND 9060;")
+        seeded_pos_mirror.commit()
 
 
 # ============================================================================
@@ -475,13 +506,9 @@ def test_warm_board_query_ceilings_and_immediate_write_invalidation(
         corporation="Alpha Cab Corp",
         monthly_distribution=Decimal("1100.00"),
     )
-    sc = MedallionSurcharge.objects.create(
+    lnk = MedallionInsuranceLink.objects.create(
         medallion_no="1A32",
-        driver_hack="5410001",
-        driver_name="Marcus Alvarez",
-        weekly_amount=Decimal("25.00"),
-        status=MedallionSurcharge.Status.ACTIVE,
-        reason_codes=["ACCIDENTS"],
+        staff_notes="Initial staff review note",
     )
     wl = DriverWatchListEntry.objects.create(
         driver_hack="5410001",
@@ -499,7 +526,7 @@ def test_warm_board_query_ceilings_and_immediate_write_invalidation(
     warm_routes = [
         (reverse("insurance:ops_dashboard"), {"tab": "surcharges"}),
         (reverse("insurance:finance_dashboard"), {"tab": "summary"}),
-        (reverse("insurance:ops_dashboard"), {"tab": "peters_list"}),
+        (reverse("insurance:ops_dashboard"), {"tab": "watch_list"}),
         (reverse("csuite:dashboard"), {"tab": "medallions"}),
     ]
     for url, params in warm_routes:
@@ -509,13 +536,13 @@ def test_warm_board_query_ceilings_and_immediate_write_invalidation(
             r_warm = client.get(url, params)
             assert r_warm.status_code == 200
 
-    # 1. Editing a surcharge invalidates cached surcharge board immediately
+    # 1. Editing staff notes / admin exemption invalidates cached surcharge board immediately
     r_before = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "q": "1A32"})
-    assert "$25.00" in r_before.content.decode("utf-8")
-    sc.weekly_amount = Decimal("45.00")
-    sc.save()
+    assert "Initial staff review note" in r_before.content.decode("utf-8")
+    lnk.staff_notes = "Updated Bekman follow-up note"
+    lnk.save()
     r_after = client.get(reverse("insurance:ops_dashboard"), {"tab": "surcharges", "q": "1A32"})
-    assert "$45.00" in r_after.content.decode("utf-8")
+    assert "Updated Bekman follow-up note" in r_after.content.decode("utf-8")
 
     # 2. Editing a Peter's watch-list note invalidates cached watch-list board immediately
     r_wl_before = client.get(reverse("insurance:ops_dashboard"), {"tab": "peters_list"})

@@ -202,13 +202,14 @@ def test_live_medallion_lookup_flags_and_editable_thresholds(client, seeded_pos_
         res_1a33 = lookup_medallion_for_garage("1A33")
         assert res_1a33["has_red_alerts"] is False
 
-        # 4. Admin updates installments threshold to $300 and balance threshold to $150 -> 1A33 now flagged on BOTH!
+        # 4. Admin updates installments threshold to $300, balance threshold to $150, and WKLY history hours to 3.5
         client.force_login(admin)
         resp = client.post(
             reverse("garage_check_in_settings:settings"),
             {
                 "high_installments_threshold": "300.00",
                 "high_balance_threshold": "150.00",
+                "wkly_history_duration_hours": "3.50",
                 "flag_expired_state_inspection": "on",
             },
         )
@@ -216,12 +217,13 @@ def test_live_medallion_lookup_flags_and_editable_thresholds(client, seeded_pos_
         cfg = GarageCheckInSettings.get_solo()
         assert cfg.high_installments_threshold == Decimal("300.00")
         assert cfg.high_balance_threshold == Decimal("150.00")
+        assert cfg.wkly_history_duration_hours == Decimal("3.50")
 
         res_1a33_after = lookup_medallion_for_garage("1A33")
         assert res_1a33_after["flag_high_installments"] is True
         assert res_1a33_after["flag_high_balance"] is True
 
-        # 5. HTMX lookup endpoint renders red alert banner
+        # 5. HTMX lookup endpoint renders red alert banner (and NO WKLY red card/badge highlight)
         client.force_login(ops_user)
         htmx_resp = client.get(reverse("garage_check_in:lookup_medallion") + "?medallion_no=7P60")
         assert htmx_resp.status_code == 200
@@ -230,6 +232,7 @@ def test_live_medallion_lookup_flags_and_editable_thresholds(client, seeded_pos_
         assert "EXPIRED MILE RUN" in htmx_html
         assert "EXPIRED NY STATE INSPECTION" in htmx_html
         assert "WKLY" in htmx_html
+        assert "bg-red-50/40" not in htmx_html
     finally:
         _cleanup_garage_mirror(seeded_pos_mirror)
 
@@ -267,11 +270,12 @@ def test_garage_checkin_lifecycle_history_csv_and_admin_delete(client, seeded_po
         assert rec.flag_expired_state is True
         assert rec.checked_out is False
 
-        # Live table shows WKLY row tint + flags
+        # Live table shows compliance flags but NO WKLY row pink/red highlight
         live_html = client.get(reverse("garage_check_in:dashboard") + "?tab=live").content.decode("utf-8")
         assert "7P60" in live_html
         assert "EXPIRED TLC" in live_html
-        assert "bg-red-50/75" in live_html
+        assert "bg-red-50/75" not in live_html
+        assert "Pink rows = WKLY" not in live_html
 
         # Assign mechanic via HTMX
         assign_resp = client.post(
@@ -313,6 +317,55 @@ def test_garage_checkin_lifecycle_history_csv_and_admin_delete(client, seeded_po
         del_resp = client.post(reverse("garage_check_in:delete_record", args=[rec.pk]))
         assert del_resp.status_code == 302
         assert not GarageCheckInRecord.objects.filter(pk=rec.pk).exists()
+
+        # History WKLY duration flag (> editable threshold, default 2h):
+        # - short_wkly (90m): NOT flagged
+        # - long_wkly (3h): FLAGGED at default 2h threshold, included in flagged_only & CSV
+        now = timezone.now()
+        short_wkly = GarageCheckInRecord.objects.create(
+            medallion_no="2W01",
+            lease_type_snapshot="WKLY",
+            checked_in_at=now - timedelta(minutes=90),
+            checked_out=True,
+            checked_out_at=now,
+        )
+        long_wkly = GarageCheckInRecord.objects.create(
+            medallion_no="2W02",
+            lease_type_snapshot="WKLY",
+            checked_in_at=now - timedelta(hours=3),
+            checked_out=True,
+            checked_out_at=now,
+        )
+        long_dov = GarageCheckInRecord.objects.create(
+            medallion_no="2D01",
+            lease_type_snapshot="DOV",
+            checked_in_at=now - timedelta(hours=5),
+            checked_out=True,
+            checked_out_at=now,
+        )
+        assert short_wkly.is_wkly_over_duration(Decimal("2.00")) is False
+        assert long_wkly.is_wkly_over_duration(Decimal("2.00")) is True
+        assert long_dov.is_wkly_over_duration(Decimal("2.00")) is False
+
+        flagged_hist = client.get(
+            reverse("garage_check_in:dashboard") + "?tab=history&flagged_only=1"
+        ).content.decode("utf-8")
+        assert "2W02" in flagged_hist
+        assert "WKLY &gt; 2h" in flagged_hist
+        assert "2W01" not in flagged_hist
+        assert "2D01" not in flagged_hist
+
+        csv_hist = client.get(reverse("garage_check_in:export") + "?scope=history").content.decode("utf-8")
+        assert "WKLY > 2h" in csv_hist
+
+        # Raise threshold to 4h -> 3h WKLY is no longer flagged
+        cfg = GarageCheckInSettings.get_solo()
+        cfg.wkly_history_duration_hours = Decimal("4.00")
+        cfg.save()
+        flagged_hist_4h = client.get(
+            reverse("garage_check_in:dashboard") + "?tab=history&flagged_only=1"
+        ).content.decode("utf-8")
+        assert "2W02" not in flagged_hist_4h
     finally:
         _cleanup_garage_mirror(seeded_pos_mirror)
 

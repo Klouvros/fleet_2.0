@@ -1,27 +1,27 @@
 {% load fleet_tables %}
 {% with k=peters.kpis %}
 <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=all{% if query %}&q={{ query|urlencode }}{% endif %}"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if peters.filter_mode == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Watch List Total</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.total_count }}</div>
     </a>
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=new_accidents{% if query %}&q={{ query|urlencode }}{% endif %}"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=new_accidents{% if query %}&q={{ query|urlencode }}{% endif %}"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if peters.filter_mode == 'new_accidents' %}border-amber-600 ring-2 ring-amber-600{% else %}hover:border-amber-400 hover:shadow{% endif %} {% if k.new_accidents_count > 0 %}bg-amber-50 border-amber-200{% else %}bg-white border-slate-200{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-amber-800 truncate">New Accidents &gt; 0</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-amber-900">{{ k.new_accidents_count }}</div>
     </a>
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=high_alert{% if query %}&q={{ query|urlencode }}{% endif %}"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=high_alert{% if query %}&q={{ query|urlencode }}{% endif %}"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if peters.filter_mode == 'high_alert' %}border-red-600 ring-2 ring-red-600{% else %}hover:border-red-400 hover:shadow{% endif %} {% if k.high_alert_count > 0 %}bg-red-50 border-red-200{% else %}bg-white border-slate-200{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-red-800 truncate">High Alert (&ge;3)</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-red-900">{{ k.high_alert_count }}</div>
     </a>
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=active_in_fleet{% if query %}&q={{ query|urlencode }}{% endif %}"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=active_in_fleet{% if query %}&q={{ query|urlencode }}{% endif %}"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if peters.filter_mode == 'active_in_fleet' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Active in Fleet</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.active_in_fleet_count }}</div>
     </a>
-    <a href="{% url 'insurance:ops_dashboard' %}?tab=peters_list&filter=removed_cleared{% if query %}&q={{ query|urlencode }}{% endif %}"
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=removed_cleared{% if query %}&q={{ query|urlencode }}{% endif %}"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if peters.filter_mode == 'removed_cleared' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Removed / Cleared</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-slate-600">{{ k.removed_cleared_count }}</div>
@@ -36,7 +36,7 @@
 
         <div class="flex flex-wrap items-center gap-1.5">
             <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
-                <input type="hidden" name="tab" value="peters_list">
+                <input type="hidden" name="tab" value="watch_list">
                 <input type="hidden" name="filter" value="{{ peters.filter_mode }}">
                 <input type="search" name="q" value="{{ query }}" placeholder="Search driver, hack, notes..."
                        class="w-48 rounded-lg border border-slate-300 px-2.5 py-1 text-xs">
@@ -110,14 +110,6 @@
                                             <button type="submit" class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold">Reset Baseline</button>
                                         </form>
                                     {% endif %}
-                                    {% if row.current_medallion %}
-                                        <button type="button"
-                                                hx-get="{% url 'insurance:surcharge_drawer' row.current_medallion %}"
-                                                hx-target="#surcharge-drawer-body"
-                                                hx-swap="innerHTML"
-                                                onclick="window.openSurchargeDrawer()"
-                                                class="px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold">+ Surcharge</button>
-                                    {% endif %}
                                     {% if not row.not_approved %}
                                         <a href="{% url 'insurance:not_approved_create' %}?hack={{ row.driver_hack|urlencode }}&name={{ row.driver_name|urlencode }}&medallion={{ row.current_medallion|urlencode }}"
                                            class="px-2 py-1 rounded bg-red-50 border border-red-200 text-red-700 font-semibold hover:bg-red-100">Move to Not Approved</a>
@@ -128,7 +120,7 @@
                         {% endif %}
                     </tr>
                 {% empty %}
-                    <tr><td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No drivers on Peter's Watch List match this filter.</td></tr>
+                    <tr><td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">No drivers on Watch List match this filter.</td></tr>
                 {% endfor %}
             </tbody>
         </table>

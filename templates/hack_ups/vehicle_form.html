@@ -148,6 +148,19 @@
                            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
                     {% for err in form.tlc_appt_date.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
                 </div>
+
+                <div id="rehack-start-date-wrapper" class="{% if form.hack_type.value != 'Re-Hack' %}hidden{% endif %}">
+                    <label for="id_rehack_start_date" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Re-Hack Start Date
+                    </label>
+                    <input type="date"
+                           name="rehack_start_date"
+                           id="id_rehack_start_date"
+                           value="{{ form.rehack_start_date.value|date:'Y-m-d'|default:form.rehack_start_date.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="text-[11px] text-slate-500 mt-1">Used to calculate Days for Re-Hacks (defaults to today if blank).</p>
+                    {% for err in form.rehack_start_date.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
             </div>
 
             <div>
@@ -174,7 +187,8 @@
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {% for pair in form.milestone_field_pairs %}
-                    <div class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3">
+                    <div {% if pair.rehack_excluded %}data-rehack-hidden="true"{% endif %}
+                         class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 {% if pair.rehack_excluded and form.hack_type.value == 'Re-Hack' %}hidden{% endif %}">
                         <label for="{{ pair.bool_field.id_for_label }}" class="flex items-center gap-2.5 cursor-pointer">
                             <input type="checkbox"
                                    name="{{ pair.bool_field.html_name }}"
@@ -263,6 +277,28 @@
             }
         });
     });
+    const hackTypeSelect = document.getElementById("id_hack_type");
+    const rehackStartWrapper = document.getElementById("rehack-start-date-wrapper");
+    const rehackStartInput = document.getElementById("id_rehack_start_date");
+    const rehackHiddenRows = document.querySelectorAll("[data-rehack-hidden='true']");
+
+    function syncHackTypeVisibility() {
+        const isRehack = hackTypeSelect && hackTypeSelect.value === "Re-Hack";
+        if (rehackStartWrapper) {
+            rehackStartWrapper.classList.toggle("hidden", !isRehack);
+        }
+        if (isRehack && rehackStartInput && !rehackStartInput.value) {
+            rehackStartInput.value = todayISO();
+        }
+        rehackHiddenRows.forEach(function (el) {
+            el.classList.toggle("hidden", isRehack);
+        });
+    }
+
+    if (hackTypeSelect) {
+        hackTypeSelect.addEventListener("change", syncHackTypeVisibility);
+        syncHackTypeVisibility();
+    }
 })();
 </script>
 {% endblock %}

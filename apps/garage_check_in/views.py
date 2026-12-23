@@ -1,5 +1,5 @@
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import io
 from urllib.parse import urlencode
@@ -9,7 +9,7 @@ from django.contrib import messages
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import DurationField, ExpressionWrapper, F, Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -80,7 +80,14 @@ def _base_template_for_kiosk(is_kiosk_mode: bool) -> str:
     return "garage_check_in/base_kiosk.html" if is_kiosk_mode else "base.html"
 
 
-def _filter_history_queryset(request, base_qs):
+def _format_hours_label(hours: Decimal | None) -> str:
+    val = Decimal(hours or 0).quantize(Decimal("0.01"))
+    if val == val.to_integral_value():
+        return f"{int(val)}h"
+    return f"{val.normalize()}h"
+
+
+def _filter_history_queryset(request, base_qs, *, wkly_duration_hours: Decimal | None = None):
     q = (request.GET.get("q") or "").strip()
     date_from = _parse_date_param(request.GET.get("date_from", ""))
     date_to = _parse_date_param(request.GET.get("date_to", ""))
@@ -117,13 +124,29 @@ def _filter_history_queryset(request, base_qs):
     elif accident == "no":
         qs = qs.filter(is_accident=False)
     if flagged_only:
-        qs = qs.filter(
+        flag_q = (
             Q(flag_expired_tlc=True)
             | Q(flag_expired_mile_run=True)
             | Q(flag_expired_state=True)
             | Q(flag_high_installments=True)
             | Q(flag_high_balance=True)
         )
+        thresh_hours = Decimal(wkly_duration_hours or 0)
+        if thresh_hours > Decimal("0"):
+            thresh_delta = timedelta(seconds=int(thresh_hours * Decimal("3600")))
+            qs = qs.annotate(
+                _history_duration=ExpressionWrapper(
+                    F("checked_out_at") - F("checked_in_at"),
+                    output_field=DurationField(),
+                )
+            )
+            flag_q |= Q(
+                lease_type_snapshot__iexact="WKLY",
+                checked_out=True,
+                checked_out_at__isnull=False,
+                _history_duration__gt=thresh_delta,
+            )
+        qs = qs.filter(flag_q)
 
     filters = {
         "q": q,
@@ -181,6 +204,7 @@ def garage_dashboard(request):
         "active_mechanics": active_mechanics,
         "all_mechanics": all_mechanics,
         "garage_settings": cfg,
+        "wkly_duration_label": _format_hours_label(cfg.wkly_history_duration_hours),
         "reason_choices": GarageCheckInRecord.Reason.choices,
         "history_count": GarageCheckInRecord.objects.filter(checked_out=True).count(),
     }
@@ -207,7 +231,11 @@ def garage_dashboard(request):
             .select_related("mechanic", "checked_in_by", "checked_out_by")
             .order_by("-checked_out_at", "-checked_in_at", "-id")
         )
-        filtered_qs, filters = _filter_history_queryset(request, base_qs)
+        filtered_qs, filters = _filter_history_queryset(
+            request,
+            base_qs,
+            wkly_duration_hours=cfg.wkly_history_duration_hours,
+        )
         filtered_qs, sort_state = apply_table_sort(
             filtered_qs,
             request,
@@ -224,6 +252,9 @@ def garage_dashboard(request):
         )
         paginator = Paginator(filtered_qs, 50)
         page_obj = paginator.get_page(request.GET.get("page"))
+        wkly_thresh = cfg.wkly_history_duration_hours
+        for rec in page_obj.object_list:
+            rec.wkly_duration_flagged = rec.is_wkly_over_duration(wkly_thresh)
 
         export_params = {"scope": "history", **{k: v for k, v in filters.items() if v}}
         pagination_params = {"tab": "history", **{k: v for k, v in filters.items() if v}}
@@ -266,6 +297,7 @@ def new_garage_check_in(request):
             "base_template": _base_template_for_kiosk(is_kiosk_mode),
             "kpis": get_garage_live_kpis(),
             "garage_settings": cfg,
+            "wkly_duration_label": _format_hours_label(cfg.wkly_history_duration_hours),
             "history_count": GarageCheckInRecord.objects.filter(checked_out=True).count(),
         }
         context.update(_new_form_context(form))
@@ -282,6 +314,7 @@ def new_garage_check_in(request):
             "base_template": _base_template_for_kiosk(is_kiosk_mode),
             "kpis": get_garage_live_kpis(),
             "garage_settings": cfg,
+            "wkly_duration_label": _format_hours_label(cfg.wkly_history_duration_hours),
             "history_count": GarageCheckInRecord.objects.filter(checked_out=True).count(),
         }
         context.update(_new_form_context(form))
@@ -547,6 +580,10 @@ def export_garage_csv(request):
     today_str = eastern_today().isoformat()
     writer = csv.writer(response)
 
+    cfg = GarageCheckInSettings.get_solo()
+    wkly_thresh = cfg.wkly_history_duration_hours
+    wkly_label = _format_hours_label(wkly_thresh)
+
     if scope == "live":
         response["Content-Disposition"] = (
             f'attachment; filename="garage_in_garage_{today_str}.csv"'
@@ -565,7 +602,11 @@ def export_garage_csv(request):
             .select_related("mechanic", "checked_in_by", "checked_out_by")
             .order_by("-checked_out_at", "-checked_in_at", "-id")
         )
-        qs, _ = _filter_history_queryset(request, base_qs)
+        qs, _ = _filter_history_queryset(
+            request,
+            base_qs,
+            wkly_duration_hours=wkly_thresh,
+        )
 
     writer.writerow(
         [
@@ -598,6 +639,9 @@ def export_garage_csv(request):
         accident_str = (
             "Yes" if rec.is_accident is True else ("No" if rec.is_accident is False else "")
         )
+        row_flags = list(rec.active_flag_labels)
+        if scope != "live" and rec.is_wkly_over_duration(wkly_thresh):
+            row_flags.append(f"WKLY > {wkly_label}")
         writer.writerow(
             [
                 sanitize_csv_cell(rec.external_repair_id),
@@ -610,7 +654,7 @@ def export_garage_csv(request):
                 sanitize_csv_cell(rec.issue_description),
                 sanitize_csv_cell(accident_str),
                 sanitize_csv_cell(rec.mechanic.name if rec.mechanic else ""),
-                sanitize_csv_cell(", ".join(rec.active_flag_labels)),
+                sanitize_csv_cell(", ".join(row_flags)),
                 sanitize_csv_cell(format_est_csv_datetime(rec.tlc_inspection_snapshot) if rec.tlc_inspection_snapshot else ""),
                 sanitize_csv_cell(rec.mile_run_snapshot.isoformat() if rec.mile_run_snapshot else ""),
                 sanitize_csv_cell(rec.state_inspection_snapshot.isoformat() if rec.state_inspection_snapshot else ""),
@@ -642,6 +686,7 @@ def garage_settings(request):
         if form.is_valid():
             old_inst = config.high_installments_threshold
             old_bal = config.high_balance_threshold
+            old_wkly_hours = config.wkly_history_duration_hours
             old_state = config.flag_expired_state_inspection
             with transaction.atomic():
                 obj = form.save(commit=False)
@@ -660,6 +705,10 @@ def garage_settings(request):
                         "high_balance_threshold": {
                             "old": str(old_bal),
                             "new": str(obj.high_balance_threshold),
+                        },
+                        "wkly_history_duration_hours": {
+                            "old": str(old_wkly_hours),
+                            "new": str(obj.wkly_history_duration_hours),
                         },
                         "flag_expired_state_inspection": {
                             "old": old_state,

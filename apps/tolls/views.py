@@ -7,9 +7,8 @@ from django.contrib import messages
 from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponse, HttpResponseForbidden
-from django.shortcuts import get_object_or_404, redirect, render
+from django.shortcuts import redirect, render
 from django.urls import reverse
-from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from apps.core.cache_utils import invalidate_tolls_cache
@@ -19,7 +18,7 @@ from apps.core.pagination import paginate_items
 from apps.core.permissions import require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
-from apps.tolls.forms import TollResolutionForm, TollSettingsForm
+from apps.tolls.forms import TollSettingsForm
 from apps.tolls.models import TollReconciliation, TollSettings
 from apps.tolls.services import (
     OPEN_TOLL_STATUSES,
@@ -110,16 +109,6 @@ def dashboard(request):
         "kpi": kpi,
         "can_edit": can_edit,
         "can_manage_settings": can_manage_settings,
-        "status_choices": TollReconciliation.Status.choices,
-        "open_status_choices": [
-            (TollReconciliation.Status.UNRESOLVED, "Unresolved"),
-            (TollReconciliation.Status.IN_REVIEW, "In Review"),
-        ],
-        "resolved_status_choices": [
-            (TollReconciliation.Status.RESOLVED_BEKMANS, "Assigned in Bekman's"),
-            (TollReconciliation.Status.COMPANY_EXPENSE, "Company / Office Expense"),
-            (TollReconciliation.Status.DISPUTED, "Disputed / Waived"),
-        ],
     }
 
     if tab == "by_tag":
@@ -208,140 +197,9 @@ def sync_now(request):
     return redirect(reverse("tolls:dashboard") + f"?tab={next_tab}")
 
 
-@require_module_access("tolls", require_edit=True)
-@require_POST
-def update_toll_status(request, pk: int):
-    """Update reconciliation status, assigned medallion, and notes on a single toll."""
-    rec = get_object_or_404(TollReconciliation, pk=pk)
-    old_state = {
-        "status": rec.status,
-        "assigned_medallion": rec.assigned_medallion,
-        "resolution_notes": rec.resolution_notes,
-    }
-    form = TollResolutionForm(request.POST, instance=rec)
-    if not form.is_valid():
-        messages.error(request, "Invalid toll update submission.")
-        return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-    with transaction.atomic():
-        updated = form.save(commit=False)
-        if updated.status in RESOLVED_TOLL_STATUSES:
-            updated.resolved_at = timezone.now()
-            updated.resolved_by = request.user
-        else:
-            updated.resolved_at = None
-            updated.resolved_by = None
-        updated.save()
-        AuditLog.objects.create(
-            actor=request.user,
-            module="tolls",
-            record_id=str(updated.pk),
-            action="TOLL_STATUS_UPDATED",
-            diff_json={
-                "old": old_state,
-                "new": {
-                    "status": updated.status,
-                    "assigned_medallion": updated.assigned_medallion,
-                    "resolution_notes": updated.resolution_notes,
-                },
-            },
-        )
-    invalidate_tolls_cache()
-    messages.success(
-        request,
-        f"Updated tag {updated.tag} (${updated.toll_amount}) -> {updated.get_status_display()}.",
-    )
-    next_url = (request.POST.get("next_url") or "").strip()
-    if next_url.startswith("/ops/finance/tolls/"):
-        return redirect(next_url)
-    return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-
-@require_module_access("tolls", require_edit=True)
-@require_POST
-def bulk_update_tolls(request):
-    """Bulk update selected toll IDs or all open tolls for a given E-ZPass tag."""
-    new_status = (request.POST.get("status") or "").strip().upper()
-    if new_status not in dict(TollReconciliation.Status.choices):
-        messages.error(request, "Choose a valid target status for bulk update.")
-        return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-    notes = (request.POST.get("resolution_notes") or "").strip()
-    assigned_med = (request.POST.get("assigned_medallion") or "").strip().upper()
-    bulk_tag = (request.POST.get("tag") or "").strip()
-    raw_ids = request.POST.getlist("toll_ids")
-
-    cfg = TollSettings.get_solo()
-    cutoff_date = eastern_today() - timedelta(days=max(1, int(cfg.lookback_days or 30)))
-
-    if bulk_tag:
-        qs = TollReconciliation.objects.filter(
-            post_date__gte=cutoff_date,
-            tag__iexact=bulk_tag,
-            status__in=OPEN_TOLL_STATUSES,
-        )
-    elif raw_ids:
-        clean_ids = [int(x) for x in raw_ids if str(x).isdigit()]
-        qs = TollReconciliation.objects.filter(pk__in=clean_ids)
-    else:
-        messages.warning(request, "Select one or more tolls first.")
-        return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-    rows = list(qs)
-    if not rows:
-        messages.info(request, "No matching toll transactions found to update.")
-        return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-    now = timezone.now()
-    is_resolved = new_status in RESOLVED_TOLL_STATUSES
-    for row in rows:
-        row.status = new_status
-        if assigned_med:
-            row.assigned_medallion = assigned_med
-        if notes:
-            row.resolution_notes = notes
-        row.resolved_at = now if is_resolved else None
-        row.resolved_by = request.user if is_resolved else None
-
-    with transaction.atomic():
-        TollReconciliation.objects.bulk_update(
-            rows,
-            [
-                "status",
-                "assigned_medallion",
-                "resolution_notes",
-                "resolved_at",
-                "resolved_by",
-                "updated_at",
-            ],
-            batch_size=500,
-        )
-        AuditLog.objects.create(
-            actor=request.user,
-            module="tolls",
-            record_id=bulk_tag or f"{len(rows)}_tolls",
-            action="TOLLS_BULK_STATUS_UPDATED",
-            diff_json={
-                "count": len(rows),
-                "status": new_status,
-                "tag": bulk_tag,
-                "assigned_medallion": assigned_med,
-            },
-        )
-    invalidate_tolls_cache()
-    messages.success(
-        request,
-        f"Updated {len(rows)} toll transaction{'s' if len(rows) != 1 else ''} to {TollReconciliation.Status(new_status).label}.",
-    )
-    next_url = (request.POST.get("next_url") or "").strip()
-    if next_url.startswith("/ops/finance/tolls/"):
-        return redirect(next_url)
-    return redirect(reverse("tolls:dashboard") + "?tab=unresolved")
-
-
 @require_module_access("tolls")
 def export_csv(request):
-    """Export filtered toll reconciliation rows with Eastern Time timestamps."""
+    """Export filtered toll transaction rows with Eastern Time timestamps."""
     cfg = TollSettings.get_solo()
     tab = (request.GET.get("tab") or "unresolved").strip().lower()
     qs, _ = _filter_tolls_queryset(request, tab, cfg.lookback_days)
@@ -351,7 +209,7 @@ def export_csv(request):
 
     resp = HttpResponse(content_type="text/csv")
     resp["Content-Disposition"] = (
-        f'attachment; filename="toll_reconciliations_{tab}_{eastern_today().isoformat()}.csv"'
+        f'attachment; filename="toll_transactions_{tab}_{eastern_today().isoformat()}.csv"'
     )
     writer = csv.writer(resp)
     writer.writerow(
@@ -359,14 +217,11 @@ def export_csv(request):
             "Tag",
             "Bekmans Tag Note",
             "Suggested Medallion",
-            "Assigned Medallion",
             "Toll Amount ($)",
             "Transaction Time (ET)",
             "Post Date",
             "Status",
             "In Bekmans Unassigned",
-            "Resolution Notes",
-            "Resolved By",
             "Resolved At (ET)",
         ]
     )
@@ -376,14 +231,11 @@ def export_csv(request):
                 row.tag,
                 row.tag_note,
                 row.suggested_medallion,
-                row.assigned_medallion,
                 f"{row.toll_amount:.2f}",
                 format_est_csv_datetime(row.tran_datetime),
                 row.post_date.isoformat(),
                 row.get_status_display(),
                 "Yes" if row.still_unassigned_in_bekmans else "No",
-                row.resolution_notes,
-                row.resolved_by.username if row.resolved_by else "",
                 format_est_csv_datetime(row.resolved_at),
             ]
         )

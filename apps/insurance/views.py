@@ -83,7 +83,7 @@ from apps.insurance.services import (
 
 FINANCE_TABS = ("summary", "liability", "wc", "settings")
 WC_SUBS = ("policies", "allocation", "due")
-OPS_TABS = ("surcharges", "ddc", "not_approved", "accidents", "peters_list")
+OPS_TABS = ("surcharges", "ddc", "not_approved", "accidents", "watch_list", "peters_list")
 ACCIDENT_SUBS = ("summary", "worst_drivers", "log")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
@@ -825,13 +825,17 @@ def ops_dashboard(request):
     tab = (request.GET.get("tab") or "surcharges").strip().lower()
     if tab not in OPS_TABS:
         tab = "surcharges"
+    if tab == "peters_list":
+        tab = "watch_list"
 
     query = (request.GET.get("q") or "").strip()
     can_edit = user_can_edit_insurance_ops(request.user)
+    is_ops_admin = bool(can_edit and user_is_ops_admin(request.user))
     context: dict = {
         "active_tab": tab,
         "query": query,
         "can_edit": can_edit,
+        "is_ops_admin": is_ops_admin,
         "reason_choices": MedallionSurcharge.REASON_CHOICES,
     }
 
@@ -943,7 +947,7 @@ def ops_dashboard(request):
                 "accidents": accidents_data,
             }
         )
-    elif tab == "peters_list":
+    elif tab == "watch_list":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
         peters_board = build_peters_watch_list(filter_mode=filter_mode, q=query)
         peters_board["rows"], sort_state = apply_table_sort(
@@ -961,6 +965,149 @@ def ops_dashboard(request):
     context["sort_state"] = sort_state
 
     return render(request, "insurance/ops_dashboard.html", context)
+
+
+def _find_surcharge_board_row(medallion_no: str) -> tuple[dict | None, dict]:
+    board = build_surcharge_medallion_board(filter_mode="all", query="")
+    row = next((r for r in board["rows"] if r["medallion_no"] == medallion_no), None)
+    return row, board
+
+
+@insurance_ops_edit_required
+@require_POST
+def medallion_staff_notes_save(request, medallion_no: str):
+    """Save Staff Notes on a medallion in Insurance & Surcharges (insurance_ops EDIT)."""
+    med = (medallion_no or "").strip().upper()[:20]
+    notes_text = (request.POST.get("staff_notes") or "").strip()
+    now = timezone.now()
+
+    with transaction.atomic():
+        lnk, _ = MedallionInsuranceLink.objects.get_or_create(medallion_no=med)
+        old_notes = lnk.staff_notes
+        lnk.staff_notes = notes_text
+        lnk.staff_notes_updated_at = now
+        lnk.staff_notes_updated_by = request.user
+        lnk.save(update_fields=["staff_notes", "staff_notes_updated_at", "staff_notes_updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=med,
+            action="INSURANCE_STAFF_NOTES_UPDATED",
+            diff_json={
+                "medallion_no": med,
+                "staff_notes": {"old": old_notes, "new": notes_text},
+            },
+        )
+    invalidate_insurance_cache()
+
+    if request.headers.get("HX-Request") == "true":
+        row, board = _find_surcharge_board_row(med)
+        if row is not None:
+            return render(
+                request,
+                "insurance/_surcharge_row.html",
+                {
+                    "row": row,
+                    "board": board,
+                    "query": (request.POST.get("next_q") or "").strip(),
+                    "can_edit": True,
+                    "is_ops_admin": user_is_ops_admin(request.user),
+                    "saved_note": True,
+                },
+            )
+
+    messages.success(request, f"Saved notes for medallion {med}.")
+    next_filter = (request.POST.get("next_filter") or "all").strip().lower()
+    next_q = (request.POST.get("next_q") or "").strip()
+    url = reverse("insurance:ops_dashboard") + f"?tab=surcharges&filter={next_filter}"
+    if next_q:
+        url += f"&q={next_q}"
+    return redirect(url)
+
+
+@insurance_ops_edit_required
+@require_POST
+def medallion_admin_exemption_toggle(request, medallion_no: str):
+    """Admin-only action to grant or revoke a Surcharge Admin Exemption (with optional note)."""
+    if not user_is_ops_admin(request.user):
+        return HttpResponseForbidden("Admin access is required to manage surcharge exemptions.")
+
+    med = (medallion_no or "").strip().upper()[:20]
+    action = (request.POST.get("action") or "toggle").strip().lower()
+    exempt_note = (request.POST.get("surcharge_exempt_note") or "").strip()[:255]
+    now = timezone.now()
+
+    with transaction.atomic():
+        lnk, _ = MedallionInsuranceLink.objects.get_or_create(medallion_no=med)
+        old_exempt = bool(lnk.surcharge_exempt)
+        old_note = lnk.surcharge_exempt_note
+
+        if action == "grant":
+            new_exempt = True
+        elif action == "revoke":
+            new_exempt = False
+        else:
+            new_exempt = not old_exempt
+
+        lnk.surcharge_exempt = new_exempt
+        if new_exempt:
+            lnk.surcharge_exempt_note = exempt_note
+            lnk.surcharge_exempt_by = request.user
+            lnk.surcharge_exempt_at = now
+        else:
+            lnk.surcharge_exempt_note = ""
+            lnk.surcharge_exempt_by = None
+            lnk.surcharge_exempt_at = None
+        lnk.save(
+            update_fields=[
+                "surcharge_exempt",
+                "surcharge_exempt_note",
+                "surcharge_exempt_by",
+                "surcharge_exempt_at",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="insurance_ops",
+            record_id=med,
+            action="INSURANCE_SURCHARGE_EXEMPTION_UPDATED",
+            diff_json={
+                "medallion_no": med,
+                "surcharge_exempt": {"old": old_exempt, "new": new_exempt},
+                "surcharge_exempt_note": {"old": old_note, "new": lnk.surcharge_exempt_note},
+            },
+        )
+    invalidate_insurance_cache()
+
+    if request.headers.get("HX-Request") == "true":
+        next_filter = (request.POST.get("next_filter") or "all").strip().lower()
+        next_q = (request.POST.get("next_q") or "").strip()
+        row, board = _find_surcharge_board_row(med)
+        board["filter_mode"] = next_filter
+        if row is not None:
+            return render(
+                request,
+                "insurance/_surcharge_row_with_kpis.html",
+                {
+                    "row": row,
+                    "board": board,
+                    "query": next_q,
+                    "can_edit": True,
+                    "is_ops_admin": True,
+                },
+            )
+
+    if new_exempt:
+        messages.success(request, f"Marked medallion {med} as Admin Exempt.")
+    else:
+        messages.success(request, f"Removed Admin Exemption from medallion {med}.")
+    next_filter = (request.POST.get("next_filter") or "all").strip().lower()
+    next_q = (request.POST.get("next_q") or "").strip()
+    url = reverse("insurance:ops_dashboard") + f"?tab=surcharges&filter={next_filter}"
+    if next_q:
+        url += f"&q={next_q}"
+    return redirect(url)
 
 
 @insurance_ops_access
@@ -1096,28 +1243,24 @@ def export_surcharges_csv(request):
             "Current Drivers",
             "Carrier Surcharge / Wk",
             "Carrier Surcharge / Yr",
-            "QML Billed / Wk",
-            "QML Billed / Yr",
-            "Bekman's Note / Wk",
-            "Bekman's Cross-Check",
-            "Reasons",
-            "Earliest Expiration",
+            "Bekman's Primary Note / Wk",
+            "Bekman's Primary Note / Yr",
+            "Bekman's Primary Note Raw",
+            "Admin Exempt",
+            "Admin Exemption Note",
+            "Staff Notes",
             "Flags",
         ]
     )
     for r in board["rows"]:
-        drv_str = "; ".join(f"{d['name']} ({d['hack']})" for d in r["drivers"])
+        drv_str = "; ".join(f"{d['name']} ({d['hack']}) [{d['role']}]" for d in r["drivers"])
         flags = []
+        if r["surcharge_exempt"]:
+            flags.append("Admin Exempt")
         if r["under_charged"]:
             flags.append("Under-Charged")
         if r["should_not_be_surcharged"]:
             flags.append("Should Not Be Surcharged")
-        if r["bekmans_mismatch"]:
-            flags.append(r["cross_check_status"])
-        if r["driver_switched_or_left"]:
-            flags.append("Driver Switched/Left")
-        if r["expiring_soon"]:
-            flags.append("Expiring <=30d")
         writer.writerow(
             [
                 _sanitize_csv(r["medallion_no"]),
@@ -1125,12 +1268,12 @@ def export_surcharges_csv(request):
                 _sanitize_csv(drv_str),
                 f"{r['carrier_surcharge_weekly']:.2f}",
                 f"{r['carrier_surcharge_annual']:.2f}",
-                f"{r['qml_weekly']:.2f}",
-                f"{r['qml_annual']:.2f}",
                 f"{r['bekmans_weekly']:.2f}",
-                _sanitize_csv(r["cross_check_status"]),
-                _sanitize_csv(", ".join(r["reason_labels"])),
-                r["earliest_expiration"].isoformat() if r["earliest_expiration"] else "",
+                f"{r['bekmans_annual']:.2f}",
+                _sanitize_csv(r["raw_bekmans_note"]),
+                "Yes" if r["surcharge_exempt"] else "No",
+                _sanitize_csv(r["surcharge_exempt_note"]),
+                _sanitize_csv(r["staff_notes"]),
                 _sanitize_csv("; ".join(flags)),
             ]
         )
@@ -1471,8 +1614,10 @@ def accidents_sync_from_bekmans(request):
             f"{res['updated']} updated, {res['unchanged']} unchanged.",
         )
     next_tab = (request.POST.get("next_tab") or "accidents").strip().lower()
-    if next_tab not in ("accidents", "peters_list"):
+    if next_tab not in ("accidents", "watch_list", "peters_list"):
         next_tab = "accidents"
+    if next_tab == "peters_list":
+        next_tab = "watch_list"
     next_sub = (request.POST.get("next_sub") or "").strip().lower()
     url = reverse("insurance:ops_dashboard") + f"?tab={next_tab}"
     if next_tab == "accidents" and next_sub in ACCIDENT_SUBS:
@@ -1605,7 +1750,7 @@ def export_accidents_csv(request):
     return response
 
 
-# --- Peter's Watch List CRUD, Reset Baseline & Export ---
+# --- Watch List CRUD, Reset Baseline & Export ---
 
 @insurance_ops_edit_required
 def watch_list_create(request):
@@ -1627,8 +1772,8 @@ def watch_list_create(request):
         request,
         form_class=DriverWatchListEntryForm,
         initial=initial,
-        title="Add Driver to Peter's Watch List",
-        back_url=reverse("insurance:ops_dashboard") + "?tab=peters_list",
+        title="Add Driver to Watch List",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=watch_list",
         audit_action="INSURANCE_WATCH_LIST_CREATED",
         label_fn=lambda o: f"Watch List entry for {o.driver_name} ({o.driver_hack})",
     )
@@ -1642,7 +1787,7 @@ def watch_list_edit(request, pk: int):
         form_class=DriverWatchListEntryForm,
         instance=obj,
         title=f"Edit Watch List: {obj.driver_name}",
-        back_url=reverse("insurance:ops_dashboard") + "?tab=peters_list",
+        back_url=reverse("insurance:ops_dashboard") + "?tab=watch_list",
         audit_action="INSURANCE_WATCH_LIST_UPDATED",
         label_fn=lambda o: f"Watch List entry for {o.driver_name} ({o.driver_hack})",
     )
@@ -1674,7 +1819,7 @@ def watch_list_reset_baseline(request, pk: int):
         request,
         f"Reset baseline for {obj.driver_name} from {old_base} to {current_total} accidents.",
     )
-    return redirect(reverse("insurance:ops_dashboard") + "?tab=peters_list")
+    return redirect(reverse("insurance:ops_dashboard") + "?tab=watch_list")
 
 
 @insurance_ops_access
@@ -1686,7 +1831,7 @@ def export_watch_list_csv(request):
     )
     today_str = eastern_today().isoformat()
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="insurance_peters_watch_list_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="insurance_watch_list_{today_str}.csv"'
     writer = csv.writer(response)
     writer.writerow(
         [

@@ -26,6 +26,16 @@ urlpatterns = [
     # Operations-Safe Insurance & Surcharges (/ops/insurance/)
     path("insurance/", views.ops_dashboard, name="ops_dashboard"),
     path(
+        "insurance/medallion/<str:medallion_no>/notes/",
+        views.medallion_staff_notes_save,
+        name="medallion_staff_notes_save",
+    ),
+    path(
+        "insurance/medallion/<str:medallion_no>/exemption/",
+        views.medallion_admin_exemption_toggle,
+        name="medallion_admin_exemption_toggle",
+    ),
+    path(
         "insurance/medallion/<str:medallion_no>/drawer/",
         views.surcharge_medallion_drawer,
         name="surcharge_drawer",
@@ -34,7 +44,7 @@ urlpatterns = [
     path("insurance/surcharges/<int:pk>/edit/", views.surcharge_edit, name="surcharge_edit"),
     path("insurance/surcharges/<int:pk>/end/", views.surcharge_end, name="surcharge_end"),
     path("insurance/export/surcharges/", views.export_surcharges_csv, name="export_surcharges"),
-    # Phase 2 Ops: DDC List, Not Approved Drivers, Accidents & Peter's Watch List
+    # Phase 2 Ops: DDC List, Not Approved Drivers, Accidents & Watch List
     path("insurance/ddc/new/", views.ddc_create, name="ddc_create"),
     path("insurance/ddc/<int:pk>/edit/", views.ddc_edit, name="ddc_edit"),
     path("insurance/ddc/<int:pk>/outreach/", views.ddc_log_outreach, name="ddc_log_outreach"),
@@ -52,12 +62,17 @@ urlpatterns = [
     path("insurance/accidents/sync/", views.accidents_sync_from_bekmans, name="accidents_sync_bekmans"),
     path("insurance/accidents/upload/", views.accidents_upload_view, name="accidents_upload"),
     path("insurance/export/accidents/", views.export_accidents_csv, name="export_accidents"),
-    path("insurance/peters-list/new/", views.watch_list_create, name="watch_list_create"),
-    path("insurance/peters-list/<int:pk>/edit/", views.watch_list_edit, name="watch_list_edit"),
+    path("insurance/watch-list/new/", views.watch_list_create, name="watch_list_create"),
+    path("insurance/watch-list/<int:pk>/edit/", views.watch_list_edit, name="watch_list_edit"),
     path(
-        "insurance/peters-list/<int:pk>/reset-baseline/",
+        "insurance/watch-list/<int:pk>/reset-baseline/",
         views.watch_list_reset_baseline,
         name="watch_list_reset_baseline",
     ),
-    path("insurance/export/peters-list/", views.export_watch_list_csv, name="export_watch_list"),
+    path("insurance/export/watch-list/", views.export_watch_list_csv, name="export_watch_list"),
+    # Legacy peters-list path aliases (keep bookmarks/integrations working)
+    path("insurance/peters-list/new/", views.watch_list_create),
+    path("insurance/peters-list/<int:pk>/edit/", views.watch_list_edit),
+    path("insurance/peters-list/<int:pk>/reset-baseline/", views.watch_list_reset_baseline),
+    path("insurance/export/peters-list/", views.export_watch_list_csv),
 ]

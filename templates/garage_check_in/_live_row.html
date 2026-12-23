@@ -1,5 +1,5 @@
 <tr id="garage-row-{{ record.pk }}"
-    class="border-b border-slate-200 transition {% if record.is_wkly %}bg-red-50/75 hover:bg-red-100/70{% else %}hover:bg-slate-50/80{% endif %}">
+    class="border-b border-slate-200 transition hover:bg-slate-50/80">
     <!-- Duration -->
     <td class="px-3 py-3 whitespace-nowrap align-top">
         <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold font-mono {% if record.duration_hours >= 24 %}bg-red-100 text-red-800 border border-red-200{% elif record.duration_hours >= 4 %}bg-amber-100 text-amber-900 border border-amber-200{% else %}bg-emerald-100 text-emerald-800 border border-emerald-200{% endif %}">
@@ -18,7 +18,7 @@
         <div class="flex items-center gap-1.5">
             <span class="font-mono font-extrabold text-slate-900">{{ record.medallion_no }}</span>
             {% if record.lease_type_snapshot %}
-                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold {% if record.is_wkly %}bg-red-600 text-white{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
                     {{ record.lease_type_snapshot }}
                 </span>
             {% endif %}

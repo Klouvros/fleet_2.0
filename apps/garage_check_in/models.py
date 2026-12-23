@@ -18,6 +18,11 @@ class GarageCheckInSettings(models.Model):
         decimal_places=2,
         default=Decimal("1200.00"),
     )
+    wkly_history_duration_hours = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("2.00"),
+    )
     flag_expired_state_inspection = models.BooleanField(default=True)
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
@@ -39,6 +44,7 @@ class GarageCheckInSettings(models.Model):
             defaults={
                 "high_installments_threshold": Decimal("1200.00"),
                 "high_balance_threshold": Decimal("1200.00"),
+                "wkly_history_duration_hours": Decimal("2.00"),
                 "flag_expired_state_inspection": True,
             },
         )
@@ -204,12 +210,26 @@ class GarageCheckInRecord(models.Model):
         return Decimal("0.00")
 
     @property
-    def duration_minutes(self) -> int:
+    def duration_seconds(self) -> int:
         end_time = self.checked_out_at if (self.checked_out and self.checked_out_at) else timezone.now()
         if not self.checked_in_at or not end_time:
             return 0
-        delta_seconds = max(0, int((end_time - self.checked_in_at).total_seconds()))
-        return delta_seconds // 60
+        return max(0, int((end_time - self.checked_in_at).total_seconds()))
+
+    @property
+    def duration_minutes(self) -> int:
+        return self.duration_seconds // 60
+
+    def is_wkly_over_duration(self, threshold_hours: Decimal | float | int | None) -> bool:
+        """True only for checked-out WKLY records whose duration strictly exceeds threshold_hours (> 0)."""
+        if not self.checked_out or not self.checked_out_at or not self.is_wkly:
+            return False
+        if threshold_hours is None:
+            return False
+        thresh = Decimal(str(threshold_hours))
+        if thresh <= Decimal("0"):
+            return False
+        return Decimal(self.duration_seconds) > (thresh * Decimal("3600"))
 
     @property
     def duration_display(self) -> str:

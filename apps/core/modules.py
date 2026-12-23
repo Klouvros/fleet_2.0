@@ -164,7 +164,7 @@ MODULE_REGISTRY = (
     {
         "key": "tolls",
         "label": "Toll Transactions",
-        "description": "Reconcile unassigned E-ZPass toll crossings from Bekman's, track resolution status, and flag aged exposure.",
+        "description": "Monitor unassigned E-ZPass toll crossings from Bekman's, review exposure by tag, and track auto-resolution once fixed in Bekman's.",
         "url_name": "tolls:dashboard",
         "active_prefix": "/ops/finance/tolls/",
         "icon_path": "M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z",
