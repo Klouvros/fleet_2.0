@@ -399,7 +399,12 @@ def test_hereford_wc_due_upload_updates_policies_excludes_septu_and_batches(clie
     assert xlsx_resp.status_code == 200
     assert "spreadsheetml" in xlsx_resp["Content-Type"]
     wb = load_workbook(io.BytesIO(xlsx_resp.content), data_only=False)
-    assert wb.sheetnames == ["Batch Invoice Schedule", "Fixed Weekly Schedule", "Excluded & Non-QML"]
+    assert wb.sheetnames == [
+        "Batch Invoice Schedule",
+        "Fixed Weekly Schedule",
+        "Deferred - Next Cycle",
+        "Excluded & Non-QML",
+    ]
     ws1 = wb["Batch Invoice Schedule"]
     found_1e25 = False
     for r_idx in range(2, ws1.max_row + 1):
@@ -426,3 +431,117 @@ def test_hereford_wc_due_upload_updates_policies_excludes_septu_and_batches(clie
 
     rebuild_draft_wc_batches()
     assert WcPaymentBatch.objects.filter(pk=sched_batch.pk, status=WcPaymentBatch.Status.PAID).exists()
+
+
+@pytest.mark.django_db
+def test_wc_two_batch_plus_minus_5_pct_math_and_elenitsa_exclusion():
+    """
+    Verify exact user math:
+      - Elenitsa ($545,781) is excluded from Pool Annual even if its DB mode wasn't manually set
+      - Pool Annual = ($1,199,156 - $545,781) = $653,375 -> / 24 = $27,223.96/batch (±5%: $25,863-$28,585)
+      - Planner emits strictly 2 scheduled semi-monthly batches (both within ±5% of target)
+        + optional ASAP batch + Deferred / Next Cycle for later-due overflow
+    """
+    # Seed Elenitsa ($545,781) intentionally with SEMI_MONTHLY_POOL to prove safety net excludes it
+    WorkersCompPolicy.objects.create(
+        policy_number="203WC09583",
+        insured_name="ELENITSA SERVICE INC.",
+        managing_co="EXOWN",
+        annual_premium=Decimal("545781.00"),
+        payment_schedule_mode=WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL,
+        is_active=True,
+    )
+    # Seed non-Elenitsa active pool policies summing to exactly $653,375.00
+    # (Total Active WC = $1,199,156.00)
+    WorkersCompPolicy.objects.create(
+        policy_number="200WC10000",
+        insured_name="QML POOL MASTER",
+        managing_co="QUEEN",
+        annual_premium=Decimal("653375.00"),
+        payment_schedule_mode=WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL,
+        is_active=True,
+    )
+    cfg = InsuranceSettings.get_solo()
+    cfg.wc_batch_target_override = None
+    cfg.wc_annual_payment_splits = 24
+    cfg.save()
+
+    # Build 1 ASAP overdue item + 70 future pool items (~$1,100 each = $77,000 total) + Elenitsa
+    as_of = date(2026, 12, 23)
+    WorkersCompDueItem.objects.create(
+        policy_number="203WC09583",
+        managing_co="EXOWN",
+        insured_name="ELENITSA SERVICE INC.",
+        eff_date=date(2027, 1, 9),
+        pol_annual=Decimal("545781.00"),
+        paid_amt=Decimal("-20000.00"),
+        asof_due_amt=Decimal("89156.20"),
+        pol_total_due=Decimal("525781.00"),
+    )
+    WorkersCompDueItem.objects.create(
+        policy_number="210WC15582",
+        managing_co="QUEEN",
+        insured_name="KAITOULA LLC",
+        eff_date=date(2026, 12, 20),
+        pol_annual=Decimal("3364.00"),
+        paid_amt=Decimal("0.00"),
+        asof_due_amt=Decimal("1345.60"),
+        pol_total_due=Decimal("3364.00"),
+    )
+    for i in range(70):
+        # Spread due dates Jan 1 -> Mar 11, 2027, ~$1,100 each
+        due_dt = date(2027, 1, 1) + __import__("datetime").timedelta(days=i)
+        WorkersCompDueItem.objects.create(
+            policy_number=f"225WC{30000 + i}",
+            managing_co="QUEEN",
+            insured_name=f"CAB CORP {i}",
+            eff_date=due_dt + __import__("datetime").timedelta(days=1),
+            pol_annual=Decimal("3731.00"),
+            paid_amt=Decimal("0.00"),
+            asof_due_amt=Decimal("1100.00"),
+            pol_total_due=Decimal("3731.00"),
+        )
+
+    res = rebuild_draft_wc_batches(as_of=as_of)
+    plan = res["plan"]
+
+    # 1. Exact target math excluding Elenitsa
+    assert plan["target_info"]["total_active_annual"] == Decimal("1199156.00")
+    assert plan["target_info"]["fixed_weekly_annual"] == Decimal("545781.00")
+    assert plan["target_info"]["pool_annual"] == Decimal("653375.00")
+    assert plan["target_cap"] == Decimal("27223.96")
+
+    # 2. Strictly 2 scheduled semi-monthly batches + optional ASAP + Deferred next cycle
+    assert len(plan["asap_items"]) == 1
+    assert len(plan["scheduled_batches"]) == 2
+    assert len(plan["fixed_weekly_items"]) == 1
+    assert len(plan["deferred_items"]) > 0
+
+    b1, b2 = plan["scheduled_batches"]
+    assert b1["pay_date"] == date(2026, 12, 31)
+    assert b2["pay_date"] == date(2027, 1, 15)
+    assert b1["within_tolerance"] is True
+    assert b2["within_tolerance"] is True
+    assert Decimal("25862.76") <= b1["total"] <= Decimal("28585.16")
+    assert Decimal("25862.76") <= b2["total"] <= Decimal("28585.16")
+
+    # Strict due-date ordering across Batch 1 -> Batch 2 -> Deferred
+    b1_max_due = max(e["effective_due_date"] for e in b1["items"])
+    b2_min_due = min(e["effective_due_date"] for e in b2["items"])
+    b2_max_due = max(e["effective_due_date"] for e in b2["items"])
+    def_min_due = min(e["effective_due_date"] for e in plan["deferred_items"])
+    assert b1_max_due <= b2_min_due
+    assert b2_max_due <= def_min_due
+
+    # 3. Verify 4-sheet XLSX keeps Deferred off Sheet 1
+    wc = compute_wc_summary()
+    assert len(wc["batch_board"]["scheduled_batches"]) == 2
+    assert len(wc["batch_board"]["deferred_items"]) == len(plan["deferred_items"])
+    wb = load_workbook(io.BytesIO(build_wc_batch_invoice_xlsx(wc["batch_board"])), data_only=False)
+    assert wb.sheetnames == [
+        "Batch Invoice Schedule",
+        "Fixed Weekly Schedule",
+        "Deferred - Next Cycle",
+        "Excluded & Non-QML",
+    ]
+    assert wb["Deferred - Next Cycle"].max_row == 1 + len(plan["deferred_items"])

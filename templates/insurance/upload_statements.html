@@ -91,10 +91,11 @@
                 <div class="bg-white rounded-lg border border-emerald-200 p-4 space-y-2">
                     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span class="font-bold uppercase tracking-wider text-slate-700">
-                            Projected Batch Invoice Plan (Target ${{ statement_preview.batch_plan.target_cap|floatformat:"2g" }} / semi-monthly batch)
+                            Projected 2-Batch Invoice Plan (Target ${{ statement_preview.batch_plan.target_cap|floatformat:"2g" }} &middot; &plusmn;5%: ${{ statement_preview.batch_plan.target_low|floatformat:"0g" }}&ndash;${{ statement_preview.batch_plan.target_high|floatformat:"0g" }})
                         </span>
                         <span class="text-slate-500">
-                            Fixed Weekly: {{ statement_preview.batch_plan.fixed_weekly_count }} (${{ statement_preview.batch_plan.fixed_weekly_total_asof|floatformat:"2g" }})
+                            Deferred Next Cycle: {{ statement_preview.batch_plan.deferred_count|default:0 }} (${{ statement_preview.batch_plan.deferred_total|default:0|floatformat:"2g" }})
+                            &middot; Fixed Weekly: {{ statement_preview.batch_plan.fixed_weekly_count }} (${{ statement_preview.batch_plan.fixed_weekly_total_asof|floatformat:"2g" }})
                             &middot; Excluded / Non-QML: {{ statement_preview.batch_plan.excluded_count }}
                         </span>
                     </div>
@@ -106,7 +107,7 @@
                         {% endif %}
                         {% for b in statement_preview.batch_plan.scheduled_batches %}
                             <span class="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-800 font-semibold">
-                                {{ b.name }}: {{ b.count }} (${{ b.total|floatformat:"2g" }}){% if b.late_risk_count %} <span class="text-amber-700">&middot; {{ b.late_risk_count }} late</span>{% endif %}
+                                {{ b.name }}: {{ b.count }} (${{ b.total|floatformat:"2g" }}, {{ b.pct_of_target }}%){% if b.late_risk_count %} <span class="text-amber-700">&middot; {{ b.late_risk_count }} late</span>{% endif %}
                             </span>
                         {% endfor %}
                     </div>

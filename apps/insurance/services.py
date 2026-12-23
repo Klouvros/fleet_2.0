@@ -1092,8 +1092,11 @@ def _compute_wc_summary_uncached(
 
     # Open WC Due, Cancellations & Batch Invoice Board
     from apps.insurance.wc_batches import (
+        BATCH_TOLERANCE_HIGH,
+        BATCH_TOLERANCE_LOW,
         DEFAULT_ELENITSA_WEEKLY_AMOUNT,
         compute_wc_batch_target,
+        is_default_fixed_weekly_policy,
         next_semi_monthly_date,
     )
 
@@ -1127,6 +1130,7 @@ def _compute_wc_summary_uncached(
                 pol_obj is not None
                 and pol_obj.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
             )
+            or is_default_fixed_weekly_policy(item.policy_number, item.insured_name)
         )
         is_excluded = bool(
             item.is_excluded
@@ -1283,10 +1287,15 @@ def _compute_wc_summary_uncached(
 
     asap_batches: list[dict] = []
     scheduled_batches: list[dict] = []
+    deferred_rows: list[dict] = []
     draft_batch_choices: list[dict] = []
 
     for b in draft_batches:
-        if b.batch_type in (WcPaymentBatch.BatchType.ASAP, WcPaymentBatch.BatchType.SCHEDULED):
+        if b.batch_type in (
+            WcPaymentBatch.BatchType.ASAP,
+            WcPaymentBatch.BatchType.SCHEDULED,
+            WcPaymentBatch.BatchType.DEFERRED,
+        ):
             draft_batch_choices.append({"id": b.pk, "name": b.name, "pay_date": b.pay_date})
         b_items = rows_by_batch_id.get(b.pk, [])
         if b.batch_type == WcPaymentBatch.BatchType.ASAP:
@@ -1319,24 +1328,46 @@ def _compute_wc_summary_uncached(
                 )
             )
             if b_items or not q_low:
+                b_total = _q2(sum((e["effective_pay_amount"] for e in b_items), ZERO))
+                b_target = _q2(b.target_amount) if b.target_amount else target_info["effective_target"]
+                b_low = _q2(b_target * BATCH_TOLERANCE_LOW)
+                b_high = _q2(b_target * BATCH_TOLERANCE_HIGH)
+                pct_of_target = (
+                    round(float((b_total / b_target) * Decimal("100")), 1)
+                    if b_target > ZERO
+                    else 100.0
+                )
                 scheduled_batches.append(
                     {
                         "id": b.pk,
                         "name": b.name,
                         "pay_date": b.pay_date,
-                        "target_amount": b.target_amount,
+                        "target_amount": b_target,
                         "items": b_items,
-                        "total": _q2(sum((e["effective_pay_amount"] for e in b_items), ZERO)),
+                        "total": b_total,
+                        "pct_of_target": pct_of_target,
+                        "variance_pct": round(pct_of_target - 100.0, 1),
+                        "within_tolerance": bool(b_low <= b_total <= b_high) if b_target > ZERO else True,
                         "unmatched_count": sum(1 for e in b_items if e["is_unmatched"]),
                         "late_risk_count": sum(1 for e in b_items if e["is_late_risk"]),
                     }
                 )
+        elif b.batch_type == WcPaymentBatch.BatchType.DEFERRED:
+            b_items.sort(
+                key=lambda e: (
+                    e["effective_due_date"] or date(2099, 12, 31),
+                    e["policy_number"],
+                )
+            )
+            deferred_rows.extend(b_items)
 
     batch_board = {
         "target_info": target_info,
         "default_start_pay_date": next_semi_monthly_date(today),
         "asap_batches": asap_batches,
         "scheduled_batches": scheduled_batches,
+        "deferred_items": deferred_rows,
+        "deferred_total": _q2(sum((e["effective_pay_amount"] for e in deferred_rows), ZERO)),
         "unassigned_items": unassigned_rows,
         "fixed_weekly_items": fixed_weekly_rows,
         "fixed_weekly_total_asof": _q2(sum((e["asof_due_amt"] for e in fixed_weekly_rows), ZERO)),

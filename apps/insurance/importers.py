@@ -33,6 +33,7 @@ from apps.insurance.models import (
 from apps.insurance.wc_batches import (
     DEFAULT_ELENITSA_WEEKLY_AMOUNT,
     build_wc_medallion_lookup_maps,
+    is_default_fixed_weekly_policy,
     plan_wc_due_batches,
     rebuild_draft_wc_batches,
     resolve_wc_medallion,
@@ -1045,7 +1046,7 @@ def _import_wc_policy_rows(
             for pno, item in parsed.items():
                 obj = existing.get(pno)
                 if obj is None:
-                    is_elenitsa = "ELENITSA" in item["insured_name"].upper()
+                    is_elenitsa = is_default_fixed_weekly_policy(pno, item["insured_name"])
                     WorkersCompPolicy.objects.create(
                         policy_number=pno,
                         insured_name=item["insured_name"],
@@ -1240,7 +1241,7 @@ def _import_wc_due_rows(
         existing_obj = existing_wc_policies.get(pno)
         if existing_obj is None:
             policies_created += 1
-            is_elenitsa = "ELENITSA" in pdata["insured_name"].upper()
+            is_elenitsa = is_default_fixed_weekly_policy(pno, pdata["insured_name"])
             projected_policies[pno] = WorkersCompPolicy(
                 policy_number=pno,
                 insured_name=pdata["insured_name"],
@@ -1339,7 +1340,7 @@ def _import_wc_due_rows(
             for pno, pdata in latest_policy_by_num.items():
                 obj = existing_wc_policies.get(pno)
                 if obj is None:
-                    is_elenitsa = "ELENITSA" in pdata["insured_name"].upper()
+                    is_elenitsa = is_default_fixed_weekly_policy(pno, pdata["insured_name"])
                     WorkersCompPolicy.objects.create(
                         policy_number=pno,
                         insured_name=pdata["insured_name"],
@@ -1439,6 +1440,8 @@ def _import_wc_due_rows(
         "unmatched_medallions_count": unmatched_medallions,
         "batch_plan": {
             "target_cap": batch_plan["target_cap"],
+            "target_low": batch_plan["target_low"],
+            "target_high": batch_plan["target_high"],
             "asap_count": len(batch_plan["asap_items"]),
             "asap_total": batch_plan["asap_total"],
             "scheduled_batches": [
@@ -1447,10 +1450,14 @@ def _import_wc_due_rows(
                     "pay_date": b["pay_date"],
                     "count": len(b["items"]),
                     "total": b["total"],
+                    "pct_of_target": b["pct_of_target"],
+                    "within_tolerance": b["within_tolerance"],
                     "late_risk_count": b["late_risk_count"],
                 }
                 for b in batch_plan["scheduled_batches"]
             ],
+            "deferred_count": len(batch_plan["deferred_items"]),
+            "deferred_total": batch_plan["deferred_total"],
             "fixed_weekly_count": len(batch_plan["fixed_weekly_items"]),
             "fixed_weekly_total_asof": batch_plan["fixed_weekly_total_asof"],
             "excluded_count": len(batch_plan["excluded_items"]),
@@ -2030,17 +2037,32 @@ def preload_wc_workbook(
         cfg = InsuranceSettings.get_solo()
         with transaction.atomic():
             for pno, item in policies_parsed.items():
-                WorkersCompPolicy.objects.update_or_create(
+                is_elenitsa = is_default_fixed_weekly_policy(pno, item["insured_name"])
+                defaults = {
+                    "insured_name": item["insured_name"],
+                    "pay_plan": item["pay_plan"],
+                    "annual_premium": item["annual_premium"],
+                    "medallion_count_override": item["medallion_count_override"],
+                    "is_active": True,
+                    "updated_by": actor,
+                }
+                obj, created = WorkersCompPolicy.objects.update_or_create(
                     policy_number=pno,
-                    defaults={
-                        "insured_name": item["insured_name"],
-                        "pay_plan": item["pay_plan"],
-                        "annual_premium": item["annual_premium"],
-                        "medallion_count_override": item["medallion_count_override"],
-                        "is_active": True,
-                        "updated_by": actor,
-                    },
+                    defaults=defaults,
                 )
+                if is_elenitsa and (
+                    created
+                    or obj.payment_schedule_mode
+                    == WorkersCompPolicy.PaymentScheduleMode.SEMI_MONTHLY_POOL
+                ):
+                    obj.payment_schedule_mode = (
+                        WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+                    )
+                    if not obj.fixed_payment_amount:
+                        obj.fixed_payment_amount = DEFAULT_ELENITSA_WEEKLY_AMOUNT
+                    obj.save(
+                        update_fields=["payment_schedule_mode", "fixed_payment_amount"]
+                    )
 
             for med, pno in fleet_links.items():
                 lnk, _ = MedallionInsuranceLink.objects.get_or_create(medallion_no=med)

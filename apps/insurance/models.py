@@ -405,6 +405,7 @@ class WcPaymentBatch(models.Model):
     class BatchType(models.TextChoices):
         ASAP = "ASAP", "ASAP / Overdue"
         SCHEDULED = "SCHEDULED", "Scheduled Semi-Monthly"
+        DEFERRED = "DEFERRED", "Deferred / Next Cycle"
         FIXED_WEEKLY = "FIXED_WEEKLY", "Fixed Weekly"
         EXCLUDED = "EXCLUDED", "Excluded / Removed"
 

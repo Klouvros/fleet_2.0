@@ -43,6 +43,15 @@ ZERO = Decimal("0.00")
 TWO_PLACES = Decimal("0.01")
 DEFAULT_FALLBACK_BATCH_TARGET = Decimal("26000.00")
 DEFAULT_ELENITSA_WEEKLY_AMOUNT = Decimal("10000.00")
+BATCH_TOLERANCE_LOW = Decimal("0.95")
+BATCH_TOLERANCE_HIGH = Decimal("1.05")
+
+
+def is_default_fixed_weekly_policy(policy_number: str | None, insured_name: str | None) -> bool:
+    """Identify master policies paid on a separate fixed weekly schedule by default (Elenitsa)."""
+    pol = (policy_number or "").strip().upper()
+    ins = (insured_name or "").strip().upper()
+    return pol == "203WC09583" or "ELENITSA" in ins
 
 _CORP_SUFFIX_RE = re.compile(
     r"\b(?:INC|INCORPORATED|LLC|L\.L\.C|CORP|CORPORATION|CO|LTD|LIMITED)\b\.?",
@@ -228,24 +237,30 @@ def compute_wc_batch_target(
     pool_annual = ZERO
     fixed_weekly_annual = ZERO
     excluded_annual = ZERO
+    total_active_annual = ZERO
     pool_count = 0
     fixed_count = 0
 
     for p in pol_list:
         prem = _q2(p.annual_premium)
+        total_active_annual += prem
         mco = (p.managing_co or "").strip().upper()
         if (
             p.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.EXCLUDED
             or (mco and mco in excluded_cos)
         ):
             excluded_annual += prem
-        elif p.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY:
+        elif (
+            p.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+            or is_default_fixed_weekly_policy(p.policy_number, p.insured_name)
+        ):
             fixed_weekly_annual += prem
             fixed_count += 1
         else:
             pool_annual += prem
             pool_count += 1
 
+    total_active_annual = _q2(total_active_annual)
     pool_annual = _q2(pool_annual)
     fixed_weekly_annual = _q2(fixed_weekly_annual)
     calculated_target = (
@@ -257,9 +272,12 @@ def compute_wc_batch_target(
         else None
     )
     effective_target = override_val or calculated_target
+    target_low = _q2(effective_target * BATCH_TOLERANCE_LOW)
+    target_high = _q2(effective_target * BATCH_TOLERANCE_HIGH)
 
     return {
         "splits": splits,
+        "total_active_annual": total_active_annual,
         "pool_annual": pool_annual,
         "pool_policy_count": pool_count,
         "fixed_weekly_annual": fixed_weekly_annual,
@@ -268,6 +286,8 @@ def compute_wc_batch_target(
         "calculated_target": calculated_target,
         "override_target": override_val,
         "effective_target": effective_target,
+        "target_low": target_low,
+        "target_high": target_high,
         "excluded_managing_cos": sorted(excluded_cos),
     }
 
@@ -294,11 +314,65 @@ def _resolve_item_schedule_bucket(
     if pol is not None:
         if pol.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.EXCLUDED:
             return "EXCLUDED", "Policy marked Excluded / Not QML"
-        if pol.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY:
+        if (
+            pol.payment_schedule_mode == WorkersCompPolicy.PaymentScheduleMode.FIXED_WEEKLY
+            or is_default_fixed_weekly_policy(pol.policy_number, pol.insured_name)
+        ):
             return "FIXED_WEEKLY", ""
-    elif "ELENITSA" in (insured_name or "").upper():
+    elif is_default_fixed_weekly_policy(policy_number, insured_name):
         return "FIXED_WEEKLY", ""
     return "POOL", ""
+
+
+def _pick_batch_prefix(
+    items: list[dict],
+    target: Decimal,
+    *,
+    max_ratio: Decimal = BATCH_TOLERANCE_HIGH,
+) -> int:
+    """
+    Choose the prefix length k (1 <= k <= len(items)) in strict due-date order whose sum
+    is closest to `target` while staying <= `target * max_ratio` (default +5%).
+    If the very first item exceeds `high`, returns 1 so packing never stalls.
+    """
+    if not items:
+        return 0
+    high = _q2(target * max_ratio)
+    running = ZERO
+    best_k = 1
+    best_dist: Decimal | None = None
+
+    for idx, entry in enumerate(items, start=1):
+        amt = _q2(entry.get("pay_amount", entry.get("asof_due_amt", ZERO)))
+        running += amt
+        if idx == 1 and running > high:
+            return 1
+        if running > high:
+            break
+        dist = abs(running - target)
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_k = idx
+    return best_k
+
+
+def _pick_balanced_half_prefix(items: list[dict]) -> int:
+    """Split items into 2 balanced consecutive halves closest to total / 2 (preserving due-date order)."""
+    if len(items) <= 1:
+        return len(items)
+    total = _q2(sum((_q2(e.get("pay_amount", e.get("asof_due_amt", ZERO))) for e in items), ZERO))
+    half = _q2(total / Decimal("2"))
+    running = ZERO
+    best_k = 1
+    best_dist: Decimal | None = None
+    for idx in range(1, len(items)):
+        amt = _q2(items[idx - 1].get("pay_amount", items[idx - 1].get("asof_due_amt", ZERO)))
+        running += amt
+        dist = abs(running - half)
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_k = idx
+    return best_k
 
 
 def plan_wc_due_batches(
@@ -385,38 +459,60 @@ def plan_wc_due_batches(
     )
 
     scheduled_batches: list[dict] = []
+    deferred_items: list[dict] = []
     if pool_items:
-        pay_dates = generate_semi_monthly_pay_dates(first_pay_date, max(24, len(pool_items)))
-        cur_items: list[dict] = []
-        cur_sum = ZERO
-        batch_idx = 0
+        pay_dates = generate_semi_monthly_pay_dates(first_pay_date, 2)
+        low_cap = _q2(target_cap * BATCH_TOLERANCE_LOW)
+        high_cap = _q2(target_cap * BATCH_TOLERANCE_HIGH)
+        total_pool_due = _q2(
+            sum((_q2(e.get("pay_amount", e.get("asof_due_amt", ZERO))) for e in pool_items), ZERO)
+        )
 
-        for entry in pool_items:
-            amt = _q2(entry.get("pay_amount", entry.get("asof_due_amt", ZERO)))
-            if cur_items and (cur_sum + amt) > target_cap:
-                pdate = pay_dates[batch_idx]
-                scheduled_batches.append(
-                    _finalize_scheduled_batch(batch_idx + 1, pdate, target_cap, cur_items)
-                )
-                batch_idx += 1
-                cur_items = []
-                cur_sum = ZERO
-            cur_items.append(entry)
-            cur_sum += amt
-
-        if cur_items:
-            pdate = pay_dates[batch_idx]
+        if total_pool_due <= high_cap:
+            # Fits inside a single batch within +5%
             scheduled_batches.append(
-                _finalize_scheduled_batch(batch_idx + 1, pdate, target_cap, cur_items)
+                _finalize_scheduled_batch(1, pay_dates[0], target_cap, pool_items)
             )
+        elif total_pool_due < (low_cap * Decimal("2")):
+            # Light cycle: split cleanly into 2 equal halves in due-date order
+            k1 = _pick_balanced_half_prefix(pool_items)
+            b1_items = pool_items[:k1]
+            b2_items = pool_items[k1:]
+            scheduled_batches.append(
+                _finalize_scheduled_batch(1, pay_dates[0], target_cap, b1_items)
+            )
+            if b2_items:
+                scheduled_batches.append(
+                    _finalize_scheduled_batch(2, pay_dates[1], target_cap, b2_items)
+                )
+        else:
+            # Standard Hereford cycle: strictly 2 equal batches within ±5% of target_cap,
+            # with remaining later-due items held in Deferred / Next Cycle.
+            k1 = _pick_batch_prefix(pool_items, target_cap)
+            b1_items = pool_items[:k1]
+            rem1 = pool_items[k1:]
+            scheduled_batches.append(
+                _finalize_scheduled_batch(1, pay_dates[0], target_cap, b1_items)
+            )
+            if rem1:
+                k2 = _pick_batch_prefix(rem1, target_cap)
+                b2_items = rem1[:k2]
+                deferred_items = rem1[k2:]
+                scheduled_batches.append(
+                    _finalize_scheduled_batch(2, pay_dates[1], target_cap, b2_items)
+                )
 
     return {
         "target_cap": target_cap,
+        "target_low": _q2(target_cap * BATCH_TOLERANCE_LOW),
+        "target_high": _q2(target_cap * BATCH_TOLERANCE_HIGH),
         "target_info": target_info,
         "first_pay_date": first_pay_date,
         "asap_items": asap_items,
         "asap_total": _q2(sum((_q2(e.get("pay_amount", e["asof_due_amt"])) for e in asap_items), ZERO)),
         "scheduled_batches": scheduled_batches,
+        "deferred_items": deferred_items,
+        "deferred_total": _q2(sum((_q2(e.get("pay_amount", e["asof_due_amt"])) for e in deferred_items), ZERO)),
         "fixed_weekly_items": fixed_weekly_items,
         "fixed_weekly_total_asof": _q2(sum((_q2(e["asof_due_amt"]) for e in fixed_weekly_items), ZERO)),
         "excluded_items": excluded_items,
@@ -437,6 +533,15 @@ def _finalize_scheduled_batch(
         if e.get("effective_due_date") is not None and pay_date > e["effective_due_date"]
     )
     unmatched_count = sum(1 for e in items if not (e.get("medallion_no") or "").strip())
+    low_cap = _q2(target_cap * BATCH_TOLERANCE_LOW)
+    high_cap = _q2(target_cap * BATCH_TOLERANCE_HIGH)
+    pct_of_target = (
+        round(float((total / target_cap) * Decimal("100")), 1)
+        if target_cap > ZERO
+        else 100.0
+    )
+    variance_pct = round(pct_of_target - 100.0, 1)
+    within_tolerance = bool(low_cap <= total <= high_cap) if target_cap > ZERO else True
     return {
         "number": number,
         "name": f"Batch {number} — {pay_date.strftime('%b %d, %Y')}",
@@ -444,6 +549,9 @@ def _finalize_scheduled_batch(
         "target_amount": target_cap,
         "items": items,
         "total": total,
+        "pct_of_target": pct_of_target,
+        "variance_pct": variance_pct,
+        "within_tolerance": within_tolerance,
         "late_risk_count": late_count,
         "unmatched_count": unmatched_count,
     }
@@ -542,6 +650,22 @@ def rebuild_draft_wc_batches(
                 pk__in=[e["ref"].pk for e in sb["items"]]
             ).update(batch=batch_obj, is_excluded=False)
 
+        if plan["deferred_items"]:
+            def_batch = WcPaymentBatch.objects.create(
+                name="Deferred / Next Cycle",
+                batch_type=WcPaymentBatch.BatchType.DEFERRED,
+                pay_date=None,
+                target_amount=None,
+                asof_date=latest_asof,
+                status=WcPaymentBatch.Status.DRAFT,
+                sort_order=800,
+                created_by=actor,
+            )
+            created_batches.append(def_batch)
+            WorkersCompDueItem.objects.filter(
+                pk__in=[e["ref"].pk for e in plan["deferred_items"]]
+            ).update(batch=def_batch, is_excluded=False)
+
         if plan["fixed_weekly_items"]:
             fixed_batch = WcPaymentBatch.objects.create(
                 name="Fixed Weekly Schedule",
@@ -590,6 +714,7 @@ def rebuild_draft_wc_batches(
                     "first_pay_date": plan["first_pay_date"].isoformat(),
                     "asap_count": len(plan["asap_items"]),
                     "scheduled_batch_count": len(plan["scheduled_batches"]),
+                    "deferred_count": len(plan["deferred_items"]),
                     "fixed_weekly_count": len(plan["fixed_weekly_items"]),
                     "excluded_count": len(plan["excluded_items"]),
                 },
@@ -781,7 +906,55 @@ def build_wc_batch_invoice_xlsx(wc_batch_board: dict) -> bytes:
     for idx, w in enumerate([14, 10, 28, 12, 14, 14, 14, 14, 15, 20, 14], start=1):
         ws_fixed.column_dimensions[get_column_letter(idx)].width = w
 
-    # Sheet 3: Excluded / Non-QML
+    # Sheet 3: Deferred — Next Cycle (overflow beyond Batch 1 & Batch 2)
+    ws_def = wb.create_sheet(title="Deferred - Next Cycle")
+    ws_def.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws_def.cell(row=1, column=col_idx)
+        cell.font = bold_font
+        cell.fill = due_hdr_fill if col_idx in (18, 19) else hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_def.freeze_panes = "A2"
+    for r_idx, row in enumerate(wc_batch_board.get("deferred_items", []), start=2):
+        obj: WorkersCompDueItem = row["obj"]
+        due_formula_or_val = (
+            obj.due_date_override
+            if obj.due_date_override is not None
+            else f"=IF(D{r_idx}>TODAY(),D{r_idx}-1,((H{r_idx}/G{r_idx})*-365)+D{r_idx}-15)"
+        )
+        vals = [
+            obj.broker,
+            obj.managing_co,
+            obj.policy_number,
+            obj.eff_date,
+            obj.insured_name,
+            obj.pay_plan,
+            float(obj.pol_annual),
+            float(obj.paid_amt),
+            float(row["effective_pay_amount"]),
+            float(obj.pol_total_due),
+            obj.can_date,
+            obj.can_reason,
+            obj.can_pend,
+            obj.last_inst_due_dt,
+            obj.next_inst_due_dt,
+            obj.asof_date,
+            str(row["medallion_no"] or ""),
+            due_formula_or_val,
+            "Deferred (Next Cycle)",
+        ]
+        for c_idx, val in enumerate(vals, start=1):
+            cell = ws_def.cell(row=r_idx, column=c_idx, value=val)
+            if c_idx in (4, 11, 14, 15, 16, 18):
+                cell.number_format = "M/D/YYYY"
+            elif c_idx in (7, 8, 9, 10):
+                cell.number_format = "#,##0.00"
+            elif c_idx == 17:
+                cell.number_format = "@"
+    for idx, width in enumerate(col_widths, start=1):
+        ws_def.column_dimensions[get_column_letter(idx)].width = width
+
+    # Sheet 4: Excluded / Non-QML
     ws_ex = wb.create_sheet(title="Excluded & Non-QML")
     ex_headers = [
         "POLICY",

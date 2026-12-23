@@ -723,8 +723,9 @@ def wc_batches_rebuild(request):
     plan = res["plan"]
     messages.success(
         request,
-        f"Rebuilt WC payment batches (target ${plan['target_cap']:,.2f}): "
+        f"Rebuilt WC payment batches (target ${plan['target_cap']:,.2f}, ±5%: ${plan['target_low']:,.0f}–${plan['target_high']:,.0f}): "
         f"{len(plan['asap_items'])} ASAP, {len(plan['scheduled_batches'])} semi-monthly batch(es), "
+        f"{len(plan['deferred_items'])} deferred to next cycle, "
         f"{len(plan['fixed_weekly_items'])} fixed weekly, {len(plan['excluded_items'])} excluded.",
     )
     return redirect(reverse("insurance:finance_dashboard") + "?tab=wc&sub=due")
