@@ -1259,12 +1259,17 @@ def promote_due_scheduled_sms_jobs(job_id: int | None = None) -> int:
 
 def process_sms_queue(job_id: int | None = None, sleep_fn=time.sleep) -> dict:
     """
-    Promote due SCHEDULED jobs (with optional send-time audience refresh), then drain
+    Promote due SCHEDULED jobs (with optional send-time audience refresh), enqueue due
+    MonthlyOutreachRule SMS rules (when draining the global queue), then drain
     QUEUED or interrupted RUNNING SmsBatchJob rows oldest-first using atomic
     select_for_update(skip_locked=True) claiming (PENDING -> SENDING), 24h duplicate
     guard, GSM-7 sanitization, and hard per-job / daily segment caps.
     """
     promote_due_scheduled_sms_jobs(job_id=job_id)
+    if job_id is None:
+        from apps.sms.monthly_services import enqueue_due_monthly_sms_rules
+
+        enqueue_due_monthly_sms_rules()
 
     config = JustCallSettings.get_solo()
     max_per_job = int(config.max_segments_per_job or 1200)

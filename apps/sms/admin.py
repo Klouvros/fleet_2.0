@@ -2,6 +2,8 @@ from django.contrib import admin
 
 from apps.sms.models import (
     JustCallSettings,
+    MonthlyOutreachRule,
+    OutreachContact,
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
@@ -72,3 +74,26 @@ class SmsMessageLogAdmin(admin.ModelAdmin):
 class SmsMediaAssetAdmin(admin.ModelAdmin):
     list_display = ("token", "original_filename", "content_type", "size_bytes", "uploaded_by", "created_at")
     search_fields = ("original_filename", "token")
+
+
+@admin.register(OutreachContact)
+class OutreachContactAdmin(admin.ModelAdmin):
+    list_display = ("name", "role_label", "phone", "email", "is_active", "updated_at")
+    list_filter = ("is_active", "role_label")
+    search_fields = ("name", "phone", "email", "role_label")
+
+
+@admin.register(MonthlyOutreachRule)
+class MonthlyOutreachRuleAdmin(admin.ModelAdmin):
+    list_display = (
+        "title",
+        "channel",
+        "days_display",
+        "trigger_time",
+        "is_active",
+        "last_sms_run_at",
+        "last_email_run_at",
+    )
+    list_filter = ("channel", "is_active")
+    search_fields = ("title", "sms_body", "email_subject", "email_body")
+    filter_horizontal = ("extra_contacts",)

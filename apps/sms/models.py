@@ -820,3 +820,203 @@ class EmailRecipientLog(models.Model):
 
     def __str__(self) -> str:
         return f"Email #{self.campaign_id} -> {self.email_address or self.driver_hack} ({self.status})"
+
+
+def _ordinal_day(day: int) -> str:
+    if 11 <= (day % 100) <= 13:
+        return f"{day}th"
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def normalize_days_of_month(raw_days) -> list[int]:
+    """Normalize an iterable of day-of-month values into sorted unique ints in 1..31."""
+    if not raw_days:
+        return []
+    out: set[int] = set()
+    for val in raw_days:
+        try:
+            d = int(val)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= d <= 31:
+            out.add(d)
+    return sorted(out)
+
+
+class OutreachContact(models.Model):
+    """Reusable non-driver outreach contact (bosses, owners, office staff) for monthly rules."""
+
+    name = models.CharField(max_length=120)
+    role_label = models.CharField(max_length=80, blank=True, default="Management")
+    phone = models.CharField(max_length=25, blank=True, default="")
+    email = models.EmailField(blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["name", "id"]
+        verbose_name = "Outreach Contact"
+        verbose_name_plural = "Outreach Contacts"
+
+    def save(self, *args, **kwargs):
+        self.name = (self.name or "").strip()[:120]
+        self.role_label = (self.role_label or "").strip()[:80] or "Management"
+        self.phone = (self.phone or "").strip()[:25]
+        self.email = (self.email or "").strip().lower()[:254]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        parts = [self.name]
+        if self.phone:
+            parts.append(self.phone)
+        if self.email:
+            parts.append(self.email)
+        return " · ".join(parts)
+
+
+class MonthlyOutreachRule(models.Model):
+    """Recurring day(s)-of-month + Eastern Time outreach rule for SMS and/or Email."""
+
+    class Channel(models.TextChoices):
+        SMS = "SMS", "SMS Only"
+        EMAIL = "EMAIL", "Email Only"
+        BOTH = "BOTH", "SMS & Email"
+
+    title = models.CharField(max_length=120)
+    channel = models.CharField(
+        max_length=10,
+        choices=Channel.choices,
+        default=Channel.SMS,
+        db_index=True,
+    )
+    days_of_month = models.JSONField(default=list)
+    trigger_time = models.TimeField()
+    audience_spec = models.JSONField(default=dict, blank=True)
+    extra_contacts = models.ManyToManyField(
+        OutreachContact,
+        blank=True,
+        related_name="monthly_rules",
+    )
+    dedupe_by_phone = models.BooleanField(default=True)
+    sms_body = models.TextField(blank=True, default="")
+    media_urls = models.TextField(blank=True, default="")
+    email_subject = models.CharField(max_length=255, blank=True, default="")
+    email_body = models.TextField(blank=True, default="")
+    inline_image = models.FileField(
+        upload_to="email_inline/%Y/%m/",
+        null=True,
+        blank=True,
+    )
+    inline_image_position = models.CharField(
+        max_length=16,
+        choices=InlineImagePosition.choices,
+        default=InlineImagePosition.BOTTOM,
+    )
+    inline_image_alt = models.CharField(max_length=160, blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    last_sms_triggered_date = models.DateField(null=True, blank=True)
+    last_sms_run_at = models.DateTimeField(null=True, blank=True)
+    last_sms_job = models.ForeignKey(
+        SmsBatchJob,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    last_email_triggered_date = models.DateField(null=True, blank=True)
+    last_email_run_at = models.DateTimeField(null=True, blank=True)
+    last_email_campaign = models.ForeignKey(
+        EmailCampaign,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["title", "id"]
+        verbose_name = "Monthly Outreach Rule"
+        verbose_name_plural = "Monthly Outreach Rules"
+
+    def save(self, *args, **kwargs):
+        self.title = (self.title or "").strip()[:120]
+        self.days_of_month = normalize_days_of_month(self.days_of_month)
+        self.sms_body = (self.sms_body or "").strip()[:MAX_SMS_LENGTH]
+        self.email_subject = (self.email_subject or "").strip()[:255]
+        self.email_body = (self.email_body or "").strip()
+        super().save(*args, **kwargs)
+
+    @property
+    def uses_sms(self) -> bool:
+        return self.channel in (self.Channel.SMS, self.Channel.BOTH)
+
+    @property
+    def uses_email(self) -> bool:
+        return self.channel in (self.Channel.EMAIL, self.Channel.BOTH)
+
+    @property
+    def media_url_list(self) -> list[str]:
+        return _split_media_urls(self.media_urls)
+
+    @property
+    def has_inline_image(self) -> bool:
+        return bool(self.inline_image and self.inline_image.name)
+
+    @property
+    def normalized_days(self) -> list[int]:
+        return normalize_days_of_month(self.days_of_month)
+
+    @property
+    def days_display(self) -> str:
+        days = self.normalized_days
+        if not days:
+            return "No days selected"
+        return ", ".join(_ordinal_day(d) for d in days)
+
+    @property
+    def trigger_time_display(self) -> str:
+        if not self.trigger_time:
+            return ""
+        h = self.trigger_time.hour
+        suffix = "AM" if h < 12 else "PM"
+        h12 = h % 12 or 12
+        return f"{h12}:{self.trigger_time.minute:02d} {suffix} ET"
+
+    @property
+    def schedule_display(self) -> str:
+        return f"{self.days_display} at {self.trigger_time_display}"
+
+    def __str__(self) -> str:
+        return f"{self.title} ({self.get_channel_display()} · {self.schedule_display})"

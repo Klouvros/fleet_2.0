@@ -1,0 +1,634 @@
+<!-- ==================== MONTHLY SCHEDULED OUTREACH (SMS & EMAIL) ==================== -->
+<div id="monthly-outreach" class="space-y-5 pt-2">
+    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="text-base font-semibold text-slate-900">Monthly Scheduled Outreach (SMS &amp; Email)</h2>
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        Day(s) of Month &amp; Time (ET)
+                    </span>
+                </div>
+                <p class="text-xs text-slate-500">
+                    Each active rule automatically queues at its configured day(s) and Eastern Time (<code>America/New_York</code>) independent of the daily inspection toggle.
+                    Days <strong>29–31</strong> automatically clamp to the last day of shorter months. Include saved <strong>Boss / Extra Contacts</strong> alongside any live fleet segment.
+                </p>
+            </div>
+            <a href="#outreach-contacts"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                Manage Boss / Extra Contacts ({{ outreach_contacts|length }})
+            </a>
+        </div>
+    </div>
+
+    <!-- HTMX Dry-Run Preview Slot for Monthly Outreach -->
+    <div id="monthly-outreach-preview-slot"></div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {% if can_write %}
+            <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-sm font-semibold text-slate-900">
+                        {% if editing_monthly_rule %}Edit Monthly Outreach Rule{% else %}New Monthly Outreach Rule{% endif %}
+                    </h3>
+                    {% if editing_monthly_rule %}
+                        <a href="{% url 'sms:dashboard' %}?tab=automations#monthly-outreach"
+                           class="text-xs font-semibold text-slate-500 hover:text-slate-900">Cancel Edit</a>
+                    {% endif %}
+                </div>
+
+                <form method="post"
+                      action="{% if editing_monthly_rule %}{% url 'sms:monthly_rule_edit' editing_monthly_rule.pk %}{% else %}{% url 'sms:monthly_rule_create' %}{% endif %}"
+                      enctype="multipart/form-data"
+                      id="monthly-outreach-form"
+                      class="space-y-3.5">
+                    {% csrf_token %}
+
+                    <div>
+                        <label for="id_monthly_title" class="block text-xs font-semibold text-slate-700 mb-1">Rule Title</label>
+                        <input type="text" name="title" id="id_monthly_title" required maxlength="120"
+                               value="{{ editing_monthly_rule.title|default:'' }}"
+                               placeholder="e.g. Monthly Rent & Lease Reminder"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label for="id_monthly_channel" class="block text-xs font-semibold text-slate-700 mb-1">Channel</label>
+                            <select name="channel" id="id_monthly_channel"
+                                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900">
+                                {% for val, label in monthly_channel_choices %}
+                                    <option value="{{ val }}" {% if editing_monthly_rule and editing_monthly_rule.channel == val %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="id_monthly_time" class="block text-xs font-semibold text-slate-700 mb-1">Trigger Time (ET)</label>
+                            <input type="time" name="trigger_time" id="id_monthly_time" required
+                                   value="{{ editing_monthly_time_str|default:'09:00' }}"
+                                   class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono text-slate-900">
+                        </div>
+                    </div>
+
+                    <!-- Multi-Day Selector (1-31) -->
+                    <div class="space-y-1.5">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <label class="text-xs font-semibold text-slate-700">Day(s) of the Month (1–31)</label>
+                            <div class="flex flex-wrap items-center gap-1">
+                                <button type="button" data-monthly-preset="1" class="monthly-day-preset px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-[10px] font-semibold text-slate-700 hover:bg-slate-200">1st</button>
+                                <button type="button" data-monthly-preset="1,15" class="monthly-day-preset px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-[10px] font-semibold text-slate-700 hover:bg-slate-200">1st &amp; 15th</button>
+                                <button type="button" data-monthly-preset="31" class="monthly-day-preset px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-[10px] font-semibold text-slate-700 hover:bg-slate-200">Last (31st)</button>
+                                <button type="button" data-monthly-preset="" class="monthly-day-preset px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-semibold text-slate-500 hover:bg-slate-100">Clear</button>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-7 gap-1 p-2 rounded-lg border border-slate-200 bg-slate-50/70">
+                            {% for d in day_numbers_1_to_31 %}
+                                <label class="cursor-pointer">
+                                    <input type="checkbox" name="days_of_month" value="{{ d }}"
+                                           class="peer sr-only monthly-day-checkbox"
+                                           {% if editing_monthly_rule %}{% if d in editing_monthly_days %}checked{% endif %}{% elif d == 1 %}checked{% endif %}>
+                                    <span class="block text-center py-1 rounded text-[11px] font-mono font-semibold border border-slate-200 bg-white text-slate-700 peer-checked:bg-slate-900 peer-checked:text-white peer-checked:border-slate-900 hover:border-slate-400 transition">
+                                        {{ d }}
+                                    </span>
+                                </label>
+                            {% endfor %}
+                        </div>
+                        <p class="text-[11px] text-slate-500">Select one or more days. Days 29–31 fire on the last day of shorter months (e.g., Feb 28/29).</p>
+                    </div>
+
+                    <!-- Audience Targeting -->
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
+                        <div>
+                            <label for="id_monthly_aud_mode" class="block text-xs font-semibold text-slate-700 mb-1">Fleet Audience (Resolved Live at Send Time)</label>
+                            <select name="audience_mode" id="id_monthly_aud_mode"
+                                    class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+                                {% for val, label in monthly_audience_mode_choices %}
+                                    <option value="{{ val }}"
+                                            {% if editing_monthly_rule %}{% if editing_monthly_aud_mode == val %}selected{% endif %}{% elif val == 'entire_fleet' %}selected{% endif %}>
+                                        {{ label }}
+                                    </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+
+                        <div id="monthly-aud-lease-wrap" class="hidden space-y-1">
+                            <span class="block text-[11px] font-semibold text-slate-600">Lease Types</span>
+                            <div class="flex flex-wrap gap-2">
+                                {% for lt in lease_type_choices %}
+                                    <label class="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer">
+                                        <input type="checkbox" name="audience_lease_types" value="{{ lt }}"
+                                               {% if editing_monthly_rule and lt in editing_monthly_aud_lease_types %}checked{% endif %}
+                                               class="h-3.5 w-3.5 rounded border-slate-300 text-slate-900">
+                                        <span class="font-mono font-semibold">{{ lt }}</span>
+                                    </label>
+                                {% endfor %}
+                            </div>
+                        </div>
+
+                        <div id="monthly-aud-tokens-wrap" class="hidden space-y-1">
+                            <label for="id_monthly_aud_tokens" class="block text-[11px] font-semibold text-slate-600">Medallions or Driver Hacks (comma or space separated)</label>
+                            <textarea name="audience_tokens" id="id_monthly_aud_tokens" rows="2"
+                                      placeholder="e.g. 8C01, 4N22"
+                                      class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900">{{ editing_monthly_aud_tokens|default:'' }}</textarea>
+                        </div>
+
+                        <div id="monthly-aud-role-wrap" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                            <div>
+                                <label for="id_monthly_aud_role" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Driver Role</label>
+                                <select name="audience_role" id="id_monthly_aud_role"
+                                        class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900">
+                                    {% for val, label in monthly_audience_role_choices %}
+                                        <option value="{{ val }}" {% if editing_monthly_rule and editing_monthly_aud_role == val %}selected{% endif %}>{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <label class="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer pt-4">
+                                <input type="checkbox" name="audience_unpaid_only"
+                                       {% if editing_monthly_rule and editing_monthly_aud_unpaid_only %}checked{% endif %}
+                                       class="h-3.5 w-3.5 rounded border-slate-300 text-slate-900">
+                                <span>Unpaid Balance Only</span>
+                            </label>
+                        </div>
+
+                        <!-- Reusable Bosses / Extra Contacts Picker -->
+                        <div class="pt-2 border-t border-slate-200 space-y-1.5">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="text-xs font-semibold text-slate-700">Include Boss / Extra Contacts</span>
+                                {% if outreach_contacts %}
+                                    <div class="flex items-center gap-1.5">
+                                        <button type="button" id="monthly-extras-select-all" class="text-[11px] font-semibold text-indigo-700 hover:underline">All</button>
+                                        <span class="text-slate-300">·</span>
+                                        <button type="button" id="monthly-extras-select-none" class="text-[11px] font-semibold text-slate-500 hover:underline">None</button>
+                                    </div>
+                                {% endif %}
+                            </div>
+                            {% if outreach_contacts %}
+                                <div class="max-h-36 overflow-y-auto space-y-1 pr-1">
+                                    {% for c in outreach_contacts %}
+                                        <label class="flex items-start gap-2 p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 cursor-pointer text-xs">
+                                            <input type="checkbox" name="extra_contact_ids" value="{{ c.pk }}"
+                                                   class="monthly-extra-checkbox mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+                                                   {% if editing_monthly_rule and c.pk in editing_monthly_extra_ids %}checked{% endif %}>
+                                            <span class="min-w-0 flex-1">
+                                                <span class="font-semibold text-slate-900">{{ c.name }}</span>
+                                                <span class="text-[10px] text-purple-700 font-semibold ml-1">({{ c.role_label }})</span>
+                                                {% if not c.is_active %}
+                                                    <span class="text-[10px] text-amber-700 font-semibold ml-1">[Paused]</span>
+                                                {% endif %}
+                                                <span class="block text-[11px] font-mono text-slate-500 truncate">
+                                                    {% if c.phone %}{{ c.phone }}{% endif %}{% if c.phone and c.email %} · {% endif %}{% if c.email %}{{ c.email }}{% endif %}
+                                                </span>
+                                            </span>
+                                        </label>
+                                    {% endfor %}
+                                </div>
+                            {% else %}
+                                <p class="text-[11px] text-slate-500">
+                                    No saved extra contacts yet. Add boss numbers/emails in the
+                                    <a href="#outreach-contacts" class="font-semibold text-indigo-700 underline">Boss / Extra Contacts</a>
+                                    panel below.
+                                </p>
+                            {% endif %}
+                        </div>
+
+                        <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                            <input type="checkbox" name="dedupe_by_phone"
+                                   {% if not editing_monthly_rule or editing_monthly_rule.dedupe_by_phone %}checked{% endif %}
+                                   class="h-3.5 w-3.5 rounded border-slate-300 text-slate-900">
+                            <span>Deduplicate by phone (recommended — prevents double-texting bosses also on a medallion)</span>
+                        </label>
+                    </div>
+
+                    <!-- SMS Content Section -->
+                    <div id="monthly-sms-fields" class="space-y-2.5 rounded-xl border border-blue-200/80 bg-blue-50/30 p-3">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-semibold text-blue-900">SMS Message Content</span>
+                            <span id="monthly-sms-counter" class="text-[11px] font-mono text-slate-500">0 / {{ max_sms_length }} chars</span>
+                        </div>
+                        <div class="flex flex-wrap gap-1">
+                            {% for tag in merge_tags %}
+                                <button type="button"
+                                        data-insert-tag="{{ tag }}"
+                                        data-target-textarea="id_monthly_sms_body"
+                                        class="sms-tag-btn px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-mono font-semibold text-slate-700 hover:bg-slate-100">
+                                    {{ tag }}
+                                </button>
+                            {% endfor %}
+                        </div>
+                        <textarea name="sms_body" id="id_monthly_sms_body" rows="3" maxlength="{{ max_sms_length }}"
+                                  data-sms-counter-target="monthly-sms-counter"
+                                  placeholder="Monthly outreach text message..."
+                                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900">{{ editing_monthly_rule.sms_body|default:'' }}</textarea>
+
+                        <div class="space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <label for="id_monthly_media_files" class="text-[11px] font-semibold text-slate-700">Optional MMS Picture(s)</label>
+                                <span id="monthly-media-size" class="text-[11px] font-mono text-slate-500"></span>
+                            </div>
+                            <input type="file" name="media_files" id="id_monthly_media_files"
+                                   accept="image/jpeg,image/png,image/gif" multiple
+                                   data-mms-preview="monthly-media-preview"
+                                   data-mms-size="monthly-media-size"
+                                   data-mms-error="monthly-media-error"
+                                   class="sms-mms-file-input block w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700">
+                            <input type="text" name="media_urls"
+                                   value="{{ editing_monthly_rule.media_urls|default:'' }}"
+                                   placeholder="Optional https:// image URL(s), comma-separated"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-800">
+                            <div id="monthly-media-error" class="hidden text-xs font-semibold text-red-600"></div>
+                            <div id="monthly-media-preview" class="flex flex-wrap gap-2 empty:hidden"></div>
+                        </div>
+                    </div>
+
+                    <!-- Email Content Section -->
+                    <div id="monthly-email-fields" class="hidden space-y-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/30 p-3">
+                        <span class="block text-xs font-semibold text-indigo-900">Driver Email Content ({{ driver_email_config.effective_from_email }})</span>
+                        <div>
+                            <label for="id_monthly_email_subject" class="block text-[11px] font-semibold text-slate-700 mb-1">Email Subject</label>
+                            <input type="text" name="email_subject" id="id_monthly_email_subject" maxlength="255"
+                                   value="{{ editing_monthly_rule.email_subject|default:'' }}"
+                                   placeholder="e.g. Monthly Fleet Reminder"
+                                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                        </div>
+                        <div class="flex flex-wrap gap-1">
+                            {% for tag in merge_tags %}
+                                <button type="button"
+                                        data-insert-tag="{{ tag }}"
+                                        data-target-textarea="id_monthly_email_body"
+                                        class="sms-tag-btn px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-mono font-semibold text-slate-700 hover:bg-slate-100">
+                                    {{ tag }}
+                                </button>
+                            {% endfor %}
+                            <button type="button"
+                                    data-insert-tag="{image}"
+                                    data-target-textarea="id_monthly_email_body"
+                                    class="sms-tag-btn px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-[10px] font-mono font-semibold text-indigo-700 hover:bg-indigo-100">
+                                {image}
+                            </button>
+                        </div>
+                        <textarea name="email_body" id="id_monthly_email_body" rows="4"
+                                  placeholder="Monthly outreach email body..."
+                                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900">{{ editing_monthly_rule.email_body|default:'' }}</textarea>
+
+                        <div class="space-y-1.5">
+                            <label for="id_monthly_inline_image" class="block text-[11px] font-semibold text-slate-700">Optional Inline Email Image (JPG/PNG/GIF/WEBP, max 5 MB)</label>
+                            <input type="file" name="inline_image" id="id_monthly_inline_image"
+                                   accept="image/jpeg,image/png,image/gif,image/webp"
+                                   class="block w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-xs file:font-semibold file:text-slate-700">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <select name="inline_image_position"
+                                        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900">
+                                    {% for val, label in inline_image_positions %}
+                                        <option value="{{ val }}" {% if editing_monthly_rule and editing_monthly_rule.inline_image_position == val %}selected{% endif %}>{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                                <input type="text" name="inline_image_alt" maxlength="160"
+                                       value="{{ editing_monthly_rule.inline_image_alt|default:'' }}"
+                                       placeholder="Optional image alt text"
+                                       class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900">
+                            </div>
+                            {% if editing_monthly_rule and editing_monthly_rule.has_inline_image %}
+                                <div class="flex items-center justify-between gap-2 pt-1">
+                                    <a href="{% url 'sms:email_inline_image' 'monthly_rule' editing_monthly_rule.pk %}"
+                                       target="_blank" rel="noopener"
+                                       class="text-xs font-semibold text-indigo-700 underline">View current image</a>
+                                    <label class="inline-flex items-center gap-1.5 text-xs text-red-700 cursor-pointer">
+                                        <input type="checkbox" name="remove_inline_image" class="h-3.5 w-3.5 rounded border-red-300">
+                                        <span>Remove current image</span>
+                                    </label>
+                                </div>
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    <label class="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                        <input type="checkbox" name="is_active"
+                               {% if not editing_monthly_rule or editing_monthly_rule.is_active %}checked{% endif %}
+                               class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                        <span>Rule is active (triggers automatically on schedule)</span>
+                    </label>
+
+                    <button type="submit"
+                            class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                        {% if editing_monthly_rule %}Save Monthly Rule{% else %}Create Monthly Rule{% endif %}
+                    </button>
+                </form>
+            </div>
+        {% endif %}
+
+        <!-- Monthly Outreach Rules List -->
+        <div class="{% if can_write %}lg:col-span-7{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70">
+                <h3 class="text-sm font-semibold text-slate-900">Monthly Outreach Rules ({{ monthly_rules|length }})</h3>
+            </div>
+            {% if monthly_rules %}
+                <div class="divide-y divide-slate-200">
+                    {% for mrule in monthly_rules %}
+                        <div class="p-4 flex flex-col gap-3">
+                            <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                                <div class="space-y-1.5 min-w-0">
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="text-sm font-semibold text-slate-900">{{ mrule.title }}</span>
+                                        {% if mrule.channel == "SMS" %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">SMS Only</span>
+                                        {% elif mrule.channel == "EMAIL" %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Email Only</span>
+                                        {% else %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-50 text-purple-700 border border-purple-200">SMS &amp; Email</span>
+                                        {% endif %}
+                                        {% if mrule.is_active %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Active</span>
+                                        {% else %}
+                                            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">Paused</span>
+                                        {% endif %}
+                                        {% if mrule.media_url_list %}
+                                            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">MMS ({{ mrule.media_url_list|length }})</span>
+                                        {% endif %}
+                                        {% if mrule.has_inline_image %}
+                                            <a href="{% url 'sms:email_inline_image' 'monthly_rule' mrule.pk %}" target="_blank" rel="noopener"
+                                               class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100">Inline Img</a>
+                                        {% endif %}
+                                    </div>
+
+                                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                                        <span><strong>Schedule:</strong> <span class="font-mono text-slate-900">{{ mrule.schedule_display }}</span></span>
+                                        {% if mrule.next_run_et %}
+                                            <span class="text-emerald-700 font-semibold">Next: {{ mrule.next_run_et|date:"M j, Y g:i A T" }}</span>
+                                        {% endif %}
+                                    </div>
+
+                                    <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                                        <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">{{ mrule.audience_summary }}</span>
+                                        {% if mrule.extra_contacts_list %}
+                                            <span class="px-2 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 font-semibold">
+                                                +{{ mrule.extra_contacts_list|length }} Boss/Extra:
+                                                {% for ec in mrule.extra_contacts_list|slice:":4" %}{{ ec.name }}{% if not forloop.last %}, {% endif %}{% endfor %}{% if mrule.extra_contacts_list|length > 4 %} +{{ mrule.extra_contacts_list|length|add:"-4" }}{% endif %}
+                                            </span>
+                                        {% endif %}
+                                    </div>
+
+                                    {% if mrule.uses_sms and mrule.sms_body %}
+                                        <p class="text-xs text-slate-700 whitespace-pre-wrap"><strong class="text-blue-800">SMS:</strong> {{ mrule.sms_body }}</p>
+                                    {% endif %}
+                                    {% if mrule.uses_email and mrule.email_subject %}
+                                        <p class="text-xs text-slate-700"><strong class="text-indigo-800">Email:</strong> {{ mrule.email_subject }} — <span class="text-slate-500">{{ mrule.email_body|truncatechars:120 }}</span></p>
+                                    {% endif %}
+
+                                    {% if mrule.last_sms_run_at or mrule.last_email_run_at %}
+                                        <div class="text-[11px] text-slate-400 flex flex-wrap gap-3">
+                                            {% if mrule.last_sms_run_at %}
+                                                <span>Last SMS: {{ mrule.last_sms_run_at|date:"M j, Y g:i A T" }}{% if mrule.last_sms_job_id %} (Batch #{{ mrule.last_sms_job_id }}){% endif %}</span>
+                                            {% endif %}
+                                            {% if mrule.last_email_run_at %}
+                                                <span>Last Email: {{ mrule.last_email_run_at|date:"M j, Y g:i A T" }}{% if mrule.last_email_campaign_id %} (Campaign #{{ mrule.last_email_campaign_id }}){% endif %}</span>
+                                            {% endif %}
+                                        </div>
+                                    {% endif %}
+                                </div>
+
+                                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    <button type="button"
+                                            hx-get="{% url 'sms:monthly_rule_preview' mrule.pk %}"
+                                            hx-target="#monthly-outreach-preview-slot"
+                                            hx-swap="innerHTML"
+                                            class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                        Preview
+                                    </button>
+                                    {% if can_write %}
+                                        <form method="post" action="{% url 'sms:monthly_rule_run' mrule.pk %}"
+                                              onsubmit="return confirm('Queue \'{{ mrule.title|escapejs }}\' right now for all matching fleet + extra contacts?');">
+                                            {% csrf_token %}
+                                            <button type="submit"
+                                                    class="px-2.5 py-1 rounded bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                                                Run Now
+                                            </button>
+                                        </form>
+                                        <form method="post" action="{% url 'sms:monthly_rule_toggle' mrule.pk %}">
+                                            {% csrf_token %}
+                                            <button type="submit"
+                                                    class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                                {% if mrule.is_active %}Pause{% else %}Activate{% endif %}
+                                            </button>
+                                        </form>
+                                        <a href="{% url 'sms:dashboard' %}?tab=automations&edit_monthly={{ mrule.pk }}#monthly-outreach"
+                                           class="px-2.5 py-1 rounded border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                            Edit
+                                        </a>
+                                        <form method="post" action="{% url 'sms:monthly_rule_delete' mrule.pk %}"
+                                              onsubmit="return confirm('Delete monthly outreach rule \'{{ mrule.title|escapejs }}\'?');">
+                                            {% csrf_token %}
+                                            <button type="submit"
+                                                    class="px-2.5 py-1 rounded border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100">
+                                                Delete
+                                            </button>
+                                        </form>
+                                    {% endif %}
+                                </div>
+                            </div>
+                        </div>
+                    {% endfor %}
+                </div>
+            {% else %}
+                <div class="px-5 py-8 text-center text-sm text-slate-500">
+                    No monthly outreach rules configured yet. Create one on the left to schedule recurring day-of-month SMS or Email blasts.
+                </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- ==================== REUSABLE BOSS / EXTRA CONTACTS DIRECTORY ==================== -->
+<div id="outreach-contacts" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start pt-2">
+    {% if can_write %}
+        <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3.5">
+            <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-slate-900">
+                    {% if editing_contact %}Edit Extra Contact{% else %}Add Boss / Extra Contact{% endif %}
+                </h3>
+                {% if editing_contact %}
+                    <a href="{% url 'sms:dashboard' %}?tab=automations#outreach-contacts"
+                       class="text-xs font-semibold text-slate-500 hover:text-slate-900">Cancel Edit</a>
+                {% endif %}
+            </div>
+            <p class="text-[11px] text-slate-500">
+                Save numbers and emails of bosses, owners, or staff not in Bekman's active drivers so they can be checked on any monthly outreach rule.
+            </p>
+            <form method="post"
+                  action="{% if editing_contact %}{% url 'sms:outreach_contact_edit' editing_contact.pk %}{% else %}{% url 'sms:outreach_contact_create' %}{% endif %}"
+                  class="space-y-3">
+                {% csrf_token %}
+                <div>
+                    <label for="id_contact_name" class="block text-xs font-semibold text-slate-700 mb-1">Full Name</label>
+                    <input type="text" name="name" id="id_contact_name" required maxlength="120"
+                           value="{{ editing_contact.name|default:'' }}"
+                           placeholder="e.g. Kosta Louvaris"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900">
+                </div>
+                <div>
+                    <label for="id_contact_role" class="block text-xs font-semibold text-slate-700 mb-1">Role / Label</label>
+                    <input type="text" name="role_label" id="id_contact_role" maxlength="80"
+                           value="{{ editing_contact.role_label|default:'Management' }}"
+                           placeholder="e.g. Boss, Owner, Office"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900">
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                        <label for="id_contact_phone" class="block text-xs font-semibold text-slate-700 mb-1">Phone (SMS)</label>
+                        <input type="text" name="phone" id="id_contact_phone" maxlength="25"
+                               value="{{ editing_contact.phone|default:'' }}"
+                               placeholder="718-555-1234"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900">
+                    </div>
+                    <div>
+                        <label for="id_contact_email" class="block text-xs font-semibold text-slate-700 mb-1">Email</label>
+                        <input type="email" name="email" id="id_contact_email" maxlength="254"
+                               value="{{ editing_contact.email|default:'' }}"
+                               placeholder="boss@qmltaxi.com"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900">
+                    </div>
+                </div>
+                <label class="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                    <input type="checkbox" name="is_active"
+                           {% if not editing_contact or editing_contact.is_active %}checked{% endif %}
+                           class="h-4 w-4 rounded border-slate-300 text-slate-900">
+                    <span>Contact is active</span>
+                </label>
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    {% if editing_contact %}Save Contact{% else %}Add Contact{% endif %}
+                </button>
+            </form>
+        </div>
+    {% endif %}
+
+    <div class="{% if can_write %}lg:col-span-8{% else %}lg:col-span-12{% endif %} bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+            <div>
+                <h3 class="text-sm font-semibold text-slate-900">Saved Boss / Extra Contacts ({{ outreach_contacts|length }})</h3>
+                <p class="text-[11px] text-slate-500">Editing a phone or email here automatically updates every monthly outreach rule linked to that contact.</p>
+            </div>
+        </div>
+        {% if outreach_contacts %}
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px]">
+                        <tr>
+                            <th class="px-4 py-2.5 text-left font-semibold">Name &amp; Role</th>
+                            <th class="px-4 py-2.5 text-left font-semibold">Phone</th>
+                            <th class="px-4 py-2.5 text-left font-semibold">Email</th>
+                            <th class="px-4 py-2.5 text-left font-semibold">Status</th>
+                            {% if can_write %}
+                                <th class="px-4 py-2.5 text-right font-semibold">Actions</th>
+                            {% endif %}
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for c in outreach_contacts %}
+                            <tr class="hover:bg-slate-50">
+                                <td class="px-4 py-2.5 whitespace-nowrap">
+                                    <span class="font-semibold text-slate-900">{{ c.name }}</span>
+                                    <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-50 text-purple-700 border border-purple-200">{{ c.role_label }}</span>
+                                </td>
+                                <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ c.phone|default:"—" }}</td>
+                                <td class="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">{{ c.email|default:"—" }}</td>
+                                <td class="px-4 py-2.5 whitespace-nowrap">
+                                    {% if c.is_active %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Active</span>
+                                    {% else %}
+                                        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">Paused</span>
+                                    {% endif %}
+                                </td>
+                                {% if can_write %}
+                                    <td class="px-4 py-2.5 whitespace-nowrap text-right">
+                                        <div class="inline-flex items-center gap-1.5">
+                                            <form method="post" action="{% url 'sms:outreach_contact_toggle' c.pk %}">
+                                                {% csrf_token %}
+                                                <button type="submit" class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                                                    {% if c.is_active %}Pause{% else %}Activate{% endif %}
+                                                </button>
+                                            </form>
+                                            <a href="{% url 'sms:dashboard' %}?tab=automations&edit_contact={{ c.pk }}#outreach-contacts"
+                                               class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                                                Edit
+                                            </a>
+                                            <form method="post" action="{% url 'sms:outreach_contact_delete' c.pk %}"
+                                                  onsubmit="return confirm('Delete contact \'{{ c.name|escapejs }}\'?');">
+                                                {% csrf_token %}
+                                                <button type="submit" class="px-2 py-1 rounded border border-red-200 bg-red-50 text-[11px] font-semibold text-red-700 hover:bg-red-100">
+                                                    Delete
+                                                </button>
+                                            </form>
+                                        </div>
+                                    </td>
+                                {% endif %}
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <div class="px-5 py-6 text-center text-xs text-slate-500">
+                No extra contacts saved yet. Add boss phone numbers or emails on the left to include them on monthly outreach rules.
+            </div>
+        {% endif %}
+    </div>
+</div>
+
+<script>
+(function () {
+    const channelSel = document.getElementById("id_monthly_channel");
+    const smsBox = document.getElementById("monthly-sms-fields");
+    const emailBox = document.getElementById("monthly-email-fields");
+    const audModeSel = document.getElementById("id_monthly_aud_mode");
+    const leaseWrap = document.getElementById("monthly-aud-lease-wrap");
+    const tokensWrap = document.getElementById("monthly-aud-tokens-wrap");
+    const roleWrap = document.getElementById("monthly-aud-role-wrap");
+
+    function syncChannelUI() {
+        if (!channelSel || !smsBox || !emailBox) return;
+        const val = channelSel.value;
+        smsBox.classList.toggle("hidden", val === "EMAIL");
+        emailBox.classList.toggle("hidden", val === "SMS");
+    }
+
+    function syncAudienceUI() {
+        if (!audModeSel) return;
+        const mode = audModeSel.value;
+        if (leaseWrap) leaseWrap.classList.toggle("hidden", mode !== "lease_type");
+        if (tokensWrap) tokensWrap.classList.toggle("hidden", mode !== "medallions" && mode !== "drivers");
+        if (roleWrap) roleWrap.classList.toggle("hidden", mode === "none" || mode === "entire_fleet");
+    }
+
+    if (channelSel) {
+        channelSel.addEventListener("change", syncChannelUI);
+        syncChannelUI();
+    }
+    if (audModeSel) {
+        audModeSel.addEventListener("change", syncAudienceUI);
+        syncAudienceUI();
+    }
+
+    document.querySelectorAll(".monthly-day-preset").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const raw = btn.getAttribute("data-monthly-preset") || "";
+            const wanted = new Set(raw ? raw.split(",") : []);
+            document.querySelectorAll(".monthly-day-checkbox").forEach(function (cb) {
+                cb.checked = wanted.has(cb.value);
+            });
+        });
+    });
+
+    const selAllBtn = document.getElementById("monthly-extras-select-all");
+    const selNoneBtn = document.getElementById("monthly-extras-select-none");
+    if (selAllBtn) {
+        selAllBtn.addEventListener("click", function () {
+            document.querySelectorAll(".monthly-extra-checkbox").forEach(function (cb) { cb.checked = true; });
+        });
+    }
+    if (selNoneBtn) {
+        selNoneBtn.addEventListener("click", function () {
+            document.querySelectorAll(".monthly-extra-checkbox").forEach(function (cb) { cb.checked = false; });
+        });
+    }
+})();
+</script>

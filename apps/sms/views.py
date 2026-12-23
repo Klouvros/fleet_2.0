@@ -34,6 +34,8 @@ from apps.sms.forms import (
     DriverTestEmailForm,
     EmailTemplateForm,
     JustCallSettingsForm,
+    MonthlyOutreachRuleForm,
+    OutreachContactForm,
     SmsAutomationRuleForm,
     SmsTemplateForm,
 )
@@ -46,12 +48,21 @@ from apps.sms.models import (
     EmailTemplate,
     InlineImagePosition,
     JustCallSettings,
+    MonthlyOutreachRule,
+    OutreachContact,
     SmsAutomationRule,
     SmsBatchJob,
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
     SmsTemplate,
+)
+from apps.sms.monthly_services import (
+    apply_past_time_save_guard,
+    compute_next_monthly_run_et,
+    enqueue_due_monthly_email_rules,
+    enqueue_due_monthly_sms_rules,
+    preview_monthly_outreach_rule,
 )
 from apps.sms.permissions import (
     sms_admin_required,
@@ -143,6 +154,8 @@ def _describe_audience_spec(spec: dict | None) -> str:
     if not isinstance(spec, dict) or not spec:
         return "Custom Snapshot"
     mode = (spec.get("mode") or "").lower()
+    if mode == "none":
+        return "Extra Contacts Only"
     if mode in ("entire_fleet", "all_fleet"):
         return "Entire Active Fleet"
     if mode == "wav_only":
@@ -597,6 +610,71 @@ def dashboard(request):
         edit_id = request.GET.get("edit")
         if edit_id and edit_id.isdigit():
             context["editing_rule"] = SmsAutomationRule.objects.filter(pk=int(edit_id)).first()
+
+        # Reusable Extra Contacts (Bosses / Management) & Monthly Scheduled Outreach Rules
+        all_contacts = list(OutreachContact.objects.select_related("updated_by").all())
+        context["outreach_contacts"] = all_contacts
+        context["active_outreach_contacts"] = [c for c in all_contacts if c.is_active]
+        edit_contact_id = request.GET.get("edit_contact")
+        if edit_contact_id and edit_contact_id.isdigit():
+            context["editing_contact"] = OutreachContact.objects.filter(
+                pk=int(edit_contact_id)
+            ).first()
+
+        monthly_rules = list(
+            MonthlyOutreachRule.objects.select_related(
+                "updated_by", "last_sms_job", "last_email_campaign"
+            )
+            .prefetch_related("extra_contacts")
+            .all()
+        )
+        for mrule in monthly_rules:
+            mrule.next_run_et = compute_next_monthly_run_et(mrule) if mrule.is_active else None
+            mrule.audience_summary = _describe_audience_spec(mrule.audience_spec)
+            mrule.extra_contacts_list = [
+                c for c in mrule.extra_contacts.all() if c.is_active
+            ]
+            mrule.inactive_extra_count = sum(
+                1 for c in mrule.extra_contacts.all() if not c.is_active
+            )
+
+        context["monthly_rules"] = monthly_rules
+        context["monthly_channel_choices"] = MonthlyOutreachRule.Channel.choices
+        context["monthly_audience_mode_choices"] = MonthlyOutreachRuleForm.AUDIENCE_MODE_CHOICES
+        context["monthly_audience_role_choices"] = MonthlyOutreachRuleForm.AUDIENCE_ROLE_CHOICES
+        context["day_numbers_1_to_31"] = list(range(1, 32))
+
+        edit_monthly_id = request.GET.get("edit_monthly")
+        if edit_monthly_id and edit_monthly_id.isdigit():
+            em = (
+                MonthlyOutreachRule.objects.prefetch_related("extra_contacts")
+                .filter(pk=int(edit_monthly_id))
+                .first()
+            )
+            if em is not None:
+                spec = em.audience_spec if isinstance(em.audience_spec, dict) else {}
+                aud_mode = (spec.get("mode") or "none").strip().lower()
+                tokens_list = (
+                    spec.get("medallions")
+                    or spec.get("driver_hacks")
+                    or spec.get("tokens")
+                    or []
+                )
+                context["editing_monthly_rule"] = em
+                context["editing_monthly_days"] = set(em.normalized_days)
+                context["editing_monthly_extra_ids"] = set(
+                    em.extra_contacts.values_list("pk", flat=True)
+                )
+                context["editing_monthly_aud_mode"] = aud_mode
+                context["editing_monthly_aud_role"] = (spec.get("role") or "ALL").upper()
+                context["editing_monthly_aud_lease_types"] = set(
+                    spec.get("lease_types") or []
+                )
+                context["editing_monthly_aud_unpaid_only"] = bool(spec.get("unpaid_only"))
+                context["editing_monthly_aud_tokens"] = ", ".join(str(t) for t in tokens_list)
+                context["editing_monthly_time_str"] = (
+                    em.trigger_time.strftime("%H:%M") if em.trigger_time else "09:00"
+                )
     elif tab == "logs":
         log_channel = (request.GET.get("channel") or "sms").strip().lower()
         if log_channel not in ("sms", "email"):
@@ -1716,6 +1794,408 @@ def rule_delete(request, pk: int):
 
 
 # ============================================================================
+# Reusable Outreach Contacts (Bosses / Management) & Monthly Outreach Rules
+# ============================================================================
+
+@sms_write_required
+@require_POST
+def outreach_contact_create(request):
+    form = OutreachContactForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(reverse("sms:dashboard") + "?tab=automations#outreach-contacts")
+
+    data = form.cleaned_data
+    contact = OutreachContact.objects.create(
+        name=data["name"],
+        role_label=data["role_label"],
+        phone=data["phone"],
+        email=data["email"],
+        is_active=bool(data.get("is_active", True)),
+        created_by=request.user,
+        updated_by=request.user,
+    )
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(contact.pk),
+        action="OUTREACH_CONTACT_CREATED",
+        diff_json={
+            "name": contact.name,
+            "role_label": contact.role_label,
+            "phone": contact.phone,
+            "email": contact.email,
+        },
+    )
+    messages.success(request, f"Added outreach contact '{contact.name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#outreach-contacts")
+
+
+@sms_write_required
+@require_POST
+def outreach_contact_edit(request, pk: int):
+    contact = get_object_or_404(OutreachContact, pk=pk)
+    form = OutreachContactForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(
+            reverse("sms:dashboard") + f"?tab=automations&edit_contact={contact.pk}#outreach-contacts"
+        )
+
+    data = form.cleaned_data
+    contact.name = data["name"]
+    contact.role_label = data["role_label"]
+    contact.phone = data["phone"]
+    contact.email = data["email"]
+    contact.is_active = bool(data.get("is_active"))
+    contact.updated_by = request.user
+    contact.save()
+
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(contact.pk),
+        action="OUTREACH_CONTACT_UPDATED",
+        diff_json={
+            "name": contact.name,
+            "role_label": contact.role_label,
+            "phone": contact.phone,
+            "email": contact.email,
+            "is_active": contact.is_active,
+        },
+    )
+    messages.success(request, f"Updated outreach contact '{contact.name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#outreach-contacts")
+
+
+@sms_write_required
+@require_POST
+def outreach_contact_toggle(request, pk: int):
+    contact = get_object_or_404(OutreachContact, pk=pk)
+    contact.is_active = not contact.is_active
+    contact.updated_by = request.user
+    contact.save(update_fields=["is_active", "updated_by", "updated_at"])
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(contact.pk),
+        action="OUTREACH_CONTACT_TOGGLED",
+        diff_json={"name": contact.name, "is_active": contact.is_active},
+    )
+    messages.success(
+        request,
+        f"{'Activated' if contact.is_active else 'Paused'} outreach contact '{contact.name}'.",
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=automations#outreach-contacts")
+
+
+@sms_write_required
+@require_POST
+def outreach_contact_delete(request, pk: int):
+    contact = get_object_or_404(OutreachContact, pk=pk)
+    name = contact.name
+    cid = str(contact.pk)
+    contact.delete()
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=cid,
+        action="OUTREACH_CONTACT_DELETED",
+        diff_json={"name": name},
+    )
+    messages.success(request, f"Deleted outreach contact '{name}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#outreach-contacts")
+
+
+@sms_write_required
+@require_POST
+def monthly_rule_create(request):
+    form = MonthlyOutreachRuleForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+    data = form.cleaned_data
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+    uploaded_inline = request.FILES.get("inline_image")
+    processed_inline = None
+    if uploaded_inline is not None:
+        try:
+            processed_inline = process_inline_email_image(uploaded_inline)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+    with transaction.atomic():
+        rule = MonthlyOutreachRule.objects.create(
+            title=data["title"],
+            channel=data["channel"],
+            days_of_month=data["days_of_month"],
+            trigger_time=data["trigger_time"],
+            audience_spec=form.build_audience_spec(),
+            dedupe_by_phone=bool(data.get("dedupe_by_phone", True)),
+            sms_body=data.get("sms_body", ""),
+            media_urls=media_urls,
+            email_subject=data.get("email_subject", ""),
+            email_body=data.get("email_body", ""),
+            inline_image_position=data.get("inline_image_position") or InlineImagePosition.BOTTOM,
+            inline_image_alt=data.get("inline_image_alt", ""),
+            is_active=bool(data.get("is_active")),
+            created_by=request.user,
+            updated_by=request.user,
+        )
+        if processed_inline is not None:
+            rule.inline_image.save(processed_inline.name, processed_inline, save=True)
+        extra_contacts = data.get("extra_contact_ids")
+        if extra_contacts is not None:
+            rule.extra_contacts.set(extra_contacts)
+        skipped_today = apply_past_time_save_guard(rule)
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id=str(rule.pk),
+            action="MONTHLY_OUTREACH_RULE_CREATED",
+            diff_json={
+                "title": rule.title,
+                "channel": rule.channel,
+                "days_of_month": rule.days_of_month,
+                "trigger_time": rule.trigger_time.strftime("%H:%M"),
+                "audience_spec": rule.audience_spec,
+                "extra_contact_ids": list(rule.extra_contacts.values_list("pk", flat=True)),
+                "is_active": rule.is_active,
+            },
+        )
+
+    note = ""
+    if skipped_today:
+        next_run = compute_next_monthly_run_et(rule)
+        next_str = next_run.strftime("%b %d, %Y %I:%M %p %Z") if next_run else "next month"
+        note = (
+            f" Today's scheduled time already passed — next automatic send is {next_str} "
+            "(use Run Now if you want to send today)."
+        )
+    messages.success(request, f"Created monthly outreach rule '{rule.title}'.{note}")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+
+@sms_write_required
+@require_POST
+def monthly_rule_edit(request, pk: int):
+    rule = get_object_or_404(MonthlyOutreachRule, pk=pk)
+    form = MonthlyOutreachRuleForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, next(iter(form.errors.values()))[0])
+        return redirect(
+            reverse("sms:dashboard") + f"?tab=automations&edit_monthly={rule.pk}#monthly-outreach"
+        )
+
+    data = form.cleaned_data
+    try:
+        media_urls = save_uploaded_mms_files(
+            request.FILES.getlist("media_files"),
+            uploaded_by=request.user,
+            existing_media_urls=request.POST.get("media_urls", ""),
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(
+            reverse("sms:dashboard") + f"?tab=automations&edit_monthly={rule.pk}#monthly-outreach"
+        )
+
+    uploaded_inline = request.FILES.get("inline_image")
+    processed_inline = None
+    if uploaded_inline is not None:
+        try:
+            processed_inline = process_inline_email_image(uploaded_inline)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(
+                reverse("sms:dashboard") + f"?tab=automations&edit_monthly={rule.pk}#monthly-outreach"
+            )
+
+    with transaction.atomic():
+        rule.title = data["title"]
+        rule.channel = data["channel"]
+        rule.days_of_month = data["days_of_month"]
+        rule.trigger_time = data["trigger_time"]
+        rule.audience_spec = form.build_audience_spec()
+        rule.dedupe_by_phone = bool(data.get("dedupe_by_phone", True))
+        rule.sms_body = data.get("sms_body", "")
+        rule.media_urls = media_urls
+        rule.email_subject = data.get("email_subject", "")
+        rule.email_body = data.get("email_body", "")
+        rule.inline_image_position = (
+            data.get("inline_image_position") or InlineImagePosition.BOTTOM
+        )
+        rule.inline_image_alt = data.get("inline_image_alt", "")
+        rule.is_active = bool(data.get("is_active"))
+        rule.updated_by = request.user
+        rule.save()
+
+        if data.get("remove_inline_image") and processed_inline is None:
+            if rule.has_inline_image:
+                rule.inline_image.delete(save=True)
+        elif processed_inline is not None:
+            if rule.has_inline_image:
+                rule.inline_image.delete(save=False)
+            rule.inline_image.save(processed_inline.name, processed_inline, save=True)
+
+        extra_contacts = data.get("extra_contact_ids")
+        rule.extra_contacts.set(extra_contacts if extra_contacts is not None else [])
+        skipped_today = apply_past_time_save_guard(rule)
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="sms",
+            record_id=str(rule.pk),
+            action="MONTHLY_OUTREACH_RULE_UPDATED",
+            diff_json={
+                "title": rule.title,
+                "channel": rule.channel,
+                "days_of_month": rule.days_of_month,
+                "trigger_time": rule.trigger_time.strftime("%H:%M"),
+                "audience_spec": rule.audience_spec,
+                "extra_contact_ids": list(rule.extra_contacts.values_list("pk", flat=True)),
+                "is_active": rule.is_active,
+            },
+        )
+
+    note = ""
+    if skipped_today:
+        next_run = compute_next_monthly_run_et(rule)
+        next_str = next_run.strftime("%b %d, %Y %I:%M %p %Z") if next_run else "next month"
+        note = (
+            f" Today's scheduled time already passed — next automatic send is {next_str} "
+            "(use Run Now if you want to send today)."
+        )
+    messages.success(request, f"Updated monthly outreach rule '{rule.title}'.{note}")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+
+@sms_write_required
+@require_POST
+def monthly_rule_toggle(request, pk: int):
+    rule = get_object_or_404(MonthlyOutreachRule, pk=pk)
+    rule.is_active = not rule.is_active
+    rule.updated_by = request.user
+    rule.save(update_fields=["is_active", "updated_by", "updated_at"])
+    skipped_today = apply_past_time_save_guard(rule) if rule.is_active else False
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(rule.pk),
+        action="MONTHLY_OUTREACH_RULE_TOGGLED",
+        diff_json={"title": rule.title, "is_active": rule.is_active},
+    )
+    note = ""
+    if skipped_today:
+        next_run = compute_next_monthly_run_et(rule)
+        next_str = next_run.strftime("%b %d, %Y %I:%M %p %Z") if next_run else "next month"
+        note = f" Today's scheduled time already passed — next automatic send is {next_str}."
+    messages.success(
+        request,
+        f"{'Activated' if rule.is_active else 'Paused'} monthly outreach rule '{rule.title}'.{note}",
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+
+@sms_write_required
+@require_POST
+def monthly_rule_delete(request, pk: int):
+    rule = get_object_or_404(MonthlyOutreachRule, pk=pk)
+    title = rule.title
+    rid = str(rule.pk)
+    rule.delete()
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=rid,
+        action="MONTHLY_OUTREACH_RULE_DELETED",
+        diff_json={"title": title},
+    )
+    messages.success(request, f"Deleted monthly outreach rule '{title}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+
+@require_module_access("sms")
+@require_GET
+def monthly_rule_preview(request, pk: int):
+    """HTMX Dry-Run preview for a MonthlyOutreachRule (fleet + Bosses/Extra Contacts)."""
+    rule = get_object_or_404(
+        MonthlyOutreachRule.objects.prefetch_related("extra_contacts"),
+        pk=pk,
+    )
+    preview = preview_monthly_outreach_rule(rule)
+    return render(
+        request,
+        "sms/_monthly_outreach_preview.html",
+        {"preview": preview, "rule": rule},
+    )
+
+
+@sms_write_required
+@require_POST
+def monthly_rule_run(request, pk: int):
+    """Manually enqueue a MonthlyOutreachRule immediately for background worker dispatch."""
+    rule = get_object_or_404(MonthlyOutreachRule, pk=pk)
+    queued_parts: list[str] = []
+    errors: list[str] = []
+
+    if rule.uses_sms:
+        sms_res = enqueue_due_monthly_sms_rules(
+            rule_id=rule.pk,
+            force=True,
+            actor=request.user,
+        )
+        if sms_res.get("skipped"):
+            errors.append(sms_res.get("reason") or "SMS skipped.")
+        elif sms_res.get("jobs"):
+            job = sms_res["jobs"][0]
+            queued_parts.append(
+                f"SMS batch #{job.pk} ({job.total_count} recipient"
+                f"{'s' if job.total_count != 1 else ''}, ~{job.estimated_segments} segs)"
+            )
+
+    if rule.uses_email:
+        email_res = enqueue_due_monthly_email_rules(
+            rule_id=rule.pk,
+            force=True,
+            actor=request.user,
+        )
+        if email_res.get("skipped"):
+            errors.append(email_res.get("reason") or "Email skipped.")
+        elif email_res.get("campaigns"):
+            camp = email_res["campaigns"][0]
+            queued_parts.append(
+                f"Email campaign #{camp.pk} ({camp.total_recipients} recipient"
+                f"{'s' if camp.total_recipients != 1 else ''})"
+            )
+
+    if queued_parts:
+        messages.success(
+            request,
+            f"Queued '{rule.title}': "
+            + " and ".join(queued_parts)
+            + ". Background workers will dispatch shortly.",
+        )
+    for err in errors:
+        messages.error(request, err)
+    if not queued_parts and not errors:
+        messages.info(request, f"No sendable content was queued for '{rule.title}'.")
+    return redirect(reverse("sms:dashboard") + "?tab=automations#monthly-outreach")
+
+
+# ============================================================================
 # Delivery Log CSV Export
 # ============================================================================
 
@@ -1917,6 +2397,8 @@ def email_inline_image_view(request, kind: str, pk: int):
         obj = get_object_or_404(EmailCampaign, pk=pk)
     elif kind_norm == "template":
         obj = get_object_or_404(EmailTemplate, pk=pk)
+    elif kind_norm == "monthly_rule":
+        obj = get_object_or_404(MonthlyOutreachRule, pk=pk)
     else:
         raise Http404("Unknown inline image kind.")
 

@@ -1,0 +1,173 @@
+<div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h3 class="text-sm font-semibold text-slate-900">
+                Dry-Run Preview: {{ rule.title }}
+                <span class="ml-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">{{ rule.get_channel_display }}</span>
+            </h3>
+            <p class="text-xs text-slate-500">
+                No messages were sent · Schedule: <span class="font-semibold text-slate-700">{{ rule.schedule_display }}</span>
+                {% if preview.next_run_et %}
+                    · Next auto run: <span class="font-semibold text-slate-700">{{ preview.next_run_et|date:"M j, Y g:i A T" }}</span>
+                {% endif %}
+            </p>
+        </div>
+        <button type="button"
+                onclick="document.getElementById('monthly-outreach-preview-slot').innerHTML = '';"
+                class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+            Close Preview
+        </button>
+    </div>
+
+    <div class="p-4 space-y-4">
+        {% if preview.sms %}
+            <div class="space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-xs font-semibold text-slate-900">
+                        SMS Preview:
+                        <span class="text-emerald-700">{{ preview.sms.sendable_count }} ready to send</span>
+                        ({{ preview.sms.extra_count }} Boss/Extra · {{ preview.sms.fleet_count }} Fleet{% if preview.sms.missing_count %} · <span class="text-red-600">{{ preview.sms.missing_count }} missing phone</span>{% endif %})
+                    </div>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold {% if preview.sms.exceeds_job_cap or preview.sms.exceeds_daily_cap %}bg-red-50 text-red-700 border border-red-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                        Est. {{ preview.sms.estimated_segments }} segs (Job cap {{ preview.sms.max_segments_per_job }} · Today {{ preview.sms.used_today }}/{{ preview.sms.daily_segment_cap }})
+                    </span>
+                </div>
+
+                {% if preview.sms.exceeds_job_cap %}
+                    <div class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <strong>Cap Warning:</strong> Estimated segments ({{ preview.sms.estimated_segments }}) exceed the per-job limit ({{ preview.sms.max_segments_per_job }}). The worker will halt mid-batch unless the cap in JustCall Settings is raised or the message/audience is shortened.
+                    </div>
+                {% elif preview.sms.exceeds_daily_cap %}
+                    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        <strong>Daily Cap Warning:</strong> Today's usage ({{ preview.sms.used_today }}) plus this rule ({{ preview.sms.estimated_segments }}) exceeds the daily SMS segment cap ({{ preview.sms.daily_segment_cap }}).
+                    </div>
+                {% endif %}
+
+                {% if preview.sms.has_driver_only_tags_for_extras %}
+                    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        <strong>Merge Tag Notice:</strong> This SMS contains driver/medallion-specific tags (e.g. <code>{MEDALLION}</code>, <code>{INSPECTION}</code>) which will render blank or <code>[No Date]</code> for Boss / Extra Contacts. Review their rendered text below.
+                    </div>
+                {% endif %}
+
+                {% if preview.sms.rows %}
+                    <div class="overflow-x-auto border border-slate-200 rounded-lg max-h-80 overflow-y-auto">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px] sticky top-0">
+                                <tr>
+                                    <th class="px-3 py-2 text-left font-semibold">Recipient</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Medallion / Role</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Phone</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Status</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Rendered SMS</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for r in preview.sms.rows|slice:":100" %}
+                                    <tr class="{% if r.is_extra_contact %}bg-purple-50/40{% else %}hover:bg-slate-50{% endif %}">
+                                        <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
+                                            {{ r.driver_name }}
+                                            {% if r.is_extra_contact %}
+                                                <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">Boss / Extra</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-3 py-2 whitespace-nowrap text-slate-700">
+                                            {% if r.medallion %}<span class="font-mono font-bold">{{ r.medallion }}</span> · {% endif %}{{ r.role_label }}
+                                        </td>
+                                        <td class="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">{{ r.phone|default:"—" }}</td>
+                                        <td class="px-3 py-2 whitespace-nowrap">
+                                            {% if r.missing_contact %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Missing Phone</span>
+                                            {% elif r.already_sent %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-700 border border-slate-200">Already Sent Today</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Will Send ({{ r.segments }} seg)</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-3 py-2 text-slate-700 max-w-md">{{ r.rendered_body|default:"—" }}</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if preview.sms.rows|length > 100 %}
+                        <p class="text-[11px] text-slate-500">Showing first 100 of {{ preview.sms.rows|length }} SMS recipients.</p>
+                    {% endif %}
+                {% else %}
+                    <p class="text-xs text-slate-500">No matching SMS recipients found for this audience.</p>
+                {% endif %}
+            </div>
+        {% endif %}
+
+        {% if preview.email %}
+            <div class="space-y-2.5 {% if preview.sms %}pt-3 border-t border-slate-200{% endif %}">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-xs font-semibold text-slate-900">
+                        Email Preview:
+                        <span class="text-indigo-700">{{ preview.email.sendable_count }} ready to send</span>
+                        ({{ preview.email.extra_count }} Boss/Extra · {{ preview.email.fleet_count }} Fleet{% if preview.email.missing_count %} · <span class="text-red-600">{{ preview.email.missing_count }} missing email</span>{% endif %})
+                    </div>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold {% if preview.email.exceeds_email_cap %}bg-amber-50 text-amber-800 border border-amber-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                        24h Gmail usage: {{ preview.email.sent_last_24h }}/{{ preview.email.daily_send_cap }}
+                    </span>
+                </div>
+
+                {% if preview.email.exceeds_email_cap %}
+                    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        <strong>Daily Email Cap Notice:</strong> 24h usage ({{ preview.email.sent_last_24h }}) plus {{ preview.email.sendable_count }} recipients exceeds the daily Driver Email cap ({{ preview.email.daily_send_cap }}). Excess emails will pause until cap resets.
+                    </div>
+                {% endif %}
+
+                {% if preview.email.has_driver_only_tags_for_extras %}
+                    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        <strong>Merge Tag Notice:</strong> This email contains driver/medallion-specific tags which will render blank or <code>[No Date]</code> for Boss / Extra Contacts.
+                    </div>
+                {% endif %}
+
+                {% if preview.email.rows %}
+                    <div class="overflow-x-auto border border-slate-200 rounded-lg max-h-80 overflow-y-auto">
+                        <table class="min-w-full divide-y divide-slate-200 text-xs">
+                            <thead class="bg-slate-50 text-slate-600 uppercase tracking-wider text-[11px] sticky top-0">
+                                <tr>
+                                    <th class="px-3 py-2 text-left font-semibold">Recipient</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Medallion / Role</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Email</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Status</th>
+                                    <th class="px-3 py-2 text-left font-semibold">Rendered Subject</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                {% for r in preview.email.rows|slice:":100" %}
+                                    <tr class="{% if r.is_extra_contact %}bg-purple-50/40{% else %}hover:bg-slate-50{% endif %}">
+                                        <td class="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">
+                                            {{ r.driver_name }}
+                                            {% if r.is_extra_contact %}
+                                                <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">Boss / Extra</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-3 py-2 whitespace-nowrap text-slate-700">
+                                            {% if r.medallion %}<span class="font-mono font-bold">{{ r.medallion }}</span> · {% endif %}{{ r.role_label }}
+                                        </td>
+                                        <td class="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">{{ r.email|default:"—" }}</td>
+                                        <td class="px-3 py-2 whitespace-nowrap">
+                                            {% if r.missing_contact %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-red-50 text-red-700 border border-red-200">Missing Email</span>
+                                            {% else %}
+                                                <span class="px-2 py-0.5 rounded-full font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Will Send</span>
+                                            {% endif %}
+                                        </td>
+                                        <td class="px-3 py-2 text-slate-700 max-w-md truncate" title="{{ r.rendered_subject }}">{{ r.rendered_subject|default:"—" }}</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if preview.email.rows|length > 100 %}
+                        <p class="text-[11px] text-slate-500">Showing first 100 of {{ preview.email.rows|length }} Email recipients.</p>
+                    {% endif %}
+                {% else %}
+                    <p class="text-xs text-slate-500">No matching Email recipients found for this audience.</p>
+                {% endif %}
+            </div>
+        {% endif %}
+    </div>
+</div>

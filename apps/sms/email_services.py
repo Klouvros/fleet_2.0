@@ -720,6 +720,10 @@ def process_email_queue(
     """
     sleep_impl = time.sleep if sleep_fn is None else sleep_fn
     promoted = promote_due_scheduled_email_campaigns(campaign_id=campaign_id)
+    if campaign_id is None:
+        from apps.sms.monthly_services import enqueue_due_monthly_email_rules
+
+        enqueue_due_monthly_email_rules()
     cfg = DriverEmailSettings.get_solo()
 
     if not cfg.is_enabled:
