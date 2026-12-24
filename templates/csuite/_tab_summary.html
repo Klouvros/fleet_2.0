@@ -43,6 +43,65 @@
     </a>
 </div>
 
+{% if profit_flow %}
+{% with pf=profit_flow m=profit_flow.messados g_grp=profit_flow.georgiton %}
+<!-- Compact 50/50 Partner Profit Flow Snapshot -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm px-5 py-3.5 space-y-2.5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-semibold text-slate-900">Net Profit Flow &middot; Messados vs. Georgiton (50/50 Target)</h2>
+            {% if pf.leading_group == 'Even' %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    Balanced 50 / 50
+                </span>
+            {% else %}
+                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-900 border border-amber-200">
+                    {{ pf.leading_group }} ahead by ${{ pf.gap_abs_display|floatformat:"0g" }}/yr (&plusmn;${{ pf.equalization_transfer_display|floatformat:"0g" }} vs 50/50)
+                </span>
+            {% endif %}
+            {% if pf.has_unmapped %}
+                <a href="{% url 'csuite:dashboard' %}?tab=profit_flow#quick-tag"
+                   class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100">
+                    {{ pf.unmapped_owners|length|add:pf.untagged_budget_lines|length }} unmapped &rarr;
+                </a>
+            {% endif %}
+        </div>
+        <a href="{% url 'csuite:dashboard' %}?tab=profit_flow"
+           class="text-xs font-semibold text-indigo-700 hover:text-indigo-900">
+            Inspect Full Profit Flow &rarr;
+        </a>
+    </div>
+
+    <div class="space-y-1.5">
+        <div class="flex items-center justify-between text-xs font-semibold">
+            <span class="text-sky-700">
+                Messados: ${{ m.total_display|floatformat:"0g" }}/yr ({{ m.pct_of_partner_split|floatformat:1 }}%)
+            </span>
+            <span class="text-emerald-700">
+                Georgiton: ${{ g_grp.total_display|floatformat:"0g" }}/yr ({{ g_grp.pct_of_partner_split|floatformat:1 }}%)
+            </span>
+        </div>
+        <div class="relative h-3 w-full rounded-full bg-slate-100 overflow-hidden flex">
+            <div class="h-full bg-sky-600 transition-all" style="width: {{ m.pct_of_partner_split }}%"></div>
+            <div class="h-full bg-emerald-600 transition-all" style="width: {{ g_grp.pct_of_partner_split }}%"></div>
+            <div class="absolute inset-y-0 left-1/2 w-0.5 bg-slate-900/80" title="50/50 Target"></div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+            <span>
+                Partner-Allocated Profit: <strong class="text-slate-700">${{ pf.partner_allocated_display|floatformat:"0g" }}/yr</strong>
+                &middot; 50/50 Target: <strong class="text-slate-700">${{ pf.target_50_50_display|floatformat:"0g" }}</strong> each
+            </span>
+            <span>
+                {% if pf.public.total_annual != 0 %}Public: ${{ pf.public.total_display|floatformat:"0g" }} &middot; {% endif %}
+                {% if pf.unassigned.total_annual != 0 %}Unassigned: ${{ pf.unassigned.total_display|floatformat:"0g" }} &middot; {% endif %}
+                {% if pf.is_over_distributed %}Over-Distributed Deficit: ${{ pf.retained_display|floatformat:"0g" }}{% else %}Retained FCF: ${{ pf.retained_display|floatformat:"0g" }}{% endif %}
+            </span>
+        </div>
+    </div>
+</section>
+{% endwith %}
+{% endif %}
+
 <!-- Balance Sheet & Business/Medallion Health -->
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
     <!-- Balance Sheet & Debt Breakdown -->

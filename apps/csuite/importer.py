@@ -27,6 +27,7 @@ from apps.csuite.models import (
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
+    PartnerGroup,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
@@ -1343,10 +1344,29 @@ def _apply_parsed_payload(
         )
 
     if recurring_lines:
+        preserved_attributions = {
+            (acct or "").strip().lower(): (pg, bo or "")
+            for acct, pg, bo in RecurringLineItem.objects.values_list(
+                "account", "partner_group", "beneficial_owner"
+            )
+            if (pg and pg != PartnerGroup.UNASSIGNED) or (bo or "").strip()
+        }
         RecurringLineItem.objects.all().delete()
-        RecurringLineItem.objects.bulk_create(
-            [RecurringLineItem(**row, updated_by=actor) for row in recurring_lines]
-        )
+        rec_objs = []
+        for row in recurring_lines:
+            acct_key = (row.get("account") or "").strip().lower()
+            pg, bo = preserved_attributions.get(
+                acct_key, (PartnerGroup.UNASSIGNED, "")
+            )
+            rec_objs.append(
+                RecurringLineItem(
+                    **row,
+                    partner_group=pg,
+                    beneficial_owner=bo,
+                    updated_by=actor,
+                )
+            )
+        RecurringLineItem.objects.bulk_create(rec_objs)
 
     if curb_settlements:
         api_dates = set(

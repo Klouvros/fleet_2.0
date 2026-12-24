@@ -1,6 +1,7 @@
 from django.contrib import admin
 
 from apps.csuite.models import (
+    BeneficialOwnerGroup,
     CsuiteReportEmailConfig,
     CsuiteReportEmailLog,
     CsuiteSettings,
@@ -61,11 +62,18 @@ class MedallionOwnershipAdmin(admin.ModelAdmin):
     search_fields = ("medallion_no", "owner", "corporation")
 
 
+@admin.register(BeneficialOwnerGroup)
+class BeneficialOwnerGroupAdmin(admin.ModelAdmin):
+    list_display = ("display_name", "partner_group", "normalized_name", "updated_at")
+    list_filter = ("partner_group",)
+    search_fields = ("display_name", "normalized_name", "notes")
+
+
 @admin.register(RecurringLineItem)
 class RecurringLineItemAdmin(admin.ModelAdmin):
-    list_display = ("sort_order", "account", "category", "calc_mode", "is_active")
-    list_filter = ("category", "calc_mode", "is_active")
-    search_fields = ("account", "description")
+    list_display = ("sort_order", "account", "category", "calc_mode", "partner_group", "beneficial_owner", "is_active")
+    list_filter = ("category", "calc_mode", "partner_group", "is_active")
+    search_fields = ("account", "description", "beneficial_owner")
 
 
 @admin.register(CurbSettlementDay)

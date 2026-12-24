@@ -54,4 +54,8 @@ urlpatterns = [
     path("ownership/<int:pk>/edit/", views.ownership_edit, name="ownership_edit"),
     path("ownership/<int:pk>/delete/", views.ownership_delete, name="ownership_delete"),
     path("export/ownership/", views.export_ownership_csv, name="export_ownership"),
+    # Profit Flow Partner Group Mapping & CSV Export
+    path("profit-flow/owner-group/", views.save_owner_partner_group, name="save_owner_partner_group"),
+    path("profit-flow/budget-line-group/", views.save_budget_line_partner_group, name="save_budget_line_partner_group"),
+    path("export/profit-flow/", views.export_profit_flow_csv, name="export_profit_flow"),
 ]

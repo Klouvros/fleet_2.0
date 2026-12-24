@@ -35,6 +35,7 @@ from apps.csuite.forms import (
 )
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
+    BeneficialOwnerGroup,
     CsuiteReportEmailConfig,
     CsuiteReportEmailLog,
     CsuiteSettings,
@@ -42,16 +43,20 @@ from apps.csuite.models import (
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
+    PartnerGroup,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
+    normalize_beneficial_owner_key,
 )
 from apps.notifications.models import SmtpSettings
 from apps.csuite.permissions import csuite_edit_required, user_can_edit_csuite
 from apps.csuite.services import (
+    PROFIT_FLOW_PERIODS,
     build_medallion_reconciliation_matrix,
     compute_csuite_snapshot,
     compute_loan_preview,
+    compute_profit_flow_breakdown,
     lookup_bekmans_asset,
     safe_sync_csuite_medallions_from_bekmans,
     sync_csuite_medallions_from_bekmans,
@@ -69,6 +74,7 @@ from apps.tif.services import sync_tif_enrollments_from_bekmans
 
 VALID_TABS = (
     "summary",
+    "profit_flow",
     "weekly_report",
     "weekly_pnl",
     "driver_health",
@@ -78,6 +84,15 @@ VALID_TABS = (
     "ownership",
     "medallions",
     "growth",
+)
+VALID_PROFIT_FLOW_GROUPS = (
+    "all",
+    PartnerGroup.MESSADOS,
+    PartnerGroup.GEORGITON,
+    PartnerGroup.SHARED_50_50,
+    PartnerGroup.PUBLIC,
+    PartnerGroup.OTHER,
+    PartnerGroup.UNASSIGNED,
 )
 VALID_WEEKLY_PNL_SUBS = ("ledger", "settlements", "chargebacks")
 VALID_LOAN_SUBS = ("medallion", "vehicle", "sba")
@@ -135,7 +150,87 @@ def dashboard(request):
         "sort_state": sort_state,
     }
 
-    if tab == "weekly_report":
+    if tab == "summary":
+        context["profit_flow"] = compute_profit_flow_breakdown(
+            snapshot=snapshot,
+            period="annual",
+        )
+
+    elif tab == "profit_flow":
+        period = (request.GET.get("period") or "annual").strip().lower()
+        if period not in PROFIT_FLOW_PERIODS:
+            period = "annual"
+        group_filter = (request.GET.get("group") or "all").strip()
+        if group_filter not in VALID_PROFIT_FLOW_GROUPS:
+            group_filter = "all"
+        selected_bo_key = (request.GET.get("bo") or "").strip()
+
+        pf = compute_profit_flow_breakdown(snapshot=snapshot, period=period)
+        all_bo_rows = pf["beneficial_owners"]
+        group_counts = {
+            "all": len(all_bo_rows),
+            PartnerGroup.MESSADOS: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.MESSADOS),
+            PartnerGroup.GEORGITON: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.GEORGITON),
+            PartnerGroup.SHARED_50_50: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.SHARED_50_50),
+            PartnerGroup.PUBLIC: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.PUBLIC),
+            PartnerGroup.OTHER: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.OTHER),
+            PartnerGroup.UNASSIGNED: sum(1 for r in all_bo_rows if r["partner_group"] == PartnerGroup.UNASSIGNED),
+        }
+
+        bo_filtered = all_bo_rows
+        if group_filter != "all":
+            bo_filtered = [r for r in bo_filtered if r["partner_group"] == group_filter]
+        if q_lower:
+            bo_filtered = [
+                r
+                for r in bo_filtered
+                if q_lower in r["beneficial_owner"].lower()
+                or q_lower in r["partner_group_label"].lower()
+            ]
+
+        bo_sorted, sort_state = apply_table_sort(
+            bo_filtered,
+            request,
+            {
+                "owner": "beneficial_owner",
+                "group": "partner_group_label",
+                "medallions": "medallions",
+                "excess_lease": "excess_lease_display",
+                "loan_over_base": "loan_over_base_display",
+                "exec_dist": "exec_dist_display",
+                "add_backs": "add_backs_display",
+                "total": "total_display",
+                "pct_np": "pct_of_net_profit",
+                "base_lease_memo": "base_lease_memo_display",
+            },
+        )
+
+        selected_bo = None
+        selected_bo_meds_pg = None
+        if selected_bo_key:
+            selected_bo = next(
+                (r for r in all_bo_rows if r["norm_key"] == selected_bo_key),
+                None,
+            )
+            if selected_bo is not None:
+                selected_bo_meds_pg = paginate_items(
+                    selected_bo["medallion_items"], request, per_page=50
+                )
+
+        context.update(
+            {
+                "profit_flow": pf,
+                "pf_period": period,
+                "pf_group_filter": group_filter,
+                "pf_group_counts": group_counts,
+                "pf_bo_rows": bo_sorted,
+                "pf_selected_bo": selected_bo,
+                "pf_selected_bo_meds_pg": selected_bo_meds_pg,
+                "sort_state": sort_state,
+            }
+        )
+
+    elif tab == "weekly_report":
         email_cfg = CsuiteReportEmailConfig.get_solo()
         context["weekly_report"] = build_weekly_report_context(
             week_end=req_week_end,
@@ -1904,3 +1999,222 @@ def lock_week_view(request, week_end: str):
 def relock_week_view(request, week_end: str):
     """Superuser-only escape hatch to refresh & re-lock a completed week from live data."""
     return _handle_week_lock_action(request, week_end, force_refresh=True)
+
+
+# ============================================================================
+# Profit Flow: Partner Group Tagging & CSV Export
+# ============================================================================
+
+def _profit_flow_redirect_url(request) -> str:
+    params: dict[str, str] = {"tab": "profit_flow"}
+    period = (request.POST.get("period") or "").strip().lower()
+    if period in PROFIT_FLOW_PERIODS and period != "annual":
+        params["period"] = period
+    group = (request.POST.get("group") or "").strip()
+    if group in VALID_PROFIT_FLOW_GROUPS and group != "all":
+        params["group"] = group
+    bo = (request.POST.get("bo") or "").strip()
+    if bo:
+        params["bo"] = bo
+    return f"{reverse('csuite:dashboard')}?{urlencode(params)}"
+
+
+@csuite_edit_required
+@require_POST
+def save_owner_partner_group(request):
+    """Assign or update a Beneficial Owner / Cap-Table Owner's Partner Group."""
+    display_name = (request.POST.get("display_name") or "").strip()
+    partner_group = (request.POST.get("partner_group") or "").strip()
+    valid_pgs = {choice[0] for choice in PartnerGroup.choices}
+
+    if not display_name:
+        messages.error(request, "Beneficial owner name is required.")
+        return redirect(_profit_flow_redirect_url(request))
+    if partner_group not in valid_pgs:
+        messages.error(request, "Invalid partner group selection.")
+        return redirect(_profit_flow_redirect_url(request))
+
+    norm_key = normalize_beneficial_owner_key(display_name)
+    with transaction.atomic():
+        existing = BeneficialOwnerGroup.objects.filter(normalized_name=norm_key).first()
+        old_pg = existing.partner_group if existing else PartnerGroup.UNASSIGNED
+        obj, _ = BeneficialOwnerGroup.objects.update_or_create(
+            normalized_name=norm_key,
+            defaults={
+                "display_name": display_name[:120],
+                "partner_group": partner_group,
+                "updated_by": request.user,
+            },
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="csuite",
+            record_id=str(obj.pk),
+            action="CSUITE_OWNER_PARTNER_GROUP_UPDATED",
+            diff_json={
+                "display_name": obj.display_name,
+                "partner_group": {"old": old_pg, "new": obj.partner_group},
+            },
+        )
+    invalidate_csuite_cache()
+    messages.success(
+        request,
+        f"Mapped '{obj.display_name}' to {obj.get_partner_group_display()}.",
+    )
+    return redirect(_profit_flow_redirect_url(request))
+
+
+@csuite_edit_required
+@require_POST
+def save_budget_line_partner_group(request):
+    """Inline-tag a Run-Rate P&L line (Executive Distributions / Add Backs) to a Partner Group."""
+    line_id = (request.POST.get("line_id") or "").strip()
+    partner_group = (request.POST.get("partner_group") or "").strip()
+    beneficial_owner = (request.POST.get("beneficial_owner") or "").strip()[:100]
+    valid_pgs = {choice[0] for choice in PartnerGroup.choices}
+
+    if not line_id.isdigit():
+        messages.error(request, "Invalid P&L line item ID.")
+        return redirect(_profit_flow_redirect_url(request))
+    if partner_group not in valid_pgs:
+        messages.error(request, "Invalid partner group selection.")
+        return redirect(_profit_flow_redirect_url(request))
+
+    obj = get_object_or_404(RecurringLineItem, pk=int(line_id))
+    old_pg = obj.partner_group
+    old_bo = obj.beneficial_owner
+    with transaction.atomic():
+        obj.partner_group = partner_group
+        obj.beneficial_owner = beneficial_owner
+        obj.updated_by = request.user
+        obj.save(update_fields=["partner_group", "beneficial_owner", "updated_by", "updated_at"])
+        AuditLog.objects.create(
+            actor=request.user,
+            module="csuite",
+            record_id=str(obj.pk),
+            action="CSUITE_BUDGET_LINE_PARTNER_GROUP_UPDATED",
+            diff_json={
+                "account": obj.account,
+                "partner_group": {"old": old_pg, "new": obj.partner_group},
+                "beneficial_owner": {"old": old_bo, "new": obj.beneficial_owner},
+            },
+        )
+    invalidate_csuite_cache()
+    messages.success(
+        request,
+        f"Tagged '{obj.account}' -> {obj.get_partner_group_display()}"
+        + (f" ({obj.beneficial_owner})" if obj.beneficial_owner else "")
+        + ".",
+    )
+    return redirect(_profit_flow_redirect_url(request))
+
+
+@require_module_access("csuite")
+@require_GET
+def export_profit_flow_csv(request):
+    """Export Net Profit Flow by Partner Group & Beneficial Owner (with Base Lease memo)."""
+    period = (request.GET.get("period") or "annual").strip().lower()
+    if period not in PROFIT_FLOW_PERIODS:
+        period = "annual"
+    pf = compute_profit_flow_breakdown(period=period)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = (
+        f'attachment; filename="csuite_profit_flow_{period}_{today_str}.csv"'
+    )
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Section",
+            "Name",
+            "Partner Group",
+            "Period",
+            "Medallions",
+            "Excess Lease (> Base)",
+            "Medallion Loans (> Base)",
+            "Executive Distributions",
+            "Add-Backs",
+            "Total Net Profit Flow",
+            "% of Net Profit",
+            "% of Partner Split",
+            "Variance vs 50/50",
+            "Base Lease (Memo)",
+        ]
+    )
+    for grp in (pf["messados"], pf["georgiton"], pf["public"], pf["other"], pf["unassigned"]):
+        if grp["key"] in (PartnerGroup.OTHER, PartnerGroup.UNASSIGNED) and grp["total_annual"] == Decimal("0.00"):
+            continue
+        writer.writerow(
+            [
+                "Partner Group",
+                _sanitize_csv(grp["label"]),
+                _sanitize_csv(grp["label"]),
+                pf["period_label"],
+                f"{grp['medallions']:.2f}",
+                f"{grp['excess_lease_display']:.2f}",
+                f"{grp['loan_over_base_display']:.2f}",
+                f"{grp['exec_dist_display']:.2f}",
+                f"{grp['add_backs_display']:.2f}",
+                f"{grp['total_display']:.2f}",
+                f"{grp['pct_of_net_profit']:.2f}%",
+                f"{grp['pct_of_partner_split']:.2f}%" if grp["pct_of_partner_split"] is not None else "",
+                f"{grp['variance_display']:.2f}" if grp["variance_display"] is not None else "",
+                f"{grp['base_lease_memo_display']:.2f}",
+            ]
+        )
+    writer.writerow(
+        [
+            "Reconciliation",
+            "Retained Free Cash Flow" if not pf["is_over_distributed"] else "Over-Distributed Deficit",
+            "Retained in QML",
+            pf["period_label"],
+            "",
+            "",
+            "",
+            "",
+            "",
+            f"{pf['retained_display']:.2f}",
+            "",
+            "",
+            "",
+            "",
+        ]
+    )
+    writer.writerow(
+        [
+            "Reconciliation",
+            "Current Net Profit (Total)",
+            "All",
+            pf["period_label"],
+            "",
+            f"{pf['channels'][0]['amount_display']:.2f}",
+            f"{pf['channels'][1]['amount_display']:.2f}",
+            f"{pf['channels'][2]['amount_display']:.2f}",
+            f"{pf['channels'][3]['amount_display']:.2f}",
+            f"{pf['current_net_profit_display']:.2f}",
+            "100.00%",
+            "",
+            "",
+            f"{pf['total_base_lease_memo_display']:.2f}",
+        ]
+    )
+    for row in pf["beneficial_owners"]:
+        writer.writerow(
+            [
+                "Beneficial Owner",
+                _sanitize_csv(row["beneficial_owner"]),
+                _sanitize_csv(row["partner_group_label"]),
+                pf["period_label"],
+                f"{row['medallions']:.2f}",
+                f"{row['excess_lease_display']:.2f}",
+                f"{row['loan_over_base_display']:.2f}",
+                f"{row['exec_dist_display']:.2f}",
+                f"{row['add_backs_display']:.2f}",
+                f"{row['total_display']:.2f}",
+                f"{row['pct_of_net_profit']:.2f}%",
+                f"{row['pct_of_partner_split']:.2f}%" if row["pct_of_partner_split"] is not None else "",
+                "",
+                f"{row['base_lease_memo_display']:.2f}",
+            ]
+        )
+    return response

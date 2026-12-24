@@ -28,12 +28,16 @@
         </div>
     </div>
 
-    <!-- Compact Unified 10-Tab Navigation -->
+    <!-- Compact Unified 11-Tab Navigation -->
     <div class="border-b border-slate-200">
         <nav class="-mb-px flex flex-wrap gap-1" aria-label="C-Suite Financials Tabs">
             <a href="{% url 'csuite:dashboard' %}?tab=summary"
                class="px-2.5 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'summary' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Executive Summary
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow"
+               class="px-2.5 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'profit_flow' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+                Profit Flow
             </a>
             <a href="{% url 'csuite:dashboard' %}?tab=weekly_report"
                class="px-2.5 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'weekly_report' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
@@ -76,6 +80,8 @@
 
     {% if active_tab == 'summary' %}
         {% include "csuite/_tab_summary.html" %}
+    {% elif active_tab == 'profit_flow' %}
+        {% include "csuite/_tab_profit_flow.html" %}
     {% elif active_tab == 'weekly_report' %}
         {% include "csuite/_tab_weekly_report.html" %}
     {% elif active_tab == 'weekly_pnl' %}

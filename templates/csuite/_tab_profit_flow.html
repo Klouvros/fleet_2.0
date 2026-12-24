@@ -1,0 +1,758 @@
+{% load fleet_tables %}
+{% with pf=profit_flow m=profit_flow.messados g=profit_flow.georgiton sk=profit_flow.sankey %}
+<style>
+    .pf-sankey-link { opacity: 0.28; transition: opacity 140ms ease; }
+    .pf-sankey-link:hover { opacity: 0.58; }
+</style>
+
+<!-- Toolbar: Period Toggle, Reconciliation Status & Export -->
+<div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+        <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Cadence</span>
+        <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period=annual{% if pf_group_filter != 'all' %}&group={{ pf_group_filter }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if pf_selected_bo %}&bo={{ pf_selected_bo.norm_key|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md text-xs font-semibold transition {% if pf_period == 'annual' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                Annual
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period=monthly{% if pf_group_filter != 'all' %}&group={{ pf_group_filter }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if pf_selected_bo %}&bo={{ pf_selected_bo.norm_key|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md text-xs font-semibold transition {% if pf_period == 'monthly' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                Monthly
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period=weekly{% if pf_group_filter != 'all' %}&group={{ pf_group_filter }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if pf_selected_bo %}&bo={{ pf_selected_bo.norm_key|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md text-xs font-semibold transition {% if pf_period == 'weekly' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                Weekly
+            </a>
+        </div>
+
+        {% if pf.is_reconciled %}
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                100% Reconciled to Net Profit (${{ pf.current_net_profit_display|floatformat:"2g" }})
+            </span>
+        {% else %}
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-900 border border-amber-200">
+                Reconciliation Delta: ${{ pf.reconciliation_diff_annual|floatformat:"2g" }}/yr
+            </span>
+        {% endif %}
+
+        {% if pf.is_over_distributed %}
+            <span class="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold bg-red-50 text-red-800 border border-red-200">
+                Over-Distributed by ${{ sk.deficit_display|floatformat:"2g" }} ({{ pf.period_label }})
+            </span>
+        {% endif %}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+        <a href="{% url 'csuite:export_profit_flow' %}?period={{ pf_period }}"
+           class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+            Download CSV
+        </a>
+    </div>
+</div>
+
+<!-- Data Integrity / Unmapped Quick-Tagging Panel -->
+{% if pf.has_unmapped or pf.over_allocated_medallions or pf.missing_ownership_medallions %}
+<section id="quick-tag" class="bg-amber-50/80 rounded-xl border border-amber-200 p-4 space-y-3 shadow-sm">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h2 class="text-xs font-bold uppercase tracking-wider text-amber-950">
+                Action Needed &middot; Unmapped Profit Flow Items
+            </h2>
+            <p class="text-xs text-amber-900/90 mt-0.5">
+                Tag unmapped Beneficial Owners and Run-Rate P&amp;L lines (Executive Distributions &amp; Add-Backs) so every dollar rolls cleanly into Messados vs. Georgiton.
+            </p>
+        </div>
+        {% if pf.unassigned.total_annual != 0 %}
+            <span class="inline-flex px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-rose-100 text-rose-900 border border-rose-200">
+                Unassigned: ${{ pf.unassigned.total_display|floatformat:"2g" }} ({{ pf.period_label }})
+            </span>
+        {% endif %}
+    </div>
+
+    {% if pf.missing_ownership_medallions %}
+        <div class="rounded-lg bg-white/90 border border-amber-200 px-3 py-2 text-xs text-amber-950">
+            <strong>Missing Ownership Splits ({{ pf.missing_ownership_medallions|length }}):</strong>
+            {{ pf.missing_ownership_medallions|slice:":12"|join:", " }}{% if pf.missing_ownership_medallions|length > 12 %} &hellip;{% endif %}
+            &mdash; <a href="{% url 'csuite:dashboard' %}?tab=medallions&filter=missing_ownership" class="underline font-semibold">Fix in Fleet Medallions &rarr;</a>
+        </div>
+    {% endif %}
+    {% if pf.over_allocated_medallions %}
+        <div class="rounded-lg bg-white/90 border border-amber-200 px-3 py-2 text-xs text-amber-950">
+            <strong>Shares &gt; 100% Normalized ({{ pf.over_allocated_medallions|length }}):</strong>
+            {{ pf.over_allocated_medallions|slice:":12"|join:", " }}{% if pf.over_allocated_medallions|length > 12 %} &hellip;{% endif %}
+        </div>
+    {% endif %}
+
+    {% if pf.unmapped_owners %}
+        <div class="bg-white rounded-lg border border-amber-200 overflow-hidden">
+            <div class="px-3.5 py-2 bg-amber-100/60 border-b border-amber-200 text-[11px] font-bold uppercase tracking-wider text-amber-950">
+                Unmapped Beneficial Owners ({{ pf.unmapped_owners|length }})
+            </div>
+            <div class="divide-y divide-slate-100">
+                {% for uo in pf.unmapped_owners %}
+                    <div class="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div>
+                            <span class="font-semibold text-slate-900">{{ uo.beneficial_owner }}</span>
+                            <span class="ml-2 text-slate-500">{{ uo.medallions|floatformat:2 }} meds &middot; ${{ uo.total_display|floatformat:"2g" }} ({{ pf.period_label }})</span>
+                        </div>
+                        {% if can_edit %}
+                            <form method="post" action="{% url 'csuite:save_owner_partner_group' %}" class="flex flex-wrap items-center gap-1.5">
+                                {% csrf_token %}
+                                <input type="hidden" name="display_name" value="{{ uo.beneficial_owner }}">
+                                <input type="hidden" name="period" value="{{ pf_period }}">
+                                <input type="hidden" name="group" value="{{ pf_group_filter }}">
+                                <button type="submit" name="partner_group" value="MESSADOS"
+                                        class="px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-semibold transition">
+                                    Messados
+                                </button>
+                                <button type="submit" name="partner_group" value="GEORGITON"
+                                        class="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition">
+                                    Georgiton
+                                </button>
+                                <button type="submit" name="partner_group" value="SHARED_50_50"
+                                        class="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-semibold transition">
+                                    50/50 Shared
+                                </button>
+                                <button type="submit" name="partner_group" value="PUBLIC"
+                                        class="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-semibold transition">
+                                    Public
+                                </button>
+                            </form>
+                        {% else %}
+                            <span class="text-[11px] text-slate-500 italic">Edit access required to assign</span>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </div>
+        </div>
+    {% endif %}
+
+    {% if pf.untagged_budget_lines %}
+        <div class="bg-white rounded-lg border border-amber-200 overflow-hidden">
+            <div class="px-3.5 py-2 bg-amber-100/60 border-b border-amber-200 text-[11px] font-bold uppercase tracking-wider text-amber-950">
+                Untagged Executive Distributions &amp; Add-Backs ({{ pf.untagged_budget_lines|length }})
+            </div>
+            <div class="divide-y divide-slate-100">
+                {% for bl in pf.untagged_budget_lines %}
+                    <div class="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div>
+                            <span class="font-semibold text-slate-900">{{ bl.account }}</span>
+                            <span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">{{ bl.category }}</span>
+                            <span class="ml-2 font-mono font-semibold text-slate-800">${{ bl.amount_display|floatformat:"2g" }}</span>
+                        </div>
+                        {% if can_edit %}
+                            <form method="post" action="{% url 'csuite:save_budget_line_partner_group' %}" class="flex flex-wrap items-center gap-1.5">
+                                {% csrf_token %}
+                                <input type="hidden" name="line_id" value="{{ bl.id }}">
+                                <input type="hidden" name="period" value="{{ pf_period }}">
+                                <input type="hidden" name="group" value="{{ pf_group_filter }}">
+                                <input type="text"
+                                       name="beneficial_owner"
+                                       value="{{ bl.beneficial_owner }}"
+                                       placeholder="Beneficial owner (optional)"
+                                       class="w-40 rounded-md border border-slate-300 px-2 py-1 text-[11px] text-slate-800">
+                                <button type="submit" name="partner_group" value="MESSADOS"
+                                        class="px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-semibold transition">
+                                    Messados
+                                </button>
+                                <button type="submit" name="partner_group" value="GEORGITON"
+                                        class="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition">
+                                    Georgiton
+                                </button>
+                                <button type="submit" name="partner_group" value="SHARED_50_50"
+                                        class="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-semibold transition">
+                                    50/50 Shared
+                                </button>
+                            </form>
+                        {% else %}
+                            <span class="text-[11px] text-slate-500 italic">Edit access required to tag</span>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </div>
+        </div>
+    {% endif %}
+</section>
+{% endif %}
+
+<!-- Hero 50/50 Partner Group Parity Scorecard -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <!-- Messados Card -->
+        <div class="lg:col-span-4 rounded-xl border border-sky-200 bg-sky-50/50 p-4 flex flex-col justify-between space-y-3">
+            <div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-bold uppercase tracking-wider text-sky-900">Messados Partner Group</span>
+                    <span class="px-2 py-0.5 rounded-full text-xs font-bold bg-sky-100 text-sky-900 border border-sky-200">
+                        {{ m.pct_of_partner_split|floatformat:1 }}%
+                    </span>
+                </div>
+                <div class="mt-1.5 text-2xl font-bold font-mono text-slate-900">
+                    ${{ m.total_display|floatformat:"2g" }}
+                </div>
+                <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs">
+                    <span class="font-semibold {% if m.variance_display > 0 %}text-sky-800{% elif m.variance_display < 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+                        {% if m.variance_display > 0 %}+{% endif %}${{ m.variance_display|floatformat:"2g" }} vs. 50/50
+                    </span>
+                    <span class="text-slate-400">&middot;</span>
+                    <span class="text-slate-600">{{ m.medallions|floatformat:2 }} medallions</span>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 pt-2.5 border-t border-sky-200/70 text-[11px]">
+                <div class="flex justify-between"><span class="text-slate-600">Excess Lease</span><span class="font-mono font-semibold text-slate-900">${{ m.excess_lease_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Loans &gt; Base</span><span class="font-mono font-semibold text-slate-900">${{ m.loan_over_base_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Exec Dist</span><span class="font-mono font-semibold text-slate-900">${{ m.exec_dist_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Add-Backs</span><span class="font-mono font-semibold text-slate-900">${{ m.add_backs_display|floatformat:"0g" }}</span></div>
+            </div>
+            <div class="pt-1.5 border-t border-sky-200/60 flex items-center justify-between text-[11px] text-slate-500">
+                <span>Memo: Base Lease ($600/mo)</span>
+                <span class="font-mono font-medium text-slate-600">${{ m.base_lease_memo_display|floatformat:"0g" }}</span>
+            </div>
+        </div>
+
+        <!-- Center Parity Verdict -->
+        <div class="lg:col-span-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between space-y-3">
+            <div class="text-center space-y-1">
+                <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    50/50 Partnership Parity ({{ pf.period_label }})
+                </div>
+                {% if pf.leading_group == 'Even' %}
+                    <div class="text-lg font-bold text-emerald-700">Balanced 50 / 50</div>
+                    <div class="text-xs text-slate-600">Both partner groups receive equal profit flow.</div>
+                {% else %}
+                    <div class="text-lg font-bold text-slate-900">
+                        {{ pf.leading_group }} Ahead by <span class="font-mono text-amber-700">${{ pf.gap_abs_display|floatformat:"2g" }}</span>
+                    </div>
+                    <div class="text-xs text-slate-600">
+                        Partner-to-partner equalization: <strong class="font-mono text-slate-900">${{ pf.equalization_transfer_display|floatformat:"2g" }}</strong>
+                        <span class="text-slate-400">({{ pf.period_label|lower }})</span>
+                    </div>
+                {% endif %}
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Current Net Profit</div>
+                    <div class="mt-0.5 font-mono font-bold text-slate-900">${{ pf.current_net_profit_display|floatformat:"0g" }}</div>
+                </div>
+                <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">50/50 Target (Each)</div>
+                    <div class="mt-0.5 font-mono font-bold text-slate-900">${{ pf.target_50_50_display|floatformat:"0g" }}</div>
+                </div>
+                <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        {% if pf.is_over_distributed %}Over-Distributed{% else %}Retained FCF{% endif %}
+                    </div>
+                    <div class="mt-0.5 font-mono font-bold {% if pf.is_over_distributed %}text-red-700{% else %}text-slate-700{% endif %}">
+                        ${{ pf.retained_display|floatformat:"0g" }}
+                    </div>
+                </div>
+                <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Public / Unassigned</div>
+                    <div class="mt-0.5 font-mono font-bold {% if pf.unassigned.total_annual != 0 %}text-rose-700{% else %}text-slate-700{% endif %}">
+                        ${{ pf.public.total_display|floatformat:"0g" }} / ${{ pf.unassigned.total_display|floatformat:"0g" }}
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Georgiton Card -->
+        <div class="lg:col-span-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 flex flex-col justify-between space-y-3">
+            <div>
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-bold uppercase tracking-wider text-emerald-900">Georgiton Partner Group</span>
+                    <span class="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-200">
+                        {{ g.pct_of_partner_split|floatformat:1 }}%
+                    </span>
+                </div>
+                <div class="mt-1.5 text-2xl font-bold font-mono text-slate-900">
+                    ${{ g.total_display|floatformat:"2g" }}
+                </div>
+                <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs">
+                    <span class="font-semibold {% if g.variance_display > 0 %}text-emerald-800{% elif g.variance_display < 0 %}text-amber-700{% else %}text-emerald-700{% endif %}">
+                        {% if g.variance_display > 0 %}+{% endif %}${{ g.variance_display|floatformat:"2g" }} vs. 50/50
+                    </span>
+                    <span class="text-slate-400">&middot;</span>
+                    <span class="text-slate-600">{{ g.medallions|floatformat:2 }} medallions</span>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 pt-2.5 border-t border-emerald-200/70 text-[11px]">
+                <div class="flex justify-between"><span class="text-slate-600">Excess Lease</span><span class="font-mono font-semibold text-slate-900">${{ g.excess_lease_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Loans &gt; Base</span><span class="font-mono font-semibold text-slate-900">${{ g.loan_over_base_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Exec Dist</span><span class="font-mono font-semibold text-slate-900">${{ g.exec_dist_display|floatformat:"0g" }}</span></div>
+                <div class="flex justify-between"><span class="text-slate-600">Add-Backs</span><span class="font-mono font-semibold text-slate-900">${{ g.add_backs_display|floatformat:"0g" }}</span></div>
+            </div>
+            <div class="pt-1.5 border-t border-emerald-200/60 flex items-center justify-between text-[11px] text-slate-500">
+                <span>Memo: Base Lease ($600/mo)</span>
+                <span class="font-mono font-medium text-slate-600">${{ g.base_lease_memo_display|floatformat:"0g" }}</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Full-Width Visual 50/50 Split Bar -->
+    <div class="space-y-1">
+        <div class="flex items-center justify-between text-xs font-semibold">
+            <span class="text-sky-700">Messados {{ m.pct_of_partner_split|floatformat:2 }}%</span>
+            <span class="text-[11px] text-slate-400 font-medium">50% Benchmark</span>
+            <span class="text-emerald-700">{{ g.pct_of_partner_split|floatformat:2 }}% Georgiton</span>
+        </div>
+        <div class="relative h-5 w-full rounded-full bg-slate-100 overflow-hidden flex border border-slate-200">
+            <div class="h-full bg-sky-600 flex items-center justify-end pr-2 text-[11px] font-bold text-white transition-all"
+                 style="width: {{ m.pct_of_partner_split }}%">
+                {% if m.pct_of_partner_split >= 18 %}${{ m.total_display|floatformat:"0g" }}{% endif %}
+            </div>
+            <div class="h-full bg-emerald-600 flex items-center justify-start pl-2 text-[11px] font-bold text-white transition-all"
+                 style="width: {{ g.pct_of_partner_split }}%">
+                {% if g.pct_of_partner_split >= 18 %}${{ g.total_display|floatformat:"0g" }}{% endif %}
+            </div>
+            <div class="absolute inset-y-0 left-1/2 -ml-px w-0.5 bg-slate-950" title="50% Benchmark"></div>
+        </div>
+    </div>
+</section>
+
+<!-- Visual Flow Diagram (Sankey) + Channel-by-Channel Imbalance Breakdown -->
+<div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
+    <!-- Left 7 Cols: Pure Inline SVG Profit Flow Sankey -->
+    <section class="xl:col-span-7 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+        <div class="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <h2 class="text-sm font-semibold text-slate-900">Net Profit Flow Diagram ({{ pf.period_label }})</h2>
+                <p class="text-[11px] text-slate-500">How every dollar of Run-Rate Net Profit routes through channels to each partner group.</p>
+            </div>
+            <span class="text-[11px] text-slate-400">Hover ribbons for exact amounts</span>
+        </div>
+        <div class="p-4 flex-1 flex items-center justify-center">
+            {% if sk.has_flow %}
+                <svg viewBox="0 0 {{ sk.width }} {{ sk.height }}" class="w-full h-auto max-h-[340px]" role="img" aria-label="Net Profit Flow Diagram">
+                    <!-- Left-to-Middle Ribbons -->
+                    {% for lnk in sk.left_links %}
+                        <path d="{{ lnk.path }}" fill="{{ lnk.color }}" class="pf-sankey-link">
+                            <title>{{ lnk.from_label }} &rarr; {{ lnk.to_label }}: ${{ lnk.amount_display|floatformat:"2g" }} ({{ lnk.pct|floatformat:1 }}%)</title>
+                        </path>
+                    {% endfor %}
+
+                    <!-- Middle-to-Right Ribbons -->
+                    {% for lnk in sk.right_links %}
+                        <path d="{{ lnk.path }}" fill="{{ lnk.color }}" class="pf-sankey-link">
+                            <title>{{ lnk.from_label }} &rarr; {{ lnk.to_label }}: ${{ lnk.amount_display|floatformat:"2g" }} ({{ lnk.pct|floatformat:1 }}%)</title>
+                        </path>
+                    {% endfor %}
+
+                    <!-- Left Pool Node -->
+                    {% with n=sk.left_node %}
+                        <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="8" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.5"></rect>
+                        <rect x="{{ n.x }}" y="{{ n.y }}" width="5" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
+                        <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label }}</text>
+                        <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="13" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a">${{ n.amount_display|floatformat:"0g" }}</text>
+                    {% endwith %}
+
+                    <!-- Middle Channel Nodes -->
+                    {% for n in sk.middle_nodes %}
+                        <g>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2"></rect>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="4" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
+                            {% if n.h >= 38 %}
+                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label|truncatechars:26 }}</text>
+                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="600" font-family="ui-monospace, monospace" fill="#1e293b">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
+                            {% else %}
+                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}">{{ n.label|truncatechars:18 }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
+                            {% endif %}
+                            <title>{{ n.label }}: ${{ n.amount_display|floatformat:"2g" }} ({{ n.pct|floatformat:1 }}%)</title>
+                        </g>
+                    {% endfor %}
+
+                    <!-- Right Destination Nodes -->
+                    {% for n in sk.right_nodes %}
+                        <g>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2"></rect>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="4" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
+                            {% if n.h >= 38 %}
+                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label }}</text>
+                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
+                            {% else %}
+                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}">{{ n.label }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
+                            {% endif %}
+                            <title>{{ n.label }}: ${{ n.amount_display|floatformat:"2g" }} ({{ n.pct|floatformat:1 }}%)</title>
+                        </g>
+                    {% endfor %}
+                </svg>
+            {% else %}
+                <div class="py-12 text-center text-sm text-slate-500">
+                    No positive Run-Rate Net Profit flows to diagram yet. Add medallions, distributions, and Run-Rate P&amp;L lines first.
+                </div>
+            {% endif %}
+        </div>
+        {% if sk.is_over_distributed %}
+            <div class="px-4 py-2.5 bg-red-50 border-t border-red-200 text-xs text-red-900">
+                <strong>Note:</strong> Total distributed profit (<strong>${{ sk.total_distributed_display|floatformat:"0g" }}</strong>) exceeds Current Net Profit (<strong>${{ sk.net_profit_display|floatformat:"0g" }}</strong>) by <strong>${{ sk.deficit_display|floatformat:"0g" }}</strong> ({{ pf.period_label|lower }}).
+            </div>
+        {% endif %}
+    </section>
+
+    <!-- Right 5 Cols: Channel-by-Channel Skew Diagnostics -->
+    <section class="xl:col-span-5 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+        <div class="px-4 py-3 border-b border-slate-200">
+            <h2 class="text-sm font-semibold text-slate-900">Where Does the Imbalance Come From?</h2>
+            <p class="text-[11px] text-slate-500">Messados vs. Georgiton split inside each profit channel ({{ pf.period_label }}).</p>
+        </div>
+        <div class="p-4 space-y-4 flex-1">
+            {% for ch in pf.distributed_channels %}
+                <div class="space-y-1.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div class="font-semibold text-slate-900 flex items-center gap-1.5">
+                            <span class="h-2.5 w-2.5 rounded-sm shrink-0" style="background-color: {{ ch.color }}"></span>
+                            {{ ch.label }}
+                        </div>
+                        <div class="font-mono text-xs font-bold text-slate-800">
+                            ${{ ch.amount_display|floatformat:"0g" }}
+                        </div>
+                    </div>
+
+                    {% if ch.partner_pair_annual > 0 %}
+                        <div class="relative h-3 w-full rounded-full bg-slate-100 overflow-hidden flex">
+                            <div class="h-full bg-sky-600" style="width: {{ ch.messados_pct }}%"></div>
+                            <div class="h-full bg-emerald-600" style="width: {{ ch.georgiton_pct }}%"></div>
+                            <div class="absolute inset-y-0 left-1/2 w-0.5 bg-slate-900/70" title="50% Benchmark"></div>
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                            <span class="text-sky-700 font-medium">M: ${{ ch.messados_display|floatformat:"0g" }} ({{ ch.messados_pct|floatformat:1 }}%)</span>
+                            {% if ch.gap_annual > 0.50 %}
+                                <span class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 font-semibold font-mono">M +${{ ch.gap_display|floatformat:"0g" }}</span>
+                            {% elif ch.gap_annual < -0.50 %}
+                                <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 font-semibold font-mono">G +${{ ch.gap_display|floatformat:"0g"|cut:"-" }}</span>
+                            {% else %}
+                                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">Even</span>
+                            {% endif %}
+                            <span class="text-emerald-700 font-medium">G: ${{ ch.georgiton_display|floatformat:"0g" }} ({{ ch.georgiton_pct|floatformat:1 }}%)</span>
+                        </div>
+                    {% else %}
+                        <div class="h-2 w-full rounded-full bg-slate-100"></div>
+                        <div class="text-[11px] text-slate-500">
+                            {% if ch.amount_annual == 0 %}
+                                $0 in this channel.
+                            {% else %}
+                                Not yet assigned to Messados or Georgiton (Public: ${{ ch.public_display|floatformat:"0g" }}, Unassigned: ${{ ch.unassigned_display|floatformat:"0g" }}).
+                            {% endif %}
+                        </div>
+                    {% endif %}
+
+                    {% if ch.public_annual != 0 or ch.unassigned_annual != 0 %}
+                        <div class="text-[10px] text-slate-500">
+                            {% if ch.public_annual != 0 %}Public / 3rd Party: <span class="font-mono">${{ ch.public_display|floatformat:"0g" }}</span>{% endif %}
+                            {% if ch.public_annual != 0 and ch.unassigned_annual != 0 %} &middot; {% endif %}
+                            {% if ch.unassigned_annual != 0 %}<span class="text-rose-700 font-semibold">Unassigned: <span class="font-mono">${{ ch.unassigned_display|floatformat:"0g" }}</span></span>{% endif %}
+                        </div>
+                    {% endif %}
+                </div>
+            {% endfor %}
+
+            <div class="pt-3 border-t border-slate-200 flex items-center justify-between text-xs">
+                <span class="font-semibold text-slate-700">
+                    {% if pf.is_over_distributed %}Over-Distributed Deficit (FCF){% else %}Retained in Business (Excess FCF){% endif %}
+                </span>
+                <span class="font-mono font-bold {% if pf.is_over_distributed %}text-red-700{% else %}text-slate-900{% endif %}">
+                    ${{ pf.retained_display|floatformat:"0g" }}
+                </span>
+            </div>
+        </div>
+    </section>
+</div>
+
+<!-- Beneficial Owner Breakdown Table -->
+<section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <div class="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All ({{ pf_group_counts.all }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}&group=MESSADOS{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'MESSADOS' %}bg-sky-700 text-white{% else %}bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100{% endif %}">
+                Messados ({{ pf_group_counts.MESSADOS }})
+            </a>
+            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}&group=GEORGITON{% if query %}&q={{ query|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'GEORGITON' %}bg-emerald-700 text-white{% else %}bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100{% endif %}">
+                Georgiton ({{ pf_group_counts.GEORGITON }})
+            </a>
+            {% if pf_group_counts.SHARED_50_50 %}
+                <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}&group=SHARED_50_50{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'SHARED_50_50' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                    50/50 Shared ({{ pf_group_counts.SHARED_50_50 }})
+                </a>
+            {% endif %}
+            {% if pf_group_counts.PUBLIC %}
+                <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}&group=PUBLIC{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'PUBLIC' %}bg-slate-700 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                    Public ({{ pf_group_counts.PUBLIC }})
+                </a>
+            {% endif %}
+            {% if pf_group_counts.UNASSIGNED %}
+                <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}&group=UNASSIGNED{% if query %}&q={{ query|urlencode }}{% endif %}"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if pf_group_filter == 'UNASSIGNED' %}bg-rose-700 text-white{% else %}bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100{% endif %}">
+                    Unassigned ({{ pf_group_counts.UNASSIGNED }})
+                </a>
+            {% endif %}
+        </div>
+
+        <form method="get" action="{% url 'csuite:dashboard' %}" class="flex items-center gap-1.5">
+            <input type="hidden" name="tab" value="profit_flow">
+            <input type="hidden" name="period" value="{{ pf_period }}">
+            {% if pf_group_filter != 'all' %}<input type="hidden" name="group" value="{{ pf_group_filter }}">{% endif %}
+            <input type="search" name="q" value="{{ query }}" placeholder="Search beneficial owner..."
+                   class="w-44 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Search
+            </button>
+        </form>
+    </div>
+
+    <div class="overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    {% sort_th "Beneficial Owner" "owner" th_class="px-4 py-2.5" %}
+                    {% sort_th "Partner Group" "group" th_class="px-3 py-2.5" %}
+                    {% sort_th "Meds" "medallions" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Excess Lease" "excess_lease" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Loans > Base" "loan_over_base" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Exec Dist" "exec_dist" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Add-Backs" "add_backs" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Total Profit Flow" "total" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "% Net Profit" "pct_np" align="right" th_class="px-3 py-2.5 text-right" %}
+                    {% sort_th "Base Lease (Memo)" "base_lease_memo" align="right" th_class="px-4 py-2.5 text-right text-slate-400" %}
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for row in pf_bo_rows %}
+                    <tr class="hover:bg-slate-50 {% if pf_selected_bo and pf_selected_bo.norm_key == row.norm_key %}bg-indigo-50/50{% endif %}">
+                        <td class="px-4 py-2.5">
+                            <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}{% if pf_group_filter != 'all' %}&group={{ pf_group_filter }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}&bo={{ row.norm_key|urlencode }}#bo-drilldown"
+                               class="font-semibold text-slate-900 hover:text-indigo-700 hover:underline">
+                                {{ row.beneficial_owner }}
+                            </a>
+                            <div class="text-[11px] text-slate-400">
+                                {% if row.medallion_count %}{{ row.medallion_count }} med{{ row.medallion_count|pluralize }}{% endif %}
+                                {% if row.medallion_count and row.budget_count %} &middot; {% endif %}
+                                {% if row.budget_count %}{{ row.budget_count }} P&amp;L line{{ row.budget_count|pluralize }}{% endif %}
+                            </div>
+                        </td>
+                        <td class="px-3 py-2.5 whitespace-nowrap">
+                            {% if can_edit and not row.is_system %}
+                                <form method="post" action="{% url 'csuite:save_owner_partner_group' %}" class="inline-flex items-center gap-1">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="display_name" value="{{ row.beneficial_owner }}">
+                                    <input type="hidden" name="period" value="{{ pf_period }}">
+                                    <input type="hidden" name="group" value="{{ pf_group_filter }}">
+                                    {% if pf_selected_bo %}<input type="hidden" name="bo" value="{{ pf_selected_bo.norm_key }}">{% endif %}
+                                    <select name="partner_group"
+                                            onchange="this.form.submit()"
+                                            class="rounded-md border px-2 py-0.5 text-[11px] font-semibold {% if row.partner_group == 'MESSADOS' %}border-sky-300 bg-sky-50 text-sky-900{% elif row.partner_group == 'GEORGITON' %}border-emerald-300 bg-emerald-50 text-emerald-900{% elif row.partner_group == 'UNASSIGNED' %}border-rose-300 bg-rose-50 text-rose-900{% else %}border-slate-300 bg-slate-50 text-slate-700{% endif %}">
+                                        {% for val, lbl in pf.partner_group_choices %}
+                                            <option value="{{ val }}" {% if row.partner_group == val %}selected{% endif %}>{{ lbl }}</option>
+                                        {% endfor %}
+                                    </select>
+                                </form>
+                            {% else %}
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if row.partner_group == 'MESSADOS' %}bg-sky-50 text-sky-800 border border-sky-200{% elif row.partner_group == 'GEORGITON' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% elif row.partner_group == 'UNASSIGNED' %}bg-rose-50 text-rose-800 border border-rose-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}">
+                                    {{ row.partner_group_label }}
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs text-slate-700">{{ row.medallions|floatformat:2 }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs {% if row.excess_lease_display != 0 %}text-amber-800 font-medium{% else %}text-slate-400{% endif %}">${{ row.excess_lease_display|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs {% if row.loan_over_base_display != 0 %}text-indigo-800 font-medium{% else %}text-slate-400{% endif %}">${{ row.loan_over_base_display|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs {% if row.exec_dist_display != 0 %}text-emerald-800 font-medium{% else %}text-slate-400{% endif %}">${{ row.exec_dist_display|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs {% if row.add_backs_display != 0 %}text-violet-800 font-medium{% else %}text-slate-400{% endif %}">${{ row.add_backs_display|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs font-bold text-slate-900">${{ row.total_display|floatformat:"2g" }}</td>
+                        <td class="px-3 py-2.5 text-right font-mono text-xs text-slate-600">{{ row.pct_of_net_profit|floatformat:1 }}%</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-400 italic">${{ row.base_lease_memo_display|floatformat:"2g" }}</td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="10" class="px-5 py-8 text-center text-slate-500">
+                            No Beneficial Owner profit flow rows match the current filter.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot class="bg-slate-50 border-t border-slate-200 text-xs font-semibold text-slate-900">
+                <tr>
+                    <td colspan="3" class="px-4 py-2">Total Distributed Profit ({{ pf.period_label }})</td>
+                    <td class="px-3 py-2 text-right font-mono">${{ pf.channels.0.amount_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono">${{ pf.channels.1.amount_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono">${{ pf.channels.2.amount_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono">${{ pf.channels.3.amount_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono font-bold">${{ pf.total_distributed_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2 text-right font-mono text-slate-500">&mdash;</td>
+                    <td class="px-4 py-2 text-right font-mono text-slate-400 italic">${{ pf.total_base_lease_memo_display|floatformat:"2g" }}</td>
+                </tr>
+                <tr class="bg-slate-100/70">
+                    <td colspan="7" class="px-4 py-2 text-slate-700">
+                        {% if pf.is_over_distributed %}Over-Distributed Deficit (Negative Excess FCF){% else %}+ Retained in Business (Excess Free Cash Flow){% endif %}
+                    </td>
+                    <td class="px-3 py-2 text-right font-mono {% if pf.is_over_distributed %}text-red-700{% else %}text-slate-700{% endif %}">
+                        ${{ pf.retained_display|floatformat:"2g" }}
+                    </td>
+                    <td colspan="2"></td>
+                </tr>
+                <tr class="bg-slate-900 text-white">
+                    <td colspan="7" class="px-4 py-2.5 font-bold">= Current Net Profit (100% Reconciled &middot; {{ pf.period_label }})</td>
+                    <td class="px-3 py-2.5 text-right font-mono font-bold">${{ pf.current_net_profit_display|floatformat:"2g" }}</td>
+                    <td class="px-3 py-2.5 text-right font-mono">100.0%</td>
+                    <td class="px-4 py-2.5 text-right text-[11px] text-slate-300 font-normal">Memo excluded</td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+</section>
+
+<!-- Selected Beneficial Owner Audit Drill-Down Drawer -->
+{% if pf_selected_bo %}
+<section id="bo-drilldown" class="bg-white rounded-xl border border-indigo-200 shadow-sm overflow-hidden">
+    <div class="px-4 py-3 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <div class="text-[11px] font-bold uppercase tracking-wider text-indigo-800">Audit Trail Drill-Down</div>
+            <h3 class="text-sm font-bold text-slate-900">
+                {{ pf_selected_bo.beneficial_owner }}
+                <span class="ml-1.5 text-xs font-medium text-slate-600">({{ pf_selected_bo.partner_group_label }} &middot; Total Profit Flow: ${{ pf_selected_bo.total_display|floatformat:"2g" }} {{ pf.period_label|lower }})</span>
+            </h3>
+        </div>
+        <a href="{% url 'csuite:dashboard' %}?tab=profit_flow&period={{ pf_period }}{% if pf_group_filter != 'all' %}&group={{ pf_group_filter }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white text-xs font-semibold text-indigo-800 hover:bg-indigo-50">
+            Close Drill-Down &times;
+        </a>
+    </div>
+
+    {% if pf_selected_bo.budget_items %}
+        <div class="p-4 border-b border-slate-200 space-y-2">
+            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-600">Run-Rate P&amp;L Lines ({{ pf_selected_bo.budget_items|length }})</h4>
+            <div class="overflow-x-auto">
+                <table class="w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-3 py-2">Account</th>
+                            <th class="px-3 py-2">Category</th>
+                            <th class="px-3 py-2">Partner Group</th>
+                            <th class="px-3 py-2 text-right">Amount ({{ pf.period_label }})</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for bl in pf_selected_bo.budget_items %}
+                            <tr>
+                                <td class="px-3 py-2 font-medium text-slate-900">{{ bl.account }}</td>
+                                <td class="px-3 py-2 text-slate-600">{{ bl.category }}</td>
+                                <td class="px-3 py-2 text-slate-600">{{ bl.partner_group_label }}</td>
+                                <td class="px-3 py-2 text-right font-mono font-semibold text-slate-900">${{ bl.amount_display|floatformat:"2g" }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    {% endif %}
+
+    {% if pf_selected_bo_meds_pg and pf_selected_bo.medallion_count %}
+        <div class="overflow-x-auto">
+            <div class="px-4 pt-3 pb-1 text-xs font-bold uppercase tracking-wider text-slate-600">
+                Medallion-Level Attribution ({{ pf_selected_bo.medallion_count }} medallion{{ pf_selected_bo.medallion_count|pluralize }})
+            </div>
+            <table class="w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-3 py-2">Medallion</th>
+                        <th class="px-3 py-2">Cap-Table Owner</th>
+                        <th class="px-3 py-2 text-right">Shares</th>
+                        <th class="px-3 py-2 text-right">Monthly Dist</th>
+                        <th class="px-3 py-2 text-right">Monthly Loan</th>
+                        <th class="px-3 py-2 text-right">Excess Lease</th>
+                        <th class="px-3 py-2 text-right">Loans &gt; Base</th>
+                        <th class="px-3 py-2 text-right">Total Profit</th>
+                        <th class="px-3 py-2 text-right text-slate-400">Base Lease (Memo)</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for mi in pf_selected_bo_meds_pg.items %}
+                        <tr class="hover:bg-slate-50">
+                            <td class="px-3 py-2 font-mono font-semibold text-slate-900">
+                                {{ mi.medallion_no }}
+                                {% if mi.is_departed %}<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-sans">Departed</span>{% endif %}
+                            </td>
+                            <td class="px-3 py-2 text-slate-700">{{ mi.owner }}</td>
+                            <td class="px-3 py-2 text-right font-mono">{{ mi.shares|floatformat:4 }}</td>
+                            <td class="px-3 py-2 text-right font-mono">${{ mi.monthly_distribution|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-red-700">${{ mi.loan_payment|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-amber-800">${{ mi.excess_lease_display|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-indigo-800">${{ mi.loan_over_base_display|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono font-bold text-slate-900">${{ mi.total_profit_display|floatformat:"2g" }}</td>
+                            <td class="px-3 py-2 text-right font-mono text-slate-400 italic">${{ mi.base_lease_memo_display|floatformat:"2g" }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "includes/_pagination_bar.html" with pg=pf_selected_bo_meds_pg label="medallions" %}
+    {% endif %}
+</section>
+{% endif %}
+
+<!-- Manage Executive Distributions & Add-Backs Line Tagging -->
+{% if pf.all_taggable_budget_lines %}
+<details class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <summary class="px-4 py-3 cursor-pointer select-none text-xs font-bold uppercase tracking-wider text-slate-700 hover:bg-slate-50 flex items-center justify-between">
+        <span>Manage Executive Distributions &amp; Add-Backs Attribution ({{ pf.all_taggable_budget_lines|length }} line{{ pf.all_taggable_budget_lines|length|pluralize }})</span>
+        <span class="text-[11px] font-normal text-slate-500">Click to expand / re-tag</span>
+    </summary>
+    <div class="border-t border-slate-200 overflow-x-auto">
+        <table class="w-full divide-y divide-slate-200 text-xs">
+            <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-4 py-2">Account</th>
+                    <th class="px-3 py-2">Category</th>
+                    <th class="px-3 py-2 text-right">Amount ({{ pf.period_label }})</th>
+                    <th class="px-4 py-2">Partner Group &amp; Beneficial Owner</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for bl in pf.all_taggable_budget_lines %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-4 py-2 font-medium text-slate-900">{{ bl.account }}</td>
+                        <td class="px-3 py-2 text-slate-600">{{ bl.category }}</td>
+                        <td class="px-3 py-2 text-right font-mono font-semibold text-slate-900">${{ bl.amount_display|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2">
+                            {% if can_edit %}
+                                <form method="post" action="{% url 'csuite:save_budget_line_partner_group' %}" class="flex flex-wrap items-center gap-1.5">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="line_id" value="{{ bl.id }}">
+                                    <input type="hidden" name="period" value="{{ pf_period }}">
+                                    <input type="hidden" name="group" value="{{ pf_group_filter }}">
+                                    <select name="partner_group"
+                                            class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800">
+                                        {% for val, lbl in pf.partner_group_choices %}
+                                            <option value="{{ val }}" {% if bl.partner_group == val %}selected{% endif %}>{{ lbl }}</option>
+                                        {% endfor %}
+                                    </select>
+                                    <input type="text"
+                                           name="beneficial_owner"
+                                           value="{{ bl.beneficial_owner }}"
+                                           placeholder="Beneficial owner (optional)"
+                                           class="w-44 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800">
+                                    <button type="submit"
+                                            class="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                                        Save
+                                    </button>
+                                </form>
+                            {% else %}
+                                <span class="font-semibold text-slate-700">{{ bl.partner_group_label }}</span>
+                                {% if bl.beneficial_owner %}<span class="text-slate-500">({{ bl.beneficial_owner }})</span>{% endif %}
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</details>
+{% endif %}
+{% endwith %}

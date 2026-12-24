@@ -36,6 +36,7 @@ from apps.csuite.email_services import (
 from apps.csuite.forms import RecurringLineItemForm
 from apps.csuite.importer import import_csuite_workbook
 from apps.csuite.models import (
+    BeneficialOwnerGroup,
     CsuiteReportEmailConfig,
     CsuiteReportEmailLog,
     CsuiteSettings,
@@ -44,6 +45,7 @@ from apps.csuite.models import (
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
+    PartnerGroup,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
@@ -54,6 +56,7 @@ from apps.csuite.services import (
     compute_distribution_over_reg,
     compute_medallion_lease_breakdown,
     compute_medallion_loan_snapshot,
+    compute_profit_flow_breakdown,
     compute_sba_loan_snapshot,
     compute_vehicle_loan_snapshot,
 )
@@ -3959,6 +3962,328 @@ def test_distribution_exclude_toggle_rbac_public_auto_and_per_medallion_cash_out
     row_2l02 = next(r for r in mp["rows"] if r["medallion_no"] == "2L02")
     # -1200 * 12 / 52 = -276.92 (instead of -600 * 12 / 52 = -138.46)
     assert row_2l02["medallion_lease"] == Decimal("-276.92")
+
+
+@pytest.mark.django_db
+def test_profit_flow_reconciliation_partner_skew_add_backs_and_base_lease_memo(seeded_pos_mirror):
+    """
+    Verify 100.00% reconciliation of Current Net Profit across all 5 channels,
+    auto-inference for Messados / Messados Family / Georgiton / Georgiton Family / Public,
+    zero double-counting when LINKED_EXCESS_LEASE is moved to Add Backs,
+    50/50 split attribution, Base Lease memo isolation, and partner skew math.
+    """
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.base_lease_rate_monthly = Decimal("600.00")
+    cfg.save()
+
+    # 1M01: Messados (100%), dist=$1,400, loan=-$1,000 -> excess=$400/mo ($4,800/yr), loan>base=$400/mo ($4,800/yr), base_memo=$7,200/yr
+    MedallionLoan.objects.create(
+        medallion_no="1M01",
+        lender="Alma Bank",
+        initial_note=Decimal("150000.00"),
+        term_length=60,
+        origination_date=date(2024, 1, 1),
+        monthly_payment=Decimal("-1000.00"),
+        note_a_interest_rate=Decimal("0.04000"),
+    )
+    MedallionDistribution.objects.create(medallion_no="1M01", monthly_distribution=Decimal("1400.00"))
+    MedallionOwnership.objects.create(
+        medallion_no="1M01", owner="Billy M", beneficial_owner="Messados", shares=Decimal("1.0000")
+    )
+
+    # 2M02: Messados Family (100%), dist=$1,000, loan=$0 -> excess=$400/mo ($4,800/yr), base_memo=$7,200/yr
+    MedallionDistribution.objects.create(medallion_no="2M02", monthly_distribution=Decimal("1000.00"))
+    MedallionOwnership.objects.create(
+        medallion_no="2M02", owner="Messados Trust", beneficial_owner="Messados Family", shares=Decimal("1.0000")
+    )
+
+    # 3G03: Georgiton Family (100%), dist=$1,000, loan=$0 -> excess=$400/mo ($4,800/yr), base_memo=$7,200/yr
+    MedallionDistribution.objects.create(medallion_no="3G03", monthly_distribution=Decimal("1000.00"))
+    MedallionOwnership.objects.create(
+        medallion_no="3G03", owner="Tony G", beneficial_owner="Georgiton Family", shares=Decimal("1.0000")
+    )
+
+    # 4P04: Mixed 50% Public / 50% Georgiton, dist=$1,000, loan=$0 -> excess=$400/mo ($4,800/yr: $2,400 Public, $2,400 Georgiton), base_memo=$7,200 ($3,600 each)
+    MedallionDistribution.objects.create(medallion_no="4P04", monthly_distribution=Decimal("1000.00"))
+    MedallionOwnership.objects.create(
+        medallion_no="4P04", owner="Public", beneficial_owner="Public", shares=Decimal("0.5000")
+    )
+    MedallionOwnership.objects.create(
+        medallion_no="4P04", owner="Georgiton LLC", beneficial_owner="Georgiton", shares=Decimal("0.5000")
+    )
+
+    # Run-Rate P&L lines:
+    # Gross Income: $200,000/yr
+    # Base Lease: -$21,600/yr (2M02 -$600, 3G03 -$600, 4P04 -$600 -> -$1,800/mo * 12)
+    # Alma Bank Medallion Loan: -$12,000/yr (base -$7,200, loan>base -$4,800)
+    # Excess Medallion Lease moved into "Add Backs" (must NOT double-count!): -$19,200/yr
+    # Executive Distributions (50/50 Shared): -$40,000/yr -> $20,000 Messados, $20,000 Georgiton
+    # Add-Back: Messados Exec Salary: -$30,000/yr -> Messados / Messados
+    # Add-Back: Georgiton Exec Salary: -$10,000/yr -> Georgiton / Georgiton
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Lease Income", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("200000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Base Lease", category="Medallion Expense",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_BASE_LEASE,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=30, account="Alma Bank", category="Owner Medallion Loans",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_MEDALLION_LOAN_LENDER, linked_lender="Alma Bank",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=40, account="Excess Medallion Lease", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=50, account="Executive Distributions", category="Executive Distributions",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-40000.00"),
+        partner_group=PartnerGroup.SHARED_50_50,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=60, account="Messados Salary", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-30000.00"),
+        partner_group=PartnerGroup.MESSADOS, beneficial_owner="Messados",
+    )
+    RecurringLineItem.objects.create(
+        sort_order=70, account="Georgiton Salary", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-10000.00"),
+        partner_group=PartnerGroup.GEORGITON, beneficial_owner="Georgiton",
+    )
+
+    snap = compute_csuite_snapshot(as_of=date(2026, 12, 16))
+    pf = compute_profit_flow_breakdown(snapshot=snap, period="annual")
+
+    # Exact reconciliation to Current Net Profit
+    assert pf["is_reconciled"] is True
+    assert pf["reconciliation_diff_annual"] == Decimal("0.00")
+    assert pf["current_net_profit_annual"] == snap["summary"]["current_net_profit"]
+    # Net Profit = 200,000 - 21,600 (base cash) - 7,200 (loan base) = 171,200
+    assert pf["current_net_profit_annual"] == Decimal("171200.00")
+
+    # Channel totals (LINKED_EXCESS_LEASE in Add Backs is counted ONCE in Excess Lease, NOT Add-Backs)
+    by_ch = {c["key"]: c for c in pf["channels"]}
+    assert by_ch["excess_lease"]["amount_annual"] == Decimal("19200.00")
+    assert by_ch["loan_over_base"]["amount_annual"] == Decimal("4800.00")
+    assert by_ch["exec_dist"]["amount_annual"] == Decimal("40000.00")
+    assert by_ch["add_backs"]["amount_annual"] == Decimal("40000.00")
+    assert by_ch["retained"]["amount_annual"] == Decimal("67200.00")
+    assert pf["total_distributed_annual"] == Decimal("104000.00")
+
+    # Partner Group Totals:
+    # Messados = Excess(4,800 + 4,800) + Loan>Base(4,800) + ExecDist(20,000) + AddBacks(30,000) = 64,400
+    # Georgiton = Excess(4,800 + 2,400) + Loan>Base(0) + ExecDist(20,000) + AddBacks(10,000) = 37,200
+    # Public = Excess(2,400) = 2,400
+    assert pf["messados"]["total_annual"] == Decimal("64400.00")
+    assert pf["georgiton"]["total_annual"] == Decimal("37200.00")
+    assert pf["public"]["total_annual"] == Decimal("2400.00")
+    assert pf["unassigned"]["total_annual"] == Decimal("0.00")
+
+    # 50/50 Skew & Equalization:
+    # Partner allocated = 101,600 -> 50/50 target = 50,800 each
+    # Messados ahead by 27,200 (+13,600 vs 50/50); Georgiton -13,600 vs 50/50
+    assert pf["partner_allocated_annual"] == Decimal("101600.00")
+    assert pf["target_50_50_annual"] == Decimal("50800.00")
+    assert pf["gap_m_minus_g_annual"] == Decimal("27200.00")
+    assert pf["equalization_transfer_annual"] == Decimal("13600.00")
+    assert pf["leading_group"] == "Messados"
+    assert pf["messados"]["pct_of_partner_split"] == Decimal("63.39")
+    assert pf["georgiton"]["pct_of_partner_split"] == Decimal("36.61")
+
+    # Base Lease Memo is strictly separate (Messados 2 meds = $14,400; Georgiton 1.5 meds = $10,800; Public 0.5 med = $3,600)
+    assert pf["messados"]["base_lease_memo_annual"] == Decimal("14400.00")
+    assert pf["georgiton"]["base_lease_memo_annual"] == Decimal("10800.00")
+    assert pf["public"]["base_lease_memo_annual"] == Decimal("3600.00")
+    assert pf["total_base_lease_memo_annual"] == Decimal("28800.00")
+
+    # Monthly cadence scales cleanly
+    pf_mo = compute_profit_flow_breakdown(snapshot=snap, period="monthly")
+    assert pf_mo["messados"]["total_display"] == Decimal("5366.67")
+    assert pf_mo["georgiton"]["total_display"] == Decimal("3100.00")
+    assert pf_mo["sankey"]["has_flow"] is True
+
+
+@pytest.mark.django_db
+def test_profit_flow_views_inline_mapping_rbac_csv_and_print_exclusion(client, seeded_pos_mirror):
+    """
+    Verify:
+    - Finance Gate & READ_ONLY 403 enforcement on inline mapping POSTs
+    - Inline Beneficial Owner mapping + Run-Rate P&L line tagging update calculations & AuditLog
+    - CSV export works for both READ_ONLY and EDIT Finance users
+    - Executive Printable Report does NOT contain Profit Flow / Messados / Georgiton data
+    """
+    cfg = CsuiteSettings.get_solo()
+    cfg.use_live_weekly_baselines = False
+    cfg.save()
+
+    MedallionDistribution.objects.create(medallion_no="1X01", monthly_distribution=Decimal("1000.00"))
+    MedallionOwnership.objects.create(
+        medallion_no="1X01", owner="Custom Holding LLC", beneficial_owner="Custom Holding LLC", shares=Decimal("1.0000")
+    )
+    RecurringLineItem.objects.create(
+        sort_order=10, account="Lease Income", category="Medallion Income",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("100000.00"),
+    )
+    RecurringLineItem.objects.create(
+        sort_order=20, account="Excess Lease", category="Excess Medallion Lease over Base",
+        calc_mode=RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE,
+    )
+    ab_line = RecurringLineItem.objects.create(
+        sort_order=30, account="Owner Auto Perk", category="Add Backs",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL, annual_amount=Decimal("-12000.00"),
+    )
+
+    fin_ro = _make_user("pf_ro", "Operations", has_finance_access=True, csuite_level=ACCESS_READ_ONLY)
+    fin_edit = _make_user("pf_edit", "Operations", has_finance_access=True, csuite_level=ACCESS_EDIT)
+
+    owner_post_url = reverse("csuite:save_owner_partner_group")
+    line_post_url = reverse("csuite:save_budget_line_partner_group")
+
+    # READ_ONLY can view tab & CSV, cannot POST mappings
+    client.force_login(fin_ro)
+    ro_page = client.get(reverse("csuite:dashboard"), {"tab": "profit_flow"})
+    assert ro_page.status_code == 200
+    ro_html = ro_page.content.decode("utf-8")
+    assert "Custom Holding LLC" in ro_html
+    assert "Owner Auto Perk" in ro_html
+    assert "Edit access required" in ro_html
+
+    assert client.post(
+        owner_post_url, {"display_name": "Custom Holding LLC", "partner_group": PartnerGroup.MESSADOS}
+    ).status_code == 403
+    assert client.post(
+        line_post_url, {"line_id": ab_line.pk, "partner_group": PartnerGroup.GEORGITON}
+    ).status_code == 403
+    assert client.get(reverse("csuite:export_profit_flow")).status_code == 200
+
+    # EDIT can map Beneficial Owner and tag Add-Back line
+    client.force_login(fin_edit)
+    r1 = client.post(
+        owner_post_url,
+        {"display_name": "Custom Holding LLC", "partner_group": PartnerGroup.MESSADOS, "period": "monthly"},
+    )
+    assert r1.status_code == 302
+    assert "period=monthly" in r1.url
+    assert BeneficialOwnerGroup.objects.filter(
+        normalized_name="custom holding llc", partner_group=PartnerGroup.MESSADOS
+    ).exists()
+
+    r2 = client.post(
+        line_post_url,
+        {
+            "line_id": ab_line.pk,
+            "partner_group": PartnerGroup.GEORGITON,
+            "beneficial_owner": "Georgiton Family",
+        },
+    )
+    assert r2.status_code == 302
+    ab_line.refresh_from_db()
+    assert ab_line.partner_group == PartnerGroup.GEORGITON
+    assert ab_line.beneficial_owner == "Georgiton Family"
+
+    assert AuditLog.objects.filter(module="csuite", action="CSUITE_OWNER_PARTNER_GROUP_UPDATED").exists()
+    assert AuditLog.objects.filter(module="csuite", action="CSUITE_BUDGET_LINE_PARTNER_GROUP_UPDATED").exists()
+
+    # Re-check Profit Flow after tagging
+    pf_after = compute_profit_flow_breakdown(period="annual")
+    assert pf_after["has_unmapped"] is False
+    assert pf_after["messados"]["total_annual"] == Decimal("4800.00")
+    assert pf_after["georgiton"]["total_annual"] == Decimal("12000.00")
+    assert pf_after["leading_group"] == "Georgiton"
+
+    # Drill-down works cleanly
+    drill = client.get(
+        reverse("csuite:dashboard"), {"tab": "profit_flow", "bo": "custom holding llc"}
+    )
+    assert drill.status_code == 200
+    assert "Audit Trail Drill-Down" in drill.content.decode("utf-8")
+    assert "1X01" in drill.content.decode("utf-8")
+
+    # Summary tab displays compact 50/50 scorecard
+    sum_resp = client.get(reverse("csuite:dashboard"), {"tab": "summary"})
+    assert sum_resp.status_code == 200
+    assert "Messados vs. Georgiton" in sum_resp.content.decode("utf-8")
+
+    # CSV export includes Partner Group & Beneficial Owner rows + Base Lease (Memo)
+    csv_text = client.get(reverse("csuite:export_profit_flow"), {"period": "annual"}).content.decode("utf-8")
+    assert "Base Lease (Memo)" in csv_text
+    assert "Custom Holding LLC" in csv_text
+    assert "Georgiton Family" in csv_text
+
+    # Executive Printable Report MUST NOT include Profit Flow / Messados / Georgiton content
+    WeeklyFinancialHistory.objects.create(
+        week_start=date(2026, 12, 7),
+        week_end=date(2026, 12, 13),
+        week_number=50,
+        curb_net=Decimal("50000.00"),
+        cash_flow=Decimal("10000.00"),
+        meds_paid_out=1,
+        current_medallions=1,
+        source=WeeklyFinancialHistory.Source.SNAPSHOT,
+        is_locked=True,
+    )
+    print_html = client.get(
+        reverse("csuite:weekly_report_print"), {"week_end": "2026-12-13"}
+    ).content.decode("utf-8")
+    assert "Messados" not in print_html
+    assert "Georgiton" not in print_html
+    assert "Profit Flow" not in print_html
+
+
+@pytest.mark.django_db
+def test_profit_flow_attributions_preserved_across_workbook_reimport(seeded_pos_mirror):
+    """Workbook re-imports must preserve BeneficialOwnerGroup and RecurringLineItem partner tags."""
+    BeneficialOwnerGroup.objects.create(
+        display_name="Billy M",
+        partner_group=PartnerGroup.MESSADOS,
+    )
+    RecurringLineItem.objects.create(
+        sort_order=10,
+        account="Executive Distributions",
+        category="Executive Distributions",
+        calc_mode=RecurringLineItem.CalcMode.FIXED_ANNUAL,
+        annual_amount=Decimal("-100000.00"),
+        partner_group=PartnerGroup.SHARED_50_50,
+        beneficial_owner="50/50 Partners",
+    )
+
+    wb_bytes = _build_minimal_xlsx(
+        [
+            (
+                "Distributions",
+                [
+                    [("Medallion", None), ("Corporation", None), ("Monthly Distribution", None)],
+                    [("1A11", None), ("1A11 Corp", None), (1000.0, None)],
+                ],
+            ),
+            (
+                "Ownership",
+                [
+                    [("Medallion", None), ("Owner", None), ("Shares", None), ("Beneficial Owner", None)],
+                    [("1A11", None), ("Billy M", None), (1.0, None), ("Messados Family", None)],
+                ],
+            ),
+            (
+                "Recurring_Expenses",
+                [
+                    [("Account", None), ("Per Car", None), ("Monthly", None), ("Annual", None), ("Category", None), ("Occurrence", None)],
+                    [("Executive Distributions", None), (0.0, None), (-10000.0, None), (-120000.0, None), ("Executive Distributions", None), ("Monthly", None)],
+                ],
+            ),
+        ]
+    )
+
+    import_csuite_workbook(io.BytesIO(wb_bytes), dry_run=False)
+
+    assert BeneficialOwnerGroup.objects.filter(
+        normalized_name="billy m", partner_group=PartnerGroup.MESSADOS
+    ).exists()
+    reloaded = RecurringLineItem.objects.get(account="Executive Distributions")
+    assert reloaded.partner_group == PartnerGroup.SHARED_50_50
+    assert reloaded.beneficial_owner == "50/50 Partners"
+
 
 
 

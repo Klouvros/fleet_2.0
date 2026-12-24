@@ -26,14 +26,18 @@ from apps.csuite.finance_math import (
     excel_pv_raw,
 )
 from apps.csuite.models import (
+    BeneficialOwnerGroup,
     CsuiteSettings,
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
+    PartnerGroup,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
     detect_wav_vehicle,
+    infer_partner_group,
+    normalize_beneficial_owner_key,
 )
 from apps.pos_mirror.models import PosMedallion
 from apps.tif.models import TifEnrollment, TifSettings
@@ -598,8 +602,8 @@ def _compute_csuite_snapshot_uncached(
     med_loans = list(MedallionLoan.objects.filter(is_active=True))
     med_loan_rows = [compute_medallion_loan_snapshot(l, as_of=today) for l in med_loans]
 
-    vin_to_med = _load_pos_vin_to_medallion()
     veh_loans = list(VehicleLoan.objects.filter(is_active=True))
+    vin_to_med = _load_pos_vin_to_medallion() if veh_loans else {}
     veh_loan_rows = [
         compute_vehicle_loan_snapshot(l, vin_to_medallion=vin_to_med, as_of=today)
         for l in veh_loans
@@ -1063,6 +1067,9 @@ def _compute_csuite_snapshot_uncached(
             "linked_lender": item.linked_lender,
             "reference_account": item.reference_account,
             "percent_factor": item.percent_factor,
+            "partner_group": item.partner_group or PartnerGroup.UNASSIGNED,
+            "partner_group_label": item.get_partner_group_display(),
+            "beneficial_owner": item.beneficial_owner or "",
         }
 
     for item in active_lines:
@@ -1130,6 +1137,9 @@ def _compute_csuite_snapshot_uncached(
             "linked_lender": item.linked_lender,
             "reference_account": item.reference_account,
             "percent_factor": item.percent_factor,
+            "partner_group": item.partner_group or PartnerGroup.UNASSIGNED,
+            "partner_group_label": item.get_partner_group_display(),
+            "beneficial_owner": item.beneficial_owner or "",
         }
 
     budget_rows = sorted(
@@ -2552,3 +2562,1185 @@ def get_csuite_medallion_ops_scorecard_summary() -> dict:
             "departed_open_records": 0,
             "is_critical": False,
         }
+
+
+# ============================================================================
+# Part 4: Net Profit Flow Visualization (Beneficial Owner & Partner Groups)
+# ============================================================================
+
+PROFIT_FLOW_PERIODS = {
+    "annual": ("Annual", Decimal("1")),
+    "monthly": ("Monthly", TWELVE),
+    "weekly": ("Weekly", FIFTY_TWO),
+}
+
+_PARTNER_GROUP_LABELS = dict(PartnerGroup.choices)
+_PARTNER_GROUP_ORDER = {
+    PartnerGroup.MESSADOS: 0,
+    PartnerGroup.GEORGITON: 1,
+    PartnerGroup.SHARED_50_50: 2,
+    PartnerGroup.PUBLIC: 3,
+    PartnerGroup.OTHER: 4,
+    PartnerGroup.UNASSIGNED: 5,
+}
+
+
+def _scale_amount(val: Decimal, divisor: Decimal) -> Decimal:
+    if divisor == Decimal("1"):
+        return _q2(val)
+    return _q2(val / divisor)
+
+
+def _split_amount_across_shares(
+    total_amount: Decimal,
+    entries: list[tuple[str, Decimal]],
+) -> tuple[list[tuple[str, Decimal]], Decimal, bool]:
+    """
+    Split `total_amount` across `(key, raw_share)` ownership entries.
+    - If `sum(shares) < 1.0`, the remaining `(1 - sum)` is returned as `unassigned_amount`.
+    - If `sum(shares) > 1.0`, shares are normalized proportionally and `over_allocated=True`.
+    - Adjusts the largest share by any +/-$0.01 rounding delta so parts sum exactly to `total_amount`.
+    """
+    if total_amount == ZERO:
+        return [(k, ZERO) for k, _ in entries], ZERO, False
+    if not entries:
+        return [], _q2(total_amount), False
+
+    positive_entries = [(k, max(Decimal("0"), Decimal(sh or 0))) for k, sh in entries]
+    share_sum = sum((sh for _, sh in positive_entries), Decimal("0"))
+    if share_sum <= Decimal("0"):
+        return [], _q2(total_amount), False
+
+    over_allocated = share_sum > Decimal("1.0001")
+    denom = share_sum if over_allocated else Decimal("1")
+
+    allocated: list[tuple[str, Decimal]] = []
+    allocated_sum = ZERO
+    for key, sh in positive_entries:
+        part = _q2(total_amount * (sh / denom))
+        allocated.append((key, part))
+        allocated_sum = _q2(allocated_sum + part)
+
+    if over_allocated or abs(share_sum - Decimal("1")) <= Decimal("0.0005"):
+        unassigned = ZERO
+        delta = _q2(total_amount - allocated_sum)
+        if delta != ZERO and allocated:
+            max_idx = max(range(len(allocated)), key=lambda i: abs(allocated[i][1]))
+            k_max, v_max = allocated[max_idx]
+            allocated[max_idx] = (k_max, _q2(v_max + delta))
+    else:
+        unassigned = _q2(total_amount - allocated_sum)
+
+    return allocated, unassigned, over_allocated
+
+
+def _build_profit_flow_sankey(
+    *,
+    channels: list[dict],
+    channel_to_dest: dict[str, dict[str, Decimal]],
+    net_profit: Decimal,
+    total_distributed: Decimal,
+    retained_fcf: Decimal,
+    divisor: Decimal,
+) -> dict:
+    """
+    Build server-side SVG Sankey coordinates (viewBox 0 0 920 330) showing:
+    Left (Net Profit Pool) -> Middle (5 Profit Channels) -> Right (Partner / Destination Buckets).
+    Pure inline SVG, zero JS/CDN dependencies.
+    """
+    width = 920
+    height = 330
+    top_pad = 18.0
+    bottom_pad = 18.0
+    usable_h = height - top_pad - bottom_pad
+    gap = 12.0
+
+    # Only positive flows are drawn as bands; deficits are surfaced via clear callout badges.
+    pos_channels = [c for c in channels if c["amount_annual"] > ZERO]
+    total_flow_annual = sum((c["amount_annual"] for c in pos_channels), ZERO)
+    if total_flow_annual <= ZERO:
+        return {
+            "has_flow": False,
+            "width": width,
+            "height": height,
+            "left_node": None,
+            "middle_nodes": [],
+            "right_nodes": [],
+            "left_links": [],
+            "right_links": [],
+            "is_over_distributed": retained_fcf < ZERO,
+            "deficit_display": _scale_amount(abs(retained_fcf), divisor) if retained_fcf < ZERO else ZERO,
+        }
+
+    dest_specs = [
+        ("MESSADOS", "Messados", "#0284c7", "#e0f2fe", "#0369a1"),
+        ("GEORGITON", "Georgiton", "#059669", "#d1fae5", "#047857"),
+        ("PUBLIC", "Public / 3rd Party", "#64748b", "#f1f5f9", "#475569"),
+        ("RETAINED", "Retained in QML", "#475569", "#e2e8f0", "#334155"),
+        ("OTHER", "Other", "#7c3aed", "#ede9fe", "#6d28d9"),
+        ("UNASSIGNED", "Unassigned", "#e11d48", "#ffe4e6", "#be123c"),
+    ]
+
+    dest_totals: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    for ch in pos_channels:
+        ck = ch["key"]
+        for dk, amt in channel_to_dest.get(ck, {}).items():
+            if amt > ZERO:
+                dest_totals[dk] = _q2(dest_totals[dk] + amt)
+
+    active_dests = [spec for spec in dest_specs if dest_totals.get(spec[0], ZERO) > ZERO]
+
+    def _layout_column(items: list[tuple[str, str, Decimal, str, str, str]], x: float, w: float) -> list[dict]:
+        n = len(items)
+        total_v = sum((float(it[2]) for it in items), 0.0)
+        if n == 0 or total_v <= 0:
+            return []
+        min_h = 26.0
+        avail = max(40.0, usable_h - gap * max(0, n - 1))
+        raw_heights = [max(min_h, (float(it[2]) / total_v) * avail) for it in items]
+        sum_h = sum(raw_heights)
+        scale = avail / sum_h if sum_h > avail else 1.0
+        heights = [h * scale for h in raw_heights]
+        total_block = sum(heights) + gap * max(0, n - 1)
+        y_cursor = top_pad + max(0.0, (usable_h - total_block) / 2.0)
+
+        nodes = []
+        for idx, (key, label, amt_ann, color, bg, text_color) in enumerate(items):
+            h = heights[idx]
+            pct = _q2((amt_ann / total_flow_annual) * HUNDRED) if total_flow_annual > ZERO else ZERO
+            nodes.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "amount_annual": amt_ann,
+                    "amount_display": _scale_amount(amt_ann, divisor),
+                    "pct": pct,
+                    "x": round(x, 1),
+                    "y": round(y_cursor, 1),
+                    "w": round(w, 1),
+                    "h": round(h, 1),
+                    "mid_y": round(y_cursor + h / 2.0, 1),
+                    "label_x": round(x + 12.0, 1),
+                    "label_x_compact": round(x + 10.0, 1),
+                    "title_y": round(y_cursor + h / 2.0 - 4.0, 1),
+                    "value_y": round(y_cursor + h / 2.0 + 11.0, 1),
+                    "single_y": round(y_cursor + h / 2.0 + 4.0, 1),
+                    "color": color,
+                    "bg": bg,
+                    "text_color": text_color,
+                    "_out_cursor": y_cursor,
+                    "_in_cursor": y_cursor,
+                }
+            )
+            y_cursor += h + gap
+        return nodes
+
+    left_label = (
+        "Distributed Pool"
+        if retained_fcf < ZERO
+        else "Current Net Profit"
+    )
+    left_nodes = _layout_column(
+        [("POOL", left_label, total_flow_annual, "#0f172a", "#f8fafc", "#0f172a")],
+        x=16.0,
+        w=185.0,
+    )
+    mid_nodes = _layout_column(
+        [
+            (c["key"], c["label"], c["amount_annual"], c["color"], c["bg"], c["text_color"])
+            for c in pos_channels
+        ],
+        x=360.0,
+        w=200.0,
+    )
+    right_nodes = _layout_column(
+        [
+            (dk, lbl, dest_totals[dk], col, bg, tcol)
+            for dk, lbl, col, bg, tcol in active_dests
+        ],
+        x=715.0,
+        w=190.0,
+    )
+
+    def _ribbon_path(x0: float, y0_top: float, y0_bot: float, x1: float, y1_top: float, y1_bot: float) -> str:
+        cx = (x0 + x1) / 2.0
+        return (
+            f"M {x0:.1f} {y0_top:.1f} "
+            f"C {cx:.1f} {y0_top:.1f}, {cx:.1f} {y1_top:.1f}, {x1:.1f} {y1_top:.1f} "
+            f"L {x1:.1f} {y1_bot:.1f} "
+            f"C {cx:.1f} {y1_bot:.1f}, {cx:.1f} {y0_bot:.1f}, {x0:.1f} {y0_bot:.1f} Z"
+        )
+
+    left_node = left_nodes[0]
+    mid_by_key = {n["key"]: n for n in mid_nodes}
+    right_by_key = {n["key"]: n for n in right_nodes}
+
+    left_links = []
+    for mn in mid_nodes:
+        frac = float(mn["amount_annual"]) / float(total_flow_annual)
+        band_h = frac * left_node["h"]
+        y0_top = left_node["_out_cursor"]
+        y0_bot = y0_top + band_h
+        left_node["_out_cursor"] = y0_bot
+        left_links.append(
+            {
+                "from_label": left_node["label"],
+                "to_label": mn["label"],
+                "amount_display": mn["amount_display"],
+                "pct": mn["pct"],
+                "color": mn["color"],
+                "path": _ribbon_path(
+                    left_node["x"] + left_node["w"],
+                    y0_top,
+                    y0_bot,
+                    mn["x"],
+                    mn["y"],
+                    mn["y"] + mn["h"],
+                ),
+            }
+        )
+
+    right_links = []
+    for mn in mid_nodes:
+        ck = mn["key"]
+        ch_total = float(mn["amount_annual"])
+        if ch_total <= 0:
+            continue
+        for rn in right_nodes:
+            dk = rn["key"]
+            amt_ann = channel_to_dest.get(ck, {}).get(dk, ZERO)
+            if amt_ann <= ZERO:
+                continue
+            src_h = (float(amt_ann) / ch_total) * mn["h"]
+            dst_total = float(rn["amount_annual"])
+            dst_h = (float(amt_ann) / dst_total) * rn["h"] if dst_total > 0 else 0.0
+            y0_top = mn["_out_cursor"]
+            y0_bot = y0_top + src_h
+            mn["_out_cursor"] = y0_bot
+            y1_top = rn["_in_cursor"]
+            y1_bot = y1_top + dst_h
+            rn["_in_cursor"] = y1_bot
+            right_links.append(
+                {
+                    "from_label": mn["label"],
+                    "to_label": rn["label"],
+                    "amount_display": _scale_amount(amt_ann, divisor),
+                    "pct": _q2((amt_ann / total_flow_annual) * HUNDRED),
+                    "color": rn["color"],
+                    "path": _ribbon_path(
+                        mn["x"] + mn["w"],
+                        y0_top,
+                        y0_bot,
+                        rn["x"],
+                        y1_top,
+                        y1_bot,
+                    ),
+                }
+            )
+
+    return {
+        "has_flow": True,
+        "width": width,
+        "height": height,
+        "left_node": left_node,
+        "middle_nodes": mid_nodes,
+        "right_nodes": right_nodes,
+        "left_links": left_links,
+        "right_links": right_links,
+        "is_over_distributed": retained_fcf < ZERO,
+        "deficit_display": _scale_amount(abs(retained_fcf), divisor) if retained_fcf < ZERO else ZERO,
+        "net_profit_display": _scale_amount(net_profit, divisor),
+        "total_distributed_display": _scale_amount(total_distributed, divisor),
+    }
+
+
+def compute_profit_flow_breakdown(
+    snapshot: dict | None = None,
+    *,
+    period: str = "annual",
+    as_of: date | None = None,
+) -> dict:
+    """
+    Reconcile 100.00% of C-Suite Run-Rate `Current Net Profit` by:
+      1. Channel (Excess Lease > Base, Medallion Loans > Base, Exec Distributions,
+         Add-Backs, Retained / Excess Free Cash Flow)
+      2. Beneficial Owner (e.g., Messados, Messados Family, Georgiton, Georgiton Family, Public)
+      3. Partner Group (Messados vs. Georgiton 50/50 parity, variance, and equalization)
+
+    Base Lease ($600/mo operating portion) is tracked strictly as a memo column and never
+    added to Net Profit Flow totals.
+    """
+    period_key = (period or "annual").strip().lower()
+    if period_key not in PROFIT_FLOW_PERIODS:
+        period_key = "annual"
+    period_label, divisor = PROFIT_FLOW_PERIODS[period_key]
+
+    if snapshot is None:
+        today = as_of or eastern_today()
+        return cached_call(
+            CACHE_NS_CSUITE,
+            f"profit_flow:{today.isoformat()}:auto:{period_key}",
+            lambda: _compute_profit_flow_from_snapshot(
+                compute_csuite_snapshot(as_of=today),
+                period_key=period_key,
+                period_label=period_label,
+                divisor=divisor,
+            ),
+            timeout=600,
+        )
+
+    snap_date = snapshot.get("as_of") or as_of or eastern_today()
+    snap_mode = (snapshot.get("baselines") or {}).get("mode", "auto")
+    return cached_call(
+        CACHE_NS_CSUITE,
+        f"profit_flow:{snap_date.isoformat()}:{snap_mode}:{period_key}",
+        lambda: _compute_profit_flow_from_snapshot(
+            snapshot,
+            period_key=period_key,
+            period_label=period_label,
+            divisor=divisor,
+        ),
+        timeout=600,
+    )
+
+
+def _compute_profit_flow_from_snapshot(
+    snapshot: dict,
+    *,
+    period_key: str,
+    period_label: str,
+    divisor: Decimal,
+) -> dict:
+    explicit_groups: dict[str, BeneficialOwnerGroup] = {
+        obj.normalized_name: obj for obj in BeneficialOwnerGroup.objects.all()
+    }
+
+    def _resolve_owner(raw_label: str) -> tuple[str, str, str, str]:
+        """Return (norm_key, display_name, partner_group, source)."""
+        cleaned = re.sub(r"\s+", " ", (raw_label or "").strip())
+        if not cleaned:
+            return ("__unassigned__", "Unassigned / Missing Ownership", PartnerGroup.UNASSIGNED, "SYSTEM")
+        norm = normalize_beneficial_owner_key(cleaned)
+        explicit = explicit_groups.get(norm)
+        if explicit is not None:
+            return (norm, explicit.display_name or cleaned, explicit.partner_group, "EXPLICIT")
+        inferred = infer_partner_group(cleaned)
+        if inferred != PartnerGroup.UNASSIGNED:
+            return (norm, cleaned, inferred, "AUTO")
+        return (norm, cleaned, PartnerGroup.UNASSIGNED, "UNMAPPED")
+
+    # Group MedallionOwnership rows by medallion_no
+    own_by_med: dict[str, list[dict]] = defaultdict(list)
+    for o_row in snapshot["ownership"]["rows"]:
+        med_no = (o_row["medallion_no"] or "").strip().upper()
+        if not med_no:
+            continue
+        bo_label = (o_row.get("beneficial_owner") or "").strip() or (o_row.get("owner") or "").strip()
+        norm_key, disp_name, pg, src = _resolve_owner(bo_label)
+        own_by_med[med_no].append(
+            {
+                "medallion_no": med_no,
+                "owner": o_row.get("owner") or "",
+                "beneficial_owner_raw": o_row.get("beneficial_owner") or "",
+                "norm_key": norm_key,
+                "display_name": disp_name,
+                "partner_group": pg,
+                "mapping_source": src,
+                "shares": Decimal(o_row.get("shares") or ZERO),
+            }
+        )
+
+    # Accumulators per Beneficial Owner (keyed by norm_key)
+    bo_buckets: dict[str, dict] = {}
+
+    def _get_bo_bucket(norm_key: str, display_name: str, partner_group: str, source: str) -> dict:
+        b = bo_buckets.get(norm_key)
+        if b is None:
+            b = {
+                "norm_key": norm_key,
+                "beneficial_owner": display_name,
+                "partner_group": partner_group,
+                "partner_group_label": _PARTNER_GROUP_LABELS.get(partner_group, partner_group),
+                "mapping_source": source,
+                "is_system": norm_key.startswith("__"),
+                "medallions": Decimal("0.0000"),
+                "excess_lease_annual": ZERO,
+                "loan_over_base_annual": ZERO,
+                "exec_dist_annual": ZERO,
+                "add_backs_annual": ZERO,
+                "base_lease_memo_annual": ZERO,
+                "medallion_items": [],
+                "budget_items": [],
+            }
+            bo_buckets[norm_key] = b
+        return b
+
+    # Track channel -> destination_bucket (MESSADOS, GEORGITON, PUBLIC, OTHER, UNASSIGNED, RETAINED)
+    channel_to_dest: dict[str, dict[str, Decimal]] = {
+        "excess_lease": defaultdict(lambda: ZERO),
+        "loan_over_base": defaultdict(lambda: ZERO),
+        "exec_dist": defaultdict(lambda: ZERO),
+        "add_backs": defaultdict(lambda: ZERO),
+        "retained": defaultdict(lambda: ZERO),
+    }
+
+    def _add_to_partner_dest(channel_key: str, partner_group: str, amount_annual: Decimal) -> None:
+        if amount_annual == ZERO:
+            return
+        if partner_group == PartnerGroup.SHARED_50_50:
+            half_m = _q2(amount_annual / Decimal("2"))
+            half_g = _q2(amount_annual - half_m)
+            channel_to_dest[channel_key][PartnerGroup.MESSADOS] = _q2(
+                channel_to_dest[channel_key][PartnerGroup.MESSADOS] + half_m
+            )
+            channel_to_dest[channel_key][PartnerGroup.GEORGITON] = _q2(
+                channel_to_dest[channel_key][PartnerGroup.GEORGITON] + half_g
+            )
+        else:
+            channel_to_dest[channel_key][partner_group] = _q2(
+                channel_to_dest[channel_key][partner_group] + amount_annual
+            )
+
+    # Also track Base Lease memo by Partner Group (splitting SHARED_50_50 evenly)
+    base_lease_memo_by_group: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    medallions_by_group: dict[str, Decimal] = defaultdict(lambda: Decimal("0.0000"))
+
+    def _add_memo_and_meds(partner_group: str, base_memo_ann: Decimal, med_shares: Decimal) -> None:
+        if partner_group == PartnerGroup.SHARED_50_50:
+            hm = _q2(base_memo_ann / Decimal("2"))
+            hg = _q2(base_memo_ann - hm)
+            base_lease_memo_by_group[PartnerGroup.MESSADOS] = _q2(
+                base_lease_memo_by_group[PartnerGroup.MESSADOS] + hm
+            )
+            base_lease_memo_by_group[PartnerGroup.GEORGITON] = _q2(
+                base_lease_memo_by_group[PartnerGroup.GEORGITON] + hg
+            )
+            ms_half = med_shares / Decimal("2")
+            medallions_by_group[PartnerGroup.MESSADOS] += ms_half
+            medallions_by_group[PartnerGroup.GEORGITON] += med_shares - ms_half
+        else:
+            base_lease_memo_by_group[partner_group] = _q2(
+                base_lease_memo_by_group[partner_group] + base_memo_ann
+            )
+            medallions_by_group[partner_group] += med_shares
+
+    # Inspect active budget lines to detect linked vs manual excess lease, exec dist, add backs
+    budget_rows = snapshot["budget"]["rows"]
+    linked_excess_lines = [
+        r
+        for r in budget_rows
+        if r["calc_mode"] == RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE
+        and r["bucket"] in ("excess_lease", "add_backs")
+    ]
+    has_linked_excess_in_pnl = bool(linked_excess_lines)
+    linked_excess_pnl_annual = _q2(
+        sum((-r["annual"] for r in linked_excess_lines), ZERO)
+    )
+
+    manual_excess_lines = [
+        r
+        for r in budget_rows
+        if r["bucket"] == "excess_lease"
+        and r["calc_mode"] != RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE
+    ]
+    exec_dist_lines = [r for r in budget_rows if r["bucket"] == "exec_distributions"]
+    add_back_lines = [
+        r
+        for r in budget_rows
+        if r["bucket"] == "add_backs"
+        and r["calc_mode"] != RecurringLineItem.CalcMode.LINKED_EXCESS_LEASE
+    ]
+
+    over_allocated_medallions: list[str] = []
+    missing_ownership_medallions: list[str] = []
+
+    # ------------------------------------------------------------------
+    # Channel 1 (Active Medallions Excess Lease) & Channel 2 (Active Loans > Base)
+    # + Memo (Base Lease)
+    # ------------------------------------------------------------------
+    dist_rows = snapshot["distributions"]["rows"]
+    active_dist_meds: set[str] = set()
+    attributed_excess_total = ZERO
+    attributed_loan_over_base_total = ZERO
+
+    target_loan_over_base_annual = _q2(
+        snapshot["budget"].get("medallion_loan_over_base_profit_add", ZERO)
+    )
+    has_loan_over_base_in_pnl = target_loan_over_base_annual > ZERO
+
+    for drow in dist_rows:
+        med_no = drow["medallion_no"]
+        active_dist_meds.add(med_no)
+        med_excess_ann = (
+            _q2(-drow["excess_lease_cash_monthly"] * TWELVE)
+            if has_linked_excess_in_pnl
+            else ZERO
+        )
+        med_loan_over_ann = (
+            _q2(-drow["loan_over_base_monthly"] * TWELVE)
+            if has_loan_over_base_in_pnl
+            else ZERO
+        )
+        med_base_memo_ann = _q2(-drow["operating_lease_cost_monthly"] * TWELVE)
+
+        entries_raw = own_by_med.get(med_no, [])
+        if not entries_raw:
+            if med_excess_ann != ZERO or med_loan_over_ann != ZERO or med_base_memo_ann != ZERO:
+                missing_ownership_medallions.append(med_no)
+            b_un = _get_bo_bucket(
+                "__unassigned__",
+                "Unassigned / Missing Ownership",
+                PartnerGroup.UNASSIGNED,
+                "SYSTEM",
+            )
+            b_un["excess_lease_annual"] = _q2(b_un["excess_lease_annual"] + med_excess_ann)
+            b_un["loan_over_base_annual"] = _q2(b_un["loan_over_base_annual"] + med_loan_over_ann)
+            b_un["base_lease_memo_annual"] = _q2(b_un["base_lease_memo_annual"] + med_base_memo_ann)
+            b_un["medallions"] += Decimal("1.0000")
+            if med_excess_ann != ZERO or med_loan_over_ann != ZERO or med_base_memo_ann != ZERO:
+                b_un["medallion_items"].append(
+                    {
+                        "medallion_no": med_no,
+                        "corporation": drow["corporation"],
+                        "owner": "(Missing Ownership)",
+                        "shares": Decimal("1.0000"),
+                        "monthly_distribution": drow["monthly_distribution"],
+                        "loan_payment": drow["loan_payment"],
+                        "excess_lease_annual": med_excess_ann,
+                        "loan_over_base_annual": med_loan_over_ann,
+                        "base_lease_memo_annual": med_base_memo_ann,
+                        "is_departed": False,
+                    }
+                )
+            _add_to_partner_dest("excess_lease", PartnerGroup.UNASSIGNED, med_excess_ann)
+            _add_to_partner_dest("loan_over_base", PartnerGroup.UNASSIGNED, med_loan_over_ann)
+            _add_memo_and_meds(PartnerGroup.UNASSIGNED, med_base_memo_ann, Decimal("1.0000"))
+            attributed_excess_total = _q2(attributed_excess_total + med_excess_ann)
+            attributed_loan_over_base_total = _q2(attributed_loan_over_base_total + med_loan_over_ann)
+            continue
+
+        share_pairs = [(str(idx), e["shares"]) for idx, e in enumerate(entries_raw)]
+        exc_parts, exc_un, over_alloc = _split_amount_across_shares(med_excess_ann, share_pairs)
+        ln_parts, ln_un, _ = _split_amount_across_shares(med_loan_over_ann, share_pairs)
+        base_parts, base_un, _ = _split_amount_across_shares(med_base_memo_ann, share_pairs)
+        if over_alloc:
+            over_allocated_medallions.append(med_no)
+
+        share_sum = sum((e["shares"] for e in entries_raw), Decimal("0"))
+        norm_denom = share_sum if over_alloc and share_sum > ZERO else Decimal("1")
+
+        for idx, entry in enumerate(entries_raw):
+            exc_amt = exc_parts[idx][1]
+            ln_amt = ln_parts[idx][1]
+            bm_amt = base_parts[idx][1]
+            eff_share = (entry["shares"] / norm_denom).quantize(
+                Decimal("0.0001"), rounding=ROUND_HALF_UP
+            )
+
+            b = _get_bo_bucket(
+                entry["norm_key"],
+                entry["display_name"],
+                entry["partner_group"],
+                entry["mapping_source"],
+            )
+            b["medallions"] += eff_share
+            b["excess_lease_annual"] = _q2(b["excess_lease_annual"] + exc_amt)
+            b["loan_over_base_annual"] = _q2(b["loan_over_base_annual"] + ln_amt)
+            b["base_lease_memo_annual"] = _q2(b["base_lease_memo_annual"] + bm_amt)
+            b["medallion_items"].append(
+                {
+                    "medallion_no": med_no,
+                    "corporation": drow["corporation"],
+                    "owner": entry["owner"],
+                    "shares": eff_share,
+                    "monthly_distribution": drow["monthly_distribution"],
+                    "loan_payment": drow["loan_payment"],
+                    "excess_lease_annual": exc_amt,
+                    "loan_over_base_annual": ln_amt,
+                    "base_lease_memo_annual": bm_amt,
+                    "is_departed": False,
+                }
+            )
+            _add_to_partner_dest("excess_lease", entry["partner_group"], exc_amt)
+            _add_to_partner_dest("loan_over_base", entry["partner_group"], ln_amt)
+            _add_memo_and_meds(entry["partner_group"], bm_amt, eff_share)
+
+        if exc_un != ZERO or ln_un != ZERO or base_un != ZERO:
+            rem_share = max(Decimal("0.0000"), Decimal("1.0000") - share_sum)
+            b_un = _get_bo_bucket(
+                "__unassigned__",
+                "Unassigned / Missing Ownership",
+                PartnerGroup.UNASSIGNED,
+                "SYSTEM",
+            )
+            b_un["medallions"] += rem_share
+            b_un["excess_lease_annual"] = _q2(b_un["excess_lease_annual"] + exc_un)
+            b_un["loan_over_base_annual"] = _q2(b_un["loan_over_base_annual"] + ln_un)
+            b_un["base_lease_memo_annual"] = _q2(b_un["base_lease_memo_annual"] + base_un)
+            b_un["medallion_items"].append(
+                {
+                    "medallion_no": med_no,
+                    "corporation": drow["corporation"],
+                    "owner": "(Unallocated Share)",
+                    "shares": rem_share,
+                    "monthly_distribution": drow["monthly_distribution"],
+                    "loan_payment": drow["loan_payment"],
+                    "excess_lease_annual": exc_un,
+                    "loan_over_base_annual": ln_un,
+                    "base_lease_memo_annual": base_un,
+                    "is_departed": False,
+                }
+            )
+            _add_to_partner_dest("excess_lease", PartnerGroup.UNASSIGNED, exc_un)
+            _add_to_partner_dest("loan_over_base", PartnerGroup.UNASSIGNED, ln_un)
+            _add_memo_and_meds(PartnerGroup.UNASSIGNED, base_un, rem_share)
+
+        attributed_excess_total = _q2(attributed_excess_total + med_excess_ann)
+        attributed_loan_over_base_total = _q2(attributed_loan_over_base_total + med_loan_over_ann)
+
+    # Guard against any edge-case linked excess rounding/multi-line delta
+    if has_linked_excess_in_pnl:
+        linked_exc_delta = _q2(linked_excess_pnl_annual - attributed_excess_total)
+        if linked_exc_delta != ZERO:
+            b_var = _get_bo_bucket(
+                "__unassigned__",
+                "Unassigned / Missing Ownership",
+                PartnerGroup.UNASSIGNED,
+                "SYSTEM",
+            )
+            b_var["excess_lease_annual"] = _q2(b_var["excess_lease_annual"] + linked_exc_delta)
+            _add_to_partner_dest("excess_lease", PartnerGroup.UNASSIGNED, linked_exc_delta)
+
+    # ------------------------------------------------------------------
+    # Channel 2b: Departed Medallion Loans + P&L Loan Reconciliation Residual
+    # ------------------------------------------------------------------
+    if has_loan_over_base_in_pnl:
+        departed_by_med: dict[str, Decimal] = defaultdict(lambda: ZERO)
+        for mloan in snapshot["loans"]["medallion_rows"]:
+            mno = (mloan["medallion_no"] or "").strip().upper()
+            if mno and mno not in active_dist_meds:
+                departed_by_med[mno] = _q2(
+                    departed_by_med[mno] + abs(Decimal(mloan["monthly_payment"] or ZERO)) * TWELVE
+                )
+        for mno, dep_ann in departed_by_med.items():
+            if dep_ann == ZERO:
+                continue
+            entries_raw = own_by_med.get(mno, [])
+            if not entries_raw:
+                b_un = _get_bo_bucket(
+                    "__unassigned__",
+                    "Unassigned / Missing Ownership",
+                    PartnerGroup.UNASSIGNED,
+                    "SYSTEM",
+                )
+                b_un["loan_over_base_annual"] = _q2(b_un["loan_over_base_annual"] + dep_ann)
+                b_un["medallion_items"].append(
+                    {
+                        "medallion_no": mno,
+                        "corporation": "(Departed)",
+                        "owner": "(Missing Ownership)",
+                        "shares": Decimal("1.0000"),
+                        "monthly_distribution": ZERO,
+                        "loan_payment": _q2(-dep_ann / TWELVE),
+                        "excess_lease_annual": ZERO,
+                        "loan_over_base_annual": dep_ann,
+                        "base_lease_memo_annual": ZERO,
+                        "is_departed": True,
+                    }
+                )
+                _add_to_partner_dest("loan_over_base", PartnerGroup.UNASSIGNED, dep_ann)
+            else:
+                share_pairs = [(str(idx), e["shares"]) for idx, e in enumerate(entries_raw)]
+                ln_parts, ln_un, _ = _split_amount_across_shares(dep_ann, share_pairs)
+                for idx, entry in enumerate(entries_raw):
+                    amt = ln_parts[idx][1]
+                    b = _get_bo_bucket(
+                        entry["norm_key"],
+                        entry["display_name"],
+                        entry["partner_group"],
+                        entry["mapping_source"],
+                    )
+                    b["loan_over_base_annual"] = _q2(b["loan_over_base_annual"] + amt)
+                    b["medallion_items"].append(
+                        {
+                            "medallion_no": mno,
+                            "corporation": "(Departed)",
+                            "owner": entry["owner"],
+                            "shares": entry["shares"],
+                            "monthly_distribution": ZERO,
+                            "loan_payment": _q2(-dep_ann / TWELVE),
+                            "excess_lease_annual": ZERO,
+                            "loan_over_base_annual": amt,
+                            "base_lease_memo_annual": ZERO,
+                            "is_departed": True,
+                        }
+                    )
+                    _add_to_partner_dest("loan_over_base", entry["partner_group"], amt)
+                if ln_un != ZERO:
+                    b_un = _get_bo_bucket(
+                        "__unassigned__",
+                        "Unassigned / Missing Ownership",
+                        PartnerGroup.UNASSIGNED,
+                        "SYSTEM",
+                    )
+                    b_un["loan_over_base_annual"] = _q2(b_un["loan_over_base_annual"] + ln_un)
+                    _add_to_partner_dest("loan_over_base", PartnerGroup.UNASSIGNED, ln_un)
+            attributed_loan_over_base_total = _q2(attributed_loan_over_base_total + dep_ann)
+
+    loan_over_base_residual = _q2(target_loan_over_base_annual - attributed_loan_over_base_total)
+    if loan_over_base_residual != ZERO:
+        b_res = _get_bo_bucket(
+            "__loan_variance__",
+            "Loan Schedule vs. P&L Variance",
+            PartnerGroup.UNASSIGNED,
+            "SYSTEM",
+        )
+        b_res["loan_over_base_annual"] = _q2(
+            b_res["loan_over_base_annual"] + loan_over_base_residual
+        )
+        _add_to_partner_dest("loan_over_base", PartnerGroup.UNASSIGNED, loan_over_base_residual)
+
+    # ------------------------------------------------------------------
+    # Channel 1b (Manual Excess), Channel 3 (Exec Distributions), Channel 4 (Add-Backs)
+    # ------------------------------------------------------------------
+    untagged_budget_lines: list[dict] = []
+    all_taggable_budget_lines: list[dict] = []
+
+    def _attribute_budget_line(brow: dict, channel_key: str, bo_field: str) -> None:
+        amt_ann = _q2(-brow["annual"])
+        pg = brow.get("partner_group") or PartnerGroup.UNASSIGNED
+        bo_raw = (brow.get("beneficial_owner") or "").strip()
+
+        # If partner_group is UNASSIGNED but beneficial_owner was entered, resolve via owner mapper
+        if pg == PartnerGroup.UNASSIGNED and bo_raw:
+            _, disp, resolved_pg, src = _resolve_owner(bo_raw)
+            pg = resolved_pg
+            bo_norm = normalize_beneficial_owner_key(disp)
+            bo_disp = disp
+            bo_src = src
+        elif bo_raw:
+            bo_norm = normalize_beneficial_owner_key(bo_raw)
+            explicit = explicit_groups.get(bo_norm)
+            bo_disp = explicit.display_name if explicit else bo_raw
+            bo_src = "EXPLICIT"
+        elif pg == PartnerGroup.SHARED_50_50:
+            bo_norm = "__shared_50_50__"
+            bo_disp = "50/50 Shared (P&L Lines)"
+            bo_src = "EXPLICIT"
+        elif pg == PartnerGroup.MESSADOS:
+            bo_norm = normalize_beneficial_owner_key("Messados")
+            bo_disp = (
+                explicit_groups[bo_norm].display_name
+                if bo_norm in explicit_groups
+                else "Messados"
+            )
+            bo_src = "EXPLICIT"
+        elif pg == PartnerGroup.GEORGITON:
+            bo_norm = normalize_beneficial_owner_key("Georgiton")
+            bo_disp = (
+                explicit_groups[bo_norm].display_name
+                if bo_norm in explicit_groups
+                else "Georgiton"
+            )
+            bo_src = "EXPLICIT"
+        elif pg == PartnerGroup.PUBLIC:
+            bo_norm = normalize_beneficial_owner_key("Public")
+            bo_disp = "Public"
+            bo_src = "EXPLICIT"
+        elif pg == PartnerGroup.OTHER:
+            bo_norm = "__other_pnl__"
+            bo_disp = "Other (P&L Lines)"
+            bo_src = "EXPLICIT"
+        else:
+            bo_norm = "__unassigned_pnl__"
+            bo_disp = "Unassigned P&L Lines"
+            bo_src = "UNMAPPED"
+
+        line_meta = {
+            "id": brow["id"],
+            "account": brow["account"],
+            "category": brow["category"],
+            "channel_key": channel_key,
+            "amount_annual": amt_ann,
+            "amount_display": _scale_amount(amt_ann, divisor),
+            "partner_group": pg,
+            "partner_group_label": _PARTNER_GROUP_LABELS.get(pg, pg),
+            "beneficial_owner": bo_raw,
+            "suggested_group": infer_partner_group(f"{brow['account']} {brow.get('description', '')}"),
+        }
+        all_taggable_budget_lines.append(line_meta)
+        if pg == PartnerGroup.UNASSIGNED:
+            untagged_budget_lines.append(line_meta)
+
+        if bo_norm in bo_buckets and bo_buckets[bo_norm]["partner_group"] != pg:
+            bo_norm = f"{bo_norm}::{pg}"
+            bo_disp = f"{bo_disp} ({_PARTNER_GROUP_LABELS.get(pg, pg)})"
+        b = _get_bo_bucket(bo_norm, bo_disp, pg, bo_src)
+        b[bo_field] = _q2(b[bo_field] + amt_ann)
+        b["budget_items"].append(line_meta)
+        _add_to_partner_dest(channel_key, pg, amt_ann)
+
+    for brow in manual_excess_lines:
+        _attribute_budget_line(brow, "excess_lease", "excess_lease_annual")
+    for brow in exec_dist_lines:
+        _attribute_budget_line(brow, "exec_dist", "exec_dist_annual")
+    for brow in add_back_lines:
+        _attribute_budget_line(brow, "add_backs", "add_backs_annual")
+
+    # ------------------------------------------------------------------
+    # Channel 5: Retained in Business / Excess Free Cash Flow
+    # ------------------------------------------------------------------
+    retained_annual = _q2(snapshot["summary"]["excess_cash_flow_yearly"])
+    if retained_annual > ZERO:
+        channel_to_dest["retained"]["RETAINED"] = retained_annual
+
+    # Channel totals (annual)
+    ch_excess_total = _q2(sum(channel_to_dest["excess_lease"].values(), ZERO))
+    ch_loan_total = _q2(sum(channel_to_dest["loan_over_base"].values(), ZERO))
+    ch_exec_total = _q2(sum(channel_to_dest["exec_dist"].values(), ZERO))
+    ch_add_back_total = _q2(sum(channel_to_dest["add_backs"].values(), ZERO))
+    total_distributed_annual = _q2(
+        ch_excess_total + ch_loan_total + ch_exec_total + ch_add_back_total
+    )
+    current_net_profit_annual = _q2(snapshot["summary"]["current_net_profit"])
+    reconciliation_diff_annual = _q2(
+        current_net_profit_annual - (total_distributed_annual + retained_annual)
+    )
+
+    channels = [
+        {
+            "key": "excess_lease",
+            "label": "Excess Medallion Lease (> Base)",
+            "short_label": "Excess Lease",
+            "amount_annual": ch_excess_total,
+            "amount_display": _scale_amount(ch_excess_total, divisor),
+            "color": "#d97706",
+            "bg": "#fef3c7",
+            "text_color": "#92400e",
+            "messados_annual": _q2(channel_to_dest["excess_lease"].get(PartnerGroup.MESSADOS, ZERO)),
+            "georgiton_annual": _q2(channel_to_dest["excess_lease"].get(PartnerGroup.GEORGITON, ZERO)),
+            "public_annual": _q2(channel_to_dest["excess_lease"].get(PartnerGroup.PUBLIC, ZERO)),
+            "other_annual": _q2(channel_to_dest["excess_lease"].get(PartnerGroup.OTHER, ZERO)),
+            "unassigned_annual": _q2(channel_to_dest["excess_lease"].get(PartnerGroup.UNASSIGNED, ZERO)),
+        },
+        {
+            "key": "loan_over_base",
+            "label": "Medallion Loans (> Base)",
+            "short_label": "Med Loans > Base",
+            "amount_annual": ch_loan_total,
+            "amount_display": _scale_amount(ch_loan_total, divisor),
+            "color": "#4f46e5",
+            "bg": "#e0e7ff",
+            "text_color": "#3730a3",
+            "messados_annual": _q2(channel_to_dest["loan_over_base"].get(PartnerGroup.MESSADOS, ZERO)),
+            "georgiton_annual": _q2(channel_to_dest["loan_over_base"].get(PartnerGroup.GEORGITON, ZERO)),
+            "public_annual": _q2(channel_to_dest["loan_over_base"].get(PartnerGroup.PUBLIC, ZERO)),
+            "other_annual": _q2(channel_to_dest["loan_over_base"].get(PartnerGroup.OTHER, ZERO)),
+            "unassigned_annual": _q2(channel_to_dest["loan_over_base"].get(PartnerGroup.UNASSIGNED, ZERO)),
+        },
+        {
+            "key": "exec_dist",
+            "label": "Executive Distributions",
+            "short_label": "Exec Distributions",
+            "amount_annual": ch_exec_total,
+            "amount_display": _scale_amount(ch_exec_total, divisor),
+            "color": "#059669",
+            "bg": "#d1fae5",
+            "text_color": "#065f46",
+            "messados_annual": _q2(channel_to_dest["exec_dist"].get(PartnerGroup.MESSADOS, ZERO)),
+            "georgiton_annual": _q2(channel_to_dest["exec_dist"].get(PartnerGroup.GEORGITON, ZERO)),
+            "public_annual": _q2(channel_to_dest["exec_dist"].get(PartnerGroup.PUBLIC, ZERO)),
+            "other_annual": _q2(channel_to_dest["exec_dist"].get(PartnerGroup.OTHER, ZERO)),
+            "unassigned_annual": _q2(channel_to_dest["exec_dist"].get(PartnerGroup.UNASSIGNED, ZERO)),
+        },
+        {
+            "key": "add_backs",
+            "label": "Add-Backs (Payroll & Perks)",
+            "short_label": "Add-Backs",
+            "amount_annual": ch_add_back_total,
+            "amount_display": _scale_amount(ch_add_back_total, divisor),
+            "color": "#7c3aed",
+            "bg": "#ede9fe",
+            "text_color": "#5b21b6",
+            "messados_annual": _q2(channel_to_dest["add_backs"].get(PartnerGroup.MESSADOS, ZERO)),
+            "georgiton_annual": _q2(channel_to_dest["add_backs"].get(PartnerGroup.GEORGITON, ZERO)),
+            "public_annual": _q2(channel_to_dest["add_backs"].get(PartnerGroup.PUBLIC, ZERO)),
+            "other_annual": _q2(channel_to_dest["add_backs"].get(PartnerGroup.OTHER, ZERO)),
+            "unassigned_annual": _q2(channel_to_dest["add_backs"].get(PartnerGroup.UNASSIGNED, ZERO)),
+        },
+        {
+            "key": "retained",
+            "label": "Retained Free Cash Flow" if retained_annual >= ZERO else "Over-Distributed Deficit",
+            "short_label": "Retained FCF" if retained_annual >= ZERO else "Deficit",
+            "amount_annual": retained_annual,
+            "amount_display": _scale_amount(retained_annual, divisor),
+            "color": "#475569",
+            "bg": "#f1f5f9",
+            "text_color": "#334155",
+            "messados_annual": ZERO,
+            "georgiton_annual": ZERO,
+            "public_annual": ZERO,
+            "other_annual": ZERO,
+            "unassigned_annual": ZERO,
+        },
+    ]
+
+    # Enrich each channel with display values & Messados vs Georgiton channel skew
+    for ch in channels:
+        ch["messados_display"] = _scale_amount(ch["messados_annual"], divisor)
+        ch["georgiton_display"] = _scale_amount(ch["georgiton_annual"], divisor)
+        ch["public_display"] = _scale_amount(ch["public_annual"], divisor)
+        ch["other_display"] = _scale_amount(ch["other_annual"], divisor)
+        ch["unassigned_display"] = _scale_amount(ch["unassigned_annual"], divisor)
+        pair_tot = _q2(ch["messados_annual"] + ch["georgiton_annual"])
+        ch["partner_pair_annual"] = pair_tot
+        ch["partner_pair_display"] = _scale_amount(pair_tot, divisor)
+        if pair_tot > ZERO:
+            ch["messados_pct"] = _q2((ch["messados_annual"] / pair_tot) * HUNDRED)
+            ch["georgiton_pct"] = _q2(HUNDRED - ch["messados_pct"])
+        else:
+            ch["messados_pct"] = ZERO
+            ch["georgiton_pct"] = ZERO
+        ch["gap_annual"] = _q2(ch["messados_annual"] - ch["georgiton_annual"])
+        ch["gap_display"] = _scale_amount(ch["gap_annual"], divisor)
+        ch["pct_of_net_profit"] = (
+            _q2((ch["amount_annual"] / current_net_profit_annual) * HUNDRED)
+            if current_net_profit_annual > ZERO
+            else ZERO
+        )
+
+    # ------------------------------------------------------------------
+    # Partner Group Totals & 50/50 Parity Calculation
+    # ------------------------------------------------------------------
+    def _dest_sum(dk: str) -> Decimal:
+        return _q2(
+            sum(
+                (channel_to_dest[ck].get(dk, ZERO) for ck in ("excess_lease", "loan_over_base", "exec_dist", "add_backs")),
+                ZERO,
+            )
+        )
+
+    messados_total_ann = _dest_sum(PartnerGroup.MESSADOS)
+    georgiton_total_ann = _dest_sum(PartnerGroup.GEORGITON)
+    public_total_ann = _dest_sum(PartnerGroup.PUBLIC)
+    other_total_ann = _dest_sum(PartnerGroup.OTHER)
+    unassigned_total_ann = _dest_sum(PartnerGroup.UNASSIGNED)
+
+    partner_allocated_ann = _q2(messados_total_ann + georgiton_total_ann)
+    target_50_50_ann = _q2(partner_allocated_ann / Decimal("2"))
+    messados_var_ann = _q2(messados_total_ann - target_50_50_ann)
+    georgiton_var_ann = _q2(georgiton_total_ann - target_50_50_ann)
+    gap_m_minus_g_ann = _q2(messados_total_ann - georgiton_total_ann)
+    equalization_transfer_ann = abs(messados_var_ann)
+
+    if partner_allocated_ann > ZERO:
+        messados_pct = _q2((messados_total_ann / partner_allocated_ann) * HUNDRED)
+        georgiton_pct = _q2(HUNDRED - messados_pct)
+    else:
+        messados_pct = Decimal("50.00")
+        georgiton_pct = Decimal("50.00")
+
+    if gap_m_minus_g_ann > Decimal("0.50"):
+        leading_group = "Messados"
+        trailing_group = "Georgiton"
+    elif gap_m_minus_g_ann < Decimal("-0.50"):
+        leading_group = "Georgiton"
+        trailing_group = "Messados"
+    else:
+        leading_group = "Even"
+        trailing_group = "Even"
+
+    def _build_group_summary(pg_key: str, label: str, total_ann: Decimal, pct_of_pair: Decimal | None, var_ann: Decimal | None) -> dict:
+        meds = medallions_by_group.get(pg_key, Decimal("0.0000")).quantize(
+            TWO_PLACES, rounding=ROUND_HALF_UP
+        )
+        base_memo_ann = _q2(base_lease_memo_by_group.get(pg_key, ZERO))
+        exc_ann = _q2(channel_to_dest["excess_lease"].get(pg_key, ZERO))
+        ln_ann = _q2(channel_to_dest["loan_over_base"].get(pg_key, ZERO))
+        ed_ann = _q2(channel_to_dest["exec_dist"].get(pg_key, ZERO))
+        ab_ann = _q2(channel_to_dest["add_backs"].get(pg_key, ZERO))
+        return {
+            "key": pg_key,
+            "label": label,
+            "medallions": meds,
+            "excess_lease_annual": exc_ann,
+            "loan_over_base_annual": ln_ann,
+            "exec_dist_annual": ed_ann,
+            "add_backs_annual": ab_ann,
+            "total_annual": total_ann,
+            "base_lease_memo_annual": base_memo_ann,
+            "excess_lease_display": _scale_amount(exc_ann, divisor),
+            "loan_over_base_display": _scale_amount(ln_ann, divisor),
+            "exec_dist_display": _scale_amount(ed_ann, divisor),
+            "add_backs_display": _scale_amount(ab_ann, divisor),
+            "total_display": _scale_amount(total_ann, divisor),
+            "base_lease_memo_display": _scale_amount(base_memo_ann, divisor),
+            "pct_of_partner_split": pct_of_pair,
+            "pct_of_net_profit": (
+                _q2((total_ann / current_net_profit_annual) * HUNDRED)
+                if current_net_profit_annual > ZERO
+                else ZERO
+            ),
+            "variance_annual": var_ann,
+            "variance_display": _scale_amount(var_ann, divisor) if var_ann is not None else None,
+            "per_medallion_monthly": (
+                _q2((total_ann / TWELVE) / meds) if meds > ZERO else ZERO
+            ),
+        }
+
+    messados_card = _build_group_summary(
+        PartnerGroup.MESSADOS, "Messados", messados_total_ann, messados_pct, messados_var_ann
+    )
+    georgiton_card = _build_group_summary(
+        PartnerGroup.GEORGITON, "Georgiton", georgiton_total_ann, georgiton_pct, georgiton_var_ann
+    )
+    public_card = _build_group_summary(
+        PartnerGroup.PUBLIC, "Public / 3rd Party", public_total_ann, None, None
+    )
+    other_card = _build_group_summary(
+        PartnerGroup.OTHER, "Other", other_total_ann, None, None
+    )
+    unassigned_card = _build_group_summary(
+        PartnerGroup.UNASSIGNED, "Unassigned", unassigned_total_ann, None, None
+    )
+
+    # ------------------------------------------------------------------
+    # Beneficial Owner Rows & Unmapped Owners List
+    # ------------------------------------------------------------------
+    beneficial_owner_rows: list[dict] = []
+    unmapped_owners: list[dict] = []
+
+    for b in bo_buckets.values():
+        tot_ann = _q2(
+            b["excess_lease_annual"]
+            + b["loan_over_base_annual"]
+            + b["exec_dist_annual"]
+            + b["add_backs_annual"]
+        )
+        meds_q2 = b["medallions"].quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+        pct_np = (
+            _q2((tot_ann / current_net_profit_annual) * HUNDRED)
+            if current_net_profit_annual > ZERO
+            else ZERO
+        )
+        pct_pair = (
+            _q2((tot_ann / partner_allocated_ann) * HUNDRED)
+            if (
+                partner_allocated_ann > ZERO
+                and b["partner_group"]
+                in (PartnerGroup.MESSADOS, PartnerGroup.GEORGITON, PartnerGroup.SHARED_50_50)
+            )
+            else None
+        )
+        med_items = sorted(
+            b["medallion_items"],
+            key=lambda m: (
+                -(abs(m["excess_lease_annual"]) + abs(m["loan_over_base_annual"])),
+                m["medallion_no"],
+            ),
+        )
+        for mi in med_items:
+            mi["excess_lease_display"] = _scale_amount(mi["excess_lease_annual"], divisor)
+            mi["loan_over_base_display"] = _scale_amount(mi["loan_over_base_annual"], divisor)
+            mi["base_lease_memo_display"] = _scale_amount(mi["base_lease_memo_annual"], divisor)
+            mi["total_profit_annual"] = _q2(mi["excess_lease_annual"] + mi["loan_over_base_annual"])
+            mi["total_profit_display"] = _scale_amount(mi["total_profit_annual"], divisor)
+
+        row_dict = {
+            "norm_key": b["norm_key"],
+            "beneficial_owner": b["beneficial_owner"],
+            "partner_group": b["partner_group"],
+            "partner_group_label": b["partner_group_label"],
+            "mapping_source": b["mapping_source"],
+            "is_system": b["is_system"],
+            "medallions": meds_q2,
+            "excess_lease_annual": b["excess_lease_annual"],
+            "loan_over_base_annual": b["loan_over_base_annual"],
+            "exec_dist_annual": b["exec_dist_annual"],
+            "add_backs_annual": b["add_backs_annual"],
+            "total_annual": tot_ann,
+            "base_lease_memo_annual": b["base_lease_memo_annual"],
+            "excess_lease_display": _scale_amount(b["excess_lease_annual"], divisor),
+            "loan_over_base_display": _scale_amount(b["loan_over_base_annual"], divisor),
+            "exec_dist_display": _scale_amount(b["exec_dist_annual"], divisor),
+            "add_backs_display": _scale_amount(b["add_backs_annual"], divisor),
+            "total_display": _scale_amount(tot_ann, divisor),
+            "base_lease_memo_display": _scale_amount(b["base_lease_memo_annual"], divisor),
+            "pct_of_net_profit": pct_np,
+            "pct_of_partner_split": pct_pair,
+            "medallion_items": med_items,
+            "medallion_count": len(med_items),
+            "budget_items": b["budget_items"],
+            "budget_count": len(b["budget_items"]),
+        }
+        beneficial_owner_rows.append(row_dict)
+
+        if not b["is_system"] and b["partner_group"] == PartnerGroup.UNASSIGNED:
+            unmapped_owners.append(row_dict)
+
+    beneficial_owner_rows.sort(
+        key=lambda r: (
+            _PARTNER_GROUP_ORDER.get(r["partner_group"], 99),
+            -r["total_annual"],
+            r["beneficial_owner"].lower(),
+        )
+    )
+    unmapped_owners.sort(key=lambda r: (-abs(r["total_annual"]), r["beneficial_owner"].lower()))
+    untagged_budget_lines.sort(key=lambda r: (-abs(r["amount_annual"]), r["account"].lower()))
+
+    sankey = _build_profit_flow_sankey(
+        channels=channels,
+        channel_to_dest=channel_to_dest,
+        net_profit=current_net_profit_annual,
+        total_distributed=total_distributed_annual,
+        retained_fcf=retained_annual,
+        divisor=divisor,
+    )
+
+    total_base_lease_memo_ann = _q2(
+        sum((r["base_lease_memo_annual"] for r in beneficial_owner_rows), ZERO)
+    )
+
+    return {
+        "period": period_key,
+        "period_label": period_label,
+        "divisor": divisor,
+        "current_net_profit_annual": current_net_profit_annual,
+        "current_net_profit_display": _scale_amount(current_net_profit_annual, divisor),
+        "total_distributed_annual": total_distributed_annual,
+        "total_distributed_display": _scale_amount(total_distributed_annual, divisor),
+        "retained_annual": retained_annual,
+        "retained_display": _scale_amount(retained_annual, divisor),
+        "is_over_distributed": retained_annual < ZERO,
+        "reconciliation_diff_annual": reconciliation_diff_annual,
+        "is_reconciled": abs(reconciliation_diff_annual) <= Decimal("0.01"),
+        "total_base_lease_memo_annual": total_base_lease_memo_ann,
+        "total_base_lease_memo_display": _scale_amount(total_base_lease_memo_ann, divisor),
+        "partner_allocated_annual": partner_allocated_ann,
+        "partner_allocated_display": _scale_amount(partner_allocated_ann, divisor),
+        "target_50_50_annual": target_50_50_ann,
+        "target_50_50_display": _scale_amount(target_50_50_ann, divisor),
+        "gap_m_minus_g_annual": gap_m_minus_g_ann,
+        "gap_m_minus_g_display": _scale_amount(gap_m_minus_g_ann, divisor),
+        "gap_abs_display": _scale_amount(abs(gap_m_minus_g_ann), divisor),
+        "equalization_transfer_annual": equalization_transfer_ann,
+        "equalization_transfer_display": _scale_amount(equalization_transfer_ann, divisor),
+        "leading_group": leading_group,
+        "trailing_group": trailing_group,
+        "messados": messados_card,
+        "georgiton": georgiton_card,
+        "public": public_card,
+        "other": other_card,
+        "unassigned": unassigned_card,
+        "channels": channels,
+        "distributed_channels": [c for c in channels if c["key"] != "retained"],
+        "beneficial_owners": beneficial_owner_rows,
+        "unmapped_owners": unmapped_owners,
+        "untagged_budget_lines": untagged_budget_lines,
+        "all_taggable_budget_lines": all_taggable_budget_lines,
+        "has_unmapped": bool(unmapped_owners or untagged_budget_lines),
+        "over_allocated_medallions": sorted(set(over_allocated_medallions)),
+        "missing_ownership_medallions": sorted(set(missing_ownership_medallions)),
+        "sankey": sankey,
+        "partner_group_choices": list(PartnerGroup.choices),
+    }

@@ -12,6 +12,7 @@ from apps.csuite.models import (
     MedallionDistribution,
     MedallionLoan,
     MedallionOwnership,
+    PartnerGroup,
     RecurringLineItem,
     SbaLoan,
     VehicleLoan,
@@ -526,6 +527,8 @@ class RecurringLineItemForm(_StyledModelForm):
             "linked_lender",
             "reference_account",
             "percent_factor",
+            "partner_group",
+            "beneficial_owner",
             "is_active",
             "note",
         ]
@@ -541,6 +544,18 @@ class RecurringLineItemForm(_StyledModelForm):
             "Use Fixed Monthly / Fixed Annual for Office Liability & Office Workers' Comp. "
             "Live Insurance modes apply strictly to Fleet / Driver policies."
         )
+        self.fields["partner_group"].required = False
+        self.fields["partner_group"].label = "Profit Flow Partner Group"
+        self.fields["partner_group"].help_text = (
+            "For Executive Distributions & Add Backs: attribute to Messados, Georgiton, or 50/50 Shared."
+        )
+        self.fields["beneficial_owner"].label = "Profit Flow Beneficial Owner (Optional)"
+        self.fields["beneficial_owner"].help_text = (
+            "Optional individual/family label (e.g. Messados Family, Georgiton Family) for Profit Flow rollups."
+        )
+
+    def clean_partner_group(self):
+        return self.cleaned_data.get("partner_group") or PartnerGroup.UNASSIGNED
 
     def clean(self):
         cleaned = super().clean()

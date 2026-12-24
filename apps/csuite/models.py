@@ -14,6 +14,39 @@ def detect_wav_vehicle(make: str = "", model: str = "") -> bool:
     return any(kw in combined for kw in WAV_KEYWORDS)
 
 
+class PartnerGroup(models.TextChoices):
+    MESSADOS = "MESSADOS", "Messados"
+    GEORGITON = "GEORGITON", "Georgiton"
+    SHARED_50_50 = "SHARED_50_50", "50/50 Shared"
+    PUBLIC = "PUBLIC", "Public / 3rd Party"
+    OTHER = "OTHER", "Other"
+    UNASSIGNED = "UNASSIGNED", "Unassigned"
+
+
+def normalize_beneficial_owner_key(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "").strip()).lower()
+
+
+def infer_partner_group(label: str) -> str:
+    """Default partner group inference for common Beneficial Owner / Owner labels."""
+    norm = normalize_beneficial_owner_key(label)
+    if not norm:
+        return PartnerGroup.UNASSIGNED
+    has_m = "messados" in norm
+    has_g = "georgiton" in norm
+    if has_m and has_g:
+        return PartnerGroup.SHARED_50_50
+    if has_m:
+        return PartnerGroup.MESSADOS
+    if has_g:
+        return PartnerGroup.GEORGITON
+    if norm == "public" or "public" in norm:
+        return PartnerGroup.PUBLIC
+    if norm in ("50/50", "50/50 shared", "shared", "joint", "equal"):
+        return PartnerGroup.SHARED_50_50
+    return PartnerGroup.UNASSIGNED
+
+
 class CsuiteSettings(models.Model):
     """Singleton (pk=1) storing C-Suite Financials growth, valuation, and trailing assumptions."""
 
@@ -340,6 +373,45 @@ class MedallionOwnership(models.Model):
         return f"{self.medallion_no} - {self.owner} ({self.shares})"
 
 
+class BeneficialOwnerGroup(models.Model):
+    """Explicit Partner Group mapping for a Beneficial Owner (or fallback Cap-Table Owner) label."""
+
+    normalized_name = models.CharField(max_length=120, unique=True)
+    display_name = models.CharField(max_length=120)
+    partner_group = models.CharField(
+        max_length=20,
+        choices=PartnerGroup.choices,
+        default=PartnerGroup.UNASSIGNED,
+        db_index=True,
+    )
+    notes = models.CharField(max_length=255, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_beneficial_owner_groups",
+    )
+
+    class Meta:
+        ordering = ["display_name"]
+        verbose_name = "Beneficial Owner Partner Group"
+        verbose_name_plural = "Beneficial Owner Partner Groups"
+
+    def save(self, *args, **kwargs):
+        self.display_name = re.sub(r"\s+", " ", (self.display_name or "").strip())
+        self.normalized_name = normalize_beneficial_owner_key(
+            self.normalized_name or self.display_name
+        )
+        if not self.display_name:
+            self.display_name = self.normalized_name
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.display_name} -> {self.get_partner_group_display()}"
+
+
 class RecurringLineItem(models.Model):
     """Recurring run-rate P&L line item (sourced from Recurring_Expenses)."""
 
@@ -415,6 +487,13 @@ class RecurringLineItem(models.Model):
         max_digits=8, decimal_places=5, default=Decimal("0.00000")
     )
     is_active = models.BooleanField(default=True, db_index=True)
+    partner_group = models.CharField(
+        max_length=20,
+        choices=PartnerGroup.choices,
+        default=PartnerGroup.UNASSIGNED,
+        db_index=True,
+    )
+    beneficial_owner = models.CharField(max_length=100, blank=True, default="")
     note = models.CharField(max_length=255, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
