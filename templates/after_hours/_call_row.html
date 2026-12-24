@@ -1,0 +1,131 @@
+{% load est_time %}
+<tbody id="call-row-group-{{ call.pk }}" class="divide-y divide-slate-100 border-t border-slate-200">
+    <tr class="{% if call.alert_tier == 'EMERGENCY' and call.status == 'NEW' %}bg-red-50/40{% elif call.status == 'RESOLVED' %}bg-slate-50/50 text-slate-500{% else %}bg-white{% endif %} hover:bg-slate-50 transition">
+        <td class="px-3 py-2.5 whitespace-nowrap font-mono text-[11px] text-slate-700">
+            <div>{% if call.started_at %}{{ call.started_at|est_datetime }}{% else %}{{ call.created_at|est_datetime }}{% endif %}</div>
+            <div class="text-[10px] text-slate-400">{{ call.duration_display }}</div>
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap">
+            <div class="flex flex-wrap items-center gap-1">
+                {% if call.alert_tier == "EMERGENCY" %}
+                    <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800 text-[10px] font-bold uppercase">Emergency</span>
+                {% elif call.alert_tier == "ROUTINE" %}
+                    <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold uppercase">Routine</span>
+                {% else %}
+                    <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-semibold uppercase">Log Only</span>
+                {% endif %}
+                {% if call.is_law_enforcement %}
+                    <span class="px-2 py-0.5 rounded-full bg-red-700 text-white text-[10px] font-bold uppercase">Law Enforcement</span>
+                {% endif %}
+            </div>
+        </td>
+
+        <td class="px-3 py-2.5">
+            <div class="font-semibold text-slate-900">{{ call.category_display }}</div>
+            {% if call.transferred_to and call.transferred_to != "NONE" %}
+                <div class="text-[10px] text-indigo-700 font-medium">Transferred: {{ call.transferred_to }}</div>
+            {% endif %}
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap">
+            <div class="font-semibold text-slate-900">{{ call.caller_name|default:"Unknown Caller" }}</div>
+            <div class="font-mono text-[11px] text-slate-500">{{ call.from_number|default:"-" }}</div>
+            {% if call.callback_phone and call.callback_phone != call.from_number %}
+                <div class="font-mono text-[10px] text-sky-700">CB: {{ call.callback_phone }}</div>
+            {% endif %}
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap font-mono">
+            {% if call.effective_medallion %}
+                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-900 font-bold text-[11px]">{{ call.effective_medallion }}</span>
+            {% else %}
+                <span class="text-slate-400">-</span>
+            {% endif %}
+            {% if call.hack_license %}
+                <div class="text-[10px] text-slate-500 mt-0.5">Hack {{ call.hack_license }}</div>
+            {% endif %}
+        </td>
+
+        <td class="px-3 py-2.5 max-w-xs">
+            <p class="text-slate-700 line-clamp-2">{{ call.summary|default:"No summary yet." }}</p>
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap">
+            <div class="flex flex-wrap gap-1">
+                {% if call.alert_email_sent %}
+                    <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">Email</span>
+                {% elif call.alert_email_error %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-semibold" title="{{ call.alert_email_error }}">Email Err</span>
+                {% endif %}
+                {% if call.alert_sms_sent %}
+                    <span class="px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-semibold">Alert SMS</span>
+                {% endif %}
+                {% if call.driver_sms_sent %}
+                    <span class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[10px] font-semibold">Driver SMS</span>
+                {% endif %}
+                {% if not call.alert_email_sent and not call.alert_email_error and not call.alert_sms_sent and not call.driver_sms_sent %}
+                    <span class="text-[10px] text-slate-400">None</span>
+                {% endif %}
+            </div>
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap">
+            {% if call.status == "NEW" %}
+                <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold uppercase">New</span>
+            {% elif call.status == "REVIEWED" %}
+                <span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold uppercase">Reviewed</span>
+            {% else %}
+                <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold uppercase">Resolved</span>
+            {% endif %}
+            {% if call.reviewed_by %}
+                <div class="text-[10px] text-slate-400 mt-0.5">{{ call.reviewed_by.username }}</div>
+            {% endif %}
+        </td>
+
+        <td class="px-3 py-2.5 whitespace-nowrap text-right">
+            <div class="inline-flex items-center gap-1.5">
+                <button type="button"
+                        hx-get="{% url 'after_hours:call_detail' call.pk %}"
+                        hx-target="#call-drawer-slot-{{ call.pk }}"
+                        hx-swap="innerHTML"
+                        class="px-2 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition">
+                    Details
+                </button>
+                {% if can_edit %}
+                    {% if call.status == "NEW" %}
+                        <form method="post"
+                              action="{% url 'after_hours:call_update_status' call.pk %}"
+                              hx-post="{% url 'after_hours:call_update_status' call.pk %}"
+                              hx-target="#call-row-group-{{ call.pk }}"
+                              hx-swap="outerHTML"
+                              class="inline">
+                            {% csrf_token %}
+                            <input type="hidden" name="status" value="REVIEWED">
+                            <button type="submit"
+                                    class="px-2 py-1 rounded bg-sky-600 text-white text-[11px] font-semibold hover:bg-sky-700 transition">
+                                Mark Reviewed
+                            </button>
+                        </form>
+                    {% endif %}
+                    {% if call.status != "RESOLVED" %}
+                        <form method="post"
+                              action="{% url 'after_hours:call_update_status' call.pk %}"
+                              hx-post="{% url 'after_hours:call_update_status' call.pk %}"
+                              hx-target="#call-row-group-{{ call.pk }}"
+                              hx-swap="outerHTML"
+                              class="inline">
+                            {% csrf_token %}
+                            <input type="hidden" name="status" value="RESOLVED">
+                            <button type="submit"
+                                    class="px-2 py-1 rounded bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 transition">
+                                Resolve
+                            </button>
+                        </form>
+                    {% endif %}
+                {% endif %}
+            </div>
+        </td>
+    </tr>
+    <tr id="call-drawer-slot-{{ call.pk }}"></tr>
+</tbody>

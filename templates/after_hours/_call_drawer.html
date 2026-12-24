@@ -1,0 +1,143 @@
+{% load est_time %}
+<td colspan="9" class="bg-slate-50/90 px-4 py-4 border-t border-slate-200">
+    <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-bold text-slate-900">Call Details</span>
+                <span class="font-mono text-[11px] text-slate-500">{{ call.retell_call_id }}</span>
+                {% if call.recording_url %}
+                    <a href="{{ call.recording_url }}"
+                       target="_blank"
+                       rel="noopener noreferrer"
+                       class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 transition">
+                        Play Recording &nearr;
+                    </a>
+                {% endif %}
+            </div>
+            <div class="flex items-center gap-2">
+                {% if can_edit and call.status == "RESOLVED" %}
+                    <form method="post"
+                          action="{% url 'after_hours:call_update_status' call.pk %}"
+                          hx-post="{% url 'after_hours:call_update_status' call.pk %}"
+                          hx-target="#call-row-group-{{ call.pk }}"
+                          hx-swap="outerHTML"
+                          class="inline">
+                        {% csrf_token %}
+                        <input type="hidden" name="status" value="NEW">
+                        <button type="submit"
+                                class="px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-100">
+                            Reopen as New
+                        </button>
+                    </form>
+                {% endif %}
+                <button type="button"
+                        onclick="document.getElementById('call-drawer-slot-{{ call.pk }}').innerHTML = '';"
+                        class="px-2.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-600 hover:bg-slate-100">
+                    Close
+                </button>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <!-- Call Summary & Metadata -->
+            <div class="lg:col-span-2 space-y-3">
+                <div class="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                    <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Issue Summary</div>
+                    <p class="text-sm text-slate-800 leading-relaxed whitespace-pre-line">{{ call.summary|default:"No summary provided." }}</p>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-[11px]">
+                        <div>
+                            <span class="text-slate-400 block">From Number</span>
+                            <span class="font-mono font-semibold text-slate-800">{{ call.from_number|default:"-" }}</span>
+                        </div>
+                        <div>
+                            <span class="text-slate-400 block">Callback Phone</span>
+                            <span class="font-mono font-semibold text-slate-800">{{ call.callback_phone|default:"-" }}</span>
+                        </div>
+                        <div>
+                            <span class="text-slate-400 block">Reported Medallion</span>
+                            <span class="font-mono font-semibold text-slate-800">{{ call.medallion_reported|default:"-" }}</span>
+                        </div>
+                        <div>
+                            <span class="text-slate-400 block">Transferred To</span>
+                            <span class="font-semibold text-slate-800">{{ call.transferred_to|default:"NONE" }}</span>
+                        </div>
+                    </div>
+                    {% if call.alert_email_error %}
+                        <div class="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+                            <strong>Email Alert Error:</strong> {{ call.alert_email_error }}
+                        </div>
+                    {% endif %}
+                </div>
+
+                <!-- Full Transcript -->
+                <div class="rounded-lg border border-slate-200 bg-white p-3 space-y-1.5">
+                    <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Full Transcript</div>
+                    {% if call.transcript %}
+                        <pre class="max-h-64 overflow-y-auto whitespace-pre-wrap font-sans text-xs text-slate-700 leading-relaxed bg-slate-50 rounded p-2.5 border border-slate-100">{{ call.transcript }}</pre>
+                    {% else %}
+                        <p class="text-xs text-slate-400 italic">No transcript recorded.</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <!-- Bekman's pos_mirror Driver Card -->
+            <div class="space-y-3">
+                <div class="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Bekman's Driver Card</span>
+                        {% if driver_card %}
+                            <span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-semibold">{{ driver_card.status_label }}</span>
+                        {% else %}
+                            <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[10px] font-semibold">Unmatched</span>
+                        {% endif %}
+                    </div>
+
+                    {% if driver_card %}
+                        <dl class="divide-y divide-slate-100 text-xs">
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Driver</dt>
+                                <dd class="font-semibold text-slate-900 text-right">{{ driver_card.full_name }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Hack License</dt>
+                                <dd class="font-mono font-semibold text-slate-900">{{ driver_card.hack_license }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Medallion</dt>
+                                <dd class="font-mono font-bold text-slate-900">{{ driver_card.medallion_no }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Plate / Vehicle</dt>
+                                <dd class="text-slate-800 text-right">{{ driver_card.plate }} &middot; {{ driver_card.vehicle_summary }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Lease Type</dt>
+                                <dd class="text-slate-800">{{ driver_card.lease_type }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Cell Phone</dt>
+                                <dd class="font-mono text-slate-800">{{ driver_card.cell_phone }}</dd>
+                            </div>
+                            <div class="py-1.5 flex justify-between gap-2">
+                                <dt class="text-slate-500">Owner</dt>
+                                <dd class="text-slate-800 text-right">{{ driver_card.owner_name }}</dd>
+                            </div>
+                        </dl>
+                    {% else %}
+                        <p class="text-xs text-slate-500">
+                            No matching driver or medallion found in Bekman's <code class="font-mono">pos_mirror</code>.
+                        </p>
+                    {% endif %}
+                </div>
+
+                <div class="rounded-lg border border-slate-200 bg-white p-3 text-[11px] text-slate-500 space-y-1">
+                    <div><strong>Started:</strong> {% if call.started_at %}{{ call.started_at|est_datetime:"seconds" }}{% else %}-{% endif %}</div>
+                    <div><strong>Ended:</strong> {% if call.ended_at %}{{ call.ended_at|est_datetime:"seconds" }}{% else %}-{% endif %}</div>
+                    {% if call.reviewed_at %}
+                        <div><strong>Reviewed:</strong> {{ call.reviewed_at|est_datetime }} by {{ call.reviewed_by.username|default:"-" }}</div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+</td>

@@ -9,6 +9,7 @@ from apps.sms import views as sms_views
 urlpatterns = [
     path("", RedirectView.as_view(url="/ops/", permanent=False), name="root"),
     path("healthz/", core_views.healthz, name="healthz"),
+    path("api/voice/after-hours/", include("apps.after_hours.api_urls")),
     path(
         "sms-media/<uuid:token>/",
         sms_views.sms_media_public_view,

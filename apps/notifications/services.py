@@ -155,6 +155,7 @@ def send_via_gmail_api(
     html_body: str,
     recipients: list[str],
     smtp_config: SmtpSettings | None = None,
+    timeout: int = 15,
 ) -> int:
     """
     Send an email over HTTPS (port 443) via the Google Workspace Gmail REST API
@@ -191,7 +192,7 @@ def send_via_gmail_api(
         message,
         service_account_info=info,
         delegated_user=sender_email,
-        timeout=15,
+        timeout=timeout,
         max_retries=0,
     )
 
@@ -202,6 +203,7 @@ def send_configured_email(
     html_body: str,
     recipients: list[str],
     smtp_config: SmtpSettings | None = None,
+    timeout: int = 15,
 ) -> int:
     """
     Send an outbound email exclusively via the Google Workspace Gmail REST API
@@ -213,6 +215,7 @@ def send_configured_email(
         html_body=html_body,
         recipients=recipients,
         smtp_config=smtp_config,
+        timeout=timeout,
     )
 
 

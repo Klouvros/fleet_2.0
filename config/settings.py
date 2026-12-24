@@ -82,6 +82,7 @@ INSTALLED_APPS = [
     "apps.insurance.apps.InsuranceConfig",
     "apps.crm.apps.CrmConfig",
     "apps.tolls.apps.TollsConfig",
+    "apps.after_hours.apps.AfterHoursConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 
@@ -302,3 +303,6 @@ CONTRACTS_MGMT_SMS_NUMBERS = [
 JUSTCALL_API_KEY = os.getenv("JUSTCALL_API_KEY", "")
 JUSTCALL_API_SECRET = os.getenv("JUSTCALL_API_SECRET", "")
 JUSTCALL_FROM_NUMBER = os.getenv("JUSTCALL_FROM_NUMBER", "")
+
+# Optional Retell AI webhook verification fallback key (DB AfterHoursSettings preferred)
+RETELL_API_KEY = os.getenv("RETELL_API_KEY", "")

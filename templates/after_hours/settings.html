@@ -1,0 +1,534 @@
+{% extends "base.html" %}
+{% load est_time %}
+
+{% block title %}After-Hours AI Receptionist Settings &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">After-Hours AI Receptionist Settings</h1>
+            <p class="mt-0.5 text-sm text-slate-500">
+                Configure Retell AI webhook verification, editable towing partners, Curb/TLC/DMV contacts, alert recipients, category routing, and driver auto-SMS templates.
+            </p>
+        </div>
+        <a href="{% url 'after_hours:dashboard' %}"
+           class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+            &larr; Open Call Review Queue
+        </a>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    {% if form.errors %}
+        <div class="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-800 space-y-1">
+            <div class="font-bold">Please fix the following validation errors:</div>
+            {% for field in form %}
+                {% for err in field.errors %}
+                    <div>&bull; <strong>{{ field.label }}:</strong> {{ err }}</div>
+                {% endfor %}
+            {% endfor %}
+            {% for err in form.non_field_errors %}
+                <div>&bull; {{ err }}</div>
+            {% endfor %}
+        </div>
+    {% endif %}
+
+    <!-- Test Inbound Lookup Preview -->
+    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <h2 class="text-base font-semibold text-slate-900">Test Inbound Driver Lookup</h2>
+                <p class="text-xs text-slate-500">
+                    Preview the exact JSON <code class="font-mono">call_inbound.dynamic_variables</code> and <code class="font-mono">metadata</code> returned to Retell for any caller phone number.
+                </p>
+            </div>
+        </div>
+        <form hx-post="{% url 'after_hours_settings:test_lookup' %}"
+              hx-target="#test-lookup-output"
+              hx-swap="innerHTML"
+              class="flex flex-wrap items-center gap-2">
+            {% csrf_token %}
+            <input type="text"
+                   name="test_phone"
+                   placeholder="e.g. +17185551234 or 718-555-1234"
+                   class="w-72 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Test Lookup
+            </button>
+        </form>
+        <div id="test-lookup-output"></div>
+    </div>
+
+    <!-- Main Settings Form -->
+    <form method="post" action="{% url 'after_hours_settings:settings' %}" id="after-hours-settings-form" class="space-y-6">
+        {% csrf_token %}
+
+        <!-- 1. Retell AI Integration -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div class="border-b border-slate-200 pb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">1. Retell AI Webhook Integration</h2>
+                    <p class="text-xs text-slate-500">Endpoints: <code class="font-mono">/api/voice/after-hours/inbound/</code> &amp; <code class="font-mono">/api/voice/after-hours/webhook/</code></p>
+                </div>
+                <label class="inline-flex items-center gap-2 text-sm font-semibold text-slate-800 cursor-pointer">
+                    <input type="checkbox"
+                           name="is_enabled"
+                           {% if form.is_enabled.value %}checked{% endif %}
+                           class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                    <span>Dispatch Alerts &amp; Driver Auto-SMS Enabled</span>
+                </label>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_retell_api_key_input" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Retell API Key (Webhook Verification Secret)
+                    </label>
+                    {{ form.retell_api_key_input }}
+                    <p class="mt-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                        <strong>Important:</strong> Retell requires the API key with the <strong>"webhook"</strong> badge to verify <code class="font-mono">X-Retell-Signature</code>.
+                    </p>
+                    <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                        {% if config.has_db_retell_api_key %}
+                            <span class="text-emerald-700 font-semibold">Encrypted key saved in DB</span>
+                            <label class="inline-flex items-center gap-1 cursor-pointer text-red-700">
+                                <input type="checkbox" name="clear_retell_api_key" class="h-3.5 w-3.5 rounded border-slate-300">
+                                <span>Clear DB key</span>
+                            </label>
+                        {% elif config.has_env_retell_api_key %}
+                            <span class="text-sky-700 font-semibold">Using RETELL_API_KEY from environment</span>
+                        {% else %}
+                            <span class="text-red-700 font-semibold">No API key configured (webhooks will return 403)</span>
+                        {% endif %}
+                    </div>
+                </div>
+
+                <div>
+                    <label for="id_retell_agent_id" class="block text-xs font-semibold text-slate-700 mb-1">
+                        Retell Agent ID (Reference)
+                    </label>
+                    <input type="text"
+                           name="retell_agent_id"
+                           id="id_retell_agent_id"
+                           value="{{ form.retell_agent_id.value|default:'' }}"
+                           placeholder="agent_xxxxxxxxxxxxxxxx"
+                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <p class="mt-1.5 text-xs text-slate-500">
+                        When disabled above, inbound calls still receive safe <code class="font-mono">dynamic_variables</code> and log in Fleet 2.0, while all outbound emails and SMS are suppressed.
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <!-- 2. Editable Towing Partners -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div class="border-b border-slate-200 pb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                    <h2 class="text-base font-semibold text-slate-900">2. Towing Partners</h2>
+                    <p class="text-xs text-slate-500">
+                        Spoken in order via <code class="font-mono">towing_partners_spoken</code> and inserted into the Tow Driver Auto-SMS via <code class="font-mono">{towing_partners}</code>.
+                    </p>
+                </div>
+                <button type="button"
+                        onclick="addTowingPartnerRow()"
+                        class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    + Add Towing Partner
+                </button>
+            </div>
+
+            <input type="hidden" name="towing_partners_json" id="towing-partners-json" value="{{ towing_partners_json }}">
+
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                            <th class="px-3 py-2 text-left">Partner Name</th>
+                            <th class="px-3 py-2 text-left">Phone Numbers (comma-separated)</th>
+                            <th class="px-3 py-2 text-center">Active</th>
+                            <th class="px-3 py-2 text-right">Order / Remove</th>
+                        </tr>
+                    </thead>
+                    <tbody id="towing-partners-body" class="divide-y divide-slate-100">
+                        {% for partner in towing_partners %}
+                            <tr class="towing-partner-row">
+                                <td class="px-3 py-2">
+                                    <input type="text" class="tp-name w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs"
+                                           value="{{ partner.name }}" placeholder="Partner name">
+                                </td>
+                                <td class="px-3 py-2">
+                                    <input type="text" class="tp-phones w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                                           value="{{ partner.phones|join:', ' }}" placeholder="718-555-0100, 800-555-0199">
+                                </td>
+                                <td class="px-3 py-2 text-center">
+                                    <input type="checkbox" class="tp-active h-4 w-4 rounded border-slate-300" {% if partner.active %}checked{% endif %}>
+                                </td>
+                                <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                                    <button type="button" onclick="moveRow(this, -1)" class="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">&uarr;</button>
+                                    <button type="button" onclick="moveRow(this, 1)" class="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">&darr;</button>
+                                    <button type="button" onclick="removeRow(this)" class="px-2 py-1 rounded border border-red-200 text-red-700 bg-red-50 hover:bg-red-100">Remove</button>
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- 3. Curb Support, Curb Meter Shop, TLC / DMV / Office Hours -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div class="border-b border-slate-200 pb-3">
+                <h2 class="text-base font-semibold text-slate-900">3. Curb, Meter Shop, TLC, DMV &amp; Office Hours</h2>
+                <p class="text-xs text-slate-500">All open/closed hour comparisons evaluate strictly in <code class="font-mono">America/New_York</code> Eastern Time.</p>
+            </div>
+
+            <!-- Curb Support -->
+            <div class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-3">
+                <div class="lg:col-span-2">
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Curb Support Number</label>
+                    <input type="text" name="curb_support_number" value="{{ form.curb_support_number.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">DTMF (Business)</label>
+                    <input type="text" name="curb_support_dtmf_business" value="{{ form.curb_support_dtmf_business.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">DTMF (After-Hours)</label>
+                    <input type="text" name="curb_support_dtmf_after_hours" value="{{ form.curb_support_dtmf_after_hours.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Mon-Fri Open</label>
+                    <input type="time" name="curb_support_weekday_open" value="{{ form.curb_support_weekday_open.value|time:'H:i'|default:form.curb_support_weekday_open.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Mon-Fri Close</label>
+                    <input type="time" name="curb_support_weekday_close" value="{{ form.curb_support_weekday_close.value|time:'H:i'|default:form.curb_support_weekday_close.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div class="grid grid-cols-2 gap-1">
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Wknd Open</label>
+                        <input type="time" name="curb_support_weekend_open" value="{% if form.curb_support_weekend_open.value %}{{ form.curb_support_weekend_open.value|time:'H:i'|default:form.curb_support_weekend_open.value }}{% endif %}"
+                               class="w-full rounded-lg border border-slate-300 px-1.5 py-1.5 text-xs font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Wknd Close</label>
+                        <input type="time" name="curb_support_weekend_close" value="{% if form.curb_support_weekend_close.value %}{{ form.curb_support_weekend_close.value|time:'H:i'|default:form.curb_support_weekend_close.value }}{% endif %}"
+                               class="w-full rounded-lg border border-slate-300 px-1.5 py-1.5 text-xs font-mono">
+                    </div>
+                </div>
+            </div>
+
+            <!-- Curb Meter Shop -->
+            <div class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100">
+                <div class="lg:col-span-2">
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Curb Meter Shop Number</label>
+                    <input type="text" name="curb_meter_shop_number" value="{{ form.curb_meter_shop_number.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Extension / DTMF</label>
+                    <input type="text" name="curb_meter_shop_ext" value="{{ form.curb_meter_shop_ext.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Mon-Fri Open</label>
+                    <input type="time" name="curb_meter_shop_weekday_open" value="{{ form.curb_meter_shop_weekday_open.value|time:'H:i'|default:form.curb_meter_shop_weekday_open.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Mon-Fri Close</label>
+                    <input type="time" name="curb_meter_shop_weekday_close" value="{{ form.curb_meter_shop_weekday_close.value|time:'H:i'|default:form.curb_meter_shop_weekday_close.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Sat-Sun Open</label>
+                    <input type="time" name="curb_meter_shop_weekend_open" value="{{ form.curb_meter_shop_weekend_open.value|time:'H:i'|default:form.curb_meter_shop_weekend_open.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Sat-Sun Close</label>
+                    <input type="time" name="curb_meter_shop_weekend_close" value="{{ form.curb_meter_shop_weekend_close.value|time:'H:i'|default:form.curb_meter_shop_weekend_close.value }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+            </div>
+
+            <!-- TLC / DMV / Office Hours -->
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">TLC Phone</label>
+                    <input type="text" name="tlc_phone" value="{{ form.tlc_phone.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">DMV Phone</label>
+                    <input type="text" name="dmv_phone" value="{{ form.dmv_phone.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                </div>
+                <div class="md:col-span-2">
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Office Hours Text</label>
+                    <input type="text" name="office_hours_text" value="{{ form.office_hours_text.value|default:'' }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+                </div>
+            </div>
+        </section>
+
+        <!-- 4. Editable Alert Recipient Sets -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div class="border-b border-slate-200 pb-3">
+                <h2 class="text-base font-semibold text-slate-900">4. Alert Recipient Sets</h2>
+                <p class="text-xs text-slate-500">
+                    All emails send via Google Workspace Gmail REST API (<code class="font-mono">kosta@qmltaxi.com</code> over HTTPS 443). All SMS queue through JustCall (<code class="font-mono">apps/sms/</code>).
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                <!-- Routine Emails -->
+                <div class="rounded-lg border border-slate-200 p-4 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Routine Alert Emails</h3>
+                            <p class="text-[11px] text-slate-500">Optional. Leave empty to log Routine calls in Fleet 2.0 only.</p>
+                        </div>
+                        <button type="button" onclick="addSimpleRow('routine-email-list', 'routine_email', 'email@qmltaxi.com')"
+                                class="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800">+ Add</button>
+                    </div>
+                    <div id="routine-email-list" class="space-y-2">
+                        {% for addr in routine_emails %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="email" name="routine_email" value="{{ addr }}"
+                                       class="flex-1 rounded border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% empty %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="email" name="routine_email" value="" placeholder="Optional: ops@qmltaxi.com"
+                                       class="flex-1 rounded border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <!-- Emergency Emails -->
+                <div class="rounded-lg border border-red-200 bg-red-50/20 p-4 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h3 class="text-xs font-bold uppercase tracking-wider text-red-800">Emergency Alert Emails</h3>
+                            <p class="text-[11px] text-slate-500">Notified immediately on Emergency &amp; Law Enforcement calls.</p>
+                        </div>
+                        <button type="button" onclick="addSimpleRow('emergency-email-list', 'emergency_email', 'emergency@qmltaxi.com')"
+                                class="px-2.5 py-1 rounded bg-red-700 text-white text-[11px] font-semibold hover:bg-red-800">+ Add</button>
+                    </div>
+                    <div id="emergency-email-list" class="space-y-2">
+                        {% for addr in emergency_emails %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="email" name="emergency_email" value="{{ addr }}"
+                                       class="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% empty %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="email" name="emergency_email" value="" placeholder="answerforceemergency@qmltaxi.com"
+                                       class="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                <!-- Emergency SMS -->
+                <div class="rounded-lg border border-red-200 bg-red-50/20 p-4 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h3 class="text-xs font-bold uppercase tracking-wider text-red-800">Emergency Alert SMS</h3>
+                            <p class="text-[11px] text-slate-500">1-segment GSM-7 SMS queued to each US number.</p>
+                        </div>
+                        <button type="button" onclick="addSimpleRow('emergency-sms-list', 'emergency_sms', '+19175551234', 'text')"
+                                class="px-2.5 py-1 rounded bg-red-700 text-white text-[11px] font-semibold hover:bg-red-800">+ Add</button>
+                    </div>
+                    <div id="emergency-sms-list" class="space-y-2">
+                        {% for phone in emergency_sms_list %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="text" name="emergency_sms" value="{{ phone }}"
+                                       class="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% empty %}
+                            <div class="flex items-center gap-1.5">
+                                <input type="text" name="emergency_sms" value="" placeholder="+19172246739"
+                                       class="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono">
+                                <button type="button" onclick="this.parentElement.remove()"
+                                        class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>
+                            </div>
+                        {% endfor %}
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 5. Category Alert Tier Overrides -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div class="border-b border-slate-200 pb-3">
+                <h2 class="text-base font-semibold text-slate-900">5. Category Alert Tier Routing</h2>
+                <p class="text-xs text-slate-500">
+                    Controls whether each Retell category logs silently (<code class="font-mono">NONE</code>), sends Routine email (<code class="font-mono">ROUTINE</code>), or escalates to Emergency Email + SMS (<code class="font-mono">EMERGENCY</code>).
+                </p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {% for row in override_rows %}
+                    <div class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
+                        <div class="min-w-0">
+                            <div class="text-xs font-semibold text-slate-800 truncate">{{ row.label }}</div>
+                            <div class="font-mono text-[10px] text-slate-400 truncate">{{ row.key }}</div>
+                        </div>
+                        <select name="override_{{ row.key }}"
+                                class="shrink-0 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800">
+                            {% for tier_val, tier_label in tier_choices %}
+                                <option value="{{ tier_val }}" {% if row.current_tier == tier_val %}selected{% endif %}>{{ tier_val }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                {% endfor %}
+            </div>
+        </section>
+
+        <!-- 6. Driver Auto-SMS Templates -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div class="border-b border-slate-200 pb-3">
+                <h2 class="text-base font-semibold text-slate-900">6. Driver Auto-SMS Templates (Plain GSM-7)</h2>
+                <p class="text-xs text-slate-500">
+                    Sent automatically to caller <code class="font-mono">from_number</code> (if valid 10-digit US number). Supported tags: <code class="font-mono">{towing_partners}</code>, <code class="font-mono">{tlc_phone}</code>, <code class="font-mono">{dmv_phone}</code>, <code class="font-mono">{office_hours_text}</code>, <code class="font-mono">{driver_name}</code>, <code class="font-mono">{medallion}</code>.
+                </p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <!-- Tow Template -->
+                <div class="rounded-lg border border-slate-200 p-4 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                            <input type="checkbox" name="driver_sms_tow_enabled" {% if form.driver_sms_tow_enabled.value %}checked{% endif %}
+                                   class="h-4 w-4 rounded border-slate-300">
+                            <span>Tow Partners SMS</span>
+                        </label>
+                        <span class="text-[10px] font-mono text-slate-500">{{ template_previews.tow.encoding }} &middot; {{ template_previews.tow.segments }} seg (raw)</span>
+                    </div>
+                    <textarea name="driver_sms_tow_template" rows="4"
+                              class="w-full rounded-lg border border-slate-300 p-2.5 text-xs font-mono text-slate-900">{{ form.driver_sms_tow_template.value|default:'' }}</textarea>
+                    <p class="text-[11px] text-slate-500">Triggered on <code class="font-mono">VEHICLE_WILL_NOT_RUN_TOW</code>.</p>
+                </div>
+
+                <!-- License Suspended Template -->
+                <div class="rounded-lg border border-slate-200 p-4 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                            <input type="checkbox" name="driver_sms_license_suspended_enabled" {% if form.driver_sms_license_suspended_enabled.value %}checked{% endif %}
+                                   class="h-4 w-4 rounded border-slate-300">
+                            <span>Driver Not Authorized SMS</span>
+                        </label>
+                        <span class="text-[10px] font-mono text-slate-500">{{ template_previews.license.encoding }} &middot; {{ template_previews.license.segments }} seg (raw)</span>
+                    </div>
+                    <textarea name="driver_sms_license_suspended_template" rows="4"
+                              class="w-full rounded-lg border border-slate-300 p-2.5 text-xs font-mono text-slate-900">{{ form.driver_sms_license_suspended_template.value|default:'' }}</textarea>
+                    <p class="text-[11px] text-slate-500">Triggered on <code class="font-mono">METER_DRIVER_NOT_AUTH</code>.</p>
+                </div>
+
+                <!-- Accident Checklist Template -->
+                <div class="rounded-lg border border-slate-200 p-4 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                            <input type="checkbox" name="driver_sms_accident_checklist_enabled" {% if form.driver_sms_accident_checklist_enabled.value %}checked{% endif %}
+                                   class="h-4 w-4 rounded border-slate-300">
+                            <span>Accident Evidence Checklist</span>
+                        </label>
+                        <span class="text-[10px] font-mono text-slate-500">{{ template_previews.accident.encoding }} &middot; {{ template_previews.accident.segments }} seg</span>
+                    </div>
+                    <textarea name="driver_sms_accident_checklist_template" rows="4"
+                              class="w-full rounded-lg border border-slate-300 p-2.5 text-xs font-mono text-slate-900">{{ form.driver_sms_accident_checklist_template.value|default:'' }}</textarea>
+                    <p class="text-[11px] text-slate-500">Triggered on <code class="font-mono">ACCIDENT_REPAIR</code>.</p>
+                </div>
+            </div>
+        </section>
+
+        <div class="flex flex-wrap items-center gap-3">
+            <button type="submit"
+                    class="px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                Save After-Hours Settings
+            </button>
+            {% if config.updated_at %}
+                <span class="text-xs text-slate-500">
+                    Last updated {{ config.updated_at|est_datetime }}{% if config.updated_by %} by {{ config.updated_by.username }}{% endif %}
+                </span>
+            {% endif %}
+        </div>
+    </form>
+</div>
+
+<script>
+function addTowingPartnerRow() {
+    var tbody = document.getElementById("towing-partners-body");
+    var tr = document.createElement("tr");
+    tr.className = "towing-partner-row";
+    tr.innerHTML =
+        '<td class="px-3 py-2"><input type="text" class="tp-name w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs" placeholder="Partner name"></td>' +
+        '<td class="px-3 py-2"><input type="text" class="tp-phones w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs font-mono" placeholder="718-555-0100, 800-555-0199"></td>' +
+        '<td class="px-3 py-2 text-center"><input type="checkbox" class="tp-active h-4 w-4 rounded border-slate-300" checked></td>' +
+        '<td class="px-3 py-2 text-right whitespace-nowrap space-x-1">' +
+            '<button type="button" onclick="moveRow(this, -1)" class="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">&uarr;</button> ' +
+            '<button type="button" onclick="moveRow(this, 1)" class="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">&darr;</button> ' +
+            '<button type="button" onclick="removeRow(this)" class="px-2 py-1 rounded border border-red-200 text-red-700 bg-red-50 hover:bg-red-100">Remove</button>' +
+        '</td>';
+    tbody.appendChild(tr);
+}
+
+function moveRow(btn, dir) {
+    var row = btn.closest("tr");
+    if (!row) return;
+    if (dir < 0 && row.previousElementSibling) {
+        row.parentNode.insertBefore(row, row.previousElementSibling);
+    } else if (dir > 0 && row.nextElementSibling) {
+        row.parentNode.insertBefore(row.nextElementSibling, row);
+    }
+}
+
+function removeRow(btn) {
+    var row = btn.closest("tr");
+    if (row) row.remove();
+}
+
+function addSimpleRow(containerId, inputName, placeholder, inputType) {
+    var container = document.getElementById(containerId);
+    var div = document.createElement("div");
+    div.className = "flex items-center gap-1.5";
+    div.innerHTML =
+        '<input type="' + (inputType || "email") + '" name="' + inputName + '" placeholder="' + placeholder + '" class="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono">' +
+        '<button type="button" onclick="this.parentElement.remove()" class="px-2 py-1.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px]">&times;</button>';
+    container.appendChild(div);
+}
+
+document.getElementById("after-hours-settings-form").addEventListener("submit", function () {
+    var rows = document.querySelectorAll("#towing-partners-body .towing-partner-row");
+    var partners = [];
+    rows.forEach(function (row) {
+        var name = (row.querySelector(".tp-name").value || "").trim();
+        var phonesRaw = (row.querySelector(".tp-phones").value || "").trim();
+        var active = Boolean(row.querySelector(".tp-active").checked);
+        var phones = phonesRaw.split(/[,;\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+        if (name || phones.length) {
+            partners.push({ name: name, phones: phones, active: active });
+        }
+    });
+    document.getElementById("towing-partners-json").value = JSON.stringify(partners);
+});
+</script>
+{% endblock %}

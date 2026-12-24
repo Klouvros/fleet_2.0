@@ -1497,6 +1497,7 @@ def account_password_change(request):
 @require_GET
 def settings_hub(request):
     """Unified Admin Settings Hub (/ops/settings/) organizing System, Modules, and Integrations."""
+    from apps.after_hours.models import AfterHoursSettings
     from apps.driver_requests.models import CurbApiSettings
     from apps.garage_check_in.models import GarageCheckInSettings
     from apps.hack_ups.models import HackUpSettings, VehicleModel
@@ -1512,6 +1513,7 @@ def settings_hub(request):
     garage_cfg = GarageCheckInSettings.get_solo()
     ins_cfg = InsuranceSettings.get_solo()
     curb_cfg = CurbApiSettings.get_solo()
+    ah_cfg = AfterHoursSettings.get_solo()
     jc_cfg = JustCallSettings.get_solo()
     drv_email_cfg = DriverEmailSettings.get_solo()
     smtp_cfg = SmtpSettings.get_solo()
@@ -1651,6 +1653,21 @@ def settings_hub(request):
             "url": reverse("check_ins_settings:slack_settings"),
             "badge": "Configured",
             "badge_tone": "slate",
+        },
+        {
+            "title": "After-Hours AI (Retell)",
+            "description": "Retell AI webhooks, editable towing partners, Curb/TLC/DMV contacts, emergency alerts, and driver auto-SMS templates.",
+            "url": reverse("after_hours_settings:settings"),
+            "badge": (
+                "Enabled"
+                if (ah_cfg.is_enabled and ah_cfg.is_configured)
+                else ("Key Missing" if not ah_cfg.is_configured else "Alerts Paused")
+            ),
+            "badge_tone": (
+                "emerald"
+                if (ah_cfg.is_enabled and ah_cfg.is_configured)
+                else "amber"
+            ),
         },
     ]
 

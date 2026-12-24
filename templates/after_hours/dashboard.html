@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% load fleet_tables est_time %}
+
+{% block title %}After-Hours AI Receptionist &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-3">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h1 class="text-lg font-bold text-slate-900">After-Hours AI Receptionist</h1>
+            <span class="text-xs text-slate-500">Retell AI call log &amp; morning review queue (Eastern Time)</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            {% if not can_edit %}
+                <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-semibold">Read-Only</span>
+            {% endif %}
+            {% if is_ops_admin %}
+                <a href="{% url 'after_hours_settings:settings' %}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
+                    After-Hours Settings &rarr;
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Clickable KPI Strip -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <a href="{% url 'after_hours:dashboard' %}?status=NEW"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if status_filter == 'NEW' and not tier_filter and not le_only %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">New / Unreviewed</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpi.new_count }}</span>
+                <span class="text-[11px] text-slate-500">of {{ kpi.total_count }} total</span>
+            </div>
+        </a>
+
+        <a href="{% url 'after_hours:dashboard' %}?status=NEW&alert_tier=EMERGENCY"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if tier_filter == 'EMERGENCY' %}border-red-700 ring-2 ring-red-700 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">New Emergencies</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight {% if kpi.emergency_new_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">{{ kpi.emergency_new_count }}</span>
+                <span class="text-[11px] text-slate-500">unreviewed</span>
+            </div>
+        </a>
+
+        <a href="{% url 'after_hours:dashboard' %}?le_only=1"
+           class="block rounded-lg border px-3 py-2 shadow-sm transition {% if le_only %}border-red-700 ring-2 ring-red-700 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Law Enforcement</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight {% if kpi.le_count > 0 %}text-red-700{% else %}text-slate-900{% endif %}">{{ kpi.le_count }}</span>
+                <span class="text-[11px] text-slate-500">flagged calls</span>
+            </div>
+        </a>
+
+        <a href="{% url 'after_hours:dashboard' %}"
+           class="block rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm hover:border-slate-400 hover:shadow transition">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Calls Today (ET)</div>
+            <div class="mt-0.5 flex items-baseline gap-1.5">
+                <span class="text-lg font-bold leading-tight text-slate-900">{{ kpi.today_count }}</span>
+                <span class="text-[11px] text-slate-500">view all</span>
+            </div>
+        </a>
+    </div>
+
+    <!-- Filter Form -->
+    <form method="get" action="{% url 'after_hours:dashboard' %}"
+          class="bg-white rounded-xl border border-slate-200 p-3 shadow-sm">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2 items-end">
+            <div class="lg:col-span-2">
+                <label for="id_q" class="block text-[11px] font-semibold text-slate-600 mb-1">Search</label>
+                <input type="text"
+                       id="id_q"
+                       name="q"
+                       value="{{ q }}"
+                       placeholder="Phone, caller name, medallion, hack..."
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+
+            <div>
+                <label for="id_status" class="block text-[11px] font-semibold text-slate-600 mb-1">Status</label>
+                <select id="id_status" name="status"
+                        class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 bg-white">
+                    <option value="">All Statuses</option>
+                    {% for val, label in status_choices %}
+                        <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div>
+                <label for="id_alert_tier" class="block text-[11px] font-semibold text-slate-600 mb-1">Alert Tier</label>
+                <select id="id_alert_tier" name="alert_tier"
+                        class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 bg-white">
+                    <option value="">All Tiers</option>
+                    {% for val, label in tier_choices %}
+                        <option value="{{ val }}" {% if tier_filter == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div>
+                <label for="id_category" class="block text-[11px] font-semibold text-slate-600 mb-1">Category</label>
+                <select id="id_category" name="category"
+                        class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 bg-white">
+                    <option value="">All Categories</option>
+                    {% for val, label in category_choices %}
+                        <option value="{{ val }}" {% if category_filter == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div>
+                <label for="id_date" class="block text-[11px] font-semibold text-slate-600 mb-1">Date (ET)</label>
+                <input type="date"
+                       id="id_date"
+                       name="date"
+                       value="{{ date_filter }}"
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 bg-white">
+            </div>
+
+            <div class="flex items-center gap-2">
+                <button type="submit"
+                        class="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Filter
+                </button>
+                <a href="{% url 'after_hours:dashboard' %}"
+                   class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50 transition">
+                    Reset
+                </a>
+            </div>
+        </div>
+        <div class="mt-2 flex items-center gap-3">
+            <label class="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                <input type="checkbox" name="le_only" value="1" {% if le_only %}checked{% endif %}
+                       class="h-3.5 w-3.5 rounded border-slate-300 text-red-700 focus:ring-red-700">
+                <span>Law Enforcement calls only</span>
+            </label>
+        </div>
+    </form>
+
+    <!-- Call Log Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        {% sort_th "Time (ET)" "started_at" th_class="px-3 py-2.5" %}
+                        {% sort_th "Tier / Flags" "alert_tier" th_class="px-3 py-2.5" %}
+                        {% sort_th "Category" "category" th_class="px-3 py-2.5" %}
+                        {% sort_th "Caller" "caller" th_class="px-3 py-2.5" %}
+                        {% sort_th "Medallion" "medallion" th_class="px-3 py-2.5" %}
+                        <th class="px-3 py-2.5">Summary</th>
+                        <th class="px-3 py-2.5">Alerts</th>
+                        {% sort_th "Status" "status" th_class="px-3 py-2.5" %}
+                        <th class="px-3 py-2.5 text-right">Actions</th>
+                    </tr>
+                </thead>
+                {% if calls %}
+                    {% for call in calls %}
+                        {% include "after_hours/_call_row.html" with call=call can_edit=can_edit %}
+                    {% endfor %}
+                {% else %}
+                    <tbody>
+                        <tr>
+                            <td colspan="9" class="px-6 py-10 text-center text-sm text-slate-500">
+                                No after-hours calls match the current filters.
+                            </td>
+                        </tr>
+                    </tbody>
+                {% endif %}
+            </table>
+        </div>
+
+        {% include "includes/_pagination_bar.html" with pg=pg label="calls" %}
+    </div>
+</div>
+{% endblock %}
