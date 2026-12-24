@@ -3,7 +3,9 @@
 {% block title %}{% if is_edit %}Edit Contact &middot; {{ contact_obj.hack_license }}{% else %}New Contact{% endif %} &middot; CRM &middot; Fleet 2.0{% endblock %}
 
 {% block content %}
-<div class="max-w-3xl mx-auto space-y-6">
+<div class="max-w-3xl mx-auto space-y-5">
+    {% include "crm/_crm_subnav.html" with crm_nav_active="contacts" %}
+
     <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
             <div class="text-xs text-slate-500">

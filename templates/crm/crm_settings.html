@@ -98,6 +98,20 @@
         </form>
     </section>
 
+    <!-- Testing & Lead Wipe Shortcut (Admin-only) -->
+    <section class="bg-white rounded-xl border border-red-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <h2 class="text-sm font-bold text-red-800">Leasing Leads Testing Reset (Admin Only)</h2>
+            <p class="text-xs text-slate-600 mt-0.5">
+                Clear all test Leads, Appointments, and Lead Activities without touching CRM Contacts, Opportunities, or Bekman's <code>pos_mirror</code>.
+            </p>
+        </div>
+        <a href="{% url 'crm:lead_list' %}?open_clear=1"
+           class="px-3.5 py-2 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 whitespace-nowrap">
+            Open Clear All Leads Modal &rarr;
+        </a>
+    </section>
+
     <!-- Channel Links & QR Helper (Public /apply/ Attribution) -->
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">

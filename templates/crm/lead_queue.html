@@ -1,34 +1,62 @@
 {% extends "base.html" %}
 
-{% block title %}Leasing Lead Power Queue &middot; Fleet 2.0{% endblock %}
+{% block title %}Call Mode Queue &middot; QML Leasing &middot; Fleet 2.0{% endblock %}
 
 {% block content %}
 <div class="w-full space-y-3">
-    <!-- Compact Header -->
-    <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-            <h1 class="text-lg font-bold text-slate-900">QML Leasing &mdash; Setter Power Queue</h1>
-            <p class="text-xs text-slate-500">
-                Prioritized order: <strong class="text-red-700">HOT Inbound</strong> &rarr; <strong class="text-amber-700">Due Callbacks</strong> &rarr; <strong>NEW Win-Backs</strong>. Showing {{ leads|length }} of {{ pg.total_count }} due lead(s).
-            </p>
+    {% if is_crm_manager %}
+        {% include "crm/_crm_subnav.html" with crm_nav_active="queue" %}
+    {% endif %}
+
+    <!-- Compact Top Bar: Live Counters + Quick Filter Pills -->
+    <div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+            <div>
+                <h1 class="text-base font-bold text-slate-900 leading-tight">Call Mode Queue</h1>
+                <p class="text-[11px] text-slate-500">HOT Inbound &rarr; Due Callbacks &rarr; NEW Leads</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+                <div class="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold">
+                    Due Now: <span class="font-mono">{{ queue_counts.due_now }}</span>
+                </div>
+                <div class="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 font-semibold">
+                    Dials Today: <span class="font-mono">{{ today_stats.dials_today }}</span>
+                </div>
+                <div class="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold">
+                    Booked Today: <span class="font-mono">{{ today_stats.booked_today }}</span>
+                </div>
+            </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <a href="{% url 'crm:lead_queue' %}?filter=due{% if selected_setter %}&setter={{ selected_setter|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full font-semibold border transition {% if queue_filter == 'due' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                Due Now ({{ queue_counts.due_now }})
+            </a>
+            <a href="{% url 'crm:lead_queue' %}?filter=hot{% if selected_setter %}&setter={{ selected_setter|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full font-semibold border transition {% if queue_filter == 'hot' %}bg-red-600 text-white border-red-600{% else %}bg-red-50 text-red-700 border-red-200 hover:bg-red-100{% endif %}">
+                Hot Inbound ({{ queue_counts.hot_count }})
+            </a>
+            <a href="{% url 'crm:lead_queue' %}?filter=callbacks{% if selected_setter %}&setter={{ selected_setter|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full font-semibold border transition {% if queue_filter == 'callbacks' %}bg-amber-600 text-white border-amber-600{% else %}bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100{% endif %}">
+                Callbacks ({{ queue_counts.callbacks_count }})
+            </a>
+            <a href="{% url 'crm:lead_queue' %}?filter=all{% if selected_setter %}&setter={{ selected_setter|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full font-semibold border transition {% if queue_filter == 'all' %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                All Assigned ({{ queue_counts.all_assigned }})
+            </a>
+
             {% if is_crm_manager %}
-                <form method="get" class="flex items-center gap-1.5">
-                    <select name="setter" onchange="this.form.submit()" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
-                        <option value="">All Setters</option>
-                        {% for u in setter_options %}
-                            <option value="{{ u.pk }}" {% if selected_setter == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
-                        {% endfor %}
-                    </select>
-                </form>
-                <a href="{% url 'crm:lead_list' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
-                    All Leads
-                </a>
-                <a href="{% url 'crm:appointments_board' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
-                    Appointments
-                </a>
+            <form method="get" class="inline-flex items-center ml-1">
+                <input type="hidden" name="filter" value="{{ queue_filter }}">
+                <select name="setter" onchange="this.form.submit()" aria-label="Filter by setter"
+                        class="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
+                    <option value="">All Setters</option>
+                    {% for u in setter_options %}
+                        <option value="{{ u.pk }}" {% if selected_setter == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+                    {% endfor %}
+                </select>
+            </form>
             {% endif %}
         </div>
     </div>
@@ -39,190 +67,400 @@
     </div>
     {% endif %}
 
-    <!-- Prioritized Queue Cards -->
-    <div class="space-y-3">
-        {% for lead in leads %}
-        <div class="bg-white rounded-xl border {% if lead.priority == 'HOT' %}border-red-300 ring-1 ring-red-100{% else %}border-slate-200{% endif %} shadow-sm p-4 space-y-3">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="space-y-1">
-                    <div class="flex flex-wrap items-center gap-2">
+    <!-- 2-Column Split Call Workspace (responsive stack on smaller screens) -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <!-- LEFT COLUMN: Scrollable Prioritized Queue List -->
+        <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+            <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                <span class="font-bold text-slate-700 uppercase tracking-wider">Assigned Queue</span>
+                <span class="text-slate-500 font-mono">{{ leads|length }} / {{ pg.total_count }}</span>
+            </div>
+
+            <div class="divide-y divide-slate-100 max-h-[calc(100vh-15rem)] overflow-y-auto">
+                {% for lead in leads %}
+                <a href="{% url 'crm:lead_queue' %}?filter={{ queue_filter }}&lead={{ lead.pk }}{% if selected_setter %}&setter={{ selected_setter|urlencode }}{% endif %}{% if pg.page_obj.number > 1 %}&page={{ pg.page_obj.number }}{% endif %}"
+                   class="block px-3.5 py-2.5 transition {% if active_lead and active_lead.pk == lead.pk %}bg-emerald-50/80 border-l-4 border-l-emerald-600{% else %}hover:bg-slate-50 border-l-4 border-l-transparent{% endif %}">
+                    <div class="flex items-center justify-between gap-2">
+                        <div class="font-semibold text-xs text-slate-900 truncate">
+                            {{ lead.full_name|default:"(Unnamed Driver)" }}
+                        </div>
                         {% if lead.priority == 'HOT' %}
-                            <span class="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold uppercase tracking-wider">HOT</span>
+                            <span class="shrink-0 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">HOT</span>
                         {% elif lead.priority == 'WARM' %}
-                            <span class="px-2 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold uppercase tracking-wider">WARM</span>
+                            <span class="shrink-0 px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold">WARM</span>
                         {% else %}
-                            <span class="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold uppercase tracking-wider">STANDARD</span>
+                            <span class="shrink-0 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">STD</span>
                         {% endif %}
-                        <span class="text-base font-bold text-slate-900">{{ lead.full_name|default:"(Unnamed Driver)" }}</span>
-                        <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-semibold">{{ lead.get_source_display }}</span>
-                        <span class="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[11px] font-semibold">{{ lead.get_status_display }}</span>
                     </div>
-                    <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600">
-                        <span class="font-mono text-sm font-bold text-slate-900">{{ lead.phone_display }}</span>
-                        <span>Hack #: <strong class="font-mono text-slate-900">{{ lead.hack_license|default:"Missing" }}</strong></span>
-                        <span>Lease Pref: <strong>{{ lead.get_preferred_lease_type_display }}</strong></span>
-                        <span>Attempts: <strong class="font-mono">{{ lead.attempt_count }}</strong></span>
+                    <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <span class="font-mono">{{ lead.phone_display }}</span>
+                        <span class="truncate">{{ lead.get_status_display }}</span>
+                    </div>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                        <span>{{ lead.get_source_display }}</span>
+                        <span>&middot;</span>
+                        <span>{{ lead.attempt_count }} call{{ lead.attempt_count|pluralize }}</span>
                         {% if lead.tlc_status_verified %}
-                            <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                                TLC Active{% if lead.tlc_expiration_date %} (Exp {{ lead.tlc_expiration_date|date:"m/d/Y" }}){% endif %}
+                            <span class="text-emerald-700 font-semibold">&middot; TLC Active</span>
+                        {% endif %}
+                    </div>
+                </a>
+                {% empty %}
+                <div class="px-4 py-10 text-center text-xs text-slate-500">
+                    No leads in this filter right now.
+                </div>
+                {% endfor %}
+            </div>
+
+            {% if pg.paginator.num_pages > 1 %}
+            <div class="px-3 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                <span>Pg {{ pg.page_obj.number }}/{{ pg.paginator.num_pages }}</span>
+                <div class="flex items-center gap-1.5">
+                    {% if pg.page_obj.has_previous %}
+                        <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.previous_page_number }}" class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100">Prev</a>
+                    {% endif %}
+                    {% if pg.page_obj.has_next %}
+                        <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.next_page_number }}" class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100">Next</a>
+                    {% endif %}
+                </div>
+            </div>
+            {% endif %}
+        </div>
+
+        <!-- RIGHT COLUMN: Active Lead Call Card -->
+        <div class="lg:col-span-8">
+            {% if active_lead %}
+            <div class="bg-white rounded-2xl border {% if active_lead.priority == 'HOT' %}border-red-300 ring-1 ring-red-100{% else %}border-slate-200{% endif %} shadow-sm p-5 space-y-4">
+                <!-- Prominent Driver Header + Click-to-Call -->
+                <div class="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100">
+                    <div class="space-y-1.5 min-w-0">
+                        <div class="flex flex-wrap items-center gap-2">
+                            {% if active_lead.priority == 'HOT' %}
+                                <span class="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold uppercase tracking-wider">HOT</span>
+                            {% elif active_lead.priority == 'WARM' %}
+                                <span class="px-2 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold uppercase tracking-wider">WARM</span>
+                            {% else %}
+                                <span class="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold uppercase tracking-wider">STANDARD</span>
+                            {% endif %}
+                            <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-semibold">{{ active_lead.get_source_display }}</span>
+                            {% if active_lead.campaign_tag %}
+                                <span class="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-semibold">{{ active_lead.campaign_tag }}</span>
+                            {% endif %}
+                            <span class="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[11px] font-semibold">{{ active_lead.get_status_display }}</span>
+                            <span class="text-xs text-slate-500">&middot; {{ active_lead.attempt_count }} call{{ active_lead.attempt_count|pluralize }}</span>
+                        </div>
+                        <h2 class="text-2xl font-bold text-slate-900 truncate">
+                            {{ active_lead.full_name|default:"(Unnamed Driver)" }}
+                        </h2>
+                    </div>
+
+                    <!-- Large Clickable tel: Phone Button + Copy -->
+                    <div class="flex flex-wrap items-center gap-2">
+                        <a href="tel:{{ active_lead.phone }}"
+                           class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white font-mono text-base font-bold hover:bg-slate-800 shadow-sm">
+                            <span>&#9742;</span>
+                            <span>{{ active_lead.phone_display }}</span>
+                        </a>
+                        <button type="button"
+                                onclick="navigator.clipboard.writeText('{{ active_lead.phone_display }}'); this.textContent='Copied!'; setTimeout(() => this.textContent='Copy', 1500);"
+                                class="px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                            Copy
+                        </button>
+                    </div>
+                </div>
+
+                <!-- TLC Verification Strip (POST-only, stays on this active lead) -->
+                <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-2 text-xs">
+                        <span class="font-semibold text-slate-700">TLC Status:</span>
+                        {% if active_lead.tlc_status_verified %}
+                            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">
+                                Verified Active{% if active_lead.tlc_expiration_date %} &middot; Exp {{ active_lead.tlc_expiration_date|date:"m/d/Y" }}{% endif %}
                             </span>
                         {% else %}
-                            <span class="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
                                 TLC Unverified
                             </span>
                         {% endif %}
+                        <span class="text-slate-600">Hack #: <strong class="font-mono text-slate-900">{{ active_lead.hack_license|default:"Missing" }}</strong></span>
                     </div>
-                    {% if lead.notes %}
-                    <p class="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 mt-1 whitespace-pre-line">{{ lead.notes }}</p>
+
+                    {% if can_edit %}
+                    <form method="post" action="{% url 'crm:lead_queue_verify_tlc' active_lead.pk %}" class="flex items-center gap-1.5">
+                        {% csrf_token %}
+                        <input type="hidden" name="filter" value="{{ queue_filter }}">
+                        {% if selected_setter %}<input type="hidden" name="setter" value="{{ selected_setter }}">{% endif %}
+                        <input id="call-mode-hack"
+                               type="text"
+                               name="hack_license"
+                               value="{{ active_lead.hack_license }}"
+                               placeholder="Enter 6–7 digit Hack #"
+                               class="w-40 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono bg-white">
+                        <button type="submit"
+                                class="px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 whitespace-nowrap">
+                            Verify TLC
+                        </button>
+                    </form>
                     {% endif %}
                 </div>
 
-                {% if can_edit %}
-                <!-- 1-Click Verify TLC (POST only, 5s timeout) -->
-                <form method="post" action="{% url 'crm:lead_queue_verify_tlc' lead.pk %}" class="flex items-center gap-1.5">
-                    {% csrf_token %}
-                    <input type="text" name="hack_license" value="{{ lead.hack_license }}" placeholder="TLC Hack #"
-                           class="w-32 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
-                    <button type="submit"
-                            class="px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-50 text-blue-800 text-xs font-semibold hover:bg-blue-100 whitespace-nowrap">
-                        Verify TLC
-                    </button>
-                </form>
+                <!-- Previous Lead Notes Context -->
+                {% if active_lead.notes %}
+                <div class="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs text-slate-700">
+                    <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">Previous Notes</div>
+                    <div class="whitespace-pre-line">{{ active_lead.notes }}</div>
+                </div>
                 {% endif %}
-            </div>
 
-            {% if can_edit %}
-            <!-- 1-Click Dispositions & Book Appointment -->
-            <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-1.5">
-                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
+                {% if can_edit %}
+                <!-- UNIFIED DISPOSITION FORM: Lease-Type Pills + Quick Notes + All 1-Click Disposition Buttons -->
+                <form id="call-mode-disposition-form"
+                      method="post"
+                      action="{% url 'crm:lead_queue_disposition' active_lead.pk %}"
+                      class="space-y-4">
+                    {% csrf_token %}
+                    <input type="hidden" name="filter" value="{{ queue_filter }}">
+                    {% if selected_setter %}<input type="hidden" name="setter" value="{{ selected_setter }}">{% endif %}
+                    <input type="hidden" id="disp-hack-hidden" name="hack_license" value="{{ active_lead.hack_license }}">
+
+                    <!-- Lease-Type Pill Selector -->
+                    <div class="space-y-1.5">
+                        <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Preferred Lease Type</div>
+                        <div class="flex flex-wrap gap-2">
+                            {% for val, lbl in lease_type_choices %}
+                            <label class="cursor-pointer">
+                                <input type="radio"
+                                       name="preferred_lease_type"
+                                       value="{{ val }}"
+                                       class="peer sr-only call-mode-lease-radio"
+                                       {% if active_lead.preferred_lease_type == val %}checked{% endif %}>
+                                <span class="inline-flex items-center px-3.5 py-1.5 rounded-full text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 peer-checked:bg-slate-900 peer-checked:text-white peer-checked:border-slate-900 transition">
+                                    {{ lbl }}
+                                </span>
+                            </label>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <!-- Shared Quick Note Box (submitted with EVERY disposition AND synced to Booking form) -->
+                    <div>
+                        <label for="call-mode-notes" class="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                            Call Notes (saved with disposition or booking)
+                        </label>
+                        <textarea id="call-mode-notes"
+                                  name="notes"
+                                  rows="2"
+                                  placeholder="Driver availability, vehicle preference, shift/weekly details, callback reason..."
+                                  class="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"></textarea>
+                    </div>
+
+                    <!-- Large Color-Coded 1-Click Disposition Buttons -->
+                    <div class="space-y-2.5 pt-1">
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <button type="button"
+                                    onclick="toggleBookingPanel()"
+                                    class="sm:col-span-3 px-4 py-3 rounded-xl bg-emerald-700 text-white text-sm font-bold hover:bg-emerald-800 shadow-sm transition">
+                                &#10003; Book Appointment (LIC Office)
+                            </button>
+
+                            <button type="submit" name="outcome" value="NO_ANSWER"
+                                    class="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold hover:bg-slate-100 transition">
+                                No Answer (+24h)
+                            </button>
+                            <button type="submit" name="outcome" value="VOICEMAIL"
+                                    class="px-3.5 py-2.5 rounded-xl border border-blue-300 bg-blue-50 text-blue-900 text-xs font-bold hover:bg-blue-100 transition">
+                                Voicemail
+                            </button>
+                            <button type="submit" name="outcome" value="NOT_INTERESTED"
+                                    class="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition">
+                                Not Interested
+                            </button>
+                        </div>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <input type="datetime-local"
+                                       name="callback_at"
+                                       aria-label="Callback Date/Time ET"
+                                       class="rounded-lg border border-amber-300 bg-amber-50/40 px-2.5 py-1.5 text-xs">
+                                <button type="submit" name="outcome" value="CALLBACK_REQUESTED"
+                                        class="px-3.5 py-2 rounded-xl border border-amber-400 bg-amber-100 text-amber-950 text-xs font-bold hover:bg-amber-200 transition">
+                                    Callback
+                                </button>
+                            </div>
+
+                            <button type="submit"
+                                    name="outcome"
+                                    value="DNC"
+                                    onclick="return confirm('Mark this number Do Not Call and add to global DNC suppression?');"
+                                    class="px-3.5 py-2 rounded-xl border border-red-300 bg-red-50 text-red-700 text-xs font-bold hover:bg-red-100 transition">
+                                Do Not Call
+                            </button>
+                        </div>
+                    </div>
+                </form>
+
+                <!-- Inline Book Appointment Panel (Synced automatically with Quick Notes, Hack #, & Lease-Type Pills) -->
+                <div id="call-mode-book-panel" class="hidden rounded-2xl bg-emerald-50/70 border border-emerald-300 p-4 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div class="text-xs font-bold text-emerald-950 uppercase tracking-wider">
+                            Book In-Office QML Leasing Appointment (ET)
+                        </div>
+                        <button type="button" onclick="toggleBookingPanel()"
+                                class="text-xs text-slate-500 hover:text-slate-800 font-semibold">Close</button>
+                    </div>
+                    <form id="call-mode-book-form"
+                          method="post"
+                          action="{% url 'crm:lead_queue_book' active_lead.pk %}"
+                          class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                         {% csrf_token %}
-                        <input type="hidden" name="outcome" value="NO_ANSWER">
-                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100">
-                            No Answer (+24h)
-                        </button>
-                    </form>
-                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
-                        {% csrf_token %}
-                        <input type="hidden" name="outcome" value="VOICEMAIL">
-                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100">
-                            Voicemail
-                        </button>
-                    </form>
-                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline-flex items-center gap-1">
-                        {% csrf_token %}
-                        <input type="hidden" name="outcome" value="CALLBACK_REQUESTED">
-                        <input type="datetime-local" name="callback_at" aria-label="Callback Date/Time ET"
-                               class="rounded-lg border border-slate-300 px-2 py-1 text-xs">
-                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100">
-                            Callback
-                        </button>
-                    </form>
-                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
-                        {% csrf_token %}
-                        <input type="hidden" name="outcome" value="NOT_INTERESTED">
-                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-100">
-                            Not Interested
-                        </button>
-                    </form>
-                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline"
-                          onsubmit="return confirm('Mark this number Do Not Call and add to global DNC suppression?');">
-                        {% csrf_token %}
-                        <input type="hidden" name="outcome" value="DNC">
-                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100">
-                            DNC
-                        </button>
+                        <input type="hidden" name="filter" value="{{ queue_filter }}">
+                        {% if selected_setter %}<input type="hidden" name="setter" value="{{ selected_setter }}">{% endif %}
+
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Driver Full Name</label>
+                            <input type="text" name="full_name" value="{{ active_lead.full_name }}" placeholder="Driver full name"
+                                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">TLC Hack License *</label>
+                            <input id="book-hack-input" type="text" name="hack_license" value="{{ active_lead.hack_license }}" required placeholder="e.g. 5410001"
+                                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono bg-white">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Preferred Lease Type *</label>
+                            <select id="book-lease-select" name="preferred_lease_type" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                                <option value="">-- Select Lease Type --</option>
+                                {% for val, lbl in lease_type_choices %}
+                                    <option value="{{ val }}" {% if active_lead.preferred_lease_type == val %}selected{% endif %}>{{ lbl }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Sales Rep *</label>
+                            <select name="sales_rep_id" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                                <option value="">-- Select Sales Rep --</option>
+                                {% for rep in sales_reps %}
+                                    <option value="{{ rep.pk }}">{{ rep.get_full_name|default:rep.username }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Date &amp; Time (ET) *</label>
+                            <input type="datetime-local" name="scheduled_at" value="{{ default_appt_dt_local }}" required
+                                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Location</label>
+                            <input type="text" name="location" value="{{ default_location }}"
+                                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                        </div>
+                        <div class="sm:col-span-2">
+                            <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Setter Notes for Sales Rep</label>
+                            <input id="book-notes-input" type="text" name="notes" placeholder="Auto-synced from Quick Notes above..."
+                                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                        </div>
+                        <div class="sm:col-span-2 flex items-center gap-2 pt-1">
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-700 text-white font-bold hover:bg-emerald-800">
+                                Confirm Booking &amp; Send Invite + SMS
+                            </button>
+                            <button type="button" onclick="toggleBookingPanel()"
+                                    class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100">
+                                Cancel
+                            </button>
+                        </div>
                     </form>
                 </div>
-
-                <!-- Book Appointment Toggle Button -->
-                <button type="button"
-                        onclick="document.getElementById('book-modal-{{ lead.pk }}').classList.toggle('hidden')"
-                        class="px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
-                    + Book Appointment
-                </button>
+                {% endif %}
             </div>
-
-            <!-- Book Appointment Form Panel (Gated on hack_license + preferred_lease_type + sales_rep + ET slot) -->
-            <div id="book-modal-{{ lead.pk }}" class="hidden mt-2 p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200">
-                <div class="text-xs font-bold text-emerald-900 mb-2">Book In-Office QML Leasing Appointment (ET)</div>
-                <form method="post" action="{% url 'crm:lead_queue_book' lead.pk %}" class="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-                    {% csrf_token %}
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Driver Full Name</label>
-                        <input type="text" name="full_name" value="{{ lead.full_name }}" placeholder="Driver name"
-                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">TLC Hack License *</label>
-                        <input type="text" name="hack_license" value="{{ lead.hack_license }}" required placeholder="e.g. 5410001"
-                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono bg-white">
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Preferred Lease Type *</label>
-                        <select name="preferred_lease_type" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                            <option value="">-- Select Lease Type --</option>
-                            {% for val, lbl in lease_type_choices %}
-                                <option value="{{ val }}" {% if lead.preferred_lease_type == val %}selected{% endif %}>{{ lbl }}</option>
-                            {% endfor %}
-                        </select>
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Sales Rep *</label>
-                        <select name="sales_rep_id" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                            <option value="">-- Select Sales Rep --</option>
-                            {% for rep in sales_reps %}
-                                <option value="{{ rep.pk }}">{{ rep.get_full_name|default:rep.username }}</option>
-                            {% endfor %}
-                        </select>
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Date &amp; Time (ET) *</label>
-                        <input type="datetime-local" name="scheduled_at" value="{{ default_appt_dt_local }}" required
-                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Location</label>
-                        <input type="text" name="location" value="{{ default_location }}"
-                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                    </div>
-                    <div class="md:col-span-3">
-                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Setter Notes for Sales Rep</label>
-                        <input type="text" name="notes" placeholder="Vehicle interest, start timing, shift/weekly notes..."
-                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                    </div>
-                    <div class="md:col-span-3 flex items-center gap-2">
-                        <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800">
-                            Confirm Booking &amp; Send Invite + SMS
-                        </button>
-                        <button type="button" onclick="document.getElementById('book-modal-{{ lead.pk }}').classList.add('hidden')"
-                                class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100">
-                            Cancel
-                        </button>
-                    </div>
-                </form>
+            {% else %}
+            <div class="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+                <div class="text-base font-bold text-slate-900">All Caught Up!</div>
+                <p class="text-xs text-slate-500">No leads match this filter right now. Switch to <strong>Callbacks</strong> or <strong>All Assigned</strong> above to review remaining leads.</p>
             </div>
             {% endif %}
         </div>
-        {% empty %}
-        <div class="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-            No leads currently due in your queue.
-        </div>
-        {% endfor %}
     </div>
-
-    {% if pg.paginator.num_pages > 1 %}
-    <div class="flex items-center justify-between text-xs text-slate-600 pt-2">
-        <div>Page {{ pg.page_obj.number }} of {{ pg.paginator.num_pages }}</div>
-        <div class="flex items-center gap-1.5">
-            {% if pg.page_obj.has_previous %}
-                <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.previous_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Prev</a>
-            {% endif %}
-            {% if pg.page_obj.has_next %}
-                <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.next_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Next</a>
-            {% endif %}
-        </div>
-    </div>
-    {% endif %}
 </div>
+
+<script>
+(function () {
+    const hackTop = document.getElementById("call-mode-hack");
+    const dispHackHidden = document.getElementById("disp-hack-hidden");
+    const bookHackInput = document.getElementById("book-hack-input");
+    const notesEl = document.getElementById("call-mode-notes");
+    const bookNotesEl = document.getElementById("book-notes-input");
+    const bookLeaseSel = document.getElementById("book-lease-select");
+    const dispForm = document.getElementById("call-mode-disposition-form");
+    const bookForm = document.getElementById("call-mode-book-form");
+
+    function getSelectedLease() {
+        const checked = document.querySelector(".call-mode-lease-radio:checked");
+        return checked ? checked.value : "";
+    }
+
+    function syncSharedToBooking() {
+        if (hackTop && dispHackHidden) {
+            dispHackHidden.value = hackTop.value.trim();
+        }
+        if (hackTop && bookHackInput && hackTop.value.trim()) {
+            bookHackInput.value = hackTop.value.trim();
+        }
+        const selectedLease = getSelectedLease();
+        if (bookLeaseSel && selectedLease) {
+            bookLeaseSel.value = selectedLease;
+        }
+        if (notesEl && bookNotesEl && notesEl.value.trim() && !bookNotesEl.value.trim()) {
+            bookNotesEl.value = notesEl.value.trim();
+        }
+    }
+
+    window.toggleBookingPanel = function () {
+        const panel = document.getElementById("call-mode-book-panel");
+        if (!panel) return;
+        panel.classList.toggle("hidden");
+        if (!panel.classList.contains("hidden")) {
+            syncSharedToBooking();
+        }
+    };
+
+    if (hackTop) {
+        hackTop.addEventListener("input", function () {
+            if (dispHackHidden) dispHackHidden.value = hackTop.value.trim();
+            if (bookHackInput) bookHackInput.value = hackTop.value.trim();
+        });
+    }
+
+    document.querySelectorAll(".call-mode-lease-radio").forEach(function (radio) {
+        radio.addEventListener("change", function () {
+            if (bookLeaseSel && radio.checked) {
+                bookLeaseSel.value = radio.value;
+            }
+        });
+    });
+
+    if (notesEl && bookNotesEl) {
+        notesEl.addEventListener("input", function () {
+            bookNotesEl.value = notesEl.value;
+        });
+    }
+
+    if (dispForm) {
+        dispForm.addEventListener("submit", function () {
+            if (hackTop && dispHackHidden) {
+                dispHackHidden.value = hackTop.value.trim();
+            }
+        });
+    }
+
+    if (bookForm) {
+        bookForm.addEventListener("submit", function () {
+            syncSharedToBooking();
+            if (notesEl && bookNotesEl && notesEl.value.trim() && !bookNotesEl.value.trim()) {
+                bookNotesEl.value = notesEl.value.trim();
+            }
+        });
+    }
+})();
+</script>
 {% endblock %}

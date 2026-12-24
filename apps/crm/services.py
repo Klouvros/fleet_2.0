@@ -413,7 +413,7 @@ def sync_crm_tlc_statuses(
     else:
         for raw_hk in CrmContact.objects.values_list("hack_license", flat=True):
             hk = normalize_crm_hack(raw_hk)
-            if hk:
+            if hk and not hk.startswith("PENDING"):
                 target_set.add(hk)
         for raw_hk in CrmOpportunity.objects.exclude(driver_hack="").values_list(
             "driver_hack", flat=True

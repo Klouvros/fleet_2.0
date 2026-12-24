@@ -23,9 +23,9 @@ from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.utils import timezone
 
-from apps.core.cache_utils import invalidate_crm_cache
+from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.models import AuditLog
-from apps.core.time_utils import EASTERN_TZ, eastern_today
+from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
 from apps.crm.calendar_services import dispatch_booking_notifications
 from apps.crm.models import (
     DEFAULT_QML_OFFICE_LOCATION,
@@ -34,6 +34,7 @@ from apps.crm.models import (
     CrmLead,
     CrmLeadActivity,
     CrmLeadSuppression,
+    CrmOpportunity,
     CrmSettings,
     CrmTlcStatus,
     SalesRepCalendarProfile,
@@ -962,31 +963,100 @@ def book_lead_appointment(
     return appt, notif_result
 
 
-def promote_lead_to_crm_contact(lead: CrmLead, *, actor=None) -> CrmContact:
-    """Promote a WON leasing lead into CrmContact (idempotent by normalized hack_license)."""
-    hk = normalize_crm_hack(lead.hack_license)
-    if not hk:
-        raise ValueError("Lead must have a TLC Hack License to promote to CrmContact.")
+PENDING_HACK_PREFIX = "PENDING"
+
+LEAD_SOURCE_TO_OPP_SOURCE: dict[str, str] = {
+    CrmLead.Source.WINBACK_POS: "Worked at QML",
+    CrmLead.Source.REFERRAL: "Referral",
+    CrmLead.Source.FB_GROUP: "Facebook",
+    CrmLead.Source.FLYER_QR: "Flyer",
+}
+
+LEAD_LEASE_TO_OPP_LEASE: dict[str, str] = {
+    CrmLead.PreferredLeaseType.SHIFT: "DOV",
+    CrmLead.PreferredLeaseType.WEEKLY: "Weekly",
+    CrmLead.PreferredLeaseType.LTO: "LTO",
+    CrmLead.PreferredLeaseType.WAV: "WAV",
+    CrmLead.PreferredLeaseType.UNDECIDED: "",
+}
+
+
+def _owner_label_for_user(user) -> str:
+    if user is None:
+        return ""
+    return ((getattr(user, "email", "") or "").strip() or getattr(user, "username", ""))[:120]
+
+
+def _is_placeholder_hack(hack: str | None) -> bool:
+    return (hack or "").strip().upper().startswith(PENDING_HACK_PREFIX)
+
+
+def find_or_create_crm_contact_for_lead(lead: CrmLead, *, actor=None) -> CrmContact:
+    """
+    Find or create the matching CrmContact for a CrmLead, deduping cleanly by:
+      1) Normalized real TLC hack license (never colliding on PENDING* placeholders)
+      2) Already-linked lead.converted_contact
+      3) Normalized 10-digit US phone number
+    Safely upgrades a PENDING* placeholder contact to a real hack only when no other
+    CrmContact already owns that real hack (reusing the existing real contact instead).
+    """
+    raw_hk = normalize_crm_hack(lead.hack_license)
+    real_hk = "" if _is_placeholder_hack(raw_hk) else raw_hk
+    norm_phone = normalize_lead_phone(lead.phone)
+    last10 = norm_phone[-10:] if len(norm_phone) >= 10 else ""
 
     parts = (lead.full_name or "").strip().split(None, 1)
     first_name = parts[0][:80] if parts else ""
     last_name = parts[1][:80] if len(parts) > 1 else ""
+    mapped_source = LEAD_SOURCE_TO_OPP_SOURCE.get(lead.source, lead.get_source_display())[:80]
 
-    contact, created = CrmContact.objects.get_or_create(
-        hack_license=hk,
-        defaults={
-            "first_name": first_name,
-            "last_name": last_name,
-            "phone": lead.phone_display,
-            "email": lead.email,
-            "lead_source": lead.get_source_display()[:80],
-            "contact_owner": (actor.username if actor else "")[:120],
-            "tlc_expiration_date": lead.tlc_expiration_date,
-            "tlc_last_checked_at": lead.tlc_verified_at,
-            "notes": lead.notes,
-        },
-    )
-    if not created:
+    contact: CrmContact | None = None
+
+    # 1. Exact match by real hack license always wins to prevent IntegrityError
+    if real_hk:
+        contact = CrmContact.objects.filter(hack_license=real_hk).first()
+
+    # 2. Existing linked contact on the lead
+    if contact is None and lead.converted_contact_id:
+        linked = CrmContact.objects.filter(pk=lead.converted_contact_id).first()
+        if linked is not None:
+            if real_hk and _is_placeholder_hack(linked.hack_license):
+                # Safe to upgrade because step 1 confirmed no contact holds real_hk
+                linked.hack_license = real_hk
+                linked.save(update_fields=["hack_license", "updated_at"])
+            contact = linked
+
+    # 3. Match by normalized 10-digit phone
+    if contact is None and last10:
+        last4 = last10[-4:]
+        for cand in CrmContact.objects.filter(phone__icontains=last4).order_by("id"):
+            if normalize_lead_phone(cand.phone) == norm_phone:
+                if real_hk and _is_placeholder_hack(cand.hack_license):
+                    cand.hack_license = real_hk
+                    cand.save(update_fields=["hack_license", "updated_at"])
+                contact = cand
+                break
+
+    # 4. Create new CrmContact if no existing match
+    if contact is None:
+        contact_hack = real_hk or (
+            f"{PENDING_HACK_PREFIX}{last10}" if last10 else f"{PENDING_HACK_PREFIX}LEAD{lead.pk}"
+        )
+        contact, _ = CrmContact.objects.get_or_create(
+            hack_license=contact_hack,
+            defaults={
+                "first_name": first_name,
+                "last_name": last_name,
+                "phone": lead.phone_display,
+                "email": lead.email,
+                "lead_source": mapped_source,
+                "contact_owner": _owner_label_for_user(actor),
+                "tlc_expiration_date": lead.tlc_expiration_date,
+                "tlc_last_checked_at": lead.tlc_verified_at,
+                "notes": lead.notes,
+            },
+        )
+    else:
         changed = False
         if not contact.first_name and first_name:
             contact.first_name = first_name
@@ -1000,8 +1070,14 @@ def promote_lead_to_crm_contact(lead: CrmLead, *, actor=None) -> CrmContact:
         if not contact.email and lead.email:
             contact.email = lead.email
             changed = True
+        if not contact.lead_source and mapped_source:
+            contact.lead_source = mapped_source
+            changed = True
         if not contact.tlc_expiration_date and lead.tlc_expiration_date:
             contact.tlc_expiration_date = lead.tlc_expiration_date
+            changed = True
+        if not contact.tlc_last_checked_at and lead.tlc_verified_at:
+            contact.tlc_last_checked_at = lead.tlc_verified_at
             changed = True
         if changed:
             contact.save()
@@ -1010,6 +1086,222 @@ def promote_lead_to_crm_contact(lead: CrmLead, *, actor=None) -> CrmContact:
         lead.converted_contact = contact
         lead.save(update_fields=["converted_contact", "updated_at"])
     return contact
+
+
+def promote_lead_to_crm_contact(lead: CrmLead, *, actor=None) -> CrmContact:
+    """Promote a WON leasing lead into CrmContact (idempotent by normalized hack_license)."""
+    hk = normalize_crm_hack(lead.hack_license)
+    if not hk:
+        raise ValueError("Lead must have a TLC Hack License to promote to CrmContact.")
+    return find_or_create_crm_contact_for_lead(lead, actor=actor)
+
+
+def convert_lead_to_opportunity(
+    lead: CrmLead,
+    actor,
+    *,
+    sales_rep=None,
+    stage: str | None = None,
+    notes: str = "",
+) -> CrmOpportunity:
+    """
+    Idempotently convert a CrmLead into a CrmContact + CrmOpportunity:
+      - Finds or creates the matching CrmContact (deduped by hack license or normalized phone).
+      - If lead.converted_opportunity already exists, returns it without duplicating.
+      - Otherwise creates a CrmOpportunity pre-filled with lead details and consolidated context,
+        leaving CrmOpportunity.driver_hack blank ('') when the lead has no real TLC hack yet.
+      - Updates lead status to QUALIFIED if still NEW / ATTEMPTING / CONTACTED.
+      - Logs CrmLeadActivity + AuditLog and invalidates CACHE_NS_CRM.
+    """
+    with transaction.atomic():
+        locked = CrmLead.objects.select_for_update().get(pk=lead.pk)
+        contact = find_or_create_crm_contact_for_lead(locked, actor=actor)
+
+        if locked.converted_opportunity_id is not None:
+            return CrmOpportunity.objects.get(pk=locked.converted_opportunity_id)
+
+        raw_hk = normalize_crm_hack(locked.hack_license)
+        opp_hack = "" if _is_placeholder_hack(raw_hk) else raw_hk
+
+        latest_appt = (
+            CrmAppointment.objects.select_related("sales_rep")
+            .filter(lead=locked)
+            .order_by("-scheduled_at", "-id")
+            .first()
+        )
+        owner_user = sales_rep or (latest_appt.sales_rep if latest_appt else None) or actor
+        owner_str = _owner_label_for_user(owner_user)
+
+        opp_source = LEAD_SOURCE_TO_OPP_SOURCE.get(
+            locked.source, locked.get_source_display()
+        )[:80]
+        opp_lease = LEAD_LEASE_TO_OPP_LEASE.get(locked.preferred_lease_type, "")
+        eff_stage = (stage or "Open / Quoted").strip()[:60] or "Open / Quoted"
+
+        note_parts: list[str] = []
+        if locked.campaign_tag:
+            note_parts.append(f"Lead Campaign: {locked.campaign_tag}")
+        if locked.notes.strip():
+            note_parts.append(locked.notes.strip())
+        if latest_appt is not None:
+            appt_dt = format_est_datetime(latest_appt.scheduled_at)
+            appt_line = f"Appointment ({latest_appt.get_status_display()}): {appt_dt} with {latest_appt.sales_rep.username}"
+            if latest_appt.sales_outcome_notes.strip():
+                appt_line = f"{appt_line} — {latest_appt.sales_outcome_notes.strip()}"
+            note_parts.append(appt_line)
+
+        recent_acts = list(
+            CrmLeadActivity.objects.filter(lead=locked)
+            .exclude(notes="")
+            .order_by("-created_at", "-id")[:5]
+        )
+        if recent_acts:
+            act_lines = []
+            for act in reversed(recent_acts):
+                lbl = act.get_outcome_display() if act.outcome else act.get_activity_type_display()
+                snippet = act.notes.strip().replace("\n", " ")[:180]
+                act_lines.append(f"- [{lbl}] {snippet}")
+            note_parts.append("Recent Lead Activity:\n" + "\n".join(act_lines))
+
+        if (notes or "").strip():
+            note_parts.append(notes.strip())
+
+        opp = CrmOpportunity.objects.create(
+            driver_hack=opp_hack,
+            driver_name=locked.full_name or contact.full_name,
+            phone=locked.phone_display,
+            email=locked.email or contact.email,
+            source=opp_source,
+            lease_looking_for=opp_lease,
+            stage=eff_stage,
+            owner=owner_str,
+            note="\n\n".join(p for p in note_parts if p),
+            created_by=actor,
+            updated_by=actor,
+        )
+
+        update_fields = ["converted_opportunity", "converted_contact", "updated_at"]
+        locked.converted_opportunity = opp
+        locked.converted_contact = contact
+        if locked.status in (
+            CrmLead.Status.NEW,
+            CrmLead.Status.ATTEMPTING,
+            CrmLead.Status.CONTACTED,
+        ):
+            locked.status = CrmLead.Status.QUALIFIED
+            update_fields.append("status")
+        locked.save(update_fields=update_fields)
+
+        CrmLeadActivity.objects.create(
+            lead=locked,
+            actor=actor,
+            activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+            notes=f"Converted to CRM Opportunity #{opp.pk} ({opp.stage}).",
+        )
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id=f"lead:{locked.pk}",
+            action="CRM_LEAD_CONVERTED_TO_OPPORTUNITY",
+            diff_json={
+                "lead_id": locked.pk,
+                "opportunity_id": opp.pk,
+                "contact_id": contact.pk,
+                "stage": opp.stage,
+                "owner": opp.owner,
+                "driver_hack": opp.driver_hack,
+            },
+        )
+
+    invalidate_crm_cache()
+    return opp
+
+
+def clear_all_leads(*, clear_suppressions: bool = False, actor=None) -> dict[str, int]:
+    """
+    Admin-only testing wipe for Leads, Appointments, and Lead Activities.
+    Preserves CrmContact, CrmOpportunity, CrmCase, CrmTlcStatus, Settings, and pos_mirror.
+    Only deletes CrmLeadSuppression when clear_suppressions=True.
+    """
+    with transaction.atomic():
+        deleted = {
+            "appointments": CrmAppointment.objects.count(),
+            "activities": CrmLeadActivity.objects.count(),
+            "leads": CrmLead.objects.count(),
+            "suppressions": CrmLeadSuppression.objects.count() if clear_suppressions else 0,
+        }
+        CrmAppointment.objects.all().delete()
+        CrmLeadActivity.objects.all().delete()
+        CrmLead.objects.all().delete()
+        if clear_suppressions:
+            CrmLeadSuppression.objects.all().delete()
+
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id="clear_all_leads",
+            action="CRM_LEADS_CLEARED_ALL",
+            diff_json={
+                "deleted": deleted,
+                "clear_suppressions": bool(clear_suppressions),
+            },
+        )
+
+    invalidate_crm_cache()
+    return deleted
+
+
+def _compute_crm_subnav_counts_uncached(today_start: datetime, tomorrow_start: datetime) -> dict[str, int]:
+    """Single-query scalar-subquery aggregation for CRM sub-navigation badges & wipe modal counts."""
+    opp_tbl = CrmOpportunity._meta.db_table
+    lead_tbl = CrmLead._meta.db_table
+    appt_tbl = CrmAppointment._meta.db_table
+    act_tbl = CrmLeadActivity._meta.db_table
+    supp_tbl = CrmLeadSuppression._meta.db_table
+    contact_tbl = CrmContact._meta.db_table
+
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                (SELECT COUNT(*) FROM {opp_tbl} WHERE LOWER(stage) NOT IN ('closed won', 'closed lost')),
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE status NOT IN ('WON', 'LOST', 'DO_NOT_CALL')),
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE priority = 'HOT' AND status NOT IN ('WON', 'LOST', 'DO_NOT_CALL')),
+                (SELECT COUNT(*) FROM {appt_tbl} WHERE scheduled_at >= %s AND scheduled_at < %s),
+                (SELECT COUNT(*) FROM {contact_tbl}),
+                (SELECT COUNT(*) FROM {lead_tbl}),
+                (SELECT COUNT(*) FROM {appt_tbl}),
+                (SELECT COUNT(*) FROM {act_tbl}),
+                (SELECT COUNT(*) FROM {supp_tbl})
+            """,
+            [today_start, tomorrow_start],
+        )
+        row = cur.fetchone() or (0,) * 9
+
+    return {
+        "open_opps": int(row[0] or 0),
+        "open_leads": int(row[1] or 0),
+        "hot_leads": int(row[2] or 0),
+        "today_appts": int(row[3] or 0),
+        "total_contacts": int(row[4] or 0),
+        "wipe_leads": int(row[5] or 0),
+        "wipe_appointments": int(row[6] or 0),
+        "wipe_activities": int(row[7] or 0),
+        "wipe_suppressions": int(row[8] or 0),
+    }
+
+
+def get_crm_subnav_counts() -> dict[str, int]:
+    """Return cached (CACHE_NS_CRM, 120s TTL) CRM sub-nav badge & admin wipe counts in <= 1 SQL query."""
+    today_ny = eastern_today()
+    today_start = datetime(today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ)
+    tomorrow_start = today_start + timedelta(days=1)
+    return cached_call(
+        CACHE_NS_CRM,
+        f"crm_subnav_counts:{today_ny.isoformat()}",
+        lambda: _compute_crm_subnav_counts_uncached(today_start, tomorrow_start),
+        timeout=120,
+    )
 
 
 def update_appointment_outcome(
@@ -1671,13 +1963,20 @@ def import_leads_csv(
     return summary
 
 
-def get_ordered_setter_queue_queryset(user, *, is_crm_manager: bool = False, setter_id: int | None = None):
+def get_ordered_setter_queue_queryset(
+    user,
+    *,
+    is_crm_manager: bool = False,
+    setter_id: int | None = None,
+    queue_filter: str = "due",
+):
     """
     Return the prioritized Setter Power Queue queryset:
       1. HOT inbound first
       2. Due callbacks (next_follow_up_at <= now)
       3. NEW win-backs / standard leads
-      4. Remaining open leads (excluding WON, LOST, DO_NOT_CALL)
+      4. Remaining open leads (excluding WON, LOST, DO_NOT_CALL, APPOINTMENT_BOOKED, SHOWED)
+    Supports queue_filter in ('due', 'hot', 'callbacks', 'all').
     Strictly scoped to `assigned_to=user` for non-CRM-manager Setter accounts.
     """
     now = timezone.now()
@@ -1694,6 +1993,21 @@ def get_ordered_setter_queue_queryset(user, *, is_crm_manager: bool = False, set
         qs = qs.filter(assigned_to=user)
     elif setter_id:
         qs = qs.filter(assigned_to_id=setter_id)
+
+    clean_filter = (queue_filter or "due").strip().lower()
+    if clean_filter == "due":
+        qs = qs.filter(
+            Q(priority=CrmLead.Priority.HOT)
+            | Q(status=CrmLead.Status.NEW)
+            | Q(next_follow_up_at__isnull=True)
+            | Q(next_follow_up_at__lte=now)
+        )
+    elif clean_filter == "hot":
+        qs = qs.filter(priority=CrmLead.Priority.HOT)
+    elif clean_filter == "callbacks":
+        qs = qs.filter(
+            Q(next_follow_up_at__isnull=False) | Q(status=CrmLead.Status.CONTACTED)
+        )
 
     return qs.annotate(
         queue_rank=Case(

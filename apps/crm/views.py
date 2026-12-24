@@ -31,6 +31,7 @@ from apps.crm.forms import (
     CrmSettingsForm,
 )
 from apps.crm.importers import import_crm_workbook
+from apps.crm.lead_services import get_crm_subnav_counts
 from apps.crm.models import (
     CrmCase,
     CrmContact,
@@ -137,6 +138,7 @@ def dashboard(request):
         "can_edit": can_edit,
         "is_admin": is_admin,
         "is_superuser": is_superuser,
+        "crm_subnav": get_crm_subnav_counts(),
     }
 
     if tab == "cases":
@@ -309,7 +311,13 @@ def case_create(request):
         return render(
             request,
             "crm/case_form.html",
-            {"form": form, "is_edit": False, "case_obj": None, "is_admin": user_is_crm_admin(request.user)},
+            {
+                "form": form,
+                "is_edit": False,
+                "case_obj": None,
+                "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
+            },
         )
 
     form = CrmCaseForm(request.POST)
@@ -357,6 +365,7 @@ def case_edit(request, pk: int):
                 "is_edit": True,
                 "case_obj": case_obj,
                 "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
             },
         )
 
@@ -574,7 +583,10 @@ def opportunity_create(request):
                 "form": form,
                 "is_edit": False,
                 "opp_obj": None,
+                "origin_lead": None,
+                "origin_appt": None,
                 "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
                 "stage_lower": (form["stage"].value() or "").strip().lower(),
             },
         )
@@ -623,6 +635,20 @@ def opportunity_create(request):
 @crm_edit_required
 def opportunity_edit(request, pk: int):
     opp_obj = get_object_or_404(CrmOpportunity, pk=pk)
+    origin_lead = (
+        opp_obj.source_leads.select_related("assigned_to")
+        .prefetch_related("appointments__sales_rep")
+        .first()
+    )
+    origin_appt = None
+    if origin_lead is not None:
+        appts = sorted(
+            origin_lead.appointments.all(),
+            key=lambda a: (a.scheduled_at, a.pk),
+            reverse=True,
+        )
+        origin_appt = appts[0] if appts else None
+
     if request.method == "GET":
         form = CrmOpportunityForm(instance=opp_obj)
         return render(
@@ -632,7 +658,10 @@ def opportunity_edit(request, pk: int):
                 "form": form,
                 "is_edit": True,
                 "opp_obj": opp_obj,
+                "origin_lead": origin_lead,
+                "origin_appt": origin_appt,
                 "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
                 "stage_lower": (form["stage"].value() or "").strip().lower(),
             },
         )
@@ -671,7 +700,10 @@ def opportunity_edit(request, pk: int):
             "form": form,
             "is_edit": True,
             "opp_obj": opp_obj,
+            "origin_lead": origin_lead,
+            "origin_appt": origin_appt,
             "is_admin": user_is_crm_admin(request.user),
+            "crm_subnav": get_crm_subnav_counts(),
             "stage_lower": (form["stage"].value() or "").strip().lower(),
         },
         status=400,
@@ -805,7 +837,17 @@ def contact_create(request):
             "hack_license": (request.GET.get("hack") or "").strip().upper(),
         }
         form = CrmContactForm(initial=initial)
-        return render(request, "crm/contact_form.html", {"form": form, "is_edit": False, "contact_obj": None})
+        return render(
+            request,
+            "crm/contact_form.html",
+            {
+                "form": form,
+                "is_edit": False,
+                "contact_obj": None,
+                "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
+            },
+        )
 
     form = CrmContactForm(request.POST)
     if form.is_valid():
@@ -843,7 +885,13 @@ def contact_edit(request, pk: int):
         return render(
             request,
             "crm/contact_form.html",
-            {"form": form, "is_edit": True, "contact_obj": contact_obj},
+            {
+                "form": form,
+                "is_edit": True,
+                "contact_obj": contact_obj,
+                "is_admin": user_is_crm_admin(request.user),
+                "crm_subnav": get_crm_subnav_counts(),
+            },
         )
 
     old_hack = contact_obj.hack_license
@@ -1216,6 +1264,7 @@ def inventory_report_view(request):
             "recent_logs": recent_logs,
             "can_edit": user_can_edit_crm(request.user),
             "is_admin": user_is_crm_admin(request.user),
+            "crm_subnav": get_crm_subnav_counts(),
         },
     )
 

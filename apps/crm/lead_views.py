@@ -9,17 +9,20 @@ import hashlib
 import json
 import secrets
 from datetime import datetime, timedelta
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.functional import cached_property
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
@@ -31,7 +34,10 @@ from apps.crm.calendar_services import build_google_calendar_url
 from apps.crm.lead_services import (
     CSV_MAX_FILE_BYTES,
     book_lead_appointment,
+    clear_all_leads,
     compute_lead_funnel_metrics,
+    convert_lead_to_opportunity,
+    get_crm_subnav_counts,
     get_ordered_setter_queue_queryset,
     import_leads_csv,
     ingest_lead,
@@ -41,6 +47,7 @@ from apps.crm.lead_services import (
     update_appointment_outcome,
     verify_lead_tlc_live,
 )
+from apps.insurance.services import get_not_approved_driver_alert
 from apps.crm.models import (
     DEFAULT_QML_OFFICE_LOCATION,
     CrmAppointment,
@@ -76,8 +83,25 @@ def _parse_eastern_datetime_local(raw: str | None) -> datetime | None:
     return None
 
 
-def _build_pagination_context(queryset, request, *, per_page: int = 50) -> dict:
-    paginator = Paginator(queryset, per_page)
+class _KnownCountPaginator(Paginator):
+    """Paginator subclass that reuses an already-computed exact count to avoid a duplicate COUNT(*) query."""
+
+    def __init__(self, object_list, per_page, *, known_count: int):
+        super().__init__(object_list, per_page)
+        self._known_count = max(0, int(known_count))
+
+    @cached_property
+    def count(self):
+        return self._known_count
+
+
+def _build_pagination_context(
+    queryset, request, *, per_page: int = 50, known_count: int | None = None
+) -> dict:
+    if known_count is not None:
+        paginator = _KnownCountPaginator(queryset, per_page, known_count=known_count)
+    else:
+        paginator = Paginator(queryset, per_page)
     page_obj = paginator.get_page(request.GET.get("page") or 1)
     qs_copy = request.GET.copy()
     qs_copy.pop("page", None)
@@ -172,6 +196,9 @@ def lead_intake_api(request):
 @crm_access_required
 @require_GET
 def lead_list(request):
+    quick_filter = (request.GET.get("quick") or "").strip().lower()
+    if quick_filter not in ("", "all", "hot", "new", "callbacks", "booked", "converted"):
+        quick_filter = ""
     status_filter = (request.GET.get("status") or "").strip().upper()
     source_filter = (request.GET.get("source") or "").strip().upper()
     priority_filter = (request.GET.get("priority") or "").strip().upper()
@@ -180,7 +207,32 @@ def lead_list(request):
     campaign_filter = (request.GET.get("campaign") or "").strip()
     query = (request.GET.get("q") or "").strip()
 
-    qs = CrmLead.objects.select_related("assigned_to", "converted_contact")
+    qs = CrmLead.objects.select_related(
+        "assigned_to", "converted_contact", "converted_opportunity"
+    )
+    if quick_filter == "hot":
+        qs = qs.filter(priority=CrmLead.Priority.HOT).exclude(
+            status__in=[CrmLead.Status.WON, CrmLead.Status.LOST, CrmLead.Status.DO_NOT_CALL]
+        )
+    elif quick_filter == "new":
+        qs = qs.filter(status=CrmLead.Status.NEW)
+    elif quick_filter == "callbacks":
+        qs = qs.filter(next_follow_up_at__isnull=False).exclude(
+            status__in=[
+                CrmLead.Status.WON,
+                CrmLead.Status.LOST,
+                CrmLead.Status.DO_NOT_CALL,
+                CrmLead.Status.APPOINTMENT_BOOKED,
+                CrmLead.Status.SHOWED,
+            ]
+        )
+    elif quick_filter == "booked":
+        qs = qs.filter(status=CrmLead.Status.APPOINTMENT_BOOKED)
+    elif quick_filter == "converted":
+        qs = qs.filter(
+            Q(converted_opportunity__isnull=False) | Q(status=CrmLead.Status.WON)
+        )
+
     if status_filter:
         qs = qs.filter(status=status_filter)
     if source_filter:
@@ -222,7 +274,25 @@ def lead_list(request):
         order_col = f"-{order_col}"
     qs = qs.order_by(order_col, "-id")
 
-    pg = _build_pagination_context(qs, request, per_page=50)
+    crm_subnav = get_crm_subnav_counts()
+    is_unfiltered = not any(
+        (
+            quick_filter and quick_filter != "all",
+            status_filter,
+            source_filter,
+            priority_filter,
+            assigned_filter,
+            tlc_filter,
+            campaign_filter,
+            query,
+        )
+    )
+    pg = _build_pagination_context(
+        qs,
+        request,
+        per_page=50,
+        known_count=crm_subnav["wipe_leads"] if is_unfiltered else None,
+    )
     funnel = cached_call(CACHE_NS_CRM, "leads_funnel_v2", compute_lead_funnel_metrics, timeout=120)
     staff_users = list(
         User.objects.filter(is_active=True, user_type=CoreUser.UserType.STAFF)
@@ -231,6 +301,7 @@ def lead_list(request):
     )
     winback_summary = request.session.pop("crm_winback_summary", None)
     csv_import_summary = request.session.pop("crm_csv_import_summary", None)
+    is_admin = user_is_crm_admin(request.user)
 
     return render(
         request,
@@ -239,6 +310,7 @@ def lead_list(request):
             "pg": pg,
             "leads": pg["items"],
             "funnel": funnel,
+            "crm_subnav": crm_subnav,
             "staff_users": staff_users,
             "status_choices": CrmLead.Status.choices,
             "source_choices": CrmLead.Source.choices,
@@ -247,6 +319,7 @@ def lead_list(request):
             "winback_summary": winback_summary,
             "csv_import_summary": csv_import_summary,
             "filters": {
+                "quick": quick_filter,
                 "status": status_filter,
                 "source": source_filter,
                 "priority": priority_filter,
@@ -256,9 +329,71 @@ def lead_list(request):
                 "q": query,
             },
             "can_edit": user_can_edit_crm(request.user),
-            "is_admin": user_is_crm_admin(request.user),
+            "is_admin": is_admin,
+            "open_clear_modal": is_admin and request.GET.get("open_clear") == "1",
         },
     )
+
+
+@crm_edit_required
+@require_POST
+def lead_convert_to_opportunity(request, pk: int):
+    """1-click idempotent Lead -> CrmContact + CrmOpportunity conversion redirecting to opportunity_edit."""
+    lead = get_object_or_404(CrmLead.objects.select_related("converted_opportunity"), pk=pk)
+    already_linked = lead.converted_opportunity_id is not None
+    opp = convert_lead_to_opportunity(lead, actor=request.user)
+
+    if lead.hack_license:
+        alert = get_not_approved_driver_alert(lead.hack_license)
+        if alert:
+            reason = alert.get("reason") or "Carrier Declined"
+            messages.warning(
+                request,
+                f"INSURANCE WARNING: Hack {lead.hack_license} is on Not Approved Drivers ({reason}). Review with Management before leasing.",
+            )
+
+    if already_linked:
+        messages.info(
+            request,
+            f"Lead already linked to Opportunity #{opp.pk} ({opp.driver_name or opp.driver_hack or 'Driver'}).",
+        )
+    else:
+        messages.success(
+            request,
+            f"Created Opportunity #{opp.pk} for {opp.driver_name or lead.phone_display}.",
+        )
+    return redirect("crm:opportunity_edit", pk=opp.pk)
+
+
+@admin_required
+@require_POST
+def lead_clear_all_view(request):
+    """
+    Admin-only testing wipe for CrmLead, CrmAppointment, and CrmLeadActivity.
+    Requires exact confirmation string 'DELETE ALL LEADS'. Preserves CrmContact,
+    CrmOpportunity, CrmCase, Settings, and pos_mirror.
+    """
+    confirm_phrase = (request.POST.get("confirm_phrase") or "").strip()
+    if confirm_phrase != "DELETE ALL LEADS":
+        messages.error(
+            request,
+            "Clear All Leads cancelled: you must type DELETE ALL LEADS exactly to confirm.",
+        )
+        return redirect("crm:lead_list")
+
+    clear_suppressions = request.POST.get("clear_suppressions") in ("1", "true", "on", "yes")
+    deleted = clear_all_leads(clear_suppressions=clear_suppressions, actor=request.user)
+    supp_note = (
+        f", {deleted['suppressions']} DNC suppression(s) cleared"
+        if clear_suppressions
+        else " (DNC suppressions preserved)"
+    )
+    messages.success(
+        request,
+        f"Cleared all leasing leads: {deleted['leads']} lead(s), {deleted['appointments']} appointment(s), "
+        f"{deleted['activities']} activity row(s){supp_note}. CRM Contacts & Opportunities were preserved.",
+    )
+    return redirect("crm:lead_list")
 
 
 @crm_edit_required
@@ -539,21 +674,133 @@ def _get_setter_scoped_lead_or_403(request, pk: int) -> tuple[CrmLead | None, Ht
     return lead, None
 
 
+def _queue_redirect_after_action(
+    request,
+    *,
+    exclude_lead_id: int | None = None,
+    stay_lead_id: int | None = None,
+):
+    """Build redirect URL back to Call Mode, auto-advancing to the next due lead unless stay_lead_id is set."""
+    is_manager = bool(getattr(request, "is_crm_manager", False))
+    queue_filter = (request.POST.get("filter") or request.GET.get("filter") or "due").strip().lower()
+    if queue_filter not in ("due", "hot", "callbacks", "all"):
+        queue_filter = "due"
+    setter_filter = (request.POST.get("setter") or request.GET.get("setter") or "").strip()
+    setter_id = int(setter_filter) if (is_manager and setter_filter.isdigit()) else None
+
+    params: dict[str, str] = {"filter": queue_filter}
+    if is_manager and setter_filter:
+        params["setter"] = setter_filter
+
+    if stay_lead_id is not None:
+        params["lead"] = str(stay_lead_id)
+    else:
+        next_qs = get_ordered_setter_queue_queryset(
+            request.user,
+            is_crm_manager=is_manager,
+            setter_id=setter_id,
+            queue_filter=queue_filter,
+        )
+        if exclude_lead_id is not None:
+            next_qs = next_qs.exclude(pk=exclude_lead_id)
+        next_id = next_qs.values_list("pk", flat=True).first()
+        if next_id is not None:
+            params["lead"] = str(next_id)
+
+    return redirect(f"{reverse('crm:lead_queue')}?{urlencode(params)}")
+
+
 @crm_lead_queue_access_required
 @require_GET
 def lead_queue(request):
     is_manager = bool(getattr(request, "is_crm_manager", False))
     setter_filter = (request.GET.get("setter") or "").strip()
     setter_id = int(setter_filter) if (is_manager and setter_filter.isdigit()) else None
+    queue_filter = (request.GET.get("filter") or "due").strip().lower()
+    if queue_filter not in ("due", "hot", "callbacks", "all"):
+        queue_filter = "due"
 
+    now = timezone.now()
+    today_ny = eastern_today()
+    today_start = datetime(today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ)
+
+    # 1. Single combined query for Top Bar filter counts + Today's Dials & Bookings
+    lead_tbl = CrmLead._meta.db_table
+    act_tbl = CrmLeadActivity._meta.db_table
+    lead_where = "status NOT IN ('WON', 'LOST', 'DO_NOT_CALL', 'APPOINTMENT_BOOKED', 'SHOWED')"
+    lead_params: list = []
+    act_where = "created_at >= %s"
+    act_params: list = [today_start]
+    if not is_manager:
+        lead_where += " AND assigned_to_id = %s"
+        lead_params.append(request.user.pk)
+        act_where += " AND actor_id = %s"
+        act_params.append(request.user.pk)
+    elif setter_id:
+        lead_where += " AND assigned_to_id = %s"
+        lead_params.append(setter_id)
+        act_where += " AND actor_id = %s"
+        act_params.append(setter_id)
+
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where} AND (priority = 'HOT' OR status = 'NEW' OR next_follow_up_at IS NULL OR next_follow_up_at <= %s)),
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where} AND priority = 'HOT'),
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where} AND (next_follow_up_at IS NOT NULL OR status = 'CONTACTED')),
+                (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where}),
+                (SELECT COUNT(*) FROM {act_tbl} WHERE {act_where} AND activity_type = 'CALL'),
+                (SELECT COUNT(*) FROM {act_tbl} WHERE {act_where} AND activity_type = 'BOOKING')
+            """,
+            [*lead_params, now, *lead_params, *lead_params, *lead_params, *act_params, *act_params],
+        )
+        stat_row = cur.fetchone() or (0,) * 6
+
+    queue_counts = {
+        "due_now": int(stat_row[0] or 0),
+        "hot_count": int(stat_row[1] or 0),
+        "callbacks_count": int(stat_row[2] or 0),
+        "all_assigned": int(stat_row[3] or 0),
+    }
+    today_stats = {
+        "dials_today": int(stat_row[4] or 0),
+        "booked_today": int(stat_row[5] or 0),
+    }
+
+    # 2. Filtered & prioritized queue queryset (50/page, reusing exact count -> 0 extra COUNT queries)
     qs = get_ordered_setter_queue_queryset(
         request.user,
         is_crm_manager=is_manager,
         setter_id=setter_id,
+        queue_filter=queue_filter,
     )
-    pg = _build_pagination_context(qs, request, per_page=50)
+    filter_count_map = {
+        "due": queue_counts["due_now"],
+        "hot": queue_counts["hot_count"],
+        "callbacks": queue_counts["callbacks_count"],
+        "all": queue_counts["all_assigned"],
+    }
+    pg = _build_pagination_context(
+        qs, request, per_page=50, known_count=filter_count_map[queue_filter]
+    )
+    leads = pg["items"]
 
-    # Single query fetching active staff with optional sales_rep profile (serves both Sales Rep & Setter dropdowns)
+    # Determine active lead for Call Mode right pane (0 extra queries when on current page)
+    selected_lead_raw = (request.GET.get("lead") or "").strip()
+    active_lead = None
+    if selected_lead_raw.isdigit():
+        target_pk = int(selected_lead_raw)
+        for item in leads:
+            if item.pk == target_pk:
+                active_lead = item
+                break
+        if active_lead is None:
+            active_lead = qs.filter(pk=target_pk).first()
+    if active_lead is None and leads:
+        active_lead = leads[0]
+
+    # 4. Single query fetching active staff with optional sales_rep profile (serves Sales Rep & Setter dropdowns)
     staff_with_profiles = list(
         User.objects.filter(is_active=True, user_type=CoreUser.UserType.STAFF)
         .select_related("sales_rep_calendar_profile")
@@ -583,16 +830,23 @@ def lead_queue(request):
         "crm/lead_queue.html",
         {
             "pg": pg,
-            "leads": pg["items"],
+            "leads": leads,
+            "active_lead": active_lead,
+            "queue_filter": queue_filter,
+            "queue_counts": queue_counts,
+            "today_stats": today_stats,
             "sales_reps": sales_reps,
             "setter_options": staff_with_profiles if is_manager else [],
             "selected_setter": setter_filter,
             "is_crm_manager": is_manager,
+            "is_admin": user_is_crm_admin(request.user) if is_manager else False,
+            "crm_subnav": get_crm_subnav_counts() if is_manager else None,
             "can_edit": bool(getattr(request, "can_edit_module", False)),
             "lease_type_choices": [
-                (val, lbl)
-                for val, lbl in CrmLead.PreferredLeaseType.choices
-                if val != CrmLead.PreferredLeaseType.UNDECIDED
+                (CrmLead.PreferredLeaseType.WEEKLY, "Weekly"),
+                (CrmLead.PreferredLeaseType.SHIFT, "DOV / Shift"),
+                (CrmLead.PreferredLeaseType.LTO, "LTO"),
+                (CrmLead.PreferredLeaseType.WAV, "WAV"),
             ],
             "default_location": DEFAULT_QML_OFFICE_LOCATION,
             "default_appt_dt_local": default_appt_dt.strftime("%Y-%m-%dT%H:%M"),
@@ -621,7 +875,8 @@ def lead_queue_verify_tlc(request, pk: int):
             request,
             f"TLC License {lead.hack_license} is {'EXPIRED' if res['found'] else 'NOT FOUND'} in NYC Open Data.",
         )
-    return redirect("crm:lead_queue")
+    # Stay on the verified lead so the caller can immediately disposition or book
+    return _queue_redirect_after_action(request, stay_lead_id=lead.pk)
 
 
 @crm_lead_queue_edit_required
@@ -655,7 +910,8 @@ def lead_queue_disposition(request, pk: int):
         )
     except ValueError as exc:
         messages.error(request, str(exc))
-    return redirect("crm:lead_queue")
+        return _queue_redirect_after_action(request, stay_lead_id=lead.pk)
+    return _queue_redirect_after_action(request, exclude_lead_id=lead.pk)
 
 
 @crm_lead_queue_edit_required
@@ -697,7 +953,8 @@ def lead_queue_book_appointment(request, pk: int):
         )
     except ValueError as exc:
         messages.error(request, str(exc))
-    return redirect("crm:lead_queue")
+        return _queue_redirect_after_action(request, stay_lead_id=lead.pk)
+    return _queue_redirect_after_action(request, exclude_lead_id=lead.pk)
 
 
 # ============================================================================
@@ -722,7 +979,9 @@ def appointments_board(request):
         past=Count("id", filter=Q(scheduled_at__lt=today_start)),
     )
 
-    qs = CrmAppointment.objects.select_related("lead", "sales_rep", "booked_by")
+    qs = CrmAppointment.objects.select_related(
+        "lead", "lead__converted_opportunity", "sales_rep", "booked_by"
+    )
     if tab == "today":
         qs = qs.filter(scheduled_at__gte=today_start, scheduled_at__lt=tomorrow_start).order_by("scheduled_at", "id")
     elif tab == "upcoming":
@@ -730,7 +989,9 @@ def appointments_board(request):
     else:
         qs = qs.filter(scheduled_at__lt=today_start).order_by("-scheduled_at", "-id")
 
-    pg = _build_pagination_context(qs, request, per_page=50)
+    pg = _build_pagination_context(
+        qs, request, per_page=50, known_count=tab_counts[tab]
+    )
     rows = [
         {
             "appt": appt,
@@ -748,6 +1009,7 @@ def appointments_board(request):
             "tab_counts": tab_counts,
             "pg": pg,
             "rows": rows,
+            "crm_subnav": get_crm_subnav_counts(),
             "can_edit": user_can_edit_crm(request.user),
             "is_admin": user_is_crm_admin(request.user),
         },
@@ -757,8 +1019,15 @@ def appointments_board(request):
 @crm_edit_required
 @require_POST
 def appointment_update_status(request, pk: int):
-    appt = get_object_or_404(CrmAppointment.objects.select_related("lead"), pk=pk)
+    appt = get_object_or_404(
+        CrmAppointment.objects.select_related("lead", "sales_rep"), pk=pk
+    )
     action = (request.POST.get("action") or "").strip().upper()
+    open_opportunity = request.POST.get("open_opportunity") in ("1", "true", "on", "yes")
+    if action == "SHOWED_CONVERT":
+        action = "SHOWED"
+        open_opportunity = True
+
     outcome_notes = (request.POST.get("sales_outcome_notes") or "").strip()
     next_tab = (request.POST.get("tab") or "today").strip().lower()
     if next_tab not in ("today", "upcoming", "past"):
@@ -771,6 +1040,27 @@ def appointment_update_status(request, pk: int):
             action=action,
             outcome_notes=outcome_notes,
         )
+        if action == "SHOWED" and open_opportunity:
+            opp = convert_lead_to_opportunity(
+                updated.lead,
+                actor=request.user,
+                sales_rep=updated.sales_rep,
+                notes=outcome_notes,
+            )
+            if updated.lead.hack_license:
+                alert = get_not_approved_driver_alert(updated.lead.hack_license)
+                if alert:
+                    reason = alert.get("reason") or "Carrier Declined"
+                    messages.warning(
+                        request,
+                        f"INSURANCE WARNING: Hack {updated.lead.hack_license} is on Not Approved Drivers ({reason}). Review with Management before leasing.",
+                    )
+            messages.success(
+                request,
+                f"Appointment #{updated.pk} marked Showed and linked to Opportunity #{opp.pk}.",
+            )
+            return redirect("crm:opportunity_edit", pk=opp.pk)
+
         extra = (
             f" Lead promoted to CRM Contact ({updated.lead.hack_license})."
             if action == "WON"
@@ -826,6 +1116,7 @@ def calendar_settings_view(request):
         {
             "rep_rows": rep_rows,
             "sync_mode_choices": SalesRepCalendarProfile.CalendarSyncMode.choices,
+            "crm_subnav": get_crm_subnav_counts(),
             "is_admin": is_admin,
             "can_edit": can_edit,
         },

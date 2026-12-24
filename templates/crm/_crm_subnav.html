@@ -1,0 +1,69 @@
+{# Shared internal CRM sub-navigation bar. NEVER include for crm_leads_setter users. #}
+<div class="bg-white rounded-xl border border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+    <nav aria-label="CRM navigation" class="flex flex-wrap items-center gap-1">
+        <a href="{% url 'crm:dashboard' %}?tab=cases"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'pipeline' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Dashboard / Pipeline</span>
+            {% if crm_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if crm_nav_active == 'pipeline' %}bg-slate-700 text-slate-100{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ crm_subnav.open_opps }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'crm:lead_list' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'leads' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Leads</span>
+            {% if crm_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if crm_nav_active == 'leads' %}bg-emerald-500/30 text-emerald-100{% elif crm_subnav.hot_leads > 0 %}bg-red-100 text-red-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ crm_subnav.open_leads }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'crm:appointments_board' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'appointments' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Appointments</span>
+            {% if crm_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if crm_nav_active == 'appointments' %}bg-indigo-500/30 text-indigo-100{% elif crm_subnav.today_appts > 0 %}bg-indigo-100 text-indigo-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ crm_subnav.today_appts }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'crm:dashboard' %}?tab=contacts"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'contacts' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Contacts</span>
+            {% if crm_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if crm_nav_active == 'contacts' %}bg-slate-700 text-slate-100{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ crm_subnav.total_contacts }}
+                </span>
+            {% endif %}
+        </a>
+
+        {% if is_admin %}
+            <a href="{% url 'crm_settings:crm_settings' %}"
+               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'settings' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+                <span>Settings</span>
+            </a>
+        {% else %}
+            <a href="{% url 'crm:calendar_settings' %}"
+               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'settings' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+                <span>Settings</span>
+            </a>
+        {% endif %}
+    </nav>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+        <a href="{% url 'crm:lead_queue' %}"
+           class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold transition {% if crm_nav_active == 'queue' %}border-emerald-700 bg-emerald-700 text-white{% else %}border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100{% endif %}">
+            Call Mode Queue
+        </a>
+        {% if is_admin %}
+            <a href="{% url 'crm:calendar_settings' %}"
+               class="inline-flex items-center px-2.5 py-1 rounded-lg border text-xs font-semibold transition {% if crm_nav_active == 'calendar_settings' %}border-slate-900 bg-slate-900 text-white{% else %}border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100{% endif %}">
+                Calendar Reps
+            </a>
+        {% endif %}
+    </div>
+</div>

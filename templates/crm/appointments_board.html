@@ -4,18 +4,14 @@
 
 {% block content %}
 <div class="w-full space-y-3">
+    {% include "crm/_crm_subnav.html" with crm_nav_active="appointments" %}
+
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
             <h1 class="text-lg font-bold text-slate-900">QML Driver Leasing Appointments</h1>
-            <p class="text-xs text-slate-500">Track scheduled in-office visits (ET), record show/won outcomes, and launch Google Calendar invites.</p>
+            <p class="text-xs text-slate-500">Track scheduled in-office LIC visits (ET), open active CRM Opportunities in 1 click when drivers show, and launch Google Calendar invites.</p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
-            <a href="{% url 'crm:lead_list' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
-                Leasing Leads
-            </a>
-            <a href="{% url 'crm:lead_queue' %}" class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
-                Setter Queue
-            </a>
             <a href="{% url 'crm:calendar_settings' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
                 Calendar Settings
             </a>
@@ -38,7 +34,7 @@
         </a>
     </div>
 
-    <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+    <div class="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
         <div class="overflow-x-auto">
             <table class="w-full text-xs">
                 <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
@@ -70,9 +66,24 @@
                             <div class="text-[11px] text-slate-500">Booked by: {{ appt.booked_by.username|default:"-" }}</div>
                         </td>
                         <td class="px-3 py-2.5">
-                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if lead.status == 'WON' %}bg-emerald-100 text-emerald-800{% elif appt.status == 'SHOWED' %}bg-blue-100 text-blue-800{% elif appt.status == 'NO_SHOW' or appt.status == 'CANCELLED' %}bg-red-100 text-red-700{% else %}bg-indigo-100 text-indigo-800{% endif %}">
-                                {{ appt.get_status_display }}{% if lead.status == 'WON' %} &middot; WON{% endif %}
-                            </span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if lead.status == 'WON' %}bg-emerald-100 text-emerald-800{% elif appt.status == 'SHOWED' %}bg-blue-100 text-blue-800{% elif appt.status == 'NO_SHOW' or appt.status == 'CANCELLED' %}bg-red-100 text-red-700{% else %}bg-indigo-100 text-indigo-800{% endif %}">
+                                    {{ appt.get_status_display }}{% if lead.status == 'WON' %} &middot; WON{% endif %}
+                                </span>
+                                {% if lead.converted_opportunity_id %}
+                                    {% if can_edit %}
+                                        <a href="{% url 'crm:opportunity_edit' lead.converted_opportunity_id %}"
+                                           class="inline-flex px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-300 text-[10px] font-semibold hover:bg-emerald-100">
+                                            View Opportunity &rarr;
+                                        </a>
+                                    {% else %}
+                                        <a href="{% url 'crm:dashboard' %}?tab=opportunities&filter=all&q={{ lead.hack_license|default:lead.full_name|urlencode }}"
+                                           class="inline-flex px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-300 text-[10px] font-semibold hover:bg-emerald-100">
+                                            View Opportunity &rarr;
+                                        </a>
+                                    {% endif %}
+                                {% endif %}
+                            </div>
                             <div class="text-[10px] text-slate-500 mt-0.5">
                                 Confirm SMS: {% if appt.confirmation_sms_sent_at %}Sent{% else %}Pending{% endif %} &middot;
                                 2h Rem: {% if appt.reminder_2h_sms_sent_at %}Sent{% else %}Pending{% endif %}
@@ -82,15 +93,24 @@
                             <div class="inline-flex flex-wrap items-center justify-end gap-1">
                                 <a href="{{ item.gcal_url }}" target="_blank" rel="noopener noreferrer"
                                    class="px-2 py-1 rounded border border-blue-300 bg-blue-50 text-blue-800 text-[11px] font-semibold hover:bg-blue-100">
-                                    Add to Google Calendar
+                                    Google Cal
                                 </a>
                                 {% if can_edit %}
                                     <form method="post" action="{% url 'crm:appointment_update_status' appt.pk %}" class="inline">
                                         {% csrf_token %}
                                         <input type="hidden" name="tab" value="{{ active_tab }}">
                                         <input type="hidden" name="action" value="SHOWED">
-                                        <button type="submit" class="px-2 py-1 rounded border border-slate-300 bg-white text-slate-800 text-[11px] font-semibold hover:bg-slate-100">
-                                            Mark Showed
+                                        <input type="hidden" name="open_opportunity" value="1">
+                                        <button type="submit" class="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-emerald-700 transition">
+                                            Showed &rarr; Open Opportunity
+                                        </button>
+                                    </form>
+                                    <form method="post" action="{% url 'crm:appointment_update_status' appt.pk %}" class="inline">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="tab" value="{{ active_tab }}">
+                                        <input type="hidden" name="action" value="SHOWED">
+                                        <button type="submit" class="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-100">
+                                            Showed
                                         </button>
                                     </form>
                                     <form method="post" action="{% url 'crm:appointment_update_status' appt.pk %}" class="inline">

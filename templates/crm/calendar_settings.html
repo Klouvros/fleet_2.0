@@ -4,6 +4,12 @@
 
 {% block content %}
 <div class="max-w-5xl mx-auto space-y-4">
+    {% if is_admin %}
+        {% include "crm/_crm_subnav.html" with crm_nav_active="calendar_settings" %}
+    {% else %}
+        {% include "crm/_crm_subnav.html" with crm_nav_active="settings" %}
+    {% endif %}
+
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
             <h1 class="text-lg font-bold text-slate-900">Leasing Sales Rep &amp; Calendar Sync Settings</h1>

@@ -856,6 +856,13 @@ class CrmLead(models.Model):
         on_delete=models.SET_NULL,
         related_name="source_leads",
     )
+    converted_opportunity = models.ForeignKey(
+        CrmOpportunity,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="source_leads",
+    )
     notes = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)

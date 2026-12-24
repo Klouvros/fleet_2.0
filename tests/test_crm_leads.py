@@ -1136,3 +1136,336 @@ def test_public_apply_form_attribution_honeypot_rate_limit_and_ops_lock(client):
     assert not CrmLead.objects.filter(phone="+19175559999").exists()
 
 
+# ============================================================================
+# 10. Lead -> Opportunity Conversion, Call Mode Auto-Advance & Clear All Leads
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_lead_to_opportunity_conversion_idempotent_pending_hack_and_rbac(client):
+    from apps.core.models import AuditLog
+    from apps.crm.lead_services import convert_lead_to_opportunity, find_or_create_crm_contact_for_lead
+    from apps.crm.models import CrmOpportunity
+
+    mgr = _make_user("conv_mgr", email="mgr@qmltaxi.com", modules={"crm": ACCESS_EDIT})
+    ro_mgr = _make_user("conv_ro", modules={"crm": ACCESS_READ_ONLY})
+    setter = _make_user("conv_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("conv_rep", email="rep@qmltaxi.com", is_sales_rep=True)
+
+    # 1. Standard lead conversion idempotency & pre-filled fields
+    lead = CrmLead.objects.create(
+        full_name="Carlos Mendez",
+        phone="917-555-7101",
+        email="carlos@example.com",
+        hack_license="5610101",
+        source=CrmLead.Source.WINBACK_POS,
+        campaign_tag="q4_winback",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        status=CrmLead.Status.NEW,
+        notes="Wants 2024 Sienna hybrid",
+        assigned_to=setter,
+    )
+    CrmLeadActivity.objects.create(
+        lead=lead,
+        actor=setter,
+        activity_type=CrmLeadActivity.ActivityType.CALL,
+        outcome=CrmLeadActivity.Outcome.QUALIFIED,
+        notes="Ready to start Monday",
+    )
+
+    opp1 = convert_lead_to_opportunity(lead, mgr, sales_rep=rep)
+    opp2 = convert_lead_to_opportunity(lead, mgr, sales_rep=rep)
+    assert opp1.pk == opp2.pk
+    assert CrmOpportunity.objects.filter(driver_hack="5610101").count() == 1
+    assert CrmContact.objects.filter(hack_license="5610101").count() == 1
+
+    lead.refresh_from_db()
+    assert lead.converted_opportunity_id == opp1.pk
+    assert lead.converted_contact_id is not None
+    assert lead.status == CrmLead.Status.QUALIFIED
+    assert opp1.driver_name == "Carlos Mendez"
+    assert opp1.phone == "917-555-7101"
+    assert opp1.email == "carlos@example.com"
+    assert opp1.source == "Worked at QML"
+    assert opp1.lease_looking_for == "Weekly"
+    assert opp1.owner == "rep@qmltaxi.com"
+    assert "Wants 2024 Sienna hybrid" in opp1.note
+    assert "Ready to start Monday" in opp1.note
+    assert AuditLog.objects.filter(
+        module="crm",
+        record_id=f"lead:{lead.pk}",
+        action="CRM_LEAD_CONVERTED_TO_OPPORTUNITY",
+    ).exists()
+
+    # 2. Hack-less lead -> PENDING<10digits> CrmContact, blank CrmOpportunity.driver_hack,
+    #    and safe upgrade when real hack already belongs to an existing CrmContact
+    existing_real = CrmContact.objects.create(
+        hack_license="5610202",
+        first_name="Existing",
+        last_name="Driver",
+        phone="917-555-7109",
+    )
+    no_hack_lead = CrmLead.objects.create(
+        full_name="New Inbound",
+        phone="917-555-7102",
+        hack_license="",
+        source=CrmLead.Source.WEB_FORM,
+        preferred_lease_type=CrmLead.PreferredLeaseType.SHIFT,
+    )
+    opp_no_hack = convert_lead_to_opportunity(no_hack_lead, mgr)
+    no_hack_lead.refresh_from_db()
+    assert opp_no_hack.driver_hack == ""  # Never copies PENDING* placeholder
+    assert opp_no_hack.lease_looking_for == "DOV"
+    assert no_hack_lead.converted_contact.hack_license == "PENDING9175557102"
+
+    # Later driver provides real hack 5610202 which already exists on existing_real -> reuses cleanly without IntegrityError
+    no_hack_lead.hack_license = "5610202"
+    no_hack_lead.save(update_fields=["hack_license"])
+    resolved_contact = find_or_create_crm_contact_for_lead(no_hack_lead, actor=mgr)
+    assert resolved_contact.pk == existing_real.pk
+    no_hack_lead.refresh_from_db()
+    assert no_hack_lead.converted_contact_id == existing_real.pk
+
+    # 3. View POST /ops/crm/leads/<pk>/convert/ + NotApprovedDriver warning + Origin Lead banner
+    NotApprovedDriver.objects.create(
+        driver_hack="5610303",
+        driver_name="Blocked Driver",
+        reason="Hereford carrier decline",
+        disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK,
+    )
+    blocked_lead = CrmLead.objects.create(
+        full_name="Blocked Driver",
+        phone="917-555-7103",
+        hack_license="5610303",
+        source=CrmLead.Source.WALK_IN,
+    )
+    client.force_login(mgr)
+    resp_conv = client.post(reverse("crm:lead_convert", args=[blocked_lead.pk]), follow=True)
+    blocked_lead.refresh_from_db()
+    assert resp_conv.status_code == 200
+    assert resp_conv.redirect_chain[-1][0] == reverse(
+        "crm:opportunity_edit", args=[blocked_lead.converted_opportunity_id]
+    )
+    page_html = resp_conv.content.decode("utf-8")
+    assert "INSURANCE WARNING" in page_html
+    assert "Origin Lead" in page_html
+    assert "Blocked Driver" in page_html
+
+    # /ops/crm/leads/ shows clickable View Opportunity -> pill once converted
+    leads_resp = client.get(reverse("crm:lead_list"))
+    assert leads_resp.status_code == 200
+    assert "View Opportunity" in leads_resp.content.decode("utf-8")
+
+    # 4. RBAC: READ_ONLY and crm_leads_setter get 403 on convert endpoint
+    client.force_login(ro_mgr)
+    assert client.post(reverse("crm:lead_convert", args=[lead.pk])).status_code == 403
+    client.force_login(setter)
+    assert client.post(reverse("crm:lead_convert", args=[lead.pk])).status_code == 403
+
+
+@pytest.mark.django_db
+def test_appointment_showed_open_opportunity_flow(client):
+    from apps.crm.models import CrmOpportunity
+
+    mgr = _make_user("appt_mgr", modules={"crm": ACCESS_EDIT})
+    rep = _make_user("appt_rep", email="apptrep@qmltaxi.com", is_sales_rep=True)
+    lead = CrmLead.objects.create(
+        full_name="Walkin Driver",
+        phone="917-555-7201",
+        hack_license="5620101",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WAV,
+        status=CrmLead.Status.APPOINTMENT_BOOKED,
+    )
+    appt = CrmAppointment.objects.create(
+        lead=lead,
+        sales_rep=rep,
+        booked_by=mgr,
+        scheduled_at=timezone.now() + timedelta(hours=1),
+        status=CrmAppointment.Status.BOOKED,
+    )
+
+    client.force_login(mgr)
+    resp = client.post(
+        reverse("crm:appointment_update_status", args=[appt.pk]),
+        {"action": "SHOWED", "open_opportunity": "1", "tab": "today"},
+        follow=True,
+    )
+    assert resp.status_code == 200
+    appt.refresh_from_db()
+    lead.refresh_from_db()
+    assert appt.status == CrmAppointment.Status.SHOWED
+    assert lead.status == CrmLead.Status.SHOWED
+    assert lead.converted_opportunity_id is not None
+    assert resp.redirect_chain[-1][0] == reverse(
+        "crm:opportunity_edit", args=[lead.converted_opportunity_id]
+    )
+    opp = CrmOpportunity.objects.get(pk=lead.converted_opportunity_id)
+    assert opp.owner == "apptrep@qmltaxi.com"
+    assert opp.lease_looking_for == "WAV"
+    html = resp.content.decode("utf-8")
+    assert "Origin Lead" in html
+    assert "Appointment:" in html
+
+    # Second click does not create a duplicate Opportunity
+    resp2 = client.post(
+        reverse("crm:appointment_update_status", args=[appt.pk]),
+        {"action": "SHOWED", "open_opportunity": "1", "tab": "today"},
+    )
+    assert resp2.status_code == 302
+    assert CrmOpportunity.objects.filter(driver_hack="5620101").count() == 1
+
+
+@pytest.mark.django_db
+def test_setter_call_mode_auto_advance_notes_and_rbac_isolation(client):
+    setter = _make_user("call_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("call_rep", is_sales_rep=True)
+
+    lead1 = CrmLead.objects.create(
+        full_name="First Hot Lead",
+        phone="917-555-7301",
+        hack_license="5630101",
+        priority=CrmLead.Priority.HOT,
+        assigned_to=setter,
+    )
+    lead2 = CrmLead.objects.create(
+        full_name="Second Std Lead",
+        phone="917-555-7302",
+        hack_license="5630102",
+        priority=CrmLead.Priority.STANDARD,
+        assigned_to=setter,
+    )
+
+    client.force_login(setter)
+
+    # Call Mode renders split workspace with tel: link, top-bar counters, and NO internal CRM subnav tabs
+    r_q = client.get(reverse("crm:lead_queue"))
+    assert r_q.status_code == 200
+    html = r_q.content.decode("utf-8")
+    assert "First Hot Lead" in html
+    assert "Second Std Lead" in html
+    assert "tel:+19175557301" in html
+    assert "Due Now" in html
+    assert "Dials Today" in html
+    assert "Booked Today" in html
+    assert "Dashboard / Pipeline" not in html
+    assert "Clear All Leads" not in html
+
+    # Verify TLC stays on lead1 (does not advance away)
+    with patch("apps.crm.lead_services.requests.get") as mock_get:
+        mock_get.return_value = _mock_socrata_response(
+            [
+                {
+                    "license_number": "5630101",
+                    "name": "LEAD, FIRST HOT",
+                    "type": "MEDALLION DRIVER",
+                    "expiration_date": "2028-06-30T00:00:00.000",
+                    "last_updated_date": "2026-12-01T00:00:00.000",
+                }
+            ]
+        )
+        r_tlc = client.post(
+            reverse("crm:lead_queue_verify_tlc", args=[lead1.pk]),
+            {"hack_license": "5630101", "filter": "due"},
+        )
+    assert r_tlc.status_code == 302
+    assert f"lead={lead1.pk}" in r_tlc["Location"]
+
+    # Logging disposition saves quick notes + lease-type pill and auto-advances to lead2
+    r_disp = client.post(
+        reverse("crm:lead_queue_disposition", args=[lead1.pk]),
+        {
+            "outcome": "NO_ANSWER",
+            "notes": "Left quick ring, try tomorrow",
+            "preferred_lease_type": "WEEKLY",
+            "filter": "due",
+        },
+    )
+    assert r_disp.status_code == 302
+    assert f"lead={lead2.pk}" in r_disp["Location"]
+    lead1.refresh_from_db()
+    assert "Left quick ring, try tomorrow" in lead1.notes
+    assert lead1.preferred_lease_type == CrmLead.PreferredLeaseType.WEEKLY
+
+    # Strict RBAC: setter gets 403 on convert, clear-all, and opportunity endpoints
+    assert client.post(reverse("crm:lead_convert", args=[lead1.pk])).status_code == 403
+    assert client.post(
+        reverse("crm:lead_clear_all"), {"confirm_phrase": "DELETE ALL LEADS"}
+    ).status_code == 403
+    assert client.get(reverse("crm:opportunity_create")).status_code == 403
+
+
+@pytest.mark.django_db
+def test_admin_clear_all_leads_rbac_confirmation_and_preservation(client):
+    from apps.core.models import AuditLog
+    from apps.crm.models import CrmOpportunity
+
+    admin = _make_user("wipe_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    mgr = _make_user("wipe_mgr", modules={"crm": ACCESS_EDIT})
+    setter = _make_user("wipe_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("wipe_rep", is_sales_rep=True)
+
+    contact = CrmContact.objects.create(
+        hack_license="5640101", first_name="Keep", last_name="Contact", phone="917-555-7401"
+    )
+    opp = CrmOpportunity.objects.create(
+        driver_hack="5640101", driver_name="Keep Opp", phone="917-555-7401", stage="Open / Quoted"
+    )
+    lead = CrmLead.objects.create(
+        full_name="Delete Me",
+        phone="917-555-7401",
+        hack_license="5640101",
+        converted_contact=contact,
+        converted_opportunity=opp,
+    )
+    CrmLeadActivity.objects.create(
+        lead=lead, actor=mgr, activity_type=CrmLeadActivity.ActivityType.CALL, notes="Test call"
+    )
+    CrmAppointment.objects.create(
+        lead=lead, sales_rep=rep, booked_by=mgr, scheduled_at=timezone.now() + timedelta(hours=2)
+    )
+    CrmLeadSuppression.objects.create(phone="917-555-7499", reason="DNC keep by default")
+
+    # 1. Non-admin CRM staff & setter get 403 and cannot see Clear All Leads button
+    client.force_login(mgr)
+    assert "Clear All Leads" not in client.get(reverse("crm:lead_list")).content.decode("utf-8")
+    assert client.post(
+        reverse("crm:lead_clear_all"), {"confirm_phrase": "DELETE ALL LEADS"}
+    ).status_code == 403
+
+    client.force_login(setter)
+    assert client.post(
+        reverse("crm:lead_clear_all"), {"confirm_phrase": "DELETE ALL LEADS"}
+    ).status_code == 403
+
+    # 2. Admin sees button, but wrong confirmation text rejects wipe
+    client.force_login(admin)
+    assert "Clear All Leads" in client.get(reverse("crm:lead_list")).content.decode("utf-8")
+    r_bad = client.post(reverse("crm:lead_clear_all"), {"confirm_phrase": "delete all leads"})
+    assert r_bad.status_code == 302
+    assert CrmLead.objects.count() == 1
+    assert CrmAppointment.objects.count() == 1
+    assert CrmLeadActivity.objects.count() == 1
+
+    # 3. Exact 'DELETE ALL LEADS' deletes leads/appointments/activities while preserving Contact, Opp, and DNC
+    r_ok = client.post(reverse("crm:lead_clear_all"), {"confirm_phrase": "DELETE ALL LEADS"})
+    assert r_ok.status_code == 302
+    assert CrmLead.objects.count() == 0
+    assert CrmAppointment.objects.count() == 0
+    assert CrmLeadActivity.objects.count() == 0
+    assert CrmContact.objects.filter(pk=contact.pk).exists()
+    assert CrmOpportunity.objects.filter(pk=opp.pk).exists()
+    assert CrmLeadSuppression.objects.filter(phone="+19175557499").exists()
+    assert AuditLog.objects.filter(
+        module="crm", record_id="clear_all_leads", action="CRM_LEADS_CLEARED_ALL"
+    ).exists()
+
+    # 4. Checking clear_suppressions also wipes DNC table
+    r_dnc = client.post(
+        reverse("crm:lead_clear_all"),
+        {"confirm_phrase": "DELETE ALL LEADS", "clear_suppressions": "1"},
+    )
+    assert r_dnc.status_code == 302
+    assert CrmLeadSuppression.objects.count() == 0
+
+
+

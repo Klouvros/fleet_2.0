@@ -4,6 +4,12 @@
 
 {% block content %}
 <div class="w-full space-y-3">
+    {% if active_tab == 'contacts' %}
+        {% include "crm/_crm_subnav.html" with crm_nav_active="contacts" %}
+    {% else %}
+        {% include "crm/_crm_subnav.html" with crm_nav_active="pipeline" %}
+    {% endif %}
+
     <!-- Compact Header -->
     <div class="flex flex-wrap items-center justify-between gap-2">
         <h1 class="text-lg font-bold text-slate-900">CRM &mdash; Returns, Pipeline &amp; Contacts</h1>
@@ -23,14 +29,6 @@
                     + New Contact
                 </a>
             {% endif %}
-            <a href="{% url 'crm:lead_list' %}"
-               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition whitespace-nowrap">
-                Leasing Leads
-            </a>
-            <a href="{% url 'crm:appointments_board' %}"
-               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
-                Appointments
-            </a>
             <a href="{% url 'crm:export' %}?tab={{ active_tab }}&filter={{ filter_mode }}&q={{ query|urlencode }}"
                class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                 Export CSV
@@ -43,12 +41,6 @@
                 <a href="{% url 'crm:import_workbook' %}"
                    class="inline-flex items-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
                     Import Workbook
-                </a>
-            {% endif %}
-            {% if is_admin %}
-                <a href="{% url 'crm_settings:crm_settings' %}"
-                   class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
-                    CRM Settings
                 </a>
             {% endif %}
         </div>

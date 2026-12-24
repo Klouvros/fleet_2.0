@@ -41,6 +41,8 @@ urlpatterns = [
     # QML Driver Leasing Leads, Setter Power Queue, Appointments & Calendar Settings
     path("leads/", lead_views.lead_list, name="lead_list"),
     path("leads/create/", lead_views.lead_create_manual, name="lead_create"),
+    path("leads/<int:pk>/convert/", lead_views.lead_convert_to_opportunity, name="lead_convert"),
+    path("leads/clear-all/", lead_views.lead_clear_all_view, name="lead_clear_all"),
     path("leads/seed-winback/", lead_views.lead_seed_winback_view, name="lead_seed_winback"),
     path("leads/import-csv/", lead_views.lead_import_csv_view, name="lead_import_csv"),
     path("leads/bulk-assign/", lead_views.lead_bulk_assign, name="lead_bulk_assign"),
