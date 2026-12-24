@@ -33,10 +33,18 @@ class User(AbstractUser):
         help_text="Explicit Superuser-only grant allowing access to Finance-gated modules.",
     )
 
+    def get_cached_group_names(self) -> list[str]:
+        cached = getattr(self, "_cached_group_names", None)
+        if cached is not None:
+            return list(cached)
+        names = list(self.groups.order_by("id").values_list("name", flat=True))
+        self._cached_group_names = names
+        return list(names)
+
     @property
     def primary_role_group(self) -> str:
-        group = self.groups.first()
-        return group.name if group else "Unassigned"
+        names = self.get_cached_group_names()
+        return names[0] if names else "Unassigned"
 
     @property
     def is_ops_admin(self) -> bool:

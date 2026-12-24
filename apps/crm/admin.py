@@ -1,14 +1,19 @@
 from django.contrib import admin
 
 from apps.crm.models import (
+    CrmAppointment,
     CrmCase,
     CrmContact,
     CrmDropdownOption,
     CrmInventoryReportEmailConfig,
     CrmInventoryReportEmailLog,
+    CrmLead,
+    CrmLeadActivity,
+    CrmLeadSuppression,
     CrmOpportunity,
     CrmSettings,
     CrmTlcStatus,
+    SalesRepCalendarProfile,
 )
 
 
@@ -61,3 +66,37 @@ class CrmCaseAdmin(admin.ModelAdmin):
     list_display = ("id", "medallion_no", "contact_name", "driver_hack", "marked", "upcoming_status", "return_date", "lease_date", "validated", "insurance_validated")
     list_filter = ("marked", "upcoming_status", "validated", "insurance_validated")
     search_fields = ("medallion_no", "driver_hack", "contact_name", "upcoming_hack", "external_id")
+
+
+@admin.register(CrmLead)
+class CrmLeadAdmin(admin.ModelAdmin):
+    list_display = ("id", "full_name", "phone", "hack_license", "source", "status", "priority", "assigned_to", "tlc_status_verified", "attempt_count")
+    list_filter = ("status", "source", "priority", "tlc_status_verified", "preferred_lease_type")
+    search_fields = ("full_name", "phone", "email", "hack_license")
+
+
+@admin.register(CrmLeadSuppression)
+class CrmLeadSuppressionAdmin(admin.ModelAdmin):
+    list_display = ("phone", "reason", "added_by", "created_at")
+    search_fields = ("phone", "reason")
+
+
+@admin.register(CrmLeadActivity)
+class CrmLeadActivityAdmin(admin.ModelAdmin):
+    list_display = ("id", "lead", "actor", "activity_type", "outcome", "created_at")
+    list_filter = ("activity_type", "outcome")
+    search_fields = ("lead__full_name", "lead__phone", "notes")
+
+
+@admin.register(CrmAppointment)
+class CrmAppointmentAdmin(admin.ModelAdmin):
+    list_display = ("id", "lead", "sales_rep", "booked_by", "scheduled_at", "status", "external_calendar_provider")
+    list_filter = ("status", "external_calendar_provider")
+    search_fields = ("lead__full_name", "lead__phone", "lead__hack_license")
+
+
+@admin.register(SalesRepCalendarProfile)
+class SalesRepCalendarProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "is_leasing_sales_rep", "calendar_sync_mode", "google_sync_enabled", "updated_at")
+    list_filter = ("is_leasing_sales_rep", "calendar_sync_mode", "google_sync_enabled")
+    search_fields = ("user__username", "user__email")

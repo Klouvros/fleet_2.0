@@ -11,6 +11,7 @@ urlpatterns = [
     path("healthz/", core_views.healthz, name="healthz"),
     path("api/voice/after-hours/", include("apps.after_hours.api_urls")),
     path("api/insurance/", include("apps.insurance.api_urls")),
+    path("api/crm/", include("apps.crm.api_urls")),
     path(
         "sms-media/<uuid:token>/",
         sms_views.sms_media_public_view,

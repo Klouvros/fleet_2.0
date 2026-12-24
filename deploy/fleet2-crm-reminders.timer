@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Fleet 2.0 QML Leasing Appointment 2-Hour Reminders every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Unit=fleet2-crm-reminders.service
+
+[Install]
+WantedBy=timers.target

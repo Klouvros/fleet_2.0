@@ -1,0 +1,341 @@
+{% extends "base.html" %}
+{% load fleet_tables %}
+
+{% block title %}Leasing Leads &middot; CRM &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-4">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">QML Driver Leasing Leads</h1>
+            <p class="text-xs text-slate-500">Manage Win-Back, After-Hours AI, and Inbound leads, bulk-assign to setters, and monitor conversion funnel.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="{% url 'crm:dashboard' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                &larr; CRM Dashboard
+            </a>
+            <a href="{% url 'crm:lead_queue' %}"
+               class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
+                Setter Power Queue
+            </a>
+            <a href="{% url 'crm:appointments_board' %}"
+               class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                Appointments Board
+            </a>
+            <a href="{% url 'crm:calendar_settings' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                Calendar Settings
+            </a>
+        </div>
+    </div>
+
+    <!-- Conversion Funnel KPI Strip -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        <div class="bg-white rounded-xl border border-slate-200 p-3">
+            <div class="text-[11px] font-semibold uppercase text-slate-500">Total Leads</div>
+            <div class="text-xl font-bold text-slate-900 mt-0.5">{{ funnel.overall.total }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3">
+            <div class="text-[11px] font-semibold uppercase text-slate-500">Dialed</div>
+            <div class="text-xl font-bold text-slate-900 mt-0.5">{{ funnel.overall.dialed }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3">
+            <div class="text-[11px] font-semibold uppercase text-blue-600">Contacted</div>
+            <div class="text-xl font-bold text-blue-700 mt-0.5">{{ funnel.overall.contacted }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3">
+            <div class="text-[11px] font-semibold uppercase text-indigo-600">Booked</div>
+            <div class="text-xl font-bold text-indigo-700 mt-0.5">{{ funnel.overall.booked }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-3">
+            <div class="text-[11px] font-semibold uppercase text-amber-600">Showed</div>
+            <div class="text-xl font-bold text-amber-700 mt-0.5">{{ funnel.overall.showed }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+            <div class="text-[11px] font-semibold uppercase text-emerald-700">Won</div>
+            <div class="text-xl font-bold text-emerald-800 mt-0.5">{{ funnel.overall.won }}</div>
+        </div>
+    </div>
+
+    <!-- Funnel Breakdown by Setter & by Source -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Funnel by Setter
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-xs">
+                    <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                        <tr>
+                            <th class="px-3 py-1.5 text-left font-semibold">Setter</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Leads</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Dialed</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Contacted</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Booked</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Showed</th>
+                            <th class="px-3 py-1.5 text-right font-semibold">Won</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for row in funnel.by_setter %}
+                        <tr>
+                            <td class="px-3 py-1.5 font-medium text-slate-900">{{ row.setter_label }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.total }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.dialed }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.contacted }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono font-semibold text-indigo-700">{{ row.booked }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.showed }}</td>
+                            <td class="px-3 py-1.5 text-right font-mono font-semibold text-emerald-700">{{ row.won }}</td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="7" class="px-3 py-3 text-center text-slate-400">No leads yet.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Funnel by Source
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-xs">
+                    <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                        <tr>
+                            <th class="px-3 py-1.5 text-left font-semibold">Source</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Leads</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Dialed</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Contacted</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Booked</th>
+                            <th class="px-2 py-1.5 text-right font-semibold">Showed</th>
+                            <th class="px-3 py-1.5 text-right font-semibold">Won</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for row in funnel.by_source %}
+                        <tr>
+                            <td class="px-3 py-1.5 font-medium text-slate-900">{{ row.source_label }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.total }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.dialed }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.contacted }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono font-semibold text-indigo-700">{{ row.booked }}</td>
+                            <td class="px-2 py-1.5 text-right font-mono">{{ row.showed }}</td>
+                            <td class="px-3 py-1.5 text-right font-mono font-semibold text-emerald-700">{{ row.won }}</td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="7" class="px-3 py-3 text-center text-slate-400">No leads yet.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Filters Bar -->
+    <form method="get" class="bg-white rounded-xl border border-slate-200 p-3 flex flex-wrap items-end gap-2 text-xs">
+        <div class="flex-1 min-w-[180px]">
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Search</label>
+            <input type="text" name="q" value="{{ filters.q }}" placeholder="Name, phone, hack #..."
+                   class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Status</label>
+            <select name="status" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                <option value="">All Statuses</option>
+                {% for val, lbl in status_choices %}
+                    <option value="{{ val }}" {% if filters.status == val %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Source</label>
+            <select name="source" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                <option value="">All Sources</option>
+                {% for val, lbl in source_choices %}
+                    <option value="{{ val }}" {% if filters.source == val %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Priority</label>
+            <select name="priority" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                <option value="">All</option>
+                {% for val, lbl in priority_choices %}
+                    <option value="{{ val }}" {% if filters.priority == val %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Assigned Setter</label>
+            <select name="assigned_to" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                <option value="">Any</option>
+                <option value="unassigned" {% if filters.assigned_to == 'unassigned' %}selected{% endif %}>Unassigned</option>
+                {% for u in staff_users %}
+                    <option value="{{ u.pk }}" {% if filters.assigned_to == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">TLC Verified</label>
+            <select name="tlc_verified" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                <option value="">Any</option>
+                <option value="yes" {% if filters.tlc_verified == 'yes' %}selected{% endif %}>Verified</option>
+                <option value="no" {% if filters.tlc_verified == 'no' %}selected{% endif %}>Unverified</option>
+            </select>
+        </div>
+        <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+            Filter
+        </button>
+        <a href="{% url 'crm:lead_list' %}" class="px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-600 text-xs hover:bg-slate-100">
+            Reset
+        </a>
+    </form>
+
+    {% if can_edit %}
+    <!-- Manual Add Lead Collapsible -->
+    <details class="bg-white rounded-xl border border-slate-200 p-3">
+        <summary class="text-xs font-bold text-slate-800 cursor-pointer select-none">+ Add Walk-In / Referral / Manual Lead</summary>
+        <form method="post" action="{% url 'crm:lead_create' %}" class="mt-3 grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+            {% csrf_token %}
+            <input type="text" name="full_name" placeholder="Driver Full Name" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <input type="text" name="phone" required placeholder="Phone (10-digit)*" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <input type="text" name="hack_license" placeholder="TLC Hack #" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <input type="email" name="email" placeholder="Email (optional)" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <select name="source" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                {% for val, lbl in source_choices %}
+                    <option value="{{ val }}" {% if val == 'WALK_IN' %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+            </select>
+            <select name="preferred_lease_type" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                {% for val, lbl in lease_type_choices %}
+                    <option value="{{ val }}">{{ lbl }}</option>
+                {% endfor %}
+            </select>
+            <select name="assigned_to" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                <option value="">Unassigned</option>
+                {% for u in staff_users %}
+                    <option value="{{ u.pk }}">{{ u.username }}</option>
+                {% endfor %}
+            </select>
+            <input type="text" name="notes" placeholder="Notes..." class="rounded-lg border border-slate-300 px-2.5 py-1.5">
+            <div class="md:col-span-4">
+                <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800">
+                    Save Lead
+                </button>
+            </div>
+        </form>
+    </details>
+    {% endif %}
+
+    <!-- Bulk Assign & Leads Table -->
+    <form method="post" action="{% url 'crm:lead_bulk_assign' %}" class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        {% csrf_token %}
+        {% if can_edit %}
+        <div class="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-slate-700">Bulk Assign:</span>
+                <select name="setter_id" class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs bg-white">
+                    <option value="">Select Setter...</option>
+                    {% for u in staff_users %}
+                        <option value="{{ u.pk }}">{{ u.username }}</option>
+                    {% endfor %}
+                </select>
+                <button type="submit"
+                        class="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800">
+                    Assign Selected
+                </button>
+                <button type="submit" name="batch_count" value="25"
+                        class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 font-semibold hover:bg-indigo-100">
+                    Assign Next 25 Unassigned
+                </button>
+                <button type="submit" name="batch_count" value="50"
+                        class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 font-semibold hover:bg-indigo-100">
+                    Assign Next 50 Unassigned
+                </button>
+            </div>
+            <div class="text-slate-500">Showing {{ leads|length }} of {{ pg.total_count }} lead(s)</div>
+        </div>
+        {% endif %}
+
+        <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+                <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                        {% if can_edit %}<th class="px-3 py-2 w-8 text-left"><input type="checkbox" onclick="document.querySelectorAll('.lead-cb').forEach(c => c.checked = this.checked)"></th>{% endif %}
+                        <th class="px-3 py-2 text-left font-semibold">Driver / Phone</th>
+                        <th class="px-3 py-2 text-left font-semibold">Hack # / TLC</th>
+                        <th class="px-3 py-2 text-left font-semibold">Priority &amp; Source</th>
+                        <th class="px-3 py-2 text-left font-semibold">Lease Type</th>
+                        <th class="px-3 py-2 text-left font-semibold">Status</th>
+                        <th class="px-3 py-2 text-left font-semibold">Assigned Setter</th>
+                        <th class="px-3 py-2 text-right font-semibold">Attempts</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for lead in leads %}
+                    <tr class="hover:bg-slate-50/70">
+                        {% if can_edit %}
+                        <td class="px-3 py-2">
+                            <input type="checkbox" name="lead_ids" value="{{ lead.pk }}" class="lead-cb rounded border-slate-300">
+                        </td>
+                        {% endif %}
+                        <td class="px-3 py-2">
+                            <div class="font-semibold text-slate-900">{{ lead.full_name|default:"(Unnamed)" }}</div>
+                            <div class="font-mono text-[11px] text-slate-600">{{ lead.phone_display }}</div>
+                            {% if lead.email %}<div class="text-[11px] text-slate-400">{{ lead.email }}</div>{% endif %}
+                        </td>
+                        <td class="px-3 py-2">
+                            <div class="font-mono font-semibold text-slate-800">{{ lead.hack_license|default:"-" }}</div>
+                            {% if lead.tlc_status_verified %}
+                                <span class="inline-flex px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                                    TLC Active{% if lead.tlc_expiration_date %} &middot; {{ lead.tlc_expiration_date|date:"m/d/Y" }}{% endif %}
+                                </span>
+                            {% else %}
+                                <span class="text-[10px] text-slate-400">Unverified</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2">
+                            {% if lead.priority == 'HOT' %}
+                                <span class="inline-flex px-1.5 py-0.5 rounded bg-red-100 text-red-800 font-bold text-[10px]">HOT</span>
+                            {% elif lead.priority == 'WARM' %}
+                                <span class="inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">WARM</span>
+                            {% else %}
+                                <span class="inline-flex px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">STD</span>
+                            {% endif %}
+                            <div class="text-[11px] text-slate-600 mt-0.5">{{ lead.get_source_display }}</div>
+                        </td>
+                        <td class="px-3 py-2 text-slate-700">{{ lead.get_preferred_lease_type_display }}</td>
+                        <td class="px-3 py-2">
+                            <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if lead.status == 'WON' %}bg-emerald-100 text-emerald-800{% elif lead.status == 'DO_NOT_CALL' %}bg-red-100 text-red-800{% elif lead.status == 'APPOINTMENT_BOOKED' %}bg-indigo-100 text-indigo-800{% else %}bg-slate-100 text-slate-700{% endif %}">
+                                {{ lead.get_status_display }}
+                            </span>
+                        </td>
+                        <td class="px-3 py-2 text-slate-700">{{ lead.assigned_to.username|default:"Unassigned" }}</td>
+                        <td class="px-3 py-2 text-right font-mono text-slate-700">{{ lead.attempt_count }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="8" class="px-4 py-8 text-center text-slate-500">No leasing leads match the selected filters.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if pg.paginator.num_pages > 1 %}
+        <div class="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+            <div>Page {{ pg.page_obj.number }} of {{ pg.paginator.num_pages }}</div>
+            <div class="flex items-center gap-1.5">
+                {% if pg.page_obj.has_previous %}
+                    <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.previous_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Prev</a>
+                {% endif %}
+                {% if pg.page_obj.has_next %}
+                    <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.next_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Next</a>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </form>
+</div>
+{% endblock %}

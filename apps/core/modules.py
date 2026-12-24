@@ -132,6 +132,16 @@ MODULE_REGISTRY = (
         "is_live": True,
     },
     {
+        "key": "crm_leads_setter",
+        "label": "Leasing Lead Queue",
+        "description": "Sandboxed QML driver leasing setter power queue for assigned leads, TLC verification, and appointment booking.",
+        "url_name": "crm:lead_queue",
+        "active_prefix": "/ops/crm/leads/queue/",
+        "icon_path": "M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z",
+        "category": OPERATIONS_CATEGORY,
+        "is_live": True,
+    },
+    {
         "key": "after_hours",
         "label": "After-Hours AI",
         "description": "Retell AI after-hours receptionist call logs, emergency escalations, transcripts, and morning review queue.",
@@ -281,7 +291,12 @@ def get_operations_module_keys() -> set[str]:
 
 def clear_user_permission_cache(user) -> None:
     """Clear per-request cached permission structures on a User instance."""
-    for attr in ("_cached_module_access_map", "_cached_module_keys"):
+    for attr in (
+        "_cached_module_access_map",
+        "_cached_module_keys",
+        "_cached_is_admin",
+        "_cached_group_names",
+    ):
         if hasattr(user, attr):
             delattr(user, attr)
 
@@ -298,10 +313,21 @@ def is_admin_user(user) -> bool:
     """
     Return True if authenticated, active STAFF user is in Admin group or is_superuser.
     NOTE: Admin role does NOT bypass the Finance Gate unless user_has_finance_access(user) is True.
+    Cached per-request on `user._cached_is_admin` / `user._cached_group_names`.
     """
     if not _is_active_staff(user):
         return False
-    return bool(user.is_superuser or user.groups.filter(name=ADMIN_GROUP_NAME).exists())
+    if user.is_superuser:
+        return True
+    cached = getattr(user, "_cached_is_admin", None)
+    if cached is not None:
+        return bool(cached)
+    if hasattr(user, "get_cached_group_names"):
+        result = ADMIN_GROUP_NAME in user.get_cached_group_names()
+    else:
+        result = bool(user.groups.filter(name=ADMIN_GROUP_NAME).exists())
+    user._cached_is_admin = result
+    return result
 
 
 def user_has_finance_access(user) -> bool:
@@ -453,6 +479,19 @@ def is_garage_only_user(user) -> bool:
     if getattr(user, "is_superuser", False) or is_admin_user(user):
         return False
     return get_allowed_modules(user) == {"garage_check_in"}
+
+
+def is_lead_setter_only_user(user) -> bool:
+    """
+    Return True if `user` is an active non-admin STAFF user whose ONLY allowed module
+    is `crm_leads_setter`. These Upwork/external setter accounts are strictly sandboxed
+    to `/ops/crm/leads/queue/` and blocked from all other modules and global CRM data.
+    """
+    if not _is_active_staff(user):
+        return False
+    if getattr(user, "is_superuser", False) or is_admin_user(user):
+        return False
+    return get_allowed_modules(user) == {"crm_leads_setter"}
 
 
 def get_user_module_keys(user) -> set[str]:

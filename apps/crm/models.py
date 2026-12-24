@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -9,6 +11,26 @@ from django.db import models
 from django.utils import timezone
 
 from apps.core.time_utils import eastern_today
+from apps.notifications.crypto import decrypt_secret, encrypt_secret
+
+
+def normalize_lead_phone(raw: str | None) -> str:
+    """Normalize US 10-digit phone numbers to canonical E.164 (+1XXXXXXXXXX), or '' if invalid."""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) == 10:
+        return f"+1{digits}"
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"+{digits}"
+    return ""
+
+
+def format_lead_phone_display(raw: str | None) -> str:
+    """Format normalized phone as XXX-XXX-XXXX for UI readability."""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) >= 10:
+        last10 = digits[-10:]
+        return f"{last10[:3]}-{last10[3:6]}-{last10[6:]}"
+    return str(raw or "").strip()
 
 
 def normalize_crm_hack(raw: str | None) -> str:
@@ -147,11 +169,27 @@ def is_case_insurance_handoff(
 
 
 class CrmSettings(models.Model):
-    """Singleton (pk=1) CRM operational & TLC API settings."""
+    """Singleton (pk=1) CRM operational, TLC API, and Leasing Leads settings."""
 
     tlc_api_enabled = models.BooleanField(default=True)
     tlc_api_app_token = models.CharField(max_length=120, blank=True, default="")
     inventory_alert_days = models.PositiveSmallIntegerField(default=14)
+    encrypted_lead_intake_token = models.TextField(blank=True, default="")
+    leasing_callback_phone = models.CharField(
+        max_length=32,
+        blank=True,
+        default="917-310-0331",
+    )
+    winback_exclude_negative_balance = models.BooleanField(
+        default=False,
+        help_text="When enabled, dormant win-back seeder skips drivers with negative Bekman's debt beyond threshold.",
+    )
+    winback_max_debt_threshold = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("500.00"),
+        help_text="Maximum negative balance allowed (e.g. 500.00 skips balance < -500.00; 0.00 skips any negative balance).",
+    )
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -169,6 +207,35 @@ class CrmSettings(models.Model):
     def get_solo(cls) -> "CrmSettings":
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+    def set_lead_intake_token(self, raw_token: str) -> None:
+        cleaned = (raw_token or "").strip()
+        if not cleaned:
+            return
+        self.encrypted_lead_intake_token = encrypt_secret(cleaned)
+
+    def clear_lead_intake_token(self) -> None:
+        self.encrypted_lead_intake_token = ""
+
+    def get_lead_intake_token(self) -> str:
+        """Return decrypted DB intake token if stored, else fallback to CRM_LEAD_INTAKE_TOKEN env var."""
+        if (self.encrypted_lead_intake_token or "").strip():
+            return decrypt_secret(self.encrypted_lead_intake_token)
+        env_tok = getattr(settings, "CRM_LEAD_INTAKE_TOKEN", "") or os.getenv("CRM_LEAD_INTAKE_TOKEN", "")
+        return str(env_tok).strip()
+
+    @property
+    def has_db_lead_intake_token(self) -> bool:
+        return bool((self.encrypted_lead_intake_token or "").strip())
+
+    @property
+    def has_env_lead_intake_token(self) -> bool:
+        env_tok = getattr(settings, "CRM_LEAD_INTAKE_TOKEN", "") or os.getenv("CRM_LEAD_INTAKE_TOKEN", "")
+        return bool(str(env_tok).strip())
+
+    @property
+    def effective_leasing_callback_phone(self) -> str:
+        return (self.leasing_callback_phone or "").strip() or "917-310-0331"
 
     def __str__(self) -> str:
         return f"CRM Settings (TLC API={'On' if self.tlc_api_enabled else 'Off'}, Alert>={self.inventory_alert_days}d)"
@@ -636,3 +703,398 @@ class CrmInventoryReportEmailLog(models.Model):
 
     def __str__(self) -> str:
         return f"Inventory Report {self.report_date} [{self.status}]"
+
+
+# ============================================================================
+# QML Driver Leasing Leads, Suppression, Activity, Appointments & Calendar Sync
+# ============================================================================
+
+DEFAULT_QML_OFFICE_LOCATION = "21-03 44th Avenue, Long Island City, NY 11101"
+
+
+class CrmLeadSuppression(models.Model):
+    """Global Do-Not-Call suppression table blocking outbound seeding, intake, and SMS."""
+
+    phone = models.CharField(max_length=20, unique=True, db_index=True)
+    reason = models.CharField(max_length=255, blank=True, default="")
+    added_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="added_crm_suppressions",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "CRM Lead Suppression (DNC)"
+        verbose_name_plural = "CRM Lead Suppressions (DNC)"
+
+    def save(self, *args, **kwargs):
+        norm = normalize_lead_phone(self.phone)
+        if norm:
+            self.phone = norm
+        else:
+            self.phone = (self.phone or "").strip()[:20]
+        self.reason = (self.reason or "").strip()[:255]
+        super().save(*args, **kwargs)
+
+    @property
+    def phone_display(self) -> str:
+        return format_lead_phone_display(self.phone)
+
+    def __str__(self) -> str:
+        return f"DNC {self.phone_display}"
+
+
+class CrmLead(models.Model):
+    """QML Driver Leasing lead record powering Setter Power Queue & conversion funnel."""
+
+    class Source(models.TextChoices):
+        WINBACK_POS = "WINBACK_POS", "Win-Back (Bekman's)"
+        AFTER_HOURS_AI = "AFTER_HOURS_AI", "After-Hours AI"
+        WEB_FORM = "WEB_FORM", "Website Form"
+        REFERRAL = "REFERRAL", "Driver Referral"
+        WALK_IN = "WALK_IN", "Walk-In"
+        PAID_ADS = "PAID_ADS", "Paid Ads"
+        CSV_IMPORT = "CSV_IMPORT", "CSV Import"
+
+    class Status(models.TextChoices):
+        NEW = "NEW", "New"
+        ATTEMPTING = "ATTEMPTING", "Attempting"
+        CONTACTED = "CONTACTED", "Contacted"
+        QUALIFIED = "QUALIFIED", "Qualified"
+        APPOINTMENT_BOOKED = "APPOINTMENT_BOOKED", "Appointment Booked"
+        SHOWED = "SHOWED", "Showed"
+        WON = "WON", "Won"
+        LOST = "LOST", "Lost"
+        DO_NOT_CALL = "DO_NOT_CALL", "Do Not Call"
+
+    class Priority(models.TextChoices):
+        HOT = "HOT", "Hot"
+        WARM = "WARM", "Warm"
+        STANDARD = "STANDARD", "Standard"
+
+    class PreferredLeaseType(models.TextChoices):
+        SHIFT = "SHIFT", "Shift"
+        WEEKLY = "WEEKLY", "Weekly"
+        LTO = "LTO", "LTO"
+        WAV = "WAV", "WAV"
+        UNDECIDED = "UNDECIDED", "Undecided"
+
+    full_name = models.CharField(max_length=150, blank=True, default="")
+    phone = models.CharField(max_length=20, unique=True, db_index=True)
+    email = models.CharField(max_length=150, blank=True, default="")
+    hack_license = models.CharField(max_length=40, blank=True, default="", db_index=True)
+
+    source = models.CharField(
+        max_length=24,
+        choices=Source.choices,
+        default=Source.WEB_FORM,
+        db_index=True,
+    )
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.NEW,
+        db_index=True,
+    )
+    priority = models.CharField(
+        max_length=16,
+        choices=Priority.choices,
+        default=Priority.STANDARD,
+        db_index=True,
+    )
+    preferred_lease_type = models.CharField(
+        max_length=16,
+        choices=PreferredLeaseType.choices,
+        default=PreferredLeaseType.UNDECIDED,
+    )
+
+    tlc_status_verified = models.BooleanField(default=False, db_index=True)
+    tlc_expiration_date = models.DateField(null=True, blank=True)
+    tlc_verified_at = models.DateTimeField(null=True, blank=True)
+    tlc_license_type = models.CharField(max_length=60, blank=True, default="")
+
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="assigned_crm_leads",
+        db_index=True,
+    )
+    next_follow_up_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    attempt_count = models.PositiveIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+
+    source_after_hours_call = models.ForeignKey(
+        "after_hours.AfterHoursCallLog",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="crm_leads",
+    )
+    referred_by_driver_id = models.CharField(max_length=40, blank=True, default="")
+    converted_contact = models.ForeignKey(
+        CrmContact,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="source_leads",
+    )
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "CRM Leasing Lead"
+        verbose_name_plural = "CRM Leasing Leads"
+        indexes = [
+            models.Index(
+                fields=["assigned_to", "status", "priority", "next_follow_up_at"],
+                name="crm_lead_queue_idx",
+            ),
+            models.Index(
+                fields=["status", "source"],
+                name="crm_lead_status_src_idx",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        norm_phone = normalize_lead_phone(self.phone)
+        if norm_phone:
+            self.phone = norm_phone
+        else:
+            self.phone = (self.phone or "").strip()[:20]
+        self.full_name = (self.full_name or "").strip()[:150]
+        self.email = (self.email or "").strip()[:150]
+        self.hack_license = normalize_crm_hack(self.hack_license)
+        self.tlc_license_type = (self.tlc_license_type or "").strip()[:60]
+        self.referred_by_driver_id = (self.referred_by_driver_id or "").strip()[:40]
+        super().save(*args, **kwargs)
+        if self.status == self.Status.DO_NOT_CALL and self.phone:
+            CrmLeadSuppression.objects.get_or_create(
+                phone=self.phone,
+                defaults={"reason": "Lead marked Do Not Call"},
+            )
+
+    @property
+    def phone_display(self) -> str:
+        return format_lead_phone_display(self.phone)
+
+    def __str__(self) -> str:
+        who = self.full_name or self.phone_display
+        return f"{who} [{self.status}]"
+
+
+class CrmLeadActivity(models.Model):
+    """Append-only audit trail for setter calls, SMS, TLC checks, status changes, and bookings."""
+
+    class ActivityType(models.TextChoices):
+        CALL = "CALL", "Call"
+        SMS = "SMS", "SMS"
+        NOTE = "NOTE", "Note"
+        STATUS_CHANGE = "STATUS_CHANGE", "Status Change"
+        TLC_CHECK = "TLC_CHECK", "TLC Verification"
+        BOOKING = "BOOKING", "Appointment Booked"
+
+    class Outcome(models.TextChoices):
+        NO_ANSWER = "NO_ANSWER", "No Answer"
+        VOICEMAIL = "VOICEMAIL", "Voicemail"
+        BUSY = "BUSY", "Busy"
+        WRONG_NUMBER = "WRONG_NUMBER", "Wrong Number"
+        CALLBACK_REQUESTED = "CALLBACK_REQUESTED", "Callback Requested"
+        QUALIFIED = "QUALIFIED", "Qualified"
+        NOT_INTERESTED = "NOT_INTERESTED", "Not Interested"
+        DNC = "DNC", "Do Not Call"
+        BOOKED = "BOOKED", "Booked"
+
+    lead = models.ForeignKey(
+        CrmLead,
+        on_delete=models.CASCADE,
+        related_name="activities",
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="crm_lead_activities",
+    )
+    activity_type = models.CharField(
+        max_length=20,
+        choices=ActivityType.choices,
+        db_index=True,
+    )
+    outcome = models.CharField(
+        max_length=24,
+        choices=Outcome.choices,
+        blank=True,
+        default="",
+        db_index=True,
+    )
+    notes = models.TextField(blank=True, default="")
+    source_event_key = models.CharField(
+        max_length=140,
+        blank=True,
+        default="",
+        db_index=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "CRM Lead Activity"
+        verbose_name_plural = "CRM Lead Activities"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source_event_key"],
+                condition=~models.Q(source_event_key=""),
+                name="uniq_crm_lead_activity_source_event_key",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"Lead #{self.lead_id} · {self.activity_type} ({self.outcome or '-'})"
+
+
+class CrmAppointment(models.Model):
+    """In-office QML leasing appointment booked by setters for Sales Reps."""
+
+    class Status(models.TextChoices):
+        BOOKED = "BOOKED", "Booked"
+        CONFIRMED = "CONFIRMED", "Confirmed"
+        SHOWED = "SHOWED", "Showed"
+        NO_SHOW = "NO_SHOW", "No-Show"
+        RESCHEDULED = "RESCHEDULED", "Rescheduled"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    class ExternalCalendarProvider(models.TextChoices):
+        NONE = "NONE", "None"
+        GOOGLE = "GOOGLE", "Google Calendar"
+
+    lead = models.ForeignKey(
+        CrmLead,
+        on_delete=models.CASCADE,
+        related_name="appointments",
+    )
+    sales_rep = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="leasing_sales_appointments",
+    )
+    booked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="booked_leasing_appointments",
+    )
+    scheduled_at = models.DateTimeField(db_index=True)
+    duration_minutes = models.PositiveSmallIntegerField(default=30)
+    location = models.CharField(
+        max_length=255,
+        default=DEFAULT_QML_OFFICE_LOCATION,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.BOOKED,
+        db_index=True,
+    )
+    confirmation_sms_sent_at = models.DateTimeField(null=True, blank=True)
+    reminder_2h_sms_sent_at = models.DateTimeField(null=True, blank=True)
+
+    # Future-proof calendar integration fields (zero migrations needed later)
+    external_calendar_provider = models.CharField(
+        max_length=16,
+        choices=ExternalCalendarProvider.choices,
+        default=ExternalCalendarProvider.NONE,
+    )
+    external_calendar_event_id = models.CharField(max_length=255, blank=True, default="")
+    external_calendar_synced_at = models.DateTimeField(null=True, blank=True)
+    external_calendar_sync_error = models.CharField(max_length=255, blank=True, default="")
+
+    sales_outcome_notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["scheduled_at", "id"]
+        verbose_name = "CRM Leasing Appointment"
+        verbose_name_plural = "CRM Leasing Appointments"
+        indexes = [
+            models.Index(
+                fields=["status", "scheduled_at"],
+                name="crm_appt_status_sched_idx",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.location = (self.location or DEFAULT_QML_OFFICE_LOCATION).strip()[:255]
+        self.external_calendar_event_id = (self.external_calendar_event_id or "").strip()[:255]
+        self.external_calendar_sync_error = (self.external_calendar_sync_error or "").strip()[:255]
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"Appt #{self.pk} · {self.lead.full_name or self.lead.phone_display} ({self.status})"
+
+
+class SalesRepCalendarProfile(models.Model):
+    """Per-user leasing sales rep eligibility and calendar sync preferences."""
+
+    class CalendarSyncMode(models.TextChoices):
+        NONE = "NONE", "None (Email Notice Only)"
+        ICS_EMAIL_INVITE = "ICS_EMAIL_INVITE", "ICS Email Calendar Invite (.ics)"
+        GOOGLE_CALENDAR_API = "GOOGLE_CALENDAR_API", "Google Calendar API (Opt-In)"
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="sales_rep_calendar_profile",
+    )
+    is_leasing_sales_rep = models.BooleanField(default=False, db_index=True)
+    calendar_sync_mode = models.CharField(
+        max_length=24,
+        choices=CalendarSyncMode.choices,
+        default=CalendarSyncMode.ICS_EMAIL_INVITE,
+    )
+    google_calendar_id = models.CharField(max_length=255, blank=True, default="primary")
+    encrypted_google_refresh_token = models.TextField(blank=True, default="")
+    google_connected_email = models.EmailField(blank=True, default="")
+    google_sync_enabled = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["user__username"]
+        verbose_name = "Sales Rep Calendar Profile"
+        verbose_name_plural = "Sales Rep Calendar Profiles"
+
+    def save(self, *args, **kwargs):
+        self.google_calendar_id = (self.google_calendar_id or "primary").strip()[:255]
+        self.google_connected_email = (self.google_connected_email or "").strip()
+        super().save(*args, **kwargs)
+
+    def set_google_refresh_token(self, raw_token: str) -> None:
+        cleaned = (raw_token or "").strip()
+        if not cleaned:
+            return
+        self.encrypted_google_refresh_token = encrypt_secret(cleaned)
+
+    def clear_google_refresh_token(self) -> None:
+        self.encrypted_google_refresh_token = ""
+
+    def get_google_refresh_token(self) -> str:
+        if not (self.encrypted_google_refresh_token or "").strip():
+            return ""
+        return decrypt_secret(self.encrypted_google_refresh_token)
+
+    @property
+    def has_google_refresh_token(self) -> bool:
+        return bool((self.encrypted_google_refresh_token or "").strip())
+
+    def __str__(self) -> str:
+        return f"{self.user.username} (SalesRep={self.is_leasing_sales_rep}, Mode={self.calendar_sync_mode})"

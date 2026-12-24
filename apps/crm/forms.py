@@ -265,9 +265,28 @@ class CrmContactForm(forms.ModelForm):
 
 
 class CrmSettingsForm(forms.ModelForm):
+    new_lead_intake_token = forms.CharField(
+        required=False,
+        widget=forms.PasswordInput(
+            render_value=False,
+            attrs={
+                "class": INPUT_CLS,
+                "placeholder": "Leave blank to keep existing token (or use CRM_LEAD_INTAKE_TOKEN env var)",
+                "autocomplete": "new-password",
+            },
+        ),
+    )
+
     class Meta:
         model = CrmSettings
-        fields = ["tlc_api_enabled", "tlc_api_app_token", "inventory_alert_days"]
+        fields = [
+            "tlc_api_enabled",
+            "tlc_api_app_token",
+            "inventory_alert_days",
+            "leasing_callback_phone",
+            "winback_exclude_negative_balance",
+            "winback_max_debt_threshold",
+        ]
         widgets = {
             "tlc_api_app_token": forms.TextInput(
                 attrs={
@@ -278,12 +297,27 @@ class CrmSettingsForm(forms.ModelForm):
             "inventory_alert_days": forms.NumberInput(
                 attrs={"class": INPUT_CLS, "min": 1, "max": 365}
             ),
+            "leasing_callback_phone": forms.TextInput(
+                attrs={"class": INPUT_CLS, "placeholder": "917-310-0331"}
+            ),
+            "winback_exclude_negative_balance": forms.CheckboxInput(
+                attrs={"class": "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"}
+            ),
+            "winback_max_debt_threshold": forms.NumberInput(
+                attrs={"class": INPUT_CLS, "step": "0.01", "min": "0"}
+            ),
         }
 
     def clean_inventory_alert_days(self):
         val = self.cleaned_data.get("inventory_alert_days") or 14
         if val < 1 or val > 365:
             raise forms.ValidationError("Inventory alert threshold must be between 1 and 365 days.")
+        return val
+
+    def clean_winback_max_debt_threshold(self):
+        val = self.cleaned_data.get("winback_max_debt_threshold")
+        if val is None or val < 0:
+            raise forms.ValidationError("Max debt threshold must be 0 or greater.")
         return val
 
 

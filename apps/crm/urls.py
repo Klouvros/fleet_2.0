@@ -1,6 +1,6 @@
 from django.urls import path
 
-from apps.crm import views
+from apps.crm import lead_views, views
 
 app_name = "crm"
 
@@ -38,4 +38,16 @@ urlpatterns = [
     path("export/", views.export_csv, name="export"),
     path("import-workbook/", views.import_workbook_view, name="import_workbook"),
     path("purge-data/", views.purge_crm_data_view, name="purge_data"),
+    # QML Driver Leasing Leads, Setter Power Queue, Appointments & Calendar Settings
+    path("leads/", lead_views.lead_list, name="lead_list"),
+    path("leads/create/", lead_views.lead_create_manual, name="lead_create"),
+    path("leads/bulk-assign/", lead_views.lead_bulk_assign, name="lead_bulk_assign"),
+    path("leads/queue/", lead_views.lead_queue, name="lead_queue"),
+    path("leads/queue/<int:pk>/verify-tlc/", lead_views.lead_queue_verify_tlc, name="lead_queue_verify_tlc"),
+    path("leads/queue/<int:pk>/disposition/", lead_views.lead_queue_disposition, name="lead_queue_disposition"),
+    path("leads/queue/<int:pk>/book/", lead_views.lead_queue_book_appointment, name="lead_queue_book"),
+    path("appointments/", lead_views.appointments_board, name="appointments_board"),
+    path("appointments/<int:pk>/status/", lead_views.appointment_update_status, name="appointment_update_status"),
+    path("settings/calendar/", lead_views.calendar_settings_view, name="calendar_settings"),
+    path("settings/calendar/<int:user_id>/save/", lead_views.calendar_settings_save, name="calendar_settings_save"),
 ]

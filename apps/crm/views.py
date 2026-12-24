@@ -1422,6 +1422,11 @@ def crm_settings_save(request):
     if form.is_valid():
         with transaction.atomic():
             obj = form.save(commit=False)
+            raw_token = (form.cleaned_data.get("new_lead_intake_token") or "").strip()
+            if request.POST.get("clear_lead_intake_token") in ("1", "true", "on"):
+                obj.clear_lead_intake_token()
+            elif raw_token:
+                obj.set_lead_intake_token(raw_token)
             obj.updated_by = request.user
             obj.save()
             AuditLog.objects.create(
@@ -1432,10 +1437,14 @@ def crm_settings_save(request):
                 diff_json={
                     "tlc_api_enabled": obj.tlc_api_enabled,
                     "inventory_alert_days": obj.inventory_alert_days,
+                    "leasing_callback_phone": obj.leasing_callback_phone,
+                    "winback_exclude_negative_balance": obj.winback_exclude_negative_balance,
+                    "winback_max_debt_threshold": str(obj.winback_max_debt_threshold),
+                    "has_db_lead_intake_token": obj.has_db_lead_intake_token,
                 },
             )
         invalidate_crm_cache()
-        messages.success(request, "Saved CRM operational & TLC API settings.")
+        messages.success(request, "Saved CRM operational, TLC API, and Leasing Lead settings.")
     else:
         messages.error(request, "Invalid CRM settings input.")
     return redirect("crm_settings:crm_settings")

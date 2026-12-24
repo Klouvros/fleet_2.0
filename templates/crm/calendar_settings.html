@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+
+{% block title %}Calendar Settings &middot; CRM &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">Leasing Sales Rep &amp; Calendar Sync Settings</h1>
+            <p class="text-xs text-slate-500">Control which staff appear in the Setter's Sales Rep dropdown and configure ICS Email Invite or opt-in Google Calendar API sync.</p>
+        </div>
+        <div class="flex items-center gap-1.5">
+            <a href="{% url 'crm:appointments_board' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                &larr; Appointments Board
+            </a>
+            <a href="{% url 'crm:lead_list' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                Leasing Leads
+            </a>
+        </div>
+    </div>
+
+    <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+                <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                        <th class="px-3 py-2 text-left font-semibold">Staff Member</th>
+                        <th class="px-3 py-2 text-left font-semibold">Leasing Sales Rep</th>
+                        <th class="px-3 py-2 text-left font-semibold">Calendar Sync Mode</th>
+                        <th class="px-3 py-2 text-left font-semibold">Google Calendar ID / Email</th>
+                        <th class="px-3 py-2 text-right font-semibold">Save</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in rep_rows %}
+                    <tr>
+                        <td class="px-3 py-2.5">
+                            <div class="font-semibold text-slate-900">{{ row.user.get_full_name|default:row.user.username }}</div>
+                            <div class="text-[11px] text-slate-500">{{ row.user.username }} &middot; {{ row.user.email|default:"No email" }}</div>
+                        </td>
+                        <td colspan="4" class="px-3 py-2">
+                            <form method="post" action="{% url 'crm:calendar_settings_save' row.user.pk %}" class="grid grid-cols-1 md:grid-cols-4 gap-2 items-center">
+                                {% csrf_token %}
+                                <label class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800">
+                                    <input type="checkbox" name="is_leasing_sales_rep" value="1"
+                                           {% if row.is_leasing_sales_rep %}checked{% endif %}
+                                           {% if not is_admin or not can_edit %}disabled{% endif %}
+                                           class="h-4 w-4 rounded border-slate-300">
+                                    <span>Enabled in Dropdown</span>
+                                </label>
+                                <select name="calendar_sync_mode" {% if not can_edit %}disabled{% endif %}
+                                        class="rounded-lg border border-slate-300 px-2 py-1.5 text-xs bg-white">
+                                    {% for val, lbl in sync_mode_choices %}
+                                        <option value="{{ val }}" {% if row.calendar_sync_mode == val %}selected{% endif %}>{{ lbl }}</option>
+                                    {% endfor %}
+                                </select>
+                                <div class="space-y-1">
+                                    <input type="text" name="google_calendar_id" value="{{ row.google_calendar_id }}"
+                                           placeholder="primary" {% if not can_edit %}disabled{% endif %}
+                                           class="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs">
+                                    <input type="email" name="google_connected_email" value="{{ row.google_connected_email }}"
+                                           placeholder="Google email (optional)" {% if not can_edit %}disabled{% endif %}
+                                           class="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs">
+                                </div>
+                                <div class="text-right">
+                                    {% if can_edit %}
+                                    <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                                        Save
+                                    </button>
+                                    {% endif %}
+                                </div>
+                            </form>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">No active staff profiles found.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

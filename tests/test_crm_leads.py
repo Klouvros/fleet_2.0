@@ -1,0 +1,714 @@
+"""Comprehensive verification suite for QML Driver Leasing Leads & Appointments."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+import pytest
+from django.contrib.auth.models import Group
+from django.core.management import call_command
+from django.urls import reverse
+from django.utils import timezone
+
+from apps.after_hours.models import AfterHoursCallLog, AfterHoursSettings, CallCategory
+from apps.after_hours.services import sign_retell_payload
+from apps.core.cache_utils import invalidate_after_hours_cache
+from apps.core.models import StaffModuleAccess, User
+from apps.core.modules import ACCESS_EDIT, ACCESS_READ_ONLY, ADMIN_GROUP_NAME
+from apps.core.time_utils import EASTERN_TZ
+from apps.crm.calendar_services import (
+    build_appointment_confirmation_sms,
+    build_appointment_ics,
+    build_appointment_reminder_2h_sms,
+    build_google_calendar_url,
+    send_due_appointment_reminders,
+)
+from apps.crm.lead_services import ingest_lead, seed_qml_winback_leads
+from apps.crm.models import (
+    CrmAppointment,
+    CrmContact,
+    CrmLead,
+    CrmLeadActivity,
+    CrmLeadSuppression,
+    CrmSettings,
+    CrmTlcStatus,
+    SalesRepCalendarProfile,
+)
+from apps.insurance.models import NotApprovedDriver
+from apps.notifications.models import SmtpSettings
+from apps.sms.models import SmsBatchJob, SmsBatchRecipient
+from apps.sms.services import estimate_sms_segments
+
+
+def _make_user(
+    username: str,
+    *,
+    email: str = "",
+    is_superuser: bool = False,
+    is_admin: bool = False,
+    modules: dict[str, str] | None = None,
+    is_sales_rep: bool = False,
+    sync_mode: str = SalesRepCalendarProfile.CalendarSyncMode.ICS_EMAIL_INVITE,
+) -> User:
+    user = User.objects.create_user(
+        username=username,
+        email=email or f"{username}@qmltaxi.com",
+        password="Password123!",
+        user_type=User.UserType.STAFF,
+        is_superuser=is_superuser,
+        is_staff=is_superuser,
+        is_active=True,
+    )
+    if is_admin:
+        grp, _ = Group.objects.get_or_create(name=ADMIN_GROUP_NAME)
+        user.groups.add(grp)
+    for mod_key, level in (modules or {}).items():
+        StaffModuleAccess.objects.update_or_create(
+            user=user,
+            module_key=mod_key,
+            defaults={"access_level": level},
+        )
+    if is_sales_rep:
+        SalesRepCalendarProfile.objects.update_or_create(
+            user=user,
+            defaults={
+                "is_leasing_sales_rep": True,
+                "calendar_sync_mode": sync_mode,
+            },
+        )
+    return user
+
+
+def _configure_fake_smtp() -> SmtpSettings:
+    smtp = SmtpSettings.get_solo()
+    smtp.from_email = "kosta@qmltaxi.com"
+    smtp.from_name = "QML Leasing"
+    smtp.master_enabled = True
+    smtp.set_service_account_json(
+        json.dumps(
+            {
+                "type": "service_account",
+                "client_email": "fleet2@qml-test.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        )
+    )
+    smtp.save()
+    return smtp
+
+
+def _mock_socrata_response(rows: list[dict], status_code: int = 200) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = rows
+    return resp
+
+
+# ============================================================================
+# 1. Setter RBAC Isolation & READ_ONLY Enforcement
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_setter_rbac_strict_isolation(client):
+    setter_a = _make_user("setter_a", modules={"crm_leads_setter": ACCESS_EDIT})
+    setter_b = _make_user("setter_b", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("sales_rep_1", is_sales_rep=True)
+
+    lead_a = CrmLead.objects.create(
+        full_name="Driver Alpha",
+        phone="9175550101",
+        hack_license="5400101",
+        assigned_to=setter_a,
+    )
+    lead_b = CrmLead.objects.create(
+        full_name="Driver Beta",
+        phone="9175550102",
+        hack_license="5400102",
+        assigned_to=setter_b,
+    )
+    lead_unassigned = CrmLead.objects.create(
+        full_name="Driver Unassigned",
+        phone="9175550103",
+        hack_license="5400103",
+        assigned_to=None,
+    )
+
+    client.force_login(setter_a)
+
+    # /ops/ redirects setter-only user to /ops/crm/leads/queue/
+    resp_root = client.get("/ops/")
+    assert resp_root.status_code == 302
+    assert resp_root["Location"] == "/ops/crm/leads/queue/"
+
+    # Setter sees ONLY own assigned lead in queue
+    resp_q = client.get(reverse("crm:lead_queue"))
+    assert resp_q.status_code == 200
+    html = resp_q.content.decode("utf-8")
+    assert "Driver Alpha" in html
+    assert "Driver Beta" not in html
+    assert "Driver Unassigned" not in html
+    assert "Export CSV" not in html
+
+    # 403 on another setter's lead (disposition, verify-tlc, book)
+    assert client.post(
+        reverse("crm:lead_queue_disposition", args=[lead_b.pk]),
+        {"outcome": "NO_ANSWER"},
+    ).status_code == 403
+    assert client.post(
+        reverse("crm:lead_queue_verify_tlc", args=[lead_b.pk]),
+        {"hack_license": "5400102"},
+    ).status_code == 403
+    assert client.post(
+        reverse("crm:lead_queue_book", args=[lead_b.pk]),
+        {
+            "hack_license": "5400102",
+            "preferred_lease_type": "WEEKLY",
+            "sales_rep_id": str(rep.pk),
+            "scheduled_at": "2026-12-28T14:00",
+        },
+    ).status_code == 403
+
+    # 403 on unassigned lead
+    assert client.post(
+        reverse("crm:lead_queue_disposition", args=[lead_unassigned.pk]),
+        {"outcome": "NO_ANSWER"},
+    ).status_code == 403
+
+    # 403 on global CRM, CSV export, admin leads, appointments, calendar settings, after-hours, insurance, finance
+    blocked_urls = [
+        "/ops/crm/",
+        "/ops/crm/export/",
+        "/ops/crm/leads/",
+        "/ops/crm/appointments/",
+        "/ops/crm/settings/calendar/",
+        "/ops/after-hours/",
+        "/ops/insurance/",
+        "/ops/tif/",
+        "/ops/finance/csuite/",
+    ]
+    for url in blocked_urls:
+        assert client.get(url).status_code == 403, f"Expected 403 for setter on {url}"
+
+    # Setter CAN mutate own lead (No Answer auto-sets next_follow_up_at = +24h)
+    resp_ok = client.post(
+        reverse("crm:lead_queue_disposition", args=[lead_a.pk]),
+        {"outcome": "NO_ANSWER"},
+    )
+    assert resp_ok.status_code == 302
+    lead_a.refresh_from_db()
+    assert lead_a.status == CrmLead.Status.ATTEMPTING
+    assert lead_a.attempt_count == 1
+    assert lead_a.next_follow_up_at is not None
+
+
+@pytest.mark.django_db
+def test_readonly_blocks_posts_with_403_and_hides_controls(client):
+    ro_setter = _make_user("ro_setter", modules={"crm_leads_setter": ACCESS_READ_ONLY})
+    ro_mgr = _make_user("ro_mgr", modules={"crm": ACCESS_READ_ONLY})
+    lead = CrmLead.objects.create(
+        full_name="RO Test Driver",
+        phone="9175550199",
+        hack_license="5400199",
+        assigned_to=ro_setter,
+    )
+
+    client.force_login(ro_setter)
+    q_resp = client.get(reverse("crm:lead_queue"))
+    assert q_resp.status_code == 200
+    assert "Book Appointment" not in q_resp.content.decode("utf-8")
+    assert client.post(
+        reverse("crm:lead_queue_disposition", args=[lead.pk]),
+        {"outcome": "NO_ANSWER"},
+    ).status_code == 403
+    assert client.post(
+        reverse("crm:lead_queue_verify_tlc", args=[lead.pk]),
+        {"hack_license": "5400199"},
+    ).status_code == 403
+
+    client.force_login(ro_mgr)
+    list_resp = client.get(reverse("crm:lead_list"))
+    assert list_resp.status_code == 200
+    assert "Assign Selected" not in list_resp.content.decode("utf-8")
+    assert client.post(
+        reverse("crm:lead_bulk_assign"),
+        {"setter_id": str(ro_setter.pk), "batch_count": "25"},
+    ).status_code == 403
+
+
+# ============================================================================
+# 2. Auto-Suppression, Win-Back Seeder & Duplicate Priority Bump
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_suppression_dnc_and_duplicate_phone_bump():
+    lead = CrmLead.objects.create(
+        full_name="Repeat Caller",
+        phone="917-555-0201",
+        source=CrmLead.Source.WINBACK_POS,
+        priority=CrmLead.Priority.STANDARD,
+    )
+    assert lead.phone == "+19175550201"
+
+    # Duplicate phone submission bumps priority to HOT instead of duplicating
+    res = ingest_lead(
+        phone="(917) 555-0201",
+        full_name="Repeat Caller",
+        source=CrmLead.Source.WEB_FORM,
+        notes="Submitted website form",
+        skip_active_drivers=False,
+    )
+    assert res["ok"] is True
+    assert res["created"] is False
+    assert res["outcome"] == "updated_duplicate"
+    assert CrmLead.objects.filter(phone="+19175550201").count() == 1
+    lead.refresh_from_db()
+    assert lead.priority == CrmLead.Priority.HOT
+
+    # Marking DO_NOT_CALL auto-inserts CrmLeadSuppression and blocks re-import
+    lead.status = CrmLead.Status.DO_NOT_CALL
+    lead.save()
+    assert CrmLeadSuppression.objects.filter(phone="+19175550201").exists()
+
+    blocked = ingest_lead(
+        phone="9175550201",
+        full_name="Should Not Reimport",
+        source=CrmLead.Source.WEB_FORM,
+        skip_active_drivers=False,
+    )
+    assert blocked["ok"] is False
+    assert blocked["outcome"] == "suppressed_dnc"
+    assert CrmLead.objects.filter(phone="+19175550201").count() == 1
+
+
+@pytest.mark.django_db
+def test_winback_seeder_skips_active_dnc_not_approved_and_debt_setting(seeded_pos_mirror):
+    test_driver_ids = [99101, 99102, 99103, 99104, 99105, 99106]
+    test_hacks = ["5501001", "5501002", "5501003", "5501004", "5501005", "5501006"]
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s)", [test_hacks])
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s) OR hack_license = ANY(%s)", [test_driver_ids, test_hacks])
+            old_hire = timezone.now() - timedelta(days=400)
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers
+                    (driver_id, first_name, last_name, cell_phone, hack_license, date_hire, status_id, balance, alert)
+                VALUES
+                    (99101, 'Active', 'Driver', '9175551001', '5501001', %s, 0, 0, FALSE),
+                    (99102, 'Dormant', 'Eligible', '9175551002', '5501002', %s, 2, 0, FALSE),
+                    (99103, 'Dormant', 'ExpiredTlc', '9175551003', '5501003', %s, 2, 0, FALSE),
+                    (99104, 'Dormant', 'DeclinedIns', '9175551004', '5501004', %s, 2, 0, FALSE),
+                    (99105, 'Dormant', 'BadDebt', '9175551005', '5501005', %s, 2, -1200.00, FALSE),
+                    (99106, 'Dormant', 'DncSuppressed', '9175551006', '5501006', %s, 2, 0, FALSE)
+                """,
+                [old_hire] * 6,
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (medallion_no, hack_license, driver_name, status_id)
+                VALUES ('9W01', '5501001', 'Active Driver', 0)
+                ON CONFLICT (medallion_no, hack_license) DO NOTHING
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        NotApprovedDriver.objects.create(
+            driver_hack="5501004",
+            driver_name="Dormant DeclinedIns",
+            reason="Too many accidents",
+            disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK,
+        )
+        CrmLeadSuppression.objects.create(phone="9175551006", reason="Opted out")
+
+        # Enable Admin setting to exclude debt < -$500
+        cfg = CrmSettings.get_solo()
+        cfg.winback_exclude_negative_balance = True
+        cfg.winback_max_debt_threshold = Decimal("500.00")
+        cfg.save()
+
+        future_exp = (date.today() + timedelta(days=365)).isoformat()
+        past_exp = (date.today() - timedelta(days=30)).isoformat()
+        mock_rows = [
+            {
+                "license_number": "5501002",
+                "name": "ELIGIBLE, DORMANT",
+                "type": "MEDALLION DRIVER",
+                "expiration_date": f"{future_exp}T00:00:00.000",
+            },
+            {
+                "license_number": "5501003",
+                "name": "EXPIREDTLC, DORMANT",
+                "type": "MEDALLION DRIVER",
+                "expiration_date": f"{past_exp}T00:00:00.000",
+            },
+        ]
+
+        with patch("apps.crm.lead_services.requests.get", return_value=_mock_socrata_response(mock_rows)):
+            res = seed_qml_winback_leads(days_inactive=60, limit=50)
+
+        assert res["created"] == 1
+        assert CrmLead.objects.filter(hack_license="5501002", tlc_status_verified=True).exists()
+        lead = CrmLead.objects.get(hack_license="5501002")
+        assert lead.tlc_expiration_date == date.fromisoformat(future_exp)
+        assert not CrmLead.objects.filter(hack_license="5501001").exists()  # active
+        assert not CrmLead.objects.filter(hack_license="5501003").exists()  # expired TLC
+        assert not CrmLead.objects.filter(hack_license="5501004").exists()  # NotApprovedDriver
+        assert not CrmLead.objects.filter(hack_license="5501005").exists()  # bad debt
+        assert not CrmLead.objects.filter(hack_license="5501006").exists()  # DNC
+
+        # Also verify ingest_lead skips active pos_mirror driver for cold source
+        cold_active = ingest_lead(
+            phone="9175551001",
+            hack_license="5501001",
+            source=CrmLead.Source.CSV_IMPORT,
+        )
+        assert cold_active["ok"] is False
+        assert cold_active["outcome"] == "skipped_active_driver"
+    finally:
+        seeded_pos_mirror.rollback()
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s)", [test_hacks])
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s) OR hack_license = ANY(%s)", [test_driver_ids, test_hacks])
+        seeded_pos_mirror.commit()
+
+
+# ============================================================================
+# 3. Retell AI LEASING_TAXIS Idempotent Handoff & Inbound Form Webhook
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_retell_leasing_taxis_webhook_creates_hot_lead_idempotently(client):
+    api_key = "retell_test_secret_leasing_999"
+    cfg = AfterHoursSettings.get_solo()
+    cfg.is_enabled = True
+    cfg.set_retell_api_key(api_key)
+    cfg.routine_email_recipients = ""
+    cfg.save()
+    invalidate_after_hours_cache()
+
+    payload = {
+        "event": "call_analyzed",
+        "call": {
+            "call_id": "call_leasing_idem_001",
+            "from_number": "+19175553301",
+            "to_number": "+17185550000",
+            "call_analysis": {
+                "call_summary": "Interested in weekly WAV Sienna starting Monday.",
+                "custom_analysis_data": {
+                    "category": CallCategory.LEASING_TAXIS,
+                    "caller_name": "Carlos Mendez",
+                    "callback_phone": "917-555-3302",
+                    "hack_license": "5603302",
+                    "issue_summary": "Wants weekly WAV lease ASAP.",
+                },
+            },
+        },
+    }
+    raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    sig = sign_retell_payload(raw_body, api_key)
+    url = "/api/voice/after-hours/webhook/"
+
+    # Post twice with the exact same retell_call_id
+    r1 = client.post(url, data=raw_body, content_type="application/json", HTTP_X_RETELL_SIGNATURE=sig)
+    r2 = client.post(url, data=raw_body, content_type="application/json", HTTP_X_RETELL_SIGNATURE=sig)
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+
+    assert CrmLead.objects.filter(phone="+19175553302").count() == 1
+    lead = CrmLead.objects.get(phone="+19175553302")
+    assert lead.source == CrmLead.Source.AFTER_HOURS_AI
+    assert lead.priority == CrmLead.Priority.HOT
+    assert lead.full_name == "Carlos Mendez"
+    assert lead.hack_license == "5603302"
+    assert lead.source_after_hours_call == AfterHoursCallLog.objects.get(retell_call_id="call_leasing_idem_001")
+    assert CrmLeadActivity.objects.filter(lead=lead, source_event_key="retell:call_leasing_idem_001").count() == 1
+
+
+@pytest.mark.django_db
+def test_inbound_lead_intake_webhook_bearer_auth(client):
+    cfg = CrmSettings.get_solo()
+    cfg.set_lead_intake_token("super_secret_intake_tok_42")
+    cfg.save()
+
+    url = "/api/crm/leads/intake/"
+
+    # Missing / wrong token -> 403
+    assert client.post(url, data=json.dumps({"phone": "9175554401"}), content_type="application/json").status_code == 403
+    assert client.post(
+        url,
+        data=json.dumps({"phone": "9175554401"}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer wrong_token",
+    ).status_code == 403
+
+    # Valid token -> 201 created
+    r1 = client.post(
+        url,
+        data=json.dumps(
+            {
+                "full_name": "Web Prospect",
+                "phone": "917-555-4401",
+                "email": "web@example.com",
+                "hack_license": "5704401",
+                "preferred_lease_type": "WAV",
+                "source": "WEB_FORM",
+                "notes": "Saw Facebook ad",
+            }
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer super_secret_intake_tok_42",
+    )
+    assert r1.status_code == 201
+    body1 = r1.json()
+    assert body1["ok"] is True
+    assert body1["created"] is True
+    assert body1["priority"] == "HOT"
+
+    # Repeat submission -> 200 updated_duplicate (no duplicate row)
+    r2 = client.post(
+        url,
+        data={"phone": "9175554401", "notes": "Submitted again"},
+        HTTP_AUTHORIZATION="Bearer super_secret_intake_tok_42",
+    )
+    assert r2.status_code == 200
+    assert r2.json()["outcome"] == "updated_duplicate"
+    assert CrmLead.objects.filter(phone="+19175554401").count() == 1
+
+
+# ============================================================================
+# 4. Booking Workflow, .ics Email, 1-Segment GSM-7 SMS, Reminders & TLC Verify
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_booking_workflow_validation_ics_sms_insurance_block_and_reminders(client):
+    _configure_fake_smtp()
+    crm_cfg = CrmSettings.get_solo()
+    crm_cfg.leasing_callback_phone = "917-310-0331"
+    crm_cfg.save()
+
+    setter = _make_user("setter_book", modules={"crm_leads_setter": ACCESS_EDIT})
+    mgr = _make_user("mgr_book", is_admin=True, modules={"crm": ACCESS_EDIT})
+    rep = _make_user("rep_book", email="rep@qmltaxi.com", is_sales_rep=True)
+
+    lead = CrmLead.objects.create(
+        full_name="Elena Driver",
+        phone="9175556601",
+        hack_license="",
+        preferred_lease_type=CrmLead.PreferredLeaseType.UNDECIDED,
+        assigned_to=setter,
+    )
+
+    client.force_login(setter)
+
+    # 1) Missing hack_license rejected
+    client.post(
+        reverse("crm:lead_queue_book", args=[lead.pk]),
+        {
+            "hack_license": "",
+            "preferred_lease_type": "WEEKLY",
+            "sales_rep_id": str(rep.pk),
+            "scheduled_at": "2026-12-28T14:30",
+        },
+    )
+    assert CrmAppointment.objects.count() == 0
+
+    # 2) UNDECIDED preferred_lease_type rejected
+    client.post(
+        reverse("crm:lead_queue_book", args=[lead.pk]),
+        {
+            "hack_license": "5806601",
+            "preferred_lease_type": "UNDECIDED",
+            "sales_rep_id": str(rep.pk),
+            "scheduled_at": "2026-12-28T14:30",
+        },
+    )
+    assert CrmAppointment.objects.count() == 0
+
+    # 3) Hard-block Insurance NotApprovedDriver (ACTIVE_BLOCK)
+    NotApprovedDriver.objects.create(
+        driver_hack="5806699",
+        driver_name="Blocked Driver",
+        reason="High risk",
+        disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK,
+    )
+    resp_blocked = client.post(
+        reverse("crm:lead_queue_book", args=[lead.pk]),
+        {
+            "hack_license": "5806699",
+            "preferred_lease_type": "WEEKLY",
+            "sales_rep_id": str(rep.pk),
+            "scheduled_at": "2026-12-28T14:30",
+        },
+        follow=True,
+    )
+    assert CrmAppointment.objects.count() == 0
+    assert "Insurance Declined" in resp_blocked.content.decode("utf-8")
+
+    # 4) 1-click Verify TLC POST (mocked Socrata)
+    future_exp = (date.today() + timedelta(days=400)).isoformat()
+    with patch(
+        "apps.crm.lead_services.requests.get",
+        return_value=_mock_socrata_response(
+            [
+                {
+                    "license_number": "5806601",
+                    "name": "DRIVER, ELENA",
+                    "type": "MEDALLION DRIVER",
+                    "expiration_date": f"{future_exp}T00:00:00.000",
+                }
+            ]
+        ),
+    ):
+        r_tlc = client.post(
+            reverse("crm:lead_queue_verify_tlc", args=[lead.pk]),
+            {"hack_license": "5806601"},
+        )
+    assert r_tlc.status_code == 302
+    lead.refresh_from_db()
+    assert lead.tlc_status_verified is True
+    assert lead.tlc_expiration_date == date.fromisoformat(future_exp)
+    assert CrmTlcStatus.objects.filter(hack_license="5806601", status=CrmTlcStatus.Status.ACTIVE).exists()
+    assert CrmLeadActivity.objects.filter(lead=lead, activity_type=CrmLeadActivity.ActivityType.TLC_CHECK).exists()
+
+    # 5) Valid Booking -> .ics email via Gmail API mock + 1-segment GSM-7 confirmation SMS
+    captured_messages = []
+
+    def _fake_gmail_send(message, **kwargs):
+        captured_messages.append(message)
+        return 1
+
+    with patch("apps.crm.calendar_services.send_mime_message_via_gmail_api", side_effect=_fake_gmail_send):
+        r_book = client.post(
+            reverse("crm:lead_queue_book", args=[lead.pk]),
+            {
+                "hack_license": "5806601",
+                "preferred_lease_type": "WAV",
+                "sales_rep_id": str(rep.pk),
+                "scheduled_at": "2026-12-28T14:30",
+                "notes": "Wants 2024 Sienna WAV",
+            },
+        )
+    assert r_book.status_code == 302
+    assert CrmAppointment.objects.count() == 1
+    appt = CrmAppointment.objects.first()
+    assert appt.confirmation_sms_sent_at is not None
+
+    # Verify RFC 5545 .ics MIME attachment in sent email
+    assert len(captured_messages) == 1
+    raw_mime = captured_messages[0].message().as_string()
+    assert "text/calendar" in raw_mime
+    assert "method=\"REQUEST\"" in raw_mime or "method=REQUEST" in raw_mime
+    ics_text = build_appointment_ics(appt)
+    assert "BEGIN:VCALENDAR\r\n" in ics_text
+    assert "METHOD:REQUEST\r\n" in ics_text
+    assert f"UID:qml-appt-{appt.pk}@qmltaxi.com\r\n" in ics_text
+    assert "calendar.google.com/calendar/render" in build_google_calendar_url(appt)
+
+    # Verify 1-segment GSM-7 Confirmation SMS
+    confirm_recip = SmsBatchRecipient.objects.get(dedup_key=f"crm_appt_confirm:{appt.pk}")
+    assert confirm_recip.phone == "+19175556601"
+    assert "21-03 44th Ave LIC" in confirm_recip.rendered_body
+    assert "917-310-0331" in confirm_recip.rendered_body
+    seg_info = estimate_sms_segments(confirm_recip.rendered_body)
+    assert seg_info["encoding"] == "GSM-7"
+    assert seg_info["segments"] == 1
+    assert seg_info["septets"] <= 160
+
+    # 6) 2-Hour Show-Rate Reminder fires once idempotently via management command
+    now = timezone.now()
+    appt.scheduled_at = now + timedelta(minutes=120)
+    appt.save(update_fields=["scheduled_at"])
+
+    res_rem1 = send_due_appointment_reminders(now=now)
+    assert res_rem1["queued"] == 1
+    appt.refresh_from_db()
+    assert appt.reminder_2h_sms_sent_at is not None
+
+    rem_recip = SmsBatchRecipient.objects.get(dedup_key=f"crm_appt_rem2h:{appt.pk}")
+    rem_seg = estimate_sms_segments(rem_recip.rendered_body)
+    assert rem_seg["encoding"] == "GSM-7"
+    assert rem_seg["segments"] == 1
+    assert rem_seg["septets"] <= 160
+
+    # Second run is a complete no-op
+    res_rem2 = send_due_appointment_reminders(now=now)
+    assert res_rem2["queued"] == 0
+    assert SmsBatchRecipient.objects.filter(dedup_key=f"crm_appt_rem2h:{appt.pk}").count() == 1
+
+    # 7) Manager marks Appointment WON -> promotes Lead to CrmContact
+    client.force_login(mgr)
+    r_won = client.post(
+        reverse("crm:appointment_update_status", args=[appt.pk]),
+        {"action": "WON", "tab": "today"},
+    )
+    assert r_won.status_code == 302
+    lead.refresh_from_db()
+    assert lead.status == CrmLead.Status.WON
+    assert lead.converted_contact is not None
+    assert lead.converted_contact.hack_license == "5806601"
+    assert CrmContact.objects.filter(hack_license="5806601").count() == 1
+
+
+# ============================================================================
+# 5. Query Ceiling Checks (<= 10 SQL Queries on List, Queue & Appointments)
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_views_stay_within_10_sql_query_budget(client, django_assert_max_num_queries):
+    mgr = _make_user("perf_mgr", is_admin=True, modules={"crm": ACCESS_EDIT})
+    setter = _make_user("perf_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("perf_rep", is_sales_rep=True)
+
+    now = timezone.now()
+    leads = []
+    for i in range(60):
+        leads.append(
+            CrmLead(
+                full_name=f"Perf Driver {i}",
+                phone=f"+1917556{i:04d}",
+                hack_license=f"590{i:04d}",
+                source=CrmLead.Source.WINBACK_POS if i % 2 == 0 else CrmLead.Source.WEB_FORM,
+                priority=CrmLead.Priority.HOT if i < 5 else CrmLead.Priority.STANDARD,
+                assigned_to=setter,
+            )
+        )
+    CrmLead.objects.bulk_create(leads)
+    created_leads = list(CrmLead.objects.all()[:15])
+    CrmAppointment.objects.bulk_create(
+        [
+            CrmAppointment(
+                lead=ld,
+                sales_rep=rep,
+                booked_by=setter,
+                scheduled_at=now + timedelta(hours=2),
+            )
+            for ld in created_leads
+        ]
+    )
+
+    # 1) Lead Management view <= 10 queries
+    client.force_login(mgr)
+    with django_assert_max_num_queries(10):
+        r1 = client.get(reverse("crm:lead_list"))
+    assert r1.status_code == 200
+
+    # 2) Appointments Board view <= 10 queries
+    with django_assert_max_num_queries(10):
+        r2 = client.get(reverse("crm:appointments_board"))
+    assert r2.status_code == 200
+
+    # 3) Setter Power Queue view <= 10 queries
+    client.force_login(setter)
+    with django_assert_max_num_queries(10):
+        r3 = client.get(reverse("crm:lead_queue"))
+    assert r3.status_code == 200

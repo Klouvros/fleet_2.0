@@ -1175,6 +1175,33 @@ def process_retell_webhook_event(
 
     invalidate_after_hours_cache()
 
+    # Automatic QML Driver Leasing Lead Handoff (Source 2 — idempotent per retell_call_id)
+    lead_handoff_outcome = None
+    if should_analyze and log.category == CallCategory.LEASING_TAXIS:
+        try:
+            from apps.crm.lead_services import ingest_lead
+            from apps.crm.models import CrmLead, normalize_lead_phone
+
+            handoff_phone = (
+                normalize_lead_phone(log.callback_phone)
+                or normalize_lead_phone(log.from_number)
+            )
+            if handoff_phone:
+                handoff_res = ingest_lead(
+                    phone=handoff_phone,
+                    full_name=log.caller_name,
+                    hack_license=log.hack_license,
+                    source=CrmLead.Source.AFTER_HOURS_AI,
+                    priority=CrmLead.Priority.HOT,
+                    notes=log.summary,
+                    source_after_hours_call=log,
+                    skip_active_drivers=False,
+                    idempotency_key=f"retell:{log.retell_call_id}",
+                )
+                lead_handoff_outcome = handoff_res.get("outcome")
+        except Exception:  # noqa: BLE001
+            logger.exception("CRM leasing lead handoff failed for %s", retell_call_id)
+
     return {
         "ok": True,
         "event": event,
@@ -1184,6 +1211,7 @@ def process_retell_webhook_event(
         "email_sent": email_sent,
         "alert_sms_queued": queued_alert_sms,
         "driver_sms_queued": queued_driver_sms,
+        "crm_lead_handoff": lead_handoff_outcome,
     }
 
 

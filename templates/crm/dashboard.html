@@ -23,6 +23,14 @@
                     + New Contact
                 </a>
             {% endif %}
+            <a href="{% url 'crm:lead_list' %}"
+               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition whitespace-nowrap">
+                Leasing Leads
+            </a>
+            <a href="{% url 'crm:appointments_board' %}"
+               class="inline-flex items-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
+                Appointments
+            </a>
             <a href="{% url 'crm:export' %}?tab={{ active_tab }}&filter={{ filter_mode }}&q={{ query|urlencode }}"
                class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                 Export CSV

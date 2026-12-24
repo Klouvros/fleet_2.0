@@ -38,6 +38,57 @@
                     {{ settings_form.tlc_api_app_token }}
                 </div>
             </div>
+
+            <div class="pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                <div>
+                    <label for="id_leasing_callback_phone" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Leasing SMS Callback Phone
+                    </label>
+                    {{ settings_form.leasing_callback_phone }}
+                    <p class="mt-1 text-[11px] text-slate-500">Included in 1-segment appointment confirmation &amp; 2h reminder SMS.</p>
+                </div>
+                <div class="space-y-1.5">
+                    <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                        {{ settings_form.winback_exclude_negative_balance }}
+                        <span>Win-Back: Exclude Negative Balance</span>
+                    </label>
+                    <p class="text-[11px] text-slate-500">When checked, skips former drivers whose Bekman's balance is below -threshold.</p>
+                </div>
+                <div>
+                    <label for="id_winback_max_debt_threshold" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Win-Back Max Debt Threshold ($)
+                    </label>
+                    {{ settings_form.winback_max_debt_threshold }}
+                    <p class="mt-1 text-[11px] text-slate-500">e.g. 500.00 skips balance &lt; -$500 (0.00 skips any negative balance).</p>
+                </div>
+            </div>
+
+            <div class="pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                <div>
+                    <label for="id_new_lead_intake_token" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                        Inbound Lead Webhook Bearer Token (<code>/api/crm/leads/intake/</code>)
+                    </label>
+                    {{ settings_form.new_lead_intake_token }}
+                    <p class="mt-1 text-[11px] text-slate-500">
+                        Status:
+                        {% if cfg.has_db_lead_intake_token %}
+                            <span class="font-semibold text-emerald-700">Encrypted DB token configured</span>
+                        {% elif cfg.has_env_lead_intake_token %}
+                            <span class="font-semibold text-blue-700">Using CRM_LEAD_INTAKE_TOKEN env var</span>
+                        {% else %}
+                            <span class="font-semibold text-amber-700">Not configured (webhook rejects all requests with 403)</span>
+                        {% endif %}
+                    </p>
+                </div>
+                {% if cfg.has_db_lead_intake_token %}
+                <div class="pb-5">
+                    <label class="inline-flex items-center gap-2 text-xs text-red-700 font-medium cursor-pointer">
+                        <input type="checkbox" name="clear_lead_intake_token" value="1" class="h-4 w-4 rounded border-slate-300">
+                        <span>Clear stored DB token (fall back to env var)</span>
+                    </label>
+                </div>
+                {% endif %}
+            </div>
             <div>
                 <button type="submit"
                         class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">

@@ -1,0 +1,1171 @@
+"""
+QML Driver Leasing Leads & Appointments domain services:
+  1. Shared ingest_lead(...) with phone normalization, DNC suppression, active pos_mirror check,
+     and idempotent phone deduplication / priority bumping.
+  2. Single-lead live NYC Open Data TLC verification (jb3k-j3gp, 5s timeout, POST-only).
+  3. Batched Socrata jb3k-j3gp check for dormant win-back seeder (zero full-file RAM load).
+  4. Setter dispositions, gated appointment booking, appointment status updates & CrmContact promotion.
+  5. Lightweight conversion funnel KPIs (<= 2 aggregate SQL queries).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+import requests
+from django.contrib.auth import get_user_model
+from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.utils import timezone
+
+from apps.core.cache_utils import invalidate_crm_cache
+from apps.core.models import AuditLog
+from apps.core.time_utils import EASTERN_TZ, eastern_today
+from apps.crm.calendar_services import dispatch_booking_notifications
+from apps.crm.models import (
+    DEFAULT_QML_OFFICE_LOCATION,
+    CrmAppointment,
+    CrmContact,
+    CrmLead,
+    CrmLeadActivity,
+    CrmLeadSuppression,
+    CrmSettings,
+    CrmTlcStatus,
+    SalesRepCalendarProfile,
+    normalize_crm_hack,
+    normalize_lead_phone,
+)
+from apps.crm.services import NYC_TLC_API_URL, _parse_iso_date_prefix, _persist_tlc_result, _safe_mirror_fetch
+from apps.insurance.models import NotApprovedDriver
+from apps.insurance.services import get_not_approved_driver_alert
+from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosReceiptSummary
+
+logger = logging.getLogger(__name__)
+User = get_user_model()
+
+PRIORITY_RANK: dict[str, int] = {
+    CrmLead.Priority.HOT: 3,
+    CrmLead.Priority.WARM: 2,
+    CrmLead.Priority.STANDARD: 1,
+}
+
+INBOUND_SOURCES = frozenset(
+    {
+        CrmLead.Source.AFTER_HOURS_AI,
+        CrmLead.Source.WEB_FORM,
+        CrmLead.Source.WALK_IN,
+        CrmLead.Source.PAID_ADS,
+        CrmLead.Source.REFERRAL,
+    }
+)
+
+
+def _is_active_qml_driver(*, phone: str = "", hack_license: str = "") -> bool:
+    """
+    Check pos_mirror read-only tables to see if this hack_license or phone belongs
+    to a currently active QML driver (status_id IN (0, 1) on PosDriverLeaseCard or PosDriver).
+    """
+    hk = normalize_crm_hack(hack_license)
+    norm_phone = normalize_lead_phone(phone)
+    last10 = norm_phone[-10:] if len(norm_phone) >= 10 else ""
+
+    def _check() -> bool:
+        if hk:
+            if PosDriverLeaseCard.objects.filter(
+                hack_license__iexact=hk,
+                status_id__in=[0, 1],
+            ).exists():
+                return True
+            if PosDriver.objects.filter(
+                hack_license__iexact=hk,
+                status_id__in=[0, 1],
+            ).exists():
+                return True
+        if last10:
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1
+                    FROM pos_mirror.pos_drivers d
+                    WHERE d.status_id IN (0, 1)
+                      AND (
+                          RIGHT(REGEXP_REPLACE(COALESCE(d.cell_phone, ''), '\\D', '', 'g'), 10) = %s
+                          OR RIGHT(REGEXP_REPLACE(COALESCE(d.home_phone, ''), '\\D', '', 'g'), 10) = %s
+                      )
+                    LIMIT 1
+                    """,
+                    [last10, last10],
+                )
+                if cur.fetchone() is not None:
+                    return True
+        return False
+
+    return bool(_safe_mirror_fetch(_check, False))
+
+
+def ingest_lead(
+    *,
+    phone: str | None,
+    full_name: str = "",
+    email: str = "",
+    hack_license: str = "",
+    source: str = CrmLead.Source.WEB_FORM,
+    priority: str | None = None,
+    preferred_lease_type: str = CrmLead.PreferredLeaseType.UNDECIDED,
+    notes: str = "",
+    assigned_to=None,
+    source_after_hours_call=None,
+    referred_by_driver_id: str = "",
+    tlc_status_verified: bool = False,
+    tlc_expiration_date: date | None = None,
+    tlc_verified_at: datetime | None = None,
+    tlc_license_type: str = "",
+    skip_active_drivers: bool | None = None,
+    idempotency_key: str = "",
+    actor=None,
+) -> dict:
+    """
+    Canonical intake pipeline for all lead sources (Win-Back, Retell AI, Website Webhook, Manual).
+    Enforces:
+      1) Canonical phone normalization (+1XXXXXXXXXX).
+      2) Global CrmLeadSuppression (DNC) check.
+      3) Active pos_mirror driver suppression (for non-inbound/cold sources unless overridden).
+      4) Idempotency by source_event_key and deduplication by phone (bumping priority to HOT on repeat).
+    """
+    norm_phone = normalize_lead_phone(phone)
+    if not norm_phone:
+        return {"ok": False, "outcome": "invalid_phone", "lead": None, "reason": "Valid 10-digit US phone required."}
+
+    valid_sources = {c[0] for c in CrmLead.Source.choices}
+    clean_source = (source or CrmLead.Source.WEB_FORM).strip().upper()
+    if clean_source not in valid_sources:
+        clean_source = CrmLead.Source.WEB_FORM
+
+    valid_lease_types = {c[0] for c in CrmLead.PreferredLeaseType.choices}
+    clean_lease_type = (preferred_lease_type or CrmLead.PreferredLeaseType.UNDECIDED).strip().upper()
+    if clean_lease_type not in valid_lease_types:
+        clean_lease_type = CrmLead.PreferredLeaseType.UNDECIDED
+
+    if priority is None:
+        if clean_source in (CrmLead.Source.AFTER_HOURS_AI, CrmLead.Source.WEB_FORM, CrmLead.Source.WALK_IN, CrmLead.Source.PAID_ADS):
+            clean_priority = CrmLead.Priority.HOT
+        elif clean_source == CrmLead.Source.REFERRAL:
+            clean_priority = CrmLead.Priority.WARM
+        else:
+            clean_priority = CrmLead.Priority.STANDARD
+    else:
+        valid_priorities = {c[0] for c in CrmLead.Priority.choices}
+        clean_priority = priority.strip().upper()
+        if clean_priority not in valid_priorities:
+            clean_priority = CrmLead.Priority.STANDARD
+
+    clean_hack = normalize_crm_hack(hack_license)
+    clean_name = (full_name or "").strip()[:150]
+    clean_email = (email or "").strip()[:150]
+    clean_notes = (notes or "").strip()
+    clean_event_key = (idempotency_key or "").strip()[:140]
+
+    # 1. Event-level idempotency check (e.g. duplicate Retell call_analyzed retry)
+    if clean_event_key:
+        existing_act = (
+            CrmLeadActivity.objects.select_related("lead")
+            .filter(source_event_key=clean_event_key)
+            .first()
+        )
+        if existing_act is not None:
+            return {
+                "ok": True,
+                "outcome": "duplicate_event",
+                "created": False,
+                "lead": existing_act.lead,
+            }
+
+    # 2. Global Do-Not-Call suppression check
+    if CrmLeadSuppression.objects.filter(phone=norm_phone).exists():
+        return {
+            "ok": False,
+            "outcome": "suppressed_dnc",
+            "created": False,
+            "lead": None,
+            "reason": "Phone number is on the Do-Not-Call suppression list.",
+        }
+
+    # 3. Active QML driver check (cold/win-back sources never cold-call active QML drivers)
+    enforce_active_skip = (
+        (clean_source not in INBOUND_SOURCES)
+        if skip_active_drivers is None
+        else bool(skip_active_drivers)
+    )
+    if enforce_active_skip and _is_active_qml_driver(phone=norm_phone, hack_license=clean_hack):
+        return {
+            "ok": False,
+            "outcome": "skipped_active_driver",
+            "created": False,
+            "lead": None,
+            "reason": "Driver is currently active in Bekman's pos_mirror.",
+        }
+
+    # 4. Atomic dedup / upsert by phone
+    with transaction.atomic():
+        if clean_event_key:
+            existing_act = (
+                CrmLeadActivity.objects.select_related("lead")
+                .filter(source_event_key=clean_event_key)
+                .first()
+            )
+            if existing_act is not None:
+                return {
+                    "ok": True,
+                    "outcome": "duplicate_event",
+                    "created": False,
+                    "lead": existing_act.lead,
+                }
+
+        existing = CrmLead.objects.select_for_update().filter(phone=norm_phone).first()
+        if existing is not None:
+            if existing.status == CrmLead.Status.DO_NOT_CALL:
+                CrmLeadSuppression.objects.get_or_create(
+                    phone=norm_phone,
+                    defaults={"reason": "Lead already marked Do Not Call"},
+                )
+                return {
+                    "ok": False,
+                    "outcome": "suppressed_dnc",
+                    "created": False,
+                    "lead": existing,
+                    "reason": "Existing lead is marked Do Not Call.",
+                }
+
+            update_fields: list[str] = ["updated_at"]
+            # Bump priority to HOT on repeat contact/submission
+            if existing.priority != CrmLead.Priority.HOT:
+                existing.priority = CrmLead.Priority.HOT
+                update_fields.append("priority")
+            if clean_name and not existing.full_name:
+                existing.full_name = clean_name
+                update_fields.append("full_name")
+            if clean_email and not existing.email:
+                existing.email = clean_email
+                update_fields.append("email")
+            if clean_hack and not existing.hack_license:
+                existing.hack_license = clean_hack
+                update_fields.append("hack_license")
+            if (
+                clean_lease_type != CrmLead.PreferredLeaseType.UNDECIDED
+                and existing.preferred_lease_type == CrmLead.PreferredLeaseType.UNDECIDED
+            ):
+                existing.preferred_lease_type = clean_lease_type
+                update_fields.append("preferred_lease_type")
+            if source_after_hours_call is not None and existing.source_after_hours_call_id is None:
+                existing.source_after_hours_call = source_after_hours_call
+                update_fields.append("source_after_hours_call")
+            if tlc_status_verified and not existing.tlc_status_verified:
+                existing.tlc_status_verified = True
+                existing.tlc_expiration_date = tlc_expiration_date
+                existing.tlc_verified_at = tlc_verified_at or timezone.now()
+                existing.tlc_license_type = (tlc_license_type or "")[:60]
+                update_fields.extend(
+                    ["tlc_status_verified", "tlc_expiration_date", "tlc_verified_at", "tlc_license_type"]
+                )
+            if existing.status in (CrmLead.Status.LOST, CrmLead.Status.ATTEMPTING):
+                existing.status = CrmLead.Status.NEW
+                update_fields.append("status")
+            if clean_notes:
+                sep = "\n---\n" if existing.notes else ""
+                existing.notes = f"{existing.notes}{sep}[{clean_source}] {clean_notes}"
+                update_fields.append("notes")
+
+            existing.save(update_fields=list(dict.fromkeys(update_fields)))
+            try:
+                CrmLeadActivity.objects.create(
+                    lead=existing,
+                    actor=actor,
+                    activity_type=CrmLeadActivity.ActivityType.NOTE,
+                    notes=f"Repeat inquiry via {clean_source}; priority bumped to HOT. {clean_notes[:300]}".strip(),
+                    source_event_key=clean_event_key,
+                )
+            except IntegrityError:
+                return {
+                    "ok": True,
+                    "outcome": "duplicate_event",
+                    "created": False,
+                    "lead": existing,
+                }
+            lead = existing
+            outcome = "updated_duplicate"
+            created = False
+        else:
+            lead = CrmLead.objects.create(
+                full_name=clean_name,
+                phone=norm_phone,
+                email=clean_email,
+                hack_license=clean_hack,
+                source=clean_source,
+                status=CrmLead.Status.NEW,
+                priority=clean_priority,
+                preferred_lease_type=clean_lease_type,
+                tlc_status_verified=bool(tlc_status_verified),
+                tlc_expiration_date=tlc_expiration_date,
+                tlc_verified_at=tlc_verified_at if tlc_status_verified else None,
+                tlc_license_type=(tlc_license_type or "")[:60],
+                assigned_to=assigned_to,
+                source_after_hours_call=source_after_hours_call,
+                referred_by_driver_id=(referred_by_driver_id or "")[:40],
+                notes=clean_notes,
+            )
+            CrmLeadActivity.objects.create(
+                lead=lead,
+                actor=actor,
+                activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+                notes=f"Lead ingested via {lead.get_source_display()} (priority {lead.priority}).",
+                source_event_key=clean_event_key,
+            )
+            outcome = "created"
+            created = True
+
+    invalidate_crm_cache()
+    return {"ok": True, "outcome": outcome, "created": created, "lead": lead}
+
+
+# ============================================================================
+# Live NYC Open Data TLC Verification (jb3k-j3gp)
+# ============================================================================
+
+
+def query_socrata_tlc_batch(
+    hacks: list[str],
+    *,
+    timeout: int = 10,
+) -> tuple[dict[str, dict], str | None]:
+    """
+    Cross-match a batch of normalized hack numbers against NYC Open Data jb3k-j3gp
+    using `$where=license_number in(...)`. Never downloads full dataset into RAM.
+    """
+    clean_hacks = sorted({normalize_crm_hack(h) for h in hacks if normalize_crm_hack(h)})
+    if not clean_hacks:
+        return {}, None
+
+    cfg = CrmSettings.get_solo()
+    headers = {"Accept": "application/json"}
+    if cfg.tlc_api_app_token:
+        headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
+
+    in_clause = ",".join(f"'{hk}'" for hk in clean_hacks)
+    try:
+        resp = requests.get(
+            NYC_TLC_API_URL,
+            params={
+                "$select": "license_number,name,type,expiration_date,last_date_updated,last_updated_date",
+                "$where": f"license_number in ({in_clause})",
+                "$limit": max(500, len(clean_hacks) * 2),
+            },
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return {}, f"NYC Open Data TLC API returned HTTP {resp.status_code}"
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return {}, "Unexpected JSON response from NYC Open Data TLC API"
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"TLC API request failed: {exc}"
+
+    today = eastern_today()
+    found_map: dict[str, dict] = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        hk = normalize_crm_hack(row.get("license_number"))
+        if not hk:
+            continue
+        raw_name = str(row.get("name") or "").strip()
+        if "," in raw_name:
+            parts = [p.strip() for p in raw_name.split(",") if p.strip()]
+            tlc_name = f"{parts[1]} {parts[0]}".strip() if len(parts) >= 2 else raw_name
+        else:
+            tlc_name = raw_name
+        exp_date = _parse_iso_date_prefix(row.get("expiration_date"))
+        upd_date = _parse_iso_date_prefix(
+            row.get("last_date_updated") or row.get("last_updated_date")
+        )
+        lic_type = str(row.get("type") or "").strip()[:60]
+        is_active = bool(exp_date is None or exp_date >= today)
+        parsed = {
+            "found": True,
+            "active": is_active,
+            "tlc_name": tlc_name,
+            "expiration_date": exp_date.isoformat() if exp_date else None,
+            "expiration_date_obj": exp_date,
+            "last_updated": upd_date.isoformat() if upd_date else None,
+            "license_type": lic_type,
+            "error": None,
+        }
+        prev = found_map.get(hk)
+        if prev is None or (parsed["active"] and not prev["active"]):
+            found_map[hk] = parsed
+
+    return found_map, None
+
+
+def verify_lead_tlc_live(lead: CrmLead, *, actor=None, hack_override: str = "") -> dict:
+    """
+    1-click POST TLC verification for a single lead against Socrata jb3k-j3gp (5s timeout).
+    Never called on GET. Persists CrmLead + CrmTlcStatus + CrmLeadActivity(TLC_CHECK).
+    """
+    hk = normalize_crm_hack(hack_override or lead.hack_license)
+    if not hk:
+        return {"ok": False, "error": "Enter a TLC Hack License number before verifying."}
+
+    if hack_override and hk != lead.hack_license:
+        lead.hack_license = hk
+        lead.save(update_fields=["hack_license", "updated_at"])
+
+    found_map, api_err = query_socrata_tlc_batch([hk], timeout=5)
+    if api_err:
+        return {"ok": False, "error": api_err}
+
+    now = timezone.now()
+    rec = found_map.get(hk)
+    if rec and rec["active"]:
+        lead.tlc_status_verified = True
+        lead.tlc_expiration_date = rec["expiration_date_obj"]
+        lead.tlc_verified_at = now
+        lead.tlc_license_type = rec["license_type"] or "MEDALLION DRIVER"
+        if not lead.full_name and rec["tlc_name"]:
+            lead.full_name = rec["tlc_name"]
+        lead.save(
+            update_fields=[
+                "full_name",
+                "tlc_status_verified",
+                "tlc_expiration_date",
+                "tlc_verified_at",
+                "tlc_license_type",
+                "updated_at",
+            ]
+        )
+        _persist_tlc_result(hk, rec, now=now)
+        CrmLeadActivity.objects.create(
+            lead=lead,
+            actor=actor,
+            activity_type=CrmLeadActivity.ActivityType.TLC_CHECK,
+            notes=(
+                f"TLC Verified ACTIVE for hack {hk} "
+                f"(Exp: {rec['expiration_date'] or 'N/A'}, Type: {lead.tlc_license_type})."
+            ),
+        )
+        invalidate_crm_cache()
+        return {
+            "ok": True,
+            "active": True,
+            "found": True,
+            "expiration_date": rec["expiration_date"],
+            "license_type": lead.tlc_license_type,
+            "tlc_name": rec["tlc_name"],
+        }
+
+    # Expired or not found
+    lead.tlc_status_verified = False
+    lead.tlc_expiration_date = rec["expiration_date_obj"] if rec else None
+    lead.tlc_verified_at = now
+    lead.tlc_license_type = (rec["license_type"] if rec else "")
+    lead.save(
+        update_fields=[
+            "tlc_status_verified",
+            "tlc_expiration_date",
+            "tlc_verified_at",
+            "tlc_license_type",
+            "updated_at",
+        ]
+    )
+    persist_payload = rec or {
+        "found": False,
+        "active": False,
+        "tlc_name": "",
+        "expiration_date": None,
+        "last_updated": None,
+        "error": None,
+    }
+    _persist_tlc_result(hk, persist_payload, now=now)
+    status_lbl = "EXPIRED" if rec else "NOT FOUND"
+    CrmLeadActivity.objects.create(
+        lead=lead,
+        actor=actor,
+        activity_type=CrmLeadActivity.ActivityType.TLC_CHECK,
+        notes=f"TLC Check {status_lbl} for hack {hk}.",
+    )
+    invalidate_crm_cache()
+    return {
+        "ok": True,
+        "active": False,
+        "found": bool(rec),
+        "expiration_date": rec["expiration_date"] if rec else None,
+        "license_type": lead.tlc_license_type,
+        "tlc_name": rec["tlc_name"] if rec else "",
+    }
+
+
+# ============================================================================
+# Setter Dispositions, Booking & Appointment Outcomes
+# ============================================================================
+
+
+def record_lead_disposition(
+    lead: CrmLead,
+    *,
+    actor,
+    outcome: str,
+    notes: str = "",
+    callback_at: datetime | None = None,
+    hack_license: str | None = None,
+    preferred_lease_type: str | None = None,
+    full_name: str | None = None,
+) -> CrmLead:
+    """Apply a setter call disposition, update follow-up schedule & suppression, and log activity."""
+    clean_outcome = (outcome or "").strip().upper()
+    valid_outcomes = {c[0] for c in CrmLeadActivity.Outcome.choices}
+    if clean_outcome not in valid_outcomes:
+        raise ValueError(f"Invalid disposition outcome: {outcome}")
+
+    now = timezone.now()
+    with transaction.atomic():
+        locked = CrmLead.objects.select_for_update().get(pk=lead.pk)
+        if full_name is not None and full_name.strip():
+            locked.full_name = full_name.strip()[:150]
+        if hack_license is not None and hack_license.strip():
+            locked.hack_license = normalize_crm_hack(hack_license)
+        if preferred_lease_type and preferred_lease_type in {
+            c[0] for c in CrmLead.PreferredLeaseType.choices
+        }:
+            locked.preferred_lease_type = preferred_lease_type
+
+        locked.attempt_count = int(locked.attempt_count or 0) + 1
+        locked.last_attempt_at = now
+
+        if clean_outcome == CrmLeadActivity.Outcome.NO_ANSWER:
+            locked.status = CrmLead.Status.ATTEMPTING
+            locked.next_follow_up_at = now + timedelta(hours=24)
+        elif clean_outcome in (CrmLeadActivity.Outcome.VOICEMAIL, CrmLeadActivity.Outcome.BUSY):
+            locked.status = CrmLead.Status.ATTEMPTING
+            locked.next_follow_up_at = callback_at or (now + timedelta(hours=24))
+        elif clean_outcome == CrmLeadActivity.Outcome.CALLBACK_REQUESTED:
+            locked.status = CrmLead.Status.CONTACTED
+            locked.priority = CrmLead.Priority.WARM if locked.priority == CrmLead.Priority.STANDARD else locked.priority
+            locked.next_follow_up_at = callback_at or (now + timedelta(hours=4))
+        elif clean_outcome == CrmLeadActivity.Outcome.QUALIFIED:
+            locked.status = CrmLead.Status.QUALIFIED
+            locked.next_follow_up_at = callback_at
+        elif clean_outcome in (
+            CrmLeadActivity.Outcome.NOT_INTERESTED,
+            CrmLeadActivity.Outcome.WRONG_NUMBER,
+        ):
+            locked.status = CrmLead.Status.LOST
+            locked.next_follow_up_at = None
+        elif clean_outcome == CrmLeadActivity.Outcome.DNC:
+            locked.status = CrmLead.Status.DO_NOT_CALL
+            locked.next_follow_up_at = None
+            CrmLeadSuppression.objects.get_or_create(
+                phone=locked.phone,
+                defaults={
+                    "reason": (notes or "Marked DNC by setter")[:255],
+                    "added_by": actor,
+                },
+            )
+
+        if notes:
+            sep = "\n" if locked.notes else ""
+            locked.notes = f"{locked.notes}{sep}{notes.strip()}"
+
+        locked.save()
+        CrmLeadActivity.objects.create(
+            lead=locked,
+            actor=actor,
+            activity_type=CrmLeadActivity.ActivityType.CALL,
+            outcome=clean_outcome,
+            notes=(notes or "").strip(),
+        )
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id=f"lead:{locked.pk}",
+            action=f"LEAD_DISPOSITION_{clean_outcome}",
+            diff_json={
+                "status": locked.status,
+                "attempt_count": locked.attempt_count,
+                "next_follow_up_at": locked.next_follow_up_at.isoformat() if locked.next_follow_up_at else None,
+            },
+        )
+
+    invalidate_crm_cache()
+    return locked
+
+
+def book_lead_appointment(
+    lead: CrmLead,
+    *,
+    actor,
+    sales_rep,
+    scheduled_at: datetime,
+    hack_license: str = "",
+    preferred_lease_type: str = "",
+    full_name: str = "",
+    duration_minutes: int = 30,
+    location: str = DEFAULT_QML_OFFICE_LOCATION,
+    notes: str = "",
+) -> tuple[CrmAppointment, dict]:
+    """
+    Gate and book an in-office QML leasing appointment:
+      - Requires valid hack_license and preferred_lease_type != UNDECIDED.
+      - Hard-blocks drivers on insurance.NotApprovedDriver (ACTIVE_BLOCK).
+      - Requires active sales_rep flagged as is_leasing_sales_rep=True.
+      - Commits appointment + lead status + BOOKING activity atomically, then triggers
+        post-commit Gmail API .ics email + 1-segment GSM-7 confirmation SMS.
+    """
+    eff_hack = normalize_crm_hack(hack_license or lead.hack_license)
+    if not eff_hack:
+        raise ValueError("A valid TLC Hack License is required before booking an appointment.")
+
+    eff_lease = (preferred_lease_type or lead.preferred_lease_type or "").strip().upper()
+    valid_lease_types = {
+        c[0] for c in CrmLead.PreferredLeaseType.choices
+        if c[0] != CrmLead.PreferredLeaseType.UNDECIDED
+    }
+    if eff_lease not in valid_lease_types:
+        raise ValueError("Select a Preferred Lease Type (Shift, Weekly, LTO, or WAV) before booking.")
+
+    not_approved = get_not_approved_driver_alert(eff_hack)
+    if not_approved:
+        reason = not_approved.get("reason") or "Carrier Declined"
+        raise ValueError(
+            f"Insurance Declined ({reason}) — escalate to Sales Manager before booking."
+        )
+
+    if sales_rep is None or not sales_rep.is_active:
+        raise ValueError("Select an active Leasing Sales Rep.")
+    rep_profile = SalesRepCalendarProfile.objects.filter(
+        user_id=sales_rep.pk,
+        is_leasing_sales_rep=True,
+    ).first()
+    if rep_profile is None:
+        raise ValueError("Selected user is not enabled as a Leasing Sales Rep.")
+
+    if scheduled_at is None:
+        raise ValueError("Appointment date and time (ET) are required.")
+    if timezone.is_naive(scheduled_at):
+        scheduled_at = timezone.make_aware(scheduled_at, EASTERN_TZ)
+
+    with transaction.atomic():
+        locked = CrmLead.objects.select_for_update().get(pk=lead.pk)
+        if locked.status == CrmLead.Status.DO_NOT_CALL:
+            raise ValueError("Cannot book an appointment for a Do-Not-Call lead.")
+        if CrmLeadSuppression.objects.filter(phone=locked.phone).exists():
+            raise ValueError("Cannot book an appointment for a suppressed DNC phone number.")
+
+        if full_name.strip():
+            locked.full_name = full_name.strip()[:150]
+        locked.hack_license = eff_hack
+        locked.preferred_lease_type = eff_lease
+        locked.status = CrmLead.Status.APPOINTMENT_BOOKED
+        locked.next_follow_up_at = None
+        locked.attempt_count = int(locked.attempt_count or 0) + 1
+        locked.last_attempt_at = timezone.now()
+        locked.save()
+
+        appt = CrmAppointment.objects.create(
+            lead=locked,
+            sales_rep=sales_rep,
+            booked_by=actor,
+            scheduled_at=scheduled_at,
+            duration_minutes=max(15, min(int(duration_minutes or 30), 180)),
+            location=(location or DEFAULT_QML_OFFICE_LOCATION).strip()[:255],
+            status=CrmAppointment.Status.BOOKED,
+            sales_outcome_notes=(notes or "").strip(),
+        )
+        CrmLeadActivity.objects.create(
+            lead=locked,
+            actor=actor,
+            activity_type=CrmLeadActivity.ActivityType.BOOKING,
+            outcome=CrmLeadActivity.Outcome.BOOKED,
+            notes=f"Booked appt #{appt.pk} with {sales_rep.username} for {scheduled_at.astimezone(EASTERN_TZ).strftime('%Y-%m-%d %I:%M %p ET')}. {(notes or '').strip()}".strip(),
+        )
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id=f"appt:{appt.pk}",
+            action="CRM_APPOINTMENT_BOOKED",
+            diff_json={
+                "lead_id": locked.pk,
+                "sales_rep": sales_rep.username,
+                "scheduled_at": scheduled_at.isoformat(),
+                "hack_license": eff_hack,
+                "preferred_lease_type": eff_lease,
+            },
+        )
+
+    invalidate_crm_cache()
+    notif_result = dispatch_booking_notifications(appt, actor=actor)
+    appt.refresh_from_db()
+    return appt, notif_result
+
+
+def promote_lead_to_crm_contact(lead: CrmLead, *, actor=None) -> CrmContact:
+    """Promote a WON leasing lead into CrmContact (idempotent by normalized hack_license)."""
+    hk = normalize_crm_hack(lead.hack_license)
+    if not hk:
+        raise ValueError("Lead must have a TLC Hack License to promote to CrmContact.")
+
+    parts = (lead.full_name or "").strip().split(None, 1)
+    first_name = parts[0][:80] if parts else ""
+    last_name = parts[1][:80] if len(parts) > 1 else ""
+
+    contact, created = CrmContact.objects.get_or_create(
+        hack_license=hk,
+        defaults={
+            "first_name": first_name,
+            "last_name": last_name,
+            "phone": lead.phone_display,
+            "email": lead.email,
+            "lead_source": lead.get_source_display()[:80],
+            "contact_owner": (actor.username if actor else "")[:120],
+            "tlc_expiration_date": lead.tlc_expiration_date,
+            "tlc_last_checked_at": lead.tlc_verified_at,
+            "notes": lead.notes,
+        },
+    )
+    if not created:
+        changed = False
+        if not contact.first_name and first_name:
+            contact.first_name = first_name
+            changed = True
+        if not contact.last_name and last_name:
+            contact.last_name = last_name
+            changed = True
+        if not contact.phone and lead.phone:
+            contact.phone = lead.phone_display
+            changed = True
+        if not contact.email and lead.email:
+            contact.email = lead.email
+            changed = True
+        if not contact.tlc_expiration_date and lead.tlc_expiration_date:
+            contact.tlc_expiration_date = lead.tlc_expiration_date
+            changed = True
+        if changed:
+            contact.save()
+
+    if lead.converted_contact_id != contact.pk:
+        lead.converted_contact = contact
+        lead.save(update_fields=["converted_contact", "updated_at"])
+    return contact
+
+
+def update_appointment_outcome(
+    appt: CrmAppointment,
+    *,
+    actor,
+    action: str,
+    outcome_notes: str = "",
+) -> CrmAppointment:
+    """
+    Update appointment lifecycle from Appointments Board:
+    CONFIRM, SHOWED, NO_SHOW, WON (marks Showed + Lead WON + promotes to CrmContact), CANCELLED.
+    """
+    clean_action = (action or "").strip().upper()
+    with transaction.atomic():
+        locked_appt = (
+            CrmAppointment.objects.select_for_update()
+            .select_related("lead")
+            .get(pk=appt.pk)
+        )
+        lead = locked_appt.lead
+
+        if outcome_notes.strip():
+            sep = "\n" if locked_appt.sales_outcome_notes else ""
+            locked_appt.sales_outcome_notes = f"{locked_appt.sales_outcome_notes}{sep}{outcome_notes.strip()}"
+
+        if clean_action == "CONFIRMED":
+            locked_appt.status = CrmAppointment.Status.CONFIRMED
+        elif clean_action == "SHOWED":
+            locked_appt.status = CrmAppointment.Status.SHOWED
+            if lead.status != CrmLead.Status.WON:
+                lead.status = CrmLead.Status.SHOWED
+                lead.save(update_fields=["status", "updated_at"])
+        elif clean_action == "NO_SHOW":
+            locked_appt.status = CrmAppointment.Status.NO_SHOW
+            if lead.status == CrmLead.Status.APPOINTMENT_BOOKED:
+                lead.status = CrmLead.Status.ATTEMPTING
+                lead.next_follow_up_at = timezone.now() + timedelta(hours=24)
+                lead.save(update_fields=["status", "next_follow_up_at", "updated_at"])
+        elif clean_action == "WON":
+            locked_appt.status = CrmAppointment.Status.SHOWED
+            lead.status = CrmLead.Status.WON
+            lead.save(update_fields=["status", "updated_at"])
+            promote_lead_to_crm_contact(lead, actor=actor)
+        elif clean_action == "CANCELLED":
+            locked_appt.status = CrmAppointment.Status.CANCELLED
+        else:
+            raise ValueError(f"Unsupported appointment action: {action}")
+
+        locked_appt.save()
+        CrmLeadActivity.objects.create(
+            lead=lead,
+            actor=actor,
+            activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+            notes=f"Appointment #{locked_appt.pk} marked {clean_action}. {outcome_notes.strip()}".strip(),
+        )
+        AuditLog.objects.create(
+            actor=actor,
+            module="crm",
+            record_id=f"appt:{locked_appt.pk}",
+            action=f"CRM_APPOINTMENT_{clean_action}",
+            diff_json={
+                "appointment_status": locked_appt.status,
+                "lead_status": lead.status,
+                "converted_contact_id": lead.converted_contact_id,
+            },
+        )
+
+    invalidate_crm_cache()
+    return locked_appt
+
+
+# ============================================================================
+# Dormant pos_mirror Win-Back Candidate Discovery
+# ============================================================================
+
+
+def seed_qml_winback_leads(
+    *,
+    days_inactive: int = 60,
+    limit: int = 200,
+    batch_size: int = 200,
+    assign_to=None,
+    dry_run: bool = False,
+    exclude_negative_balance: bool | None = None,
+    max_debt_threshold: Decimal | None = None,
+) -> dict:
+    """
+    Identify dormant former Bekman's drivers (no active lease card, inactive >= days_inactive,
+    not DNC, not NotApprovedDriver, not alert-flagged), verify active TLC license in batches
+    against NYC Open Data jb3k-j3gp (zero full-file RAM load), and seed CrmLead rows.
+    """
+    cfg = CrmSettings.get_solo()
+    eff_exclude_debt = (
+        cfg.winback_exclude_negative_balance
+        if exclude_negative_balance is None
+        else bool(exclude_negative_balance)
+    )
+    eff_max_debt = (
+        Decimal(str(cfg.winback_max_debt_threshold or 0))
+        if max_debt_threshold is None
+        else Decimal(str(max_debt_threshold))
+    )
+
+    cutoff_date = eastern_today() - timedelta(days=max(1, int(days_inactive)))
+    cutoff_dt = datetime(cutoff_date.year, cutoff_date.month, cutoff_date.day, tzinfo=EASTERN_TZ)
+
+    # 1. Gather exclusions from pos_mirror & ops
+    def _fetch_mirror_sets():
+        active_lc_hacks = {
+            normalize_crm_hack(h)
+            for h in PosDriverLeaseCard.objects.filter(status_id__in=[0, 1])
+            .exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .values_list("hack_license", flat=True)
+            if normalize_crm_hack(h)
+        }
+        recent_receipt_hacks = {
+            normalize_crm_hack(h)
+            for h in PosReceiptSummary.objects.filter(receipt_date__gte=cutoff_date)
+            .exclude(hack_license="")
+            .values_list("hack_license", flat=True)
+            .distinct()
+            if normalize_crm_hack(h)
+        }
+        active_drv_hacks = {
+            normalize_crm_hack(h)
+            for h in PosDriver.objects.filter(status_id__in=[0, 1])
+            .exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .values_list("hack_license", flat=True)
+            if normalize_crm_hack(h)
+        }
+        dormant_rows = list(
+            PosDriver.objects.exclude(status_id__in=[0, 1])
+            .exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .order_by("-driver_id")
+            .values_list(
+                "driver_id",
+                "first_name",
+                "last_name",
+                "nickname",
+                "cell_phone",
+                "home_phone",
+                "email",
+                "hack_license",
+                "date_hire",
+                "balance",
+                "alert",
+                "pause",
+            )
+        )
+        return active_lc_hacks, recent_receipt_hacks, active_drv_hacks, dormant_rows
+
+    active_lc_hacks, recent_receipt_hacks, active_drv_hacks, dormant_rows = _safe_mirror_fetch(
+        _fetch_mirror_sets, (set(), set(), set(), [])
+    )
+
+    blocked_hacks = {
+        normalize_crm_hack(h)
+        for h in NotApprovedDriver.objects.filter(
+            disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK
+        ).values_list("driver_hack", flat=True)
+        if normalize_crm_hack(h)
+    }
+    suppressed_phones = set(CrmLeadSuppression.objects.values_list("phone", flat=True))
+    existing_lead_phones = set(CrmLead.objects.values_list("phone", flat=True))
+
+    candidates_by_hack: dict[str, dict] = {}
+    seen_phones: set[str] = set()
+    skipped_counts = {
+        "active_driver": 0,
+        "recent_activity": 0,
+        "invalid_phone": 0,
+        "alert_or_debt": 0,
+        "insurance_declined": 0,
+        "dnc_or_existing": 0,
+    }
+
+    for (
+        drv_id,
+        fn,
+        ln,
+        nick,
+        cell,
+        home,
+        email,
+        raw_hk,
+        date_hire,
+        balance,
+        alert_flag,
+        pause_flag,
+    ) in dormant_rows:
+        hk = normalize_crm_hack(raw_hk)
+        if not hk or hk in candidates_by_hack:
+            continue
+        if hk in active_lc_hacks or hk in active_drv_hacks:
+            skipped_counts["active_driver"] += 1
+            continue
+        if hk in recent_receipt_hacks:
+            skipped_counts["recent_activity"] += 1
+            continue
+        if date_hire is not None:
+            hire_date = date_hire.date() if isinstance(date_hire, datetime) else date_hire
+            if hire_date >= cutoff_date:
+                skipped_counts["recent_activity"] += 1
+                continue
+        if hk in blocked_hacks:
+            skipped_counts["insurance_declined"] += 1
+            continue
+        if alert_flag:
+            skipped_counts["alert_or_debt"] += 1
+            continue
+        if eff_exclude_debt and balance is not None and Decimal(str(balance)) < -abs(eff_max_debt):
+            skipped_counts["alert_or_debt"] += 1
+            continue
+
+        norm_phone = normalize_lead_phone(cell) or normalize_lead_phone(home)
+        if not norm_phone:
+            skipped_counts["invalid_phone"] += 1
+            continue
+        if norm_phone in suppressed_phones or norm_phone in existing_lead_phones or norm_phone in seen_phones:
+            skipped_counts["dnc_or_existing"] += 1
+            continue
+
+        full_name = " ".join(p for p in ((fn or "").strip(), (ln or "").strip()) if p).strip() or (nick or "").strip()
+        seen_phones.add(norm_phone)
+        candidates_by_hack[hk] = {
+            "driver_id": drv_id,
+            "full_name": full_name,
+            "phone": norm_phone,
+            "email": (email or "").strip()[:150],
+            "hack_license": hk,
+        }
+
+    candidate_hacks = list(candidates_by_hack.keys())
+    eff_batch_size = max(1, min(int(batch_size or 200), 500))
+    eff_limit = max(1, int(limit or 200))
+
+    verified_candidates: list[tuple[dict, dict]] = []
+    tlc_inactive_count = 0
+    api_errors: list[str] = []
+    now = timezone.now()
+
+    for start in range(0, len(candidate_hacks), eff_batch_size):
+        if len(verified_candidates) >= eff_limit:
+            break
+        chunk = candidate_hacks[start : start + eff_batch_size]
+        found_map, api_err = query_socrata_tlc_batch(chunk, timeout=10)
+        if api_err:
+            api_errors.append(api_err)
+            break
+        for hk in chunk:
+            rec = found_map.get(hk)
+            if rec and rec["active"]:
+                verified_candidates.append((candidates_by_hack[hk], rec))
+                if len(verified_candidates) >= eff_limit:
+                    break
+            else:
+                tlc_inactive_count += 1
+
+    created_count = 0
+    if not dry_run:
+        for cand, rec in verified_candidates:
+            res = ingest_lead(
+                phone=cand["phone"],
+                full_name=cand["full_name"] or rec.get("tlc_name") or "",
+                email=cand["email"],
+                hack_license=cand["hack_license"],
+                source=CrmLead.Source.WINBACK_POS,
+                priority=CrmLead.Priority.STANDARD,
+                assigned_to=assign_to,
+                tlc_status_verified=True,
+                tlc_expiration_date=rec["expiration_date_obj"],
+                tlc_verified_at=now,
+                tlc_license_type=rec.get("license_type") or "MEDALLION DRIVER",
+                skip_active_drivers=True,
+                notes=f"Seeded from Bekman's dormant driver #{cand['driver_id']}.",
+            )
+            if res.get("created"):
+                created_count += 1
+                _persist_tlc_result(cand["hack_license"], rec, now=now)
+
+    return {
+        "dry_run": dry_run,
+        "dormant_scanned": len(dormant_rows),
+        "candidates_checked_tlc": min(len(candidate_hacks), len(verified_candidates) + tlc_inactive_count),
+        "tlc_verified_eligible": len(verified_candidates),
+        "tlc_inactive_skipped": tlc_inactive_count,
+        "created": created_count if not dry_run else 0,
+        "would_create": len(verified_candidates) if dry_run else created_count,
+        "skipped": skipped_counts,
+        "errors": api_errors,
+    }
+
+
+# ============================================================================
+# Conversion Funnel KPIs (2 Lightweight Aggregate SQL Queries)
+# ============================================================================
+
+
+def compute_lead_funnel_metrics() -> dict:
+    """
+    Compute Dials -> Contacts -> Booked -> Showed -> Won funnel overall,
+    by Setter, and by Source in 1 single grouped SQL query.
+    """
+    contacted_statuses = [
+        CrmLead.Status.CONTACTED,
+        CrmLead.Status.QUALIFIED,
+        CrmLead.Status.APPOINTMENT_BOOKED,
+        CrmLead.Status.SHOWED,
+        CrmLead.Status.WON,
+    ]
+    booked_statuses = [
+        CrmLead.Status.APPOINTMENT_BOOKED,
+        CrmLead.Status.SHOWED,
+        CrmLead.Status.WON,
+    ]
+    showed_statuses = [
+        CrmLead.Status.SHOWED,
+        CrmLead.Status.WON,
+    ]
+
+    grouped = list(
+        CrmLead.objects.values("assigned_to__username", "source").annotate(
+            total=Count("id"),
+            dialed=Count("id", filter=Q(attempt_count__gt=0)),
+            contacted=Count("id", filter=Q(status__in=contacted_statuses)),
+            booked=Count("id", filter=Q(status__in=booked_statuses)),
+            showed=Count("id", filter=Q(status__in=showed_statuses)),
+            won=Count("id", filter=Q(status=CrmLead.Status.WON)),
+            dnc=Count("id", filter=Q(status=CrmLead.Status.DO_NOT_CALL)),
+        )
+    )
+
+    metric_keys = ("total", "dialed", "contacted", "booked", "showed", "won", "dnc")
+    overall = {k: 0 for k in metric_keys}
+    setter_buckets: dict[str, dict] = {}
+    source_buckets: dict[str, dict] = {}
+    source_labels = dict(CrmLead.Source.choices)
+
+    for row in grouped:
+        setter_lbl = row["assigned_to__username"] or "Unassigned"
+        src_key = row["source"]
+        sb = setter_buckets.setdefault(
+            setter_lbl, {"setter_label": setter_lbl, **{k: 0 for k in metric_keys}}
+        )
+        src_b = source_buckets.setdefault(
+            src_key,
+            {
+                "source": src_key,
+                "source_label": source_labels.get(src_key, src_key),
+                **{k: 0 for k in metric_keys},
+            },
+        )
+        for k in metric_keys:
+            val = int(row[k] or 0)
+            overall[k] += val
+            sb[k] += val
+            src_b[k] += val
+
+    by_setter = sorted(
+        setter_buckets.values(),
+        key=lambda r: (-r["booked"], -r["dialed"], r["setter_label"]),
+    )
+    by_source = sorted(
+        source_buckets.values(),
+        key=lambda r: (-r["total"], r["source_label"]),
+    )
+
+    return {
+        "overall": overall,
+        "by_setter": by_setter,
+        "by_source": by_source,
+    }
+
+
+def get_ordered_setter_queue_queryset(user, *, is_crm_manager: bool = False, setter_id: int | None = None):
+    """
+    Return the prioritized Setter Power Queue queryset:
+      1. HOT inbound first
+      2. Due callbacks (next_follow_up_at <= now)
+      3. NEW win-backs / standard leads
+      4. Remaining open leads (excluding WON, LOST, DO_NOT_CALL)
+    Strictly scoped to `assigned_to=user` for non-CRM-manager Setter accounts.
+    """
+    now = timezone.now()
+    qs = CrmLead.objects.select_related("assigned_to", "source_after_hours_call").exclude(
+        status__in=[
+            CrmLead.Status.WON,
+            CrmLead.Status.LOST,
+            CrmLead.Status.DO_NOT_CALL,
+            CrmLead.Status.APPOINTMENT_BOOKED,
+            CrmLead.Status.SHOWED,
+        ]
+    )
+    if not is_crm_manager:
+        qs = qs.filter(assigned_to=user)
+    elif setter_id:
+        qs = qs.filter(assigned_to_id=setter_id)
+
+    return qs.annotate(
+        queue_rank=Case(
+            When(priority=CrmLead.Priority.HOT, then=Value(1)),
+            When(next_follow_up_at__isnull=False, next_follow_up_at__lte=now, then=Value(2)),
+            When(status=CrmLead.Status.NEW, then=Value(3)),
+            default=Value(4),
+            output_field=IntegerField(),
+        )
+    ).order_by("queue_rank", "next_follow_up_at", "-created_at", "id")

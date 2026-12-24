@@ -1,0 +1,228 @@
+{% extends "base.html" %}
+
+{% block title %}Leasing Lead Power Queue &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-3">
+    <!-- Compact Header -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">QML Leasing &mdash; Setter Power Queue</h1>
+            <p class="text-xs text-slate-500">
+                Prioritized order: <strong class="text-red-700">HOT Inbound</strong> &rarr; <strong class="text-amber-700">Due Callbacks</strong> &rarr; <strong>NEW Win-Backs</strong>. Showing {{ leads|length }} of {{ pg.total_count }} due lead(s).
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            {% if is_crm_manager %}
+                <form method="get" class="flex items-center gap-1.5">
+                    <select name="setter" onchange="this.form.submit()" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+                        <option value="">All Setters</option>
+                        {% for u in setter_options %}
+                            <option value="{{ u.pk }}" {% if selected_setter == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+                        {% endfor %}
+                    </select>
+                </form>
+                <a href="{% url 'crm:lead_list' %}" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                    All Leads
+                </a>
+                <a href="{% url 'crm:appointments_board' %}" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                    Appointments
+                </a>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if not sales_reps %}
+    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+        No Leasing Sales Reps are enabled yet. Ask an Admin to enable at least one rep in Calendar Settings before booking appointments.
+    </div>
+    {% endif %}
+
+    <!-- Prioritized Queue Cards -->
+    <div class="space-y-3">
+        {% for lead in leads %}
+        <div class="bg-white rounded-xl border {% if lead.priority == 'HOT' %}border-red-300 ring-1 ring-red-100{% else %}border-slate-200{% endif %} shadow-sm p-4 space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="space-y-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                        {% if lead.priority == 'HOT' %}
+                            <span class="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold uppercase tracking-wider">HOT</span>
+                        {% elif lead.priority == 'WARM' %}
+                            <span class="px-2 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold uppercase tracking-wider">WARM</span>
+                        {% else %}
+                            <span class="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold uppercase tracking-wider">STANDARD</span>
+                        {% endif %}
+                        <span class="text-base font-bold text-slate-900">{{ lead.full_name|default:"(Unnamed Driver)" }}</span>
+                        <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-semibold">{{ lead.get_source_display }}</span>
+                        <span class="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[11px] font-semibold">{{ lead.get_status_display }}</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+                        <span class="font-mono text-sm font-bold text-slate-900">{{ lead.phone_display }}</span>
+                        <span>Hack #: <strong class="font-mono text-slate-900">{{ lead.hack_license|default:"Missing" }}</strong></span>
+                        <span>Lease Pref: <strong>{{ lead.get_preferred_lease_type_display }}</strong></span>
+                        <span>Attempts: <strong class="font-mono">{{ lead.attempt_count }}</strong></span>
+                        {% if lead.tlc_status_verified %}
+                            <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                                TLC Active{% if lead.tlc_expiration_date %} (Exp {{ lead.tlc_expiration_date|date:"m/d/Y" }}){% endif %}
+                            </span>
+                        {% else %}
+                            <span class="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                                TLC Unverified
+                            </span>
+                        {% endif %}
+                    </div>
+                    {% if lead.notes %}
+                    <p class="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 mt-1 whitespace-pre-line">{{ lead.notes }}</p>
+                    {% endif %}
+                </div>
+
+                {% if can_edit %}
+                <!-- 1-Click Verify TLC (POST only, 5s timeout) -->
+                <form method="post" action="{% url 'crm:lead_queue_verify_tlc' lead.pk %}" class="flex items-center gap-1.5">
+                    {% csrf_token %}
+                    <input type="text" name="hack_license" value="{{ lead.hack_license }}" placeholder="TLC Hack #"
+                           class="w-32 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono">
+                    <button type="submit"
+                            class="px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-50 text-blue-800 text-xs font-semibold hover:bg-blue-100 whitespace-nowrap">
+                        Verify TLC
+                    </button>
+                </form>
+                {% endif %}
+            </div>
+
+            {% if can_edit %}
+            <!-- 1-Click Dispositions & Book Appointment -->
+            <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
+                        {% csrf_token %}
+                        <input type="hidden" name="outcome" value="NO_ANSWER">
+                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100">
+                            No Answer (+24h)
+                        </button>
+                    </form>
+                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
+                        {% csrf_token %}
+                        <input type="hidden" name="outcome" value="VOICEMAIL">
+                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100">
+                            Voicemail
+                        </button>
+                    </form>
+                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline-flex items-center gap-1">
+                        {% csrf_token %}
+                        <input type="hidden" name="outcome" value="CALLBACK_REQUESTED">
+                        <input type="datetime-local" name="callback_at" aria-label="Callback Date/Time ET"
+                               class="rounded-lg border border-slate-300 px-2 py-1 text-xs">
+                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100">
+                            Callback
+                        </button>
+                    </form>
+                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline">
+                        {% csrf_token %}
+                        <input type="hidden" name="outcome" value="NOT_INTERESTED">
+                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-100">
+                            Not Interested
+                        </button>
+                    </form>
+                    <form method="post" action="{% url 'crm:lead_queue_disposition' lead.pk %}" class="inline"
+                          onsubmit="return confirm('Mark this number Do Not Call and add to global DNC suppression?');">
+                        {% csrf_token %}
+                        <input type="hidden" name="outcome" value="DNC">
+                        <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100">
+                            DNC
+                        </button>
+                    </form>
+                </div>
+
+                <!-- Book Appointment Toggle Button -->
+                <button type="button"
+                        onclick="document.getElementById('book-modal-{{ lead.pk }}').classList.toggle('hidden')"
+                        class="px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
+                    + Book Appointment
+                </button>
+            </div>
+
+            <!-- Book Appointment Form Panel (Gated on hack_license + preferred_lease_type + sales_rep + ET slot) -->
+            <div id="book-modal-{{ lead.pk }}" class="hidden mt-2 p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200">
+                <div class="text-xs font-bold text-emerald-900 mb-2">Book In-Office QML Leasing Appointment (ET)</div>
+                <form method="post" action="{% url 'crm:lead_queue_book' lead.pk %}" class="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                    {% csrf_token %}
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Driver Full Name</label>
+                        <input type="text" name="full_name" value="{{ lead.full_name }}" placeholder="Driver name"
+                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">TLC Hack License *</label>
+                        <input type="text" name="hack_license" value="{{ lead.hack_license }}" required placeholder="e.g. 5410001"
+                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono bg-white">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Preferred Lease Type *</label>
+                        <select name="preferred_lease_type" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                            <option value="">-- Select Lease Type --</option>
+                            {% for val, lbl in lease_type_choices %}
+                                <option value="{{ val }}" {% if lead.preferred_lease_type == val %}selected{% endif %}>{{ lbl }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Sales Rep *</label>
+                        <select name="sales_rep_id" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                            <option value="">-- Select Sales Rep --</option>
+                            {% for rep in sales_reps %}
+                                <option value="{{ rep.pk }}">{{ rep.get_full_name|default:rep.username }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Date &amp; Time (ET) *</label>
+                        <input type="datetime-local" name="scheduled_at" value="{{ default_appt_dt_local }}" required
+                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Location</label>
+                        <input type="text" name="location" value="{{ default_location }}"
+                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                    </div>
+                    <div class="md:col-span-3">
+                        <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Setter Notes for Sales Rep</label>
+                        <input type="text" name="notes" placeholder="Vehicle interest, start timing, shift/weekly notes..."
+                               class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                    </div>
+                    <div class="md:col-span-3 flex items-center gap-2">
+                        <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800">
+                            Confirm Booking &amp; Send Invite + SMS
+                        </button>
+                        <button type="button" onclick="document.getElementById('book-modal-{{ lead.pk }}').classList.add('hidden')"
+                                class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100">
+                            Cancel
+                        </button>
+                    </div>
+                </form>
+            </div>
+            {% endif %}
+        </div>
+        {% empty %}
+        <div class="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+            No leads currently due in your queue.
+        </div>
+        {% endfor %}
+    </div>
+
+    {% if pg.paginator.num_pages > 1 %}
+    <div class="flex items-center justify-between text-xs text-slate-600 pt-2">
+        <div>Page {{ pg.page_obj.number }} of {{ pg.paginator.num_pages }}</div>
+        <div class="flex items-center gap-1.5">
+            {% if pg.page_obj.has_previous %}
+                <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.previous_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Prev</a>
+            {% endif %}
+            {% if pg.page_obj.has_next %}
+                <a href="?{% if pg.base_qs %}{{ pg.base_qs }}&{% endif %}page={{ pg.page_obj.next_page_number }}" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100">Next</a>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

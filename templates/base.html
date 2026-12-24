@@ -88,6 +88,7 @@
         <!-- Primary Navigation (Sole Module Navigation Menu) -->
         <nav aria-label="Main navigation" class="flex-1 min-h-0 px-2.5 py-4 space-y-1 text-sm overflow-y-auto overscroll-contain">
             {% with path=request.path %}
+            {% if not is_lead_setter_only_user %}
             <a href="{% url 'ops_dashboard' %}"
                title="Dashboard"
                class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
@@ -101,6 +102,7 @@
                     <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
+            {% endif %}
 
             {% for ops_mod in ops_nav_modules %}
             {% url ops_mod.url_name as ops_url %}
@@ -223,6 +225,7 @@
             </div>
 
             <div class="flex items-center gap-4 text-sm">
+                {% if not is_lead_setter_only_user %}
                 {% if pos_sync.is_fresh %}
                     <span id="pos-sync-badge"
                           data-sync-status="fresh"
@@ -240,6 +243,7 @@
                         {{ pos_sync.label }}
                     </span>
                 {% endif %}
+                {% endif %}
 
                 <div class="text-right">
                     <div class="font-medium text-slate-900 leading-tight">{{ request.user.username }}</div>
@@ -248,7 +252,7 @@
             </div>
         </header>
 
-        {% if not pos_sync.is_fresh %}
+        {% if not pos_sync.is_fresh and not is_lead_setter_only_user %}
             <div id="pos-sync-warning-banner"
                  data-sync-warning="true"
                  class="bg-red-600 text-white px-6 py-2.5 text-sm font-medium flex items-center justify-between">
