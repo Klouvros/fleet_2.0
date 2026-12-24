@@ -238,7 +238,7 @@ def test_inbound_pos_driver_match_query_ceiling_and_all_string_vars(
     assert dv["driver_medallion"] == "4Y88"
     assert dv["medallion_count"] == "1"
     assert dv["driver_medallions_list"] == "4Y88"
-    assert "ATA Towing Inc" in dv["towing_partners_spoken"]
+    assert dv["towing_partners_spoken"] == "ATA Towing Inc at 7 1 8, 3 6 1, 5 8 3 1"
     assert dv["curb_support_number"] == "+18884327031"
     assert dv["curb_meter_shop_number"] == "+17187888585"
     assert dv["curb_meter_shop_ext"] == "0"
@@ -648,13 +648,15 @@ def test_editable_settings_reflect_immediately_without_code_changes(mock_send_em
     resp = client.post(reverse("after_hours_settings:settings"), data=post_data)
     assert resp.status_code == 302
 
-    # Inbound reflects new towing partner immediately
+    # Inbound reflects new towing partner immediately (first active partner primary phone spoken slowly)
     in_resp = _post_signed(
         client,
         reverse("after_hours_api:inbound"),
         {"call_inbound": {"from_number": "+19175550000"}},
     )
-    assert "Queens Express Tow at 718-999-1111" in in_resp.json()["call_inbound"]["dynamic_variables"]["towing_partners_spoken"]
+    assert in_resp.json()["call_inbound"]["dynamic_variables"]["towing_partners_spoken"] == (
+        "Queens Express Tow at 7 1 8, 9 9 9, 1 1 1 1"
+    )
 
     # Overridden LEASING_TAXIS now triggers EMERGENCY to custom email & custom SMS
     wh_resp = _post_signed(
@@ -1013,3 +1015,134 @@ def test_post_call_webhook_resolves_reported_medallion_from_pos_mirror(
             cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (%s, %s);", (d_other_id, d_caller_id))
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = %s;", (t_id,))
         sync_writer_conn.commit()
+
+
+# ============================================================================
+# 6. Global Law Enforcement Override, Spoken Tow Formatting & Optional DTMF
+# ============================================================================
+
+
+@pytest.mark.django_db
+@patch("apps.after_hours.services.send_configured_email", return_value=1)
+def test_global_law_enforcement_override_escalates_any_category_to_emergency(
+    mock_send_email,
+    client,
+):
+    _configure_after_hours(routine_email_recipients="routine@qmltaxi.com")
+    webhook_url = reverse("after_hours_api:webhook")
+
+    payload = _make_analyzed_payload(
+        "call_le_driver_all_else",
+        category=CallCategory.DRIVER_ALL_ELSE,
+        is_law_enforcement=True,
+        issue_summary="NYPD officer calling regarding taxi driver involved in incident.",
+    )
+    resp = _post_signed(client, webhook_url, payload)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["alert_tier"] == AlertTier.EMERGENCY
+    assert body["email_sent"] is True
+    assert body["alert_sms_queued"] is True
+
+    # Must dispatch to Emergency email & Emergency SMS recipients (not Routine)
+    assert mock_send_email.call_count == 1
+    assert mock_send_email.call_args.kwargs["recipients"] == ["answerforceemergency@qmltaxi.com"]
+    assert set(SmsBatchRecipient.objects.values_list("phone", flat=True)) == {
+        "+19172246739",
+        "+17187158884",
+    }
+
+    log = AfterHoursCallLog.objects.get(retell_call_id="call_le_driver_all_else")
+    assert log.category == CallCategory.DRIVER_ALL_ELSE
+    assert log.is_law_enforcement is True
+    assert log.alert_tier == AlertTier.EMERGENCY
+
+
+@pytest.mark.django_db
+@patch("apps.after_hours.services.send_configured_email", return_value=1)
+def test_spoken_tow_first_primary_only_while_driver_sms_keeps_all_partners(
+    mock_send_email,
+    client,
+):
+    _configure_after_hours()
+
+    # Inbound spoken string has ONLY first active partner's primary phone with digit pauses
+    in_resp = _post_signed(
+        client,
+        reverse("after_hours_api:inbound"),
+        {"call_inbound": {"from_number": "+17185558811"}},
+    )
+    assert in_resp.status_code == 200
+    spoken = in_resp.json()["call_inbound"]["dynamic_variables"]["towing_partners_spoken"]
+    assert spoken == "ATA Towing Inc at 7 1 8, 3 6 1, 5 8 3 1"
+    assert "835-4033" not in spoken
+    assert "Sardar Ji" not in spoken
+    assert "Superfast" not in spoken
+
+    # Driver Auto-SMS still includes ALL active towing partners and ALL phone numbers
+    wh_resp = _post_signed(
+        client,
+        reverse("after_hours_api:webhook"),
+        _make_analyzed_payload("call_tow_full_sms", category=CallCategory.VEHICLE_WILL_NOT_RUN_TOW),
+    )
+    assert wh_resp.status_code == 200
+    drv_sms = SmsBatchRecipient.objects.get(phone="+17185558811").rendered_body
+    assert "ATA Towing Inc" in drv_sms
+    assert "718-361-5831" in drv_sms
+    assert "718-835-4033" in drv_sms
+    assert "800-506-4002" in drv_sms
+    assert "Sardar Ji Towing" in drv_sms
+    assert "718-200-5460" in drv_sms
+    assert "347-820-5494" in drv_sms
+    assert "Superfast Towing" in drv_sms
+    assert "917-572-5550" in drv_sms
+
+
+@pytest.mark.django_db
+def test_blank_curb_support_dtmf_saves_cleanly_and_returns_empty_string(client):
+    _configure_after_hours()
+    admin_user = _make_staff_user("ah_dtmf_admin", is_admin=True, module_level=ACCESS_EDIT)
+    client.force_login(admin_user)
+
+    post_data = {
+        "is_enabled": "on",
+        "retell_agent_id": "agent_dtmf_blank",
+        "towing_partners_json": json.dumps(AfterHoursSettings.get_solo().towing_partners),
+        "curb_support_number": "+18884327031",
+        "curb_support_dtmf_business": "",
+        "curb_support_dtmf_after_hours": "",
+        "curb_support_weekday_open": "08:00",
+        "curb_support_weekday_close": "18:00",
+        "curb_meter_shop_number": "+17187888585",
+        "curb_meter_shop_ext": "0",
+        "curb_meter_shop_weekday_open": "07:00",
+        "curb_meter_shop_weekday_close": "23:00",
+        "curb_meter_shop_weekend_open": "09:00",
+        "curb_meter_shop_weekend_close": "17:00",
+        "tlc_phone": "718-391-5501",
+        "dmv_phone": "1-800-698-2931",
+        "office_hours_text": "Mon-Fri 9 AM to 5 PM",
+        "routine_email": [],
+        "emergency_email": ["answerforceemergency@qmltaxi.com"],
+        "emergency_sms": ["+19172246739"],
+        "driver_sms_tow_enabled": "on",
+        "driver_sms_tow_template": "Tow: {towing_partners}",
+        "driver_sms_license_suspended_enabled": "on",
+        "driver_sms_license_suspended_template": "TLC {tlc_phone}",
+        "driver_sms_accident_checklist_enabled": "on",
+        "driver_sms_accident_checklist_template": "Take photos",
+    }
+    resp = client.post(reverse("after_hours_settings:settings"), data=post_data)
+    assert resp.status_code == 302
+
+    cfg = AfterHoursSettings.get_solo()
+    assert cfg.curb_support_dtmf_business == ""
+    assert cfg.curb_support_dtmf_after_hours == ""
+
+    in_resp = _post_signed(
+        client,
+        reverse("after_hours_api:inbound"),
+        {"call_inbound": {"from_number": "+19175550000"}},
+    )
+    assert in_resp.status_code == 200
+    assert in_resp.json()["call_inbound"]["dynamic_variables"]["curb_support_dtmf"] == ""

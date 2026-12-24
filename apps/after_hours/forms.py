@@ -31,6 +31,8 @@ class AfterHoursSettingsForm(forms.ModelForm):
         ),
     )
     clear_retell_api_key = forms.BooleanField(required=False)
+    curb_support_dtmf_business = forms.CharField(max_length=10, required=False)
+    curb_support_dtmf_after_hours = forms.CharField(max_length=10, required=False)
 
     class Meta:
         model = AfterHoursSettings

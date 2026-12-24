@@ -349,9 +349,7 @@ class AfterHoursSettings(models.Model):
         norm_cat = str(category or "").strip().upper()
         norm_cat = CATEGORY_ALIASES.get(norm_cat, norm_cat)
 
-        if norm_cat == ALL_ELSE_LAW_ENFORCEMENT_KEY or (
-            norm_cat == CallCategory.ALL_ELSE and is_law_enforcement
-        ):
+        if is_law_enforcement or norm_cat == ALL_ELSE_LAW_ENFORCEMENT_KEY:
             return overrides.get(ALL_ELSE_LAW_ENFORCEMENT_KEY, AlertTier.EMERGENCY)
 
         if norm_cat in overrides:

@@ -191,23 +191,26 @@ def is_curb_support_business_hours(cfg: AfterHoursSettings, now_dt: datetime | N
     )
 
 
+def format_phone_spoken(raw_phone: str | None) -> str:
+    """Format a phone number with slow spoken digit grouping/pauses (e.g. '7 1 8, 3 6 1, 5 8 3 1')."""
+    digits = re.sub(r"\D", "", str(raw_phone or ""))
+    if len(digits) == 10:
+        return f"{' '.join(digits[0:3])}, {' '.join(digits[3:6])}, {' '.join(digits[6:10])}"
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"1, {' '.join(digits[1:4])}, {' '.join(digits[4:7])}, {' '.join(digits[7:11])}"
+    if digits:
+        return " ".join(digits)
+    return str(raw_phone or "").strip()
+
+
 def format_towing_partners_spoken(cfg: AfterHoursSettings) -> str:
-    """Format active towing partners into clear spoken phrasing for Retell voice TTS."""
+    """Format only the first active towing partner's primary phone slowly for Retell voice TTS."""
     partners = cfg.get_active_towing_partners()
     if not partners:
         return ""
-    segments: list[str] = []
-    for p in partners:
-        name = p["name"]
-        phones = p["phones"]
-        if len(phones) == 1:
-            phone_phrase = phones[0]
-        elif len(phones) == 2:
-            phone_phrase = f"{phones[0]} or {phones[1]}"
-        else:
-            phone_phrase = ", ".join(phones[:-1]) + f", or {phones[-1]}"
-        segments.append(f"{name} at {phone_phrase}")
-    return "; ".join(segments)
+    primary = partners[0]
+    primary_phone = primary["phones"][0]
+    return f"{primary['name']} at {format_phone_spoken(primary_phone)}"
 
 
 def format_towing_partners_sms(cfg: AfterHoursSettings) -> str:
