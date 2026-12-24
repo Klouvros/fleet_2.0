@@ -105,9 +105,10 @@ def sync_unassigned_tolls_from_mirror() -> dict:
 
     try:
         mirror_rows = list(
-            PosUnassignedToll.objects.filter(post_date__gte=cutoff_date).order_by(
-                "-tran_datetime", "tag"
-            )
+            PosUnassignedToll.objects.filter(
+                post_date__gte=cutoff_date,
+                toll_amount__gt=ZERO,
+            ).order_by("-tran_datetime", "tag")
         )
         hb = PosSyncHeartbeat.get_primary()
     except DatabaseError:
@@ -189,10 +190,11 @@ def sync_unassigned_tolls_from_mirror() -> dict:
         if changed or existing.last_seen_in_mirror_at:
             to_update.append(existing)
 
-    # Auto-resolve rows within the lookback window that are no longer unassigned in Bekman's
+    # Auto-resolve positive rows within the lookback window that are no longer unassigned in Bekman's
     auto_resolve_qs = (
         TollReconciliation.objects.filter(
             post_date__gte=cutoff_date,
+            toll_amount__gt=ZERO,
             still_unassigned_in_bekmans=True,
         )
         .exclude(toll_key__in=mirror_by_key.keys())
@@ -210,7 +212,11 @@ def sync_unassigned_tolls_from_mirror() -> dict:
     else:
         auto_to_update = []
 
+    purged_nonpositive_count = 0
     with transaction.atomic():
+        purged_nonpositive_count, _ = TollReconciliation.objects.filter(
+            toll_amount__lte=ZERO
+        ).delete()
         if to_create:
             TollReconciliation.objects.bulk_create(to_create, batch_size=500)
         if to_update:
@@ -236,7 +242,9 @@ def sync_unassigned_tolls_from_mirror() -> dict:
                 batch_size=500,
             )
 
-    meaningful_changes = len(to_create) + reopened_count + auto_resolved_count
+    meaningful_changes = (
+        len(to_create) + reopened_count + auto_resolved_count + purged_nonpositive_count
+    )
     if meaningful_changes > 0 or to_update:
         invalidate_tolls_cache()
 
@@ -249,12 +257,16 @@ def sync_unassigned_tolls_from_mirror() -> dict:
         "updated_count": len(to_update),
         "auto_resolved_count": auto_resolved_count,
         "reopened_count": reopened_count,
+        "purged_nonpositive_count": purged_nonpositive_count,
     }
 
 
 def _compute_tolls_kpi_uncached(lookback_days: int) -> dict:
     cutoff_date = eastern_today() - timedelta(days=max(1, int(lookback_days or 30)))
-    base_qs = TollReconciliation.objects.filter(post_date__gte=cutoff_date)
+    base_qs = TollReconciliation.objects.filter(
+        post_date__gte=cutoff_date,
+        toll_amount__gt=ZERO,
+    )
 
     agg = base_qs.aggregate(
         unresolved_count=Count("id", filter=Q(status=TollReconciliation.Status.UNRESOLVED)),
@@ -348,6 +360,7 @@ def build_tag_summary_rows(lookback_days: int) -> list[dict]:
         rows = list(
             TollReconciliation.objects.filter(
                 post_date__gte=cutoff_date,
+                toll_amount__gt=ZERO,
                 status__in=OPEN_TOLL_STATUSES,
             )
             .values("tag", "tag_note", "suggested_medallion")

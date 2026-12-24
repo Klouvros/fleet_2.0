@@ -90,7 +90,7 @@ from apps.insurance.services import (
 )
 from apps.pos_mirror.models import PosOwner
 from apps.savings.services import get_driver_savings_summary
-from apps.sms.services import get_sms_failed_today_count
+from apps.sms.services import get_sms_ops_scorecard_counts
 from apps.tif.services import get_tif_ops_scorecard_summary
 from apps.tolls.services import get_tolls_ops_scorecard_summary
 
@@ -459,22 +459,34 @@ def ops_dashboard(request):
                 )
 
         if can_access_sms and show_ops_cards:
-            try:
-                failed_today_count = int(get_sms_failed_today_count())
-            except DatabaseError:
-                failed_today_count = 0
-            if failed_today_count > 0:
+            sms_counts = get_sms_ops_scorecard_counts()
+            failed_today_count = int(sms_counts.get("failed_today_count", 0))
+            unsub_active_count = int(sms_counts.get("active_unsubscribed_count", 0))
+            sms_alert_total = failed_today_count + unsub_active_count
+            if sms_alert_total > 0:
+                sms_details = []
+                if unsub_active_count > 0:
+                    sms_details.append(
+                        f"{unsub_active_count} active driver{'s' if unsub_active_count != 1 else ''} unsubscribed / DNM in JustCall"
+                    )
+                if failed_today_count > 0:
+                    sms_details.append(
+                        f"{failed_today_count} failed SMS deliver{'y' if failed_today_count == 1 else 'ies'} today"
+                    )
+                target_url = (
+                    reverse("sms:dashboard") + "?tab=logs"
+                    if unsub_active_count > 0
+                    else reverse("sms:dashboard") + "?tab=logs&status=FAILED"
+                )
                 cards.append(
                     {
                         "key": "justcall_sms",
                         "module_label": "JustCall SMS",
                         "title": "JustCall SMS",
-                        "count": failed_today_count,
+                        "count": sms_alert_total,
                         "severity": "red",
-                        "details": [
-                            f"{failed_today_count} failed SMS deliver{'y' if failed_today_count == 1 else 'ies'} today"
-                        ],
-                        "url": reverse("sms:dashboard") + "?tab=logs&status=FAILED",
+                        "details": sms_details,
+                        "url": target_url,
                         "cta_label": "Review",
                     }
                 )

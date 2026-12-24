@@ -81,6 +81,9 @@
                         <td class="px-4 py-2.5 align-top text-right font-mono text-xs">
                             <div class="text-slate-800 font-semibold">{{ row.baseline_accidents }} &rarr; {{ row.total_accidents }}</div>
                             <div class="text-[11px] text-slate-400">{{ row.total_claims }} claims</div>
+                            {% if row.claims_against_us %}
+                                <div class="text-[11px] font-semibold text-rose-700">{{ row.claims_against_us }} against us</div>
+                            {% endif %}
                         </td>
                         <td class="px-4 py-2.5 align-top text-right font-mono">
                             {% if row.new_accidents >= 3 %}

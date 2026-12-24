@@ -432,6 +432,7 @@ LEFT JOIN tag_map tm
     ON LTRIM(RTRIM(CAST(tr.TAG AS NVARCHAR(50)))) = tm.ez_pass_tag
 WHERE tr.[post date] >= DATEADD(day, -?, GETDATE())
   AND tr.assigndate IS NULL
+  AND ISNULL(tr.TOLL, 0) > 0
 """.strip()
 
 ALL_SYNC_QUERIES = {
@@ -1167,6 +1168,8 @@ def normalize_unassigned_toll_rows(raw_rows: Iterable[Iterable[Any]]) -> list[tu
         tag_note = (_clean_str(vals[1], 255, default="") or "").strip()
         raw_amt = _clean_decimal(vals[2], default=Decimal("0.00"))
         amount = (raw_amt if raw_amt is not None else Decimal("0.00")).quantize(Decimal("0.01"))
+        if amount <= Decimal("0.00"):
+            continue
         tran_et = _attach_eastern_tz(vals[3])
         if tran_et is None:
             continue

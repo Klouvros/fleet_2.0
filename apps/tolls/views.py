@@ -2,6 +2,7 @@
 
 import csv
 from datetime import timedelta
+from decimal import Decimal
 
 from django.contrib import messages
 from django.db import transaction
@@ -51,7 +52,10 @@ TAG_SORT_MAP = {
 
 def _filter_tolls_queryset(request, tab: str, lookback_days: int):
     cutoff_date = eastern_today() - timedelta(days=max(1, int(lookback_days or 30)))
-    qs = TollReconciliation.objects.filter(post_date__gte=cutoff_date).select_related("resolved_by")
+    qs = TollReconciliation.objects.filter(
+        post_date__gte=cutoff_date,
+        toll_amount__gt=Decimal("0.00"),
+    ).select_related("resolved_by")
 
     if tab == "resolved":
         qs = qs.filter(status__in=RESOLVED_TOLL_STATUSES)

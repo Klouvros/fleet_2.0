@@ -1551,3 +1551,128 @@ def test_hard_segment_caps_and_stuck_sending_admin_recovery(client):
     ).exists()
 
 
+@pytest.mark.django_db
+def test_justcall_unsubscribed_auto_unblock_sync_and_rbac(client, sync_writer_conn):
+    """
+    Active drivers rejected by JustCall as unsubscribed/DNM automatically trigger a
+    JustCall v2.1 unblock attempt (PUT /v2.1/contacts/status) + retry; persistent
+    carrier STOP blocks are tracked in SmsUnsubscribedPhone, surfaced on /ops/ and
+    SMS Delivery Logs, and support JustCall blacklist sync + unblock endpoints with RBAC.
+    """
+    from apps.sms.models import SmsUnsubscribedPhone
+    from apps.sms.services import (
+        call_justcall_api,
+        get_active_unsubscribed_drivers,
+        sync_justcall_restricted_contacts,
+    )
+
+    _seed_sms_mirror(sync_writer_conn)
+    cfg = _configure_justcall()
+    # Seeded active driver 9801 on 7S01 has cell 212-555-1001 -> +12125551001
+    active_phone = "+12125551001"
+    SmsUnsubscribedPhone.objects.all().delete()
+
+    try:
+        # 1. Auto-unblock succeeds + retry send succeeds -> phone delivered & cleared
+        with (
+            patch("apps.sms.services.requests.post") as mock_post,
+            patch("apps.sms.services.requests.put") as mock_put,
+        ):
+            mock_post.side_effect = [
+                _mock_http_response(
+                    status_code=400,
+                    json_body={"message": "Contact is in Do Not Message (DNM) / unsubscribed list"},
+                ),
+                _mock_http_response(status_code=200, json_body={"data": {"id": "jc_ok_after_unblock"}}),
+            ]
+            mock_put.return_value = _mock_http_response(status_code=200, json_body={"status": "success"})
+            res_ok = call_justcall_api(active_phone, "Inspection reminder", settings_obj=cfg)
+
+        assert res_ok["success"] is True
+        assert res_ok["id"] == "jc_ok_after_unblock"
+        assert mock_put.call_count == 1
+        assert mock_post.call_count == 2
+        assert SmsUnsubscribedPhone.objects.filter(phone=active_phone, is_resolved=False).count() == 0
+
+        # 2. Unblock succeeds at JustCall, but carrier STOP still rejects retry -> flagged unresolved
+        with (
+            patch("apps.sms.services.requests.post") as mock_post,
+            patch("apps.sms.services.requests.put") as mock_put,
+        ):
+            mock_post.side_effect = [
+                _mock_http_response(status_code=400, json_body={"message": "Contact is unsubscribed"}),
+                _mock_http_response(status_code=400, json_body={"message": "Contact is unsubscribed"}),
+            ]
+            mock_put.return_value = _mock_http_response(status_code=200, json_body={"status": "success"})
+            res_stop = call_justcall_api(active_phone, "Urgent notice", settings_obj=cfg)
+
+        assert res_stop["success"] is False
+        assert "START" in res_stop["error"]
+        flagged = SmsUnsubscribedPhone.objects.get(phone=active_phone)
+        assert flagged.is_resolved is False
+        assert flagged.restriction_type == "carrier_stop"
+
+        # Also create an unresolved entry for a non-active/former phone -> must NOT appear in active list
+        SmsUnsubscribedPhone.objects.create(
+            phone="+19175559999",
+            restriction_type="dnm",
+            last_error="Former driver opted out",
+            is_resolved=False,
+        )
+        active_list = get_active_unsubscribed_drivers()
+        assert [r["phone"] for r in active_list] == [active_phone]
+
+        # 3. RBAC: READ_ONLY sees alert on /ops/ and Delivery Logs, gets 403 on POST unblock/sync
+        ro_user = _make_user("unsub_ro", "ReadOnly", modules=["sms"])
+        edit_user = _make_user("unsub_edit", "Operations", modules=["sms"])
+
+        client.force_login(ro_user)
+        ops_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+        assert "unsubscribed / DNM in JustCall" in ops_html
+        logs_html = client.get(reverse("sms:dashboard"), {"tab": "logs"}).content.decode("utf-8")
+        assert "Active Drivers Unsubscribed / JustCall DNM (1)" in logs_html
+        assert active_phone in logs_html
+        assert "Unblock in JustCall" not in logs_html
+
+        assert client.post(reverse("sms:unsubscribed_sync")).status_code == 403
+        assert client.post(reverse("sms:unsubscribed_unblock_all")).status_code == 403
+        assert client.post(reverse("sms:unsubscribed_unblock_single", args=[flagged.pk])).status_code == 403
+
+        # 4. EDIT user can run single unblock and sync & unblock from JustCall blacklist API
+        client.force_login(edit_user)
+        with patch("apps.sms.services.requests.put") as mock_put:
+            mock_put.return_value = _mock_http_response(status_code=200, json_body={"status": "ok"})
+            r_single = client.post(reverse("sms:unsubscribed_unblock_single", args=[flagged.pk]))
+        assert r_single.status_code == 302
+        flagged.refresh_from_db()
+        assert flagged.is_resolved is True
+        assert AuditLog.objects.filter(module="sms", action="SMS_JUSTCALL_UNBLOCK_ATTEMPT").exists()
+
+        # Sync from JustCall blacklist finds active driver + former driver, unblocks ONLY active driver
+        with (
+            patch("apps.sms.services.requests.get") as mock_get,
+            patch("apps.sms.services.requests.put") as mock_put,
+        ):
+            mock_get.return_value = _mock_http_response(
+                status_code=200,
+                json_body={
+                    "data": [
+                        {"contact_number": active_phone, "status": "dnm"},
+                        {"contact_number": "+19175558888", "status": "blacklist"},
+                    ]
+                },
+            )
+            mock_put.return_value = _mock_http_response(status_code=200, json_body={"status": "ok"})
+            sync_res = sync_justcall_restricted_contacts(
+                settings_obj=cfg, auto_unblock_active=True, actor=edit_user
+            )
+        assert sync_res["success"] is True
+        assert sync_res["fetched_total"] == 2
+        assert sync_res["active_restricted_found"] == 1
+        assert sync_res["unblocked_count"] == 1
+        assert mock_put.call_count == 1
+    finally:
+        _cleanup_sms_mirror(sync_writer_conn)
+
+
+

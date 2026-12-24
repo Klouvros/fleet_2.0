@@ -11,12 +11,13 @@ from urllib.parse import urlparse
 import requests
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import F, Q, Sum
 from django.utils import timezone
 
 from apps.balances.models import WeeklyBalanceEntry, WeeklyBalanceSheet
 from apps.balances.services import normalize_lease_type
+from apps.core.cache_utils import invalidate_ops_dashboard_cache
 from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today, to_eastern
 from apps.inspections.services import _safe_valid_date
@@ -31,9 +32,23 @@ from apps.sms.models import (
     SmsBatchRecipient,
     SmsMediaAsset,
     SmsMessageLog,
+    SmsUnsubscribedPhone,
 )
 
 JUSTCALL_SEND_URL = "https://api.justcall.io/v2.1/texts/new"
+JUSTCALL_BLACKLIST_URL = "https://api.justcall.io/v2.1/contacts/blacklist"
+JUSTCALL_CONTACT_STATUS_URL = "https://api.justcall.io/v2.1/contacts/status"
+_JUSTCALL_UNSUBSCRIBED_MARKERS = (
+    "unsubscrib",
+    "opt-out",
+    "opted out",
+    "opt out",
+    "do not message",
+    "dnm",
+    "blacklist",
+    "blocklist",
+    "replied stop",
+)
 ALLOWED_MMS_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif"})
 MAX_MMS_FILES = 10
 MAX_MMS_TOTAL_BYTES = 5 * 1024 * 1024
@@ -463,6 +478,440 @@ def _parse_429_wait_seconds(headers, retry_count: int) -> int:
     return 15 if retry_count == 0 else 45
 
 
+def is_justcall_unsubscribed_error(error_text: str | None) -> bool:
+    """Return True when a JustCall error message indicates an unsubscribed / DNM / blacklisted recipient."""
+    low = (error_text or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _JUSTCALL_UNSUBSCRIBED_MARKERS)
+
+
+def record_unsubscribed_phone(
+    phone: str,
+    error_text: str = "",
+    *,
+    restriction_type: str = "dnm",
+) -> SmsUnsubscribedPhone | None:
+    """Idempotently record or re-flag an unsubscribed/restricted phone number."""
+    cleaned = clean_phone(phone)
+    if not cleaned:
+        return None
+    try:
+        obj, created = SmsUnsubscribedPhone.objects.get_or_create(
+            phone=cleaned,
+            defaults={
+                "restriction_type": (restriction_type or "dnm")[:40],
+                "last_error": (error_text or "")[:350],
+                "is_resolved": False,
+            },
+        )
+        if not created:
+            obj.restriction_type = (restriction_type or obj.restriction_type or "dnm")[:40]
+            if error_text:
+                obj.last_error = error_text[:350]
+            obj.is_resolved = False
+            obj.resolved_at = None
+            obj.resolved_by = None
+            obj.save(
+                update_fields=[
+                    "restriction_type",
+                    "last_error",
+                    "is_resolved",
+                    "resolved_at",
+                    "resolved_by",
+                    "last_detected_at",
+                ]
+            )
+        invalidate_ops_dashboard_cache()
+        return obj
+    except DatabaseError:
+        return None
+
+
+def mark_phone_subscribed(
+    phone: str,
+    *,
+    resolved_by=None,
+    note: str = "",
+) -> bool:
+    """Auto-clear any unresolved SmsUnsubscribedPhone entry once a number is unblocked or accepts SMS."""
+    cleaned = clean_phone(phone)
+    if not cleaned:
+        return False
+    try:
+        updated = SmsUnsubscribedPhone.objects.filter(
+            phone=cleaned, is_resolved=False
+        ).update(
+            is_resolved=True,
+            resolved_at=timezone.now(),
+            resolved_by=resolved_by,
+            last_unblock_result=(note or "Resolved")[:350],
+        )
+        if updated:
+            invalidate_ops_dashboard_cache()
+        return bool(updated)
+    except DatabaseError:
+        return False
+
+
+def _extract_justcall_error(response) -> str:
+    err_detail = f"JustCall API HTTP {response.status_code}"
+    try:
+        parsed_err = response.json()
+        if isinstance(parsed_err, dict):
+            msg = parsed_err.get("message") or parsed_err.get("error") or ""
+            if msg:
+                err_detail = f"{err_detail}: {str(msg).strip()}"
+    except ValueError:
+        snippet = (response.text or "").strip()[:150]
+        if snippet:
+            err_detail = f"{err_detail}: {snippet}"
+    return err_detail[:350]
+
+
+def unblock_justcall_contact(
+    phone: str,
+    settings_obj: JustCallSettings | None = None,
+) -> dict:
+    """
+    Attempt to remove a phone number from JustCall's DNM / Blacklist suppression lists via
+    JustCall v2.1 API (`PUT /v2.1/contacts/status`).
+    Note: Removes JustCall-level DNM/Blacklist restrictions; carrier-level STOP blocks still
+    require the driver to text START to QML's JustCall number.
+    """
+    config = settings_obj if settings_obj is not None else JustCallSettings.get_solo()
+    if not config.is_configured:
+        return {
+            "success": False,
+            "status_code": 0,
+            "message": "",
+            "error": "JustCall API credentials are not configured.",
+        }
+
+    cleaned_phone = clean_phone(phone)
+    if not cleaned_phone:
+        return {
+            "success": False,
+            "status_code": 0,
+            "message": "",
+            "error": "Invalid phone number.",
+        }
+
+    try:
+        api_key = config.get_api_key()
+        api_secret = config.get_api_secret()
+    except ValueError:
+        return {
+            "success": False,
+            "status_code": 0,
+            "message": "",
+            "error": "Unable to decrypt stored JustCall API credentials.",
+        }
+
+    headers = {
+        "Authorization": f"{api_key}:{api_secret}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    now = timezone.now()
+    # Primary v2.1 payload removing both dnm and blacklist restrictions
+    primary_payload = {
+        "contact_number": cleaned_phone,
+        "remove_from": ["dnm", "blacklist"],
+    }
+    try:
+        resp = requests.put(
+            JUSTCALL_CONTACT_STATUS_URL,
+            json=primary_payload,
+            headers=headers,
+            timeout=15,
+        )
+    except requests.Timeout:
+        res = {
+            "success": False,
+            "status_code": 0,
+            "message": "",
+            "error": "JustCall unblock request timed out (15s).",
+        }
+        _save_unblock_attempt(cleaned_phone, now, res["error"])
+        return res
+    except requests.RequestException as exc:
+        res = {
+            "success": False,
+            "status_code": 0,
+            "message": "",
+            "error": f"JustCall unblock network error: {exc.__class__.__name__}",
+        }
+        _save_unblock_attempt(cleaned_phone, now, res["error"])
+        return res
+
+    if resp.status_code in (200, 201, 204):
+        msg = "Removed from JustCall DNM/Blacklist."
+        _save_unblock_attempt(cleaned_phone, now, msg)
+        return {"success": True, "status_code": resp.status_code, "message": msg, "error": ""}
+
+    # Schema fallback for accounts expecting single-status PUT payloads
+    if resp.status_code in (400, 422):
+        any_ok = False
+        last_err = _extract_justcall_error(resp)
+        for st in ("dnm", "blacklist"):
+            try:
+                fb_resp = requests.put(
+                    JUSTCALL_CONTACT_STATUS_URL,
+                    json={
+                        "contact_number": cleaned_phone,
+                        "status": st,
+                        "remove_from": True,
+                    },
+                    headers=headers,
+                    timeout=15,
+                )
+            except requests.RequestException as exc:
+                last_err = f"JustCall unblock network error: {exc.__class__.__name__}"
+                continue
+            if fb_resp.status_code in (200, 201, 204):
+                any_ok = True
+            else:
+                last_err = _extract_justcall_error(fb_resp)
+        if any_ok:
+            msg = "Removed from JustCall DNM/Blacklist."
+            _save_unblock_attempt(cleaned_phone, now, msg)
+            return {"success": True, "status_code": 200, "message": msg, "error": ""}
+        _save_unblock_attempt(cleaned_phone, now, last_err)
+        return {"success": False, "status_code": resp.status_code, "message": "", "error": last_err}
+
+    err = _extract_justcall_error(resp)
+    _save_unblock_attempt(cleaned_phone, now, err)
+    return {"success": False, "status_code": resp.status_code, "message": "", "error": err}
+
+
+def _save_unblock_attempt(phone: str, attempt_at: datetime, result_text: str) -> None:
+    try:
+        SmsUnsubscribedPhone.objects.filter(phone=phone).update(
+            last_unblock_attempt_at=attempt_at,
+            last_unblock_result=(result_text or "")[:350],
+        )
+    except DatabaseError:
+        pass
+
+
+def sync_justcall_restricted_contacts(
+    settings_obj: JustCallSettings | None = None,
+    *,
+    auto_unblock_active: bool = False,
+    actor=None,
+) -> dict:
+    """
+    Fetch JustCall's DNM / Blacklist restricted contacts (`GET /v2.1/contacts/blacklist`),
+    cross-reference against live active Bekman's drivers, record any active drivers found,
+    and optionally attempt JustCall API unblock on every restricted active driver.
+    """
+    config = settings_obj if settings_obj is not None else JustCallSettings.get_solo()
+    if not config.is_configured:
+        return {
+            "success": False,
+            "error": "JustCall API credentials are not configured.",
+            "fetched_total": 0,
+            "active_restricted_found": 0,
+            "unblocked_count": 0,
+            "unblock_failed_count": 0,
+        }
+
+    try:
+        api_key = config.get_api_key()
+        api_secret = config.get_api_secret()
+    except ValueError:
+        return {
+            "success": False,
+            "error": "Unable to decrypt stored JustCall API credentials.",
+            "fetched_total": 0,
+            "active_restricted_found": 0,
+            "unblocked_count": 0,
+            "unblock_failed_count": 0,
+        }
+
+    headers = {
+        "Authorization": f"{api_key}:{api_secret}",
+        "Accept": "application/json",
+    }
+
+    restricted_by_phone: dict[str, str] = {}
+    fetched_total = 0
+    for page in range(10):
+        params = [
+            ("across_team", "true"),
+            ("per_page", "500"),
+            ("page", str(page)),
+            ("status[]", "dnm"),
+            ("status[]", "blacklist"),
+        ]
+        try:
+            resp = requests.get(
+                JUSTCALL_BLACKLIST_URL,
+                params=params,
+                headers=headers,
+                timeout=15,
+            )
+        except requests.Timeout:
+            return {
+                "success": False,
+                "error": "JustCall blacklist fetch timed out (15s).",
+                "fetched_total": fetched_total,
+                "active_restricted_found": 0,
+                "unblocked_count": 0,
+                "unblock_failed_count": 0,
+            }
+        except requests.RequestException as exc:
+            return {
+                "success": False,
+                "error": f"JustCall blacklist network error: {exc.__class__.__name__}",
+                "fetched_total": fetched_total,
+                "active_restricted_found": 0,
+                "unblocked_count": 0,
+                "unblock_failed_count": 0,
+            }
+
+        if resp.status_code not in (200, 201):
+            return {
+                "success": False,
+                "error": _extract_justcall_error(resp),
+                "fetched_total": fetched_total,
+                "active_restricted_found": 0,
+                "unblocked_count": 0,
+                "unblock_failed_count": 0,
+            }
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            break
+
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(items, list) or not items:
+            break
+
+        fetched_total += len(items)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_num = (
+                item.get("contact_number")
+                or item.get("phone_number")
+                or item.get("phone")
+                or ""
+            )
+            cleaned = clean_phone(raw_num)
+            if not cleaned:
+                continue
+            raw_status = item.get("status") or item.get("restriction_type") or "dnm"
+            if isinstance(raw_status, list):
+                st_str = ",".join(str(x).strip().lower() for x in raw_status if x) or "dnm"
+            else:
+                st_str = str(raw_status).strip().lower() or "dnm"
+            restricted_by_phone[cleaned] = st_str[:40]
+
+        if len(items) < 500:
+            break
+
+    active_rows = _load_active_medallion_and_driver_rows()
+    active_phones = {r["phone"] for r in active_rows if r.get("phone")}
+
+    matched_active = {
+        phone: st for phone, st in restricted_by_phone.items() if phone in active_phones
+    }
+    unblocked_count = 0
+    unblock_failed_count = 0
+
+    for phone, st in matched_active.items():
+        record_unsubscribed_phone(
+            phone,
+            f"Listed in JustCall restricted contacts ({st.upper()})",
+            restriction_type=st,
+        )
+        if auto_unblock_active:
+            ub = unblock_justcall_contact(phone, settings_obj=config)
+            if ub["success"]:
+                mark_phone_subscribed(
+                    phone,
+                    resolved_by=actor,
+                    note="Unblocked via JustCall API sync",
+                )
+                unblocked_count += 1
+            else:
+                unblock_failed_count += 1
+
+    return {
+        "success": True,
+        "error": "",
+        "fetched_total": fetched_total,
+        "active_restricted_found": len(matched_active),
+        "unblocked_count": unblocked_count,
+        "unblock_failed_count": unblock_failed_count,
+    }
+
+
+def get_active_unsubscribed_drivers() -> list[dict]:
+    """
+    Return currently active Bekman's drivers whose cell phone is flagged unresolved in
+    SmsUnsubscribedPhone. Former / inactive drivers are automatically omitted.
+    """
+    try:
+        flagged = {
+            obj.phone: obj
+            for obj in SmsUnsubscribedPhone.objects.filter(is_resolved=False).order_by(
+                "-last_detected_at"
+            )
+        }
+    except DatabaseError:
+        return []
+    if not flagged:
+        return []
+
+    active_rows = _load_active_medallion_and_driver_rows()
+    by_phone: dict[str, dict] = {}
+    for r in active_rows:
+        phone = r.get("phone") or ""
+        if not phone or phone not in flagged:
+            continue
+        existing = by_phone.get(phone)
+        if existing is None:
+            obj = flagged[phone]
+            by_phone[phone] = {
+                "id": obj.pk,
+                "phone": phone,
+                "medallions": [r["medallion"]] if r.get("medallion") else [],
+                "driver_name": r.get("full_name") or r.get("name") or "Driver",
+                "hack_license": r.get("hack_license") or "",
+                "email": r.get("email") or "",
+                "restriction_type": obj.restriction_type or "dnm",
+                "last_error": obj.last_error or "",
+                "last_detected_at": obj.last_detected_at,
+                "last_unblock_attempt_at": obj.last_unblock_attempt_at,
+                "last_unblock_result": obj.last_unblock_result or "",
+            }
+        else:
+            med = r.get("medallion")
+            if med and med not in existing["medallions"]:
+                existing["medallions"].append(med)
+            if not existing["email"] and r.get("email"):
+                existing["email"] = r["email"]
+
+    rows = list(by_phone.values())
+    rows.sort(
+        key=lambda x: (
+            x["last_detected_at"] or timezone.now(),
+            x["phone"],
+        ),
+        reverse=True,
+    )
+    return rows
+
+
+def get_active_unsubscribed_count() -> int:
+    return len(get_active_unsubscribed_drivers())
+
+
 def call_justcall_api(
     to_phone: str,
     message: str,
@@ -470,6 +919,8 @@ def call_justcall_api(
     retry_count: int = 0,
     sleep_fn=time.sleep,
     media_urls: str = "",
+    auto_unblock_on_dnm: bool = True,
+    _unblock_attempted: bool = False,
 ) -> dict:
     """
     Send an SMS via JustCall v2.1 API with header-aware 429 backoff (up to 2 retries).
@@ -562,6 +1013,8 @@ def call_justcall_api(
                 retry_count=retry_count + 1,
                 sleep_fn=sleep_fn,
                 media_urls=cleaned_media_urls,
+                auto_unblock_on_dnm=auto_unblock_on_dnm,
+                _unblock_attempted=_unblock_attempted,
             )
         return {
             "success": False,
@@ -581,19 +1034,33 @@ def call_justcall_api(
                     msg_id = str(parsed.get("id"))
         except ValueError:
             pass
+        mark_phone_subscribed(cleaned_to, note="SMS delivered via JustCall")
         return {"success": True, "id": msg_id[:80], "error": ""}
 
-    err_detail = f"JustCall API HTTP {response.status_code}"
-    try:
-        parsed_err = response.json()
-        if isinstance(parsed_err, dict):
-            msg = parsed_err.get("message") or parsed_err.get("error") or ""
-            if msg:
-                err_detail = f"{err_detail}: {str(msg).strip()}"
-    except ValueError:
-        snippet = (response.text or "").strip()[:150]
-        if snippet:
-            err_detail = f"{err_detail}: {snippet}"
+    err_detail = _extract_justcall_error(response)
+    if is_justcall_unsubscribed_error(err_detail):
+        if auto_unblock_on_dnm and not _unblock_attempted:
+            ub = unblock_justcall_contact(cleaned_to, settings_obj=config)
+            if ub["success"]:
+                retry_res = call_justcall_api(
+                    cleaned_to,
+                    body,
+                    settings_obj=config,
+                    retry_count=retry_count,
+                    sleep_fn=sleep_fn,
+                    media_urls=cleaned_media_urls,
+                    auto_unblock_on_dnm=False,
+                    _unblock_attempted=True,
+                )
+                if retry_res["success"]:
+                    return retry_res
+                err_detail = (
+                    f"{retry_res['error']} (JustCall DNM unblock succeeded, but carrier STOP "
+                    f"may still require driver to text START to {cleaned_from})"
+                )[:350]
+                record_unsubscribed_phone(cleaned_to, err_detail, restriction_type="carrier_stop")
+                return {"success": False, "id": "", "error": err_detail}
+        record_unsubscribed_phone(cleaned_to, err_detail, restriction_type="dnm")
     return {"success": False, "id": "", "error": err_detail[:350]}
 
 
@@ -1856,6 +2323,51 @@ def run_daily_automations(
         "failed": failed_count,
         "skipped_count": skipped_count,
     }
+
+
+def get_sms_ops_scorecard_counts() -> dict:
+    """
+    Fetch today's failed SMS count and active unsubscribed count for /ops/ in 1 SQL round-trip
+    when no unresolved unsubscribed phones exist (keeping /ops/ cold queries well under ceiling).
+    """
+    try:
+        today_ny = eastern_today()
+        start_of_today = datetime(
+            today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ
+        )
+        end_of_today = start_of_today + timedelta(days=1)
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM sms_smsmessagelog
+                     WHERE status = %s AND created_at >= %s AND created_at < %s),
+                    (SELECT COUNT(*) FROM sms_smsbatchjob
+                     WHERE status = %s AND created_at >= %s AND created_at < %s),
+                    (SELECT COUNT(*) FROM sms_smsunsubscribedphone
+                     WHERE is_resolved = FALSE)
+                """,
+                [
+                    SmsMessageLog.Status.FAILED,
+                    start_of_today,
+                    end_of_today,
+                    SmsBatchJob.Status.FAILED,
+                    start_of_today,
+                    end_of_today,
+                ],
+            )
+            row = cur.fetchone() or (0, 0, 0)
+        failed_logs = int(row[0] or 0)
+        failed_jobs = int(row[1] or 0)
+        unresolved_unsub_total = int(row[2] or 0)
+        failed_today = failed_logs if failed_logs > 0 else failed_jobs
+        active_unsub = get_active_unsubscribed_count() if unresolved_unsub_total > 0 else 0
+        return {
+            "failed_today_count": failed_today,
+            "active_unsubscribed_count": active_unsub,
+        }
+    except DatabaseError:
+        return {"failed_today_count": 0, "active_unsubscribed_count": 0}
 
 
 def get_sms_failed_today_count() -> int:

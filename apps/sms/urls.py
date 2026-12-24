@@ -45,4 +45,7 @@ urlpatterns = [
     path("automations/monthly/<int:pk>/preview/", views.monthly_rule_preview, name="monthly_rule_preview"),
     path("automations/monthly/<int:pk>/run/", views.monthly_rule_run, name="monthly_rule_run"),
     path("logs/export/", views.export_logs_csv, name="export_logs"),
+    path("unsubscribed/sync/", views.unsubscribed_sync_and_unblock, name="unsubscribed_sync"),
+    path("unsubscribed/unblock-all/", views.unsubscribed_unblock_all, name="unsubscribed_unblock_all"),
+    path("unsubscribed/<int:pk>/unblock/", views.unsubscribed_unblock_single, name="unsubscribed_unblock_single"),
 ]

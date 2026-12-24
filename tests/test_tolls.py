@@ -268,3 +268,115 @@ def test_tolls_finance_gate_rbac_workflows_settings_and_query_ceiling(client, se
     assert r_set.status_code == 302
     assert TollSettings.get_solo().lookback_days == 45
     assert AuditLog.objects.filter(module="tolls", action="TOLL_SETTINGS_UPDATED").exists()
+
+
+@pytest.mark.django_db
+def test_negative_and_zero_tolls_excluded_everywhere(client, seeded_pos_mirror):
+    """
+    Negative (credits/reversals) and $0.00 tolls must be excluded from sync_pos normalization,
+    SQL_UNASSIGNED_TOLLS, sync_unassigned_tolls_from_mirror (purging stale <=0 rows instead of
+    marking them RESOLVED_BEKMANS), KPIs, /ops/ scorecard, dashboard tabs, and CSV exports.
+    """
+    from apps.tolls.services import (
+        build_tag_summary_rows,
+        get_tolls_kpi_summary,
+        get_tolls_ops_scorecard_summary,
+    )
+    from sync_worker.sync_pos import SQL_UNASSIGNED_TOLLS
+
+    assert "ISNULL(tr.TOLL, 0) > 0" in SQL_UNASSIGNED_TOLLS
+
+    today = eastern_today()
+    d_now = datetime(today.year, today.month, today.day, 10, 0, 0) - timedelta(days=2)
+
+    # 1. normalize_unassigned_toll_rows drops negative and $0.00 amounts
+    norm = normalize_unassigned_toll_rows(
+        [
+            ("00815339086", "2B14", Decimal("-7.46"), d_now, d_now.date()),
+            ("00815339086", "2B14", Decimal("0.00"), d_now, d_now.date()),
+            ("00815339086", "2B14", Decimal("7.46"), d_now, d_now.date()),
+        ]
+    )
+    assert len(norm) == 1
+    assert norm[0][3] == Decimal("7.46")
+
+    # 2. Pre-existing negative & zero rows in ops.toll_reconciliations are purged (never RESOLVED_BEKMANS)
+    TollReconciliation.objects.all().delete()
+    TollReconciliation.objects.create(
+        toll_key="stale-neg-1",
+        tag="00815339086",
+        tag_note="2B14",
+        toll_amount=Decimal("-6.94"),
+        tran_datetime=d_now.replace(tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc),
+        post_date=d_now.date(),
+        still_unassigned_in_bekmans=True,
+        status=TollReconciliation.Status.UNRESOLVED,
+    )
+    TollReconciliation.objects.create(
+        toll_key="stale-zero-1",
+        tag="00815339086",
+        tag_note="2B14",
+        toll_amount=Decimal("0.00"),
+        tran_datetime=d_now.replace(tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc),
+        post_date=d_now.date(),
+        still_unassigned_in_bekmans=True,
+        status=TollReconciliation.Status.UNRESOLVED,
+    )
+
+    try:
+        # Even if pos_mirror still has a negative row (before Office pulls sync_pos.py),
+        # Django sync ignores it and purges stale <= 0 rows.
+        _seed_pos_unassigned_tolls(
+            seeded_pos_mirror,
+            [
+                (
+                    "mirror-neg-1",
+                    "00815339086",
+                    "2B14",
+                    Decimal("-12.50"),
+                    d_now.replace(tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc),
+                    d_now.date(),
+                ),
+                (
+                    "mirror-zero-1",
+                    "00815339086",
+                    "2B14",
+                    Decimal("0.00"),
+                    d_now.replace(tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc),
+                    d_now.date(),
+                ),
+            ],
+        )
+
+        res = sync_unassigned_tolls_from_mirror()
+        assert res["skipped"] is False
+        assert res["created_count"] == 0
+        assert res["auto_resolved_count"] == 0
+        assert res["purged_nonpositive_count"] == 2
+        assert TollReconciliation.objects.count() == 0
+
+        kpi = get_tolls_kpi_summary(30)
+        assert kpi["open_count"] == 0
+        assert kpi["open_total"] == Decimal("0.00")
+        assert kpi["resolved_total_count"] == 0
+        assert build_tag_summary_rows(30) == []
+
+        scorecard = get_tolls_ops_scorecard_summary()
+        assert scorecard["open_count"] == 0
+
+        fin_user = _make_user(
+            "tolls_neg_fin",
+            has_finance_access=True,
+            tolls_level=ACCESS_READ_ONLY,
+        )
+        client.force_login(fin_user)
+        ops_html = client.get(reverse("ops_dashboard")).content.decode("utf-8")
+        assert "Unassigned Tolls" not in ops_html
+        dash_html = client.get(reverse("tolls:dashboard")).content.decode("utf-8")
+        assert "-12.50" not in dash_html
+        assert "-6.94" not in dash_html
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_unassigned_tolls;")
+        seeded_pos_mirror.commit()
+

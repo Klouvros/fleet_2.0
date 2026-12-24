@@ -29,6 +29,7 @@ from apps.insurance.models import (
     normalize_hack_license,
     normalize_lease_type,
     normalize_medallion_excel,
+    note_indicates_claim,
 )
 from apps.insurance.wc_batches import (
     DEFAULT_ELENITSA_WEEKLY_AMOUNT,
@@ -400,6 +401,7 @@ def _parse_accident_rows(rows: list[list], *, source: str = AccidentRecord.Sourc
                 "accident_status": status,
                 "incident_type": inc_type,
                 "secondary_note": sec_note,
+                "has_claim_note": note_indicates_claim(sec_note),
                 "lease_type": lt,
                 "driver_role": role,
                 "source": source,

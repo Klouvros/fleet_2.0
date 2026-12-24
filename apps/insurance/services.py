@@ -33,6 +33,7 @@ from apps.insurance.models import (
     normalize_hack_license,
     normalize_lease_type,
     normalize_medallion_excel,
+    note_indicates_claim,
 )
 from apps.pos_mirror.models import (
     PosAccident,
@@ -2308,6 +2309,7 @@ def build_accidents_analytics(
     date_from: date | None = None,
     date_to: date | None = None,
     status_filter: str = "",
+    claim_against_us_filter: str = "",
     lease_filter: str = "",
     role_filter: str = "",
     cause_filter: str = "",
@@ -2325,6 +2327,11 @@ def build_accidents_analytics(
         qs = qs.filter(accident_date__lte=date_to)
     if status_filter:
         qs = qs.filter(accident_status=status_filter.strip().upper())
+    cau_norm = (claim_against_us_filter or "").strip().lower()
+    if cau_norm == "yes":
+        qs = qs.filter(has_claim_note=True)
+    elif cau_norm == "no":
+        qs = qs.filter(has_claim_note=False)
     if lease_filter:
         lt_norm = normalize_lease_type(lease_filter)
         qs = qs.filter(lease_type=lt_norm)
@@ -2358,6 +2365,12 @@ def build_accidents_analytics(
             if total_accidents > 0
             else ZERO
         )
+        claims_against_us_count = qs.filter(has_claim_note=True).count()
+        claims_against_us_rate_pct = (
+            _q2((Decimal(claims_against_us_count) / Decimal(total_accidents)) * HUNDRED)
+            if total_accidents > 0
+            else ZERO
+        )
         unique_drivers = qs.exclude(driver_hack="").values("driver_hack").distinct().count()
 
         # Watch-list drivers with new accidents (global all-time vs baseline)
@@ -2378,7 +2391,9 @@ def build_accidents_analytics(
 
         # 1. Monthly trend table (YYYY-MM)
         month_buckets: dict[str, dict] = {}
-        for acc_date, acc_status in qs.values_list("accident_date", "accident_status"):
+        for acc_date, acc_status, has_claim_note in qs.values_list(
+            "accident_date", "accident_status", "has_claim_note"
+        ):
             if not acc_date:
                 continue
             m_key = f"{acc_date.year:04d}-{acc_date.month:02d}"
@@ -2391,6 +2406,7 @@ def build_accidents_analytics(
                     "no_claim": 0,
                     "settled": 0,
                     "dead_draft": 0,
+                    "claims_against_us": 0,
                 },
             )
             b["total"] += 1
@@ -2402,12 +2418,19 @@ def build_accidents_analytics(
                 b["settled"] += 1
             else:
                 b["dead_draft"] += 1
+            if has_claim_note:
+                b["claims_against_us"] += 1
 
         monthly_trend: list[dict] = []
         for m_key in sorted(month_buckets.keys(), reverse=True):
             b = month_buckets[m_key]
             c_sum = b["claim"] + b["settled"]
             b["claim_pct"] = _q2((Decimal(c_sum) / Decimal(b["total"])) * HUNDRED) if b["total"] else ZERO
+            b["claims_against_us_pct"] = (
+                _q2((Decimal(b["claims_against_us"]) / Decimal(b["total"])) * HUNDRED)
+                if b["total"]
+                else ZERO
+            )
             monthly_trend.append(b)
 
         # 2. By Lease Type vs. Active Fleet Lease Mix
@@ -2422,10 +2445,15 @@ def build_accidents_analytics(
         fleet_lt_total = sum(fleet_lt_counts.values())
 
         acc_lt_counts: dict[str, int] = defaultdict(int)
-        for row in qs.values("lease_type").annotate(cnt=Count("id")):
+        acc_lt_cau: dict[str, int] = defaultdict(int)
+        for row in qs.values("lease_type").annotate(
+            cnt=Count("id"),
+            cau=Count("id", filter=Q(has_claim_note=True)),
+        ):
             norm = normalize_lease_type(row["lease_type"]) or "Other"
             bucket = norm if norm in ("DOV", "WKLY", "MANAGER", "MOD") else "Other"
             acc_lt_counts[bucket] += int(row["cnt"])
+            acc_lt_cau[bucket] += int(row["cau"])
 
         by_lease_type: list[dict] = []
         for bucket in ("DOV", "WKLY", "MANAGER", "MOD", "Other"):
@@ -2437,6 +2465,7 @@ def build_accidents_analytics(
                 {
                     "lease_type": bucket,
                     "count": cnt,
+                    "claims_against_us": acc_lt_cau.get(bucket, 0),
                     "pct": _q2((Decimal(cnt) / Decimal(total_accidents)) * HUNDRED) if total_accidents else ZERO,
                     "fleet_count": flt_cnt,
                     "fleet_pct": _q2((Decimal(flt_cnt) / Decimal(fleet_lt_total)) * HUNDRED) if fleet_lt_total else ZERO,
@@ -2445,7 +2474,11 @@ def build_accidents_analytics(
 
         # 3. By Driver Role
         role_counts: dict[str, int] = defaultdict(int)
-        for row in qs.values("driver_role").annotate(cnt=Count("id")):
+        role_cau: dict[str, int] = defaultdict(int)
+        for row in qs.values("driver_role").annotate(
+            cnt=Count("id"),
+            cau=Count("id", filter=Q(has_claim_note=True)),
+        ):
             raw_r = (row["driver_role"] or "").strip().upper()
             if raw_r == "PRIMARY":
                 role_lbl = "Primary"
@@ -2454,10 +2487,12 @@ def build_accidents_analytics(
             else:
                 role_lbl = "Unknown"
             role_counts[role_lbl] += int(row["cnt"])
+            role_cau[role_lbl] += int(row["cau"])
         by_driver_role = [
             {
                 "role": lbl,
                 "count": role_counts.get(lbl, 0),
+                "claims_against_us": role_cau.get(lbl, 0),
                 "pct": _q2((Decimal(role_counts.get(lbl, 0)) / Decimal(total_accidents)) * HUNDRED)
                 if total_accidents
                 else ZERO,
@@ -2480,6 +2515,7 @@ def build_accidents_analytics(
                         ]
                     ),
                 ),
+                claims_against_us=Count("id", filter=Q(has_claim_note=True)),
             )
             .order_by("-total", "incident_type")
         )
@@ -2488,6 +2524,7 @@ def build_accidents_analytics(
                 "incident_type": (r["incident_type"] or "Unspecified"),
                 "count": int(r["total"]),
                 "claims": int(r["claims"]),
+                "claims_against_us": int(r["claims_against_us"]),
                 "pct": _q2((Decimal(r["total"]) / Decimal(total_accidents)) * HUNDRED)
                 if total_accidents
                 else ZERO,
@@ -2529,6 +2566,7 @@ def build_accidents_analytics(
                         ]
                     ),
                 ),
+                claims_against_us=Count("id", filter=Q(has_claim_note=True)),
                 last_accident_date=Max("accident_date"),
                 driver_name=Max("driver_name"),
                 last_medallion=Max("medallion_no"),
@@ -2549,6 +2587,7 @@ def build_accidents_analytics(
                     "is_active_in_fleet": bool(drv and drv["is_active_in_fleet"]),
                     "total_accidents": int(row["total_accidents"]),
                     "claims": int(row["claims"]),
+                    "claims_against_us": int(row["claims_against_us"]),
                     "last_accident_date": row["last_accident_date"],
                     "on_peters_list": hk in watch_hack_set,
                     "has_active_surcharge": bool(hk in active_surcharge_hacks or (cur_med and cur_med in active_surcharge_meds)),
@@ -2570,6 +2609,8 @@ def build_accidents_analytics(
                 "settled_count": settled_count,
                 "no_claim_count": no_claim_count,
                 "claim_rate_pct": claim_rate_pct,
+                "claims_against_us_count": claims_against_us_count,
+                "claims_against_us_rate_pct": claims_against_us_rate_pct,
                 "unique_drivers": unique_drivers,
                 "watch_list_new_count": watch_new_count,
             },
@@ -2584,7 +2625,7 @@ def build_accidents_analytics(
     if not q:
         cache_key = (
             f"accidents_analytics:{date_from}:{date_to}:"
-            f"{status_filter.strip().upper()}:{lease_filter.strip().upper()}:"
+            f"{status_filter.strip().upper()}:{cau_norm}:{lease_filter.strip().upper()}:"
             f"{role_filter.strip().upper()}:{cause_filter.strip().upper()}"
         )
         summary = cached_call(CACHE_NS_INSURANCE, cache_key, _compute_analytics_summary, timeout=600)
@@ -2626,6 +2667,7 @@ def _build_peters_watch_list_base() -> dict:
                     ]
                 ),
             ),
+            claims_against_us=Count("id", filter=Q(has_claim_note=True)),
             last_accident_date=Max("accident_date"),
             last_medallion=Max("medallion_no"),
         )
@@ -2665,6 +2707,7 @@ def _build_peters_watch_list_base() -> dict:
         acc = acc_by_hack.get(hk, {})
         total_acc = int(acc.get("total_accidents", 0))
         total_claims = int(acc.get("total_claims", 0))
+        claims_against_us = int(acc.get("claims_against_us", 0))
         new_acc = max(0, total_acc - int(entry.baseline_accidents or 0))
         drv = drv_lookup.get(hk)
         is_active = bool(drv and drv["is_active_in_fleet"])
@@ -2693,6 +2736,7 @@ def _build_peters_watch_list_base() -> dict:
                 "total_accidents": total_acc,
                 "new_accidents": new_acc,
                 "total_claims": total_claims,
+                "claims_against_us": claims_against_us,
                 "last_accident_date": acc.get("last_accident_date"),
                 "current_medallion": cur_med,
                 "is_active_in_fleet": is_active,
@@ -2969,6 +3013,8 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                 }
                 if sec_note:
                     updates["secondary_note"] = sec_note
+                effective_sec_note = sec_note if sec_note else existing.secondary_note
+                updates["has_claim_note"] = note_indicates_claim(effective_sec_note)
                 if not existing.lease_type and inferred_lt:
                     updates["lease_type"] = inferred_lt
                 if not existing.driver_role and inferred_role:
@@ -3007,6 +3053,7 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                     wb_match.incident_type = inc_type
                 if sec_note:
                     wb_match.secondary_note = sec_note
+                wb_match.has_claim_note = note_indicates_claim(wb_match.secondary_note)
                 wb_match.location = loc
                 wb_match.narrative = narr
                 wb_match.police_report = police
@@ -3033,6 +3080,7 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                     accident_status=acc_status,
                     incident_type=inc_type,
                     secondary_note=sec_note,
+                    has_claim_note=note_indicates_claim(sec_note),
                     lease_type=inferred_lt,
                     driver_role=inferred_role,
                     location=loc,
@@ -3058,6 +3106,7 @@ def sync_accidents_from_bekmans(*, actor=None, write_audit: bool = False) -> dic
                     "accident_status",
                     "incident_type",
                     "secondary_note",
+                    "has_claim_note",
                     "lease_type",
                     "driver_role",
                     "location",

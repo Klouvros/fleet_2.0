@@ -1,11 +1,20 @@
 {% load fleet_tables %}
 {% with k=accidents.kpis %}
 <!-- Compact Clickable Accident Scorecards -->
-<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2">
+<div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2">
     <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}"
-       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and not status_filter %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and not status_filter and not claim_against_us_filter %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
         <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">Total Accidents</div>
         <div class="mt-0.5 text-lg font-bold leading-tight text-slate-900">{{ k.total_accidents }}</div>
+    </a>
+    <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&claim_against_us=yes"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and claim_against_us_filter == 'yes' %}border-rose-700 ring-2 ring-rose-700 bg-rose-50{% else %}border-rose-200 bg-rose-50/40 hover:border-rose-400 hover:shadow{% endif %}"
+       title="Staff labeled 'Claim' in Bekman's Claim Notes (ISUR_CL_NOTE)">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-rose-800 truncate">Claims Against Us</div>
+        <div class="mt-0.5 flex items-baseline gap-1.5">
+            <span class="text-lg font-bold leading-tight text-rose-800">{{ k.claims_against_us_count }}</span>
+            <span class="text-[11px] font-mono text-rose-700">{{ k.claims_against_us_rate_pct }}%</span>
+        </div>
     </a>
     <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&status=CLAIM"
        class="block rounded-lg border px-3 py-2 shadow-sm transition {% if acc_sub == 'log' and status_filter == 'CLAIM' %}border-red-600 ring-2 ring-red-600 bg-red-50/50{% else %}border-slate-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
@@ -85,7 +94,7 @@
                 <a href="{% url 'insurance:accident_create' %}" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">+ Log Accident</a>
                 <a href="{% url 'insurance:accidents_upload' %}" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Upload</a>
             {% endif %}
-            <a href="{% url 'insurance:export_accidents' %}?range={{ range_preset }}&status={{ status_filter|urlencode }}"
+            <a href="{% url 'insurance:export_accidents' %}?range={{ range_preset }}&status={{ status_filter|urlencode }}&claim_against_us={{ claim_against_us_filter|urlencode }}"
                class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 Export CSV
             </a>
@@ -106,6 +115,7 @@
                                 <tr>
                                     <th class="px-3 py-2">Month</th>
                                     <th class="px-3 py-2 text-right">Total</th>
+                                    <th class="px-3 py-2 text-right text-rose-700">Against Us</th>
                                     <th class="px-3 py-2 text-right">Claim</th>
                                     <th class="px-3 py-2 text-right">Settled</th>
                                     <th class="px-3 py-2 text-right">No Claim</th>
@@ -117,13 +127,14 @@
                                     <tr>
                                         <td class="px-3 py-2 font-mono font-semibold text-slate-900">{{ m.month }}</td>
                                         <td class="px-3 py-2 text-right font-mono font-bold">{{ m.total }}</td>
+                                        <td class="px-3 py-2 text-right font-mono font-semibold text-rose-700">{{ m.claims_against_us }}</td>
                                         <td class="px-3 py-2 text-right font-mono text-red-700">{{ m.claim }}</td>
                                         <td class="px-3 py-2 text-right font-mono">{{ m.settled }}</td>
                                         <td class="px-3 py-2 text-right font-mono text-emerald-700">{{ m.no_claim }}</td>
                                         <td class="px-3 py-2 text-right font-mono">{{ m.claim_pct }}%</td>
                                     </tr>
                                 {% empty %}
-                                    <tr><td colspan="6" class="px-3 py-6 text-center text-slate-400">No accident records in range.</td></tr>
+                                    <tr><td colspan="7" class="px-3 py-6 text-center text-slate-400">No accident records in range.</td></tr>
                                 {% endfor %}
                             </tbody>
                         </table>
@@ -141,6 +152,7 @@
                                 <tr>
                                     <th class="px-3 py-2">Cause / Incident Type</th>
                                     <th class="px-3 py-2 text-right">Count</th>
+                                    <th class="px-3 py-2 text-right text-rose-700">Against Us</th>
                                     <th class="px-3 py-2 text-right">Claims</th>
                                     <th class="px-3 py-2 text-right">% of Total</th>
                                 </tr>
@@ -150,11 +162,12 @@
                                     <tr>
                                         <td class="px-3 py-2 font-medium text-slate-800">{{ c.incident_type }}</td>
                                         <td class="px-3 py-2 text-right font-mono font-bold">{{ c.count }}</td>
+                                        <td class="px-3 py-2 text-right font-mono font-semibold text-rose-700">{{ c.claims_against_us }}</td>
                                         <td class="px-3 py-2 text-right font-mono text-red-700">{{ c.claims }}</td>
                                         <td class="px-3 py-2 text-right font-mono">{{ c.pct }}%</td>
                                     </tr>
                                 {% empty %}
-                                    <tr><td colspan="4" class="px-3 py-6 text-center text-slate-400">No causes recorded.</td></tr>
+                                    <tr><td colspan="5" class="px-3 py-6 text-center text-slate-400">No causes recorded.</td></tr>
                                 {% endfor %}
                             </tbody>
                         </table>
@@ -173,6 +186,7 @@
                             <tr>
                                 <th class="px-3 py-2">Lease Type</th>
                                 <th class="px-3 py-2 text-right">Accidents</th>
+                                <th class="px-3 py-2 text-right text-rose-700">Against Us</th>
                                 <th class="px-3 py-2 text-right">% of Accidents</th>
                                 <th class="px-3 py-2 text-right">% of Fleet Mix</th>
                             </tr>
@@ -182,11 +196,12 @@
                                 <tr>
                                     <td class="px-3 py-2 font-semibold text-slate-800">{{ lt.lease_type }}</td>
                                     <td class="px-3 py-2 text-right font-mono font-bold">{{ lt.count }}</td>
+                                    <td class="px-3 py-2 text-right font-mono font-semibold text-rose-700">{{ lt.claims_against_us }}</td>
                                     <td class="px-3 py-2 text-right font-mono">{{ lt.pct }}%</td>
                                     <td class="px-3 py-2 text-right font-mono text-slate-500">{{ lt.fleet_pct }}%</td>
                                 </tr>
                             {% empty %}
-                                <tr><td colspan="4" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
+                                <tr><td colspan="5" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
@@ -202,6 +217,7 @@
                             <tr>
                                 <th class="px-3 py-2">Driver Role</th>
                                 <th class="px-3 py-2 text-right">Accidents</th>
+                                <th class="px-3 py-2 text-right text-rose-700">Against Us</th>
                                 <th class="px-3 py-2 text-right">% of Total</th>
                             </tr>
                         </thead>
@@ -210,10 +226,11 @@
                                 <tr>
                                     <td class="px-3 py-2 font-semibold text-slate-800">{{ dr.role }}</td>
                                     <td class="px-3 py-2 text-right font-mono font-bold">{{ dr.count }}</td>
+                                    <td class="px-3 py-2 text-right font-mono font-semibold text-rose-700">{{ dr.claims_against_us }}</td>
                                     <td class="px-3 py-2 text-right font-mono">{{ dr.pct }}%</td>
                                 </tr>
                             {% empty %}
-                                <tr><td colspan="3" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
+                                <tr><td colspan="4" class="px-3 py-6 text-center text-slate-400">No data.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
@@ -228,6 +245,7 @@
                         {% sort_th "Driver / Hack" "driver" th_class="px-4 py-2.5" %}
                         {% sort_th "Current Medallion" "medallion" th_class="px-4 py-2.5" %}
                         {% sort_th "Total Accidents" "total" align="right" th_class="px-4 py-2.5 text-right" %}
+                        {% sort_th "Claims Against Us" "claims_against_us" align="right" th_class="px-4 py-2.5 text-right text-rose-700" %}
                         {% sort_th "Claims" "claims" align="right" th_class="px-4 py-2.5 text-right" %}
                         {% sort_th "Last Accident" "last_accident" th_class="px-4 py-2.5" %}
                         <th class="px-4 py-2.5">Status Signals</th>
@@ -243,6 +261,7 @@
                             </td>
                             <td class="px-4 py-2.5 font-mono text-xs text-slate-800">{{ d.current_medallion|default:"—" }}</td>
                             <td class="px-4 py-2.5 text-right font-mono font-bold text-slate-900">{{ d.total_accidents }}</td>
+                            <td class="px-4 py-2.5 text-right font-mono text-rose-700 font-semibold">{{ d.claims_against_us }}</td>
                             <td class="px-4 py-2.5 text-right font-mono text-red-700 font-semibold">{{ d.claims }}</td>
                             <td class="px-4 py-2.5 text-xs text-slate-600">{{ d.last_accident_date|date:"M j, Y"|default:"—" }}</td>
                             <td class="px-4 py-2.5 text-xs space-x-1">
@@ -260,7 +279,7 @@
                             {% endif %}
                         </tr>
                     {% empty %}
-                        <tr><td colspan="7" class="px-5 py-10 text-center text-sm text-slate-500">No accident records available.</td></tr>
+                        <tr><td colspan="8" class="px-5 py-10 text-center text-sm text-slate-500">No accident records available.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -276,6 +295,11 @@
                 {% for val, lbl in accident_status_choices %}
                     <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ lbl }}</option>
                 {% endfor %}
+            </select>
+            <select name="claim_against_us" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+                <option value="">All Claim Notes</option>
+                <option value="yes" {% if claim_against_us_filter == 'yes' %}selected{% endif %}>Claim Against Us Only</option>
+                <option value="no" {% if claim_against_us_filter == 'no' %}selected{% endif %}>No Claim Against Us</option>
             </select>
             <select name="lease_type" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
                 <option value="">All Lease Types</option>
@@ -319,6 +343,11 @@
                                 <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {% if rec.accident_status == 'CLAIM' %}bg-red-100 text-red-800{% elif rec.accident_status == 'SETTLED' %}bg-amber-100 text-amber-900{% elif rec.accident_status == 'NO_CLAIM' %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-600{% endif %}">
                                     {{ rec.get_accident_status_display }}
                                 </span>
+                                {% if rec.has_claim_note %}
+                                    <div class="mt-1">
+                                        <span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-bold">Claim Against Us</span>
+                                    </div>
+                                {% endif %}
                                 {% if rec.police_report or rec.injured_count > 0 %}
                                     <div class="mt-1 flex flex-wrap gap-1">
                                         {% if rec.police_report %}
@@ -368,10 +397,10 @@
                 <span>Page {{ accidents.page_obj.number }} of {{ accidents.page_obj.paginator.num_pages }}</span>
                 <div class="flex gap-2">
                     {% if accidents.page_obj.has_previous %}
-                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.previous_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Previous</a>
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.previous_page_number }}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}{% if claim_against_us_filter %}&claim_against_us={{ claim_against_us_filter|urlencode }}{% endif %}{% if lease_filter %}&lease_type={{ lease_filter|urlencode }}{% endif %}{% if role_filter %}&role={{ role_filter|urlencode }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Previous</a>
                     {% endif %}
                     {% if accidents.page_obj.has_next %}
-                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.next_page_number }}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Next</a>
+                        <a href="{% url 'insurance:ops_dashboard' %}?tab=accidents&sub=log&range={{ range_preset }}&page={{ accidents.page_obj.next_page_number }}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}{% if claim_against_us_filter %}&claim_against_us={{ claim_against_us_filter|urlencode }}{% endif %}{% if lease_filter %}&lease_type={{ lease_filter|urlencode }}{% endif %}{% if role_filter %}&role={{ role_filter|urlencode }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if sort_state.sort %}&sort={{ sort_state.sort|urlencode }}&dir={{ sort_state.dir|urlencode }}{% endif %}" class="px-2.5 py-1 rounded border border-slate-300 bg-white">Next</a>
                     {% endif %}
                 </div>
             </div>

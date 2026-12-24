@@ -1966,5 +1966,113 @@ def test_scoped_surcharge_reasons_auto_clear_and_flagged_analysis(client, seeded
         seeded_pos_mirror.commit()
 
 
+@pytest.mark.django_db
+def test_accidents_claims_against_us_from_isur_cl_note_separated(client, seeded_pos_mirror):
+    """
+    Staff labeling 'Claim' in Bekman's ISUR_CL_NOTE (`secondary_note`) is tracked separately
+    as `Claims Against Us` across KPIs, Monthly Trend, Breakdowns, Worst Drivers, Watch List,
+    Log filter, and CSV export without falsely matching 'No Claim' or mutating STATUS_SET.
+    """
+    from apps.insurance.models import AccidentRecord, DriverWatchListEntry, note_indicates_claim
+    from apps.insurance.services import build_accidents_analytics, build_peters_watch_list
+
+    # 1. Word-boundary & negation safety
+    assert note_indicates_claim("Claim") is True
+    assert note_indicates_claim("BI Claim #4421 against us") is True
+    assert note_indicates_claim("Multiple claims pending") is True
+    assert note_indicates_claim("No Claim initially, later Claim #99") is True
+    assert note_indicates_claim("No Claim") is False
+    assert note_indicates_claim("No claims filed") is False
+    assert note_indicates_claim("Non-claim incident") is False
+    assert note_indicates_claim("Not a claim") is False
+    assert note_indicates_claim("Signed disclaimer") is False
+    assert note_indicates_claim("") is False
+
+    AccidentRecord.objects.all().delete()
+    DriverWatchListEntry.objects.all().delete()
+
+    # Record A: Bekman's STATUS_SET = NO_CLAIM, but staff labeled 'Claim' in ISUR_CL_NOTE
+    rec_a = AccidentRecord.objects.create(
+        external_key="CAU-1",
+        accident_datetime=datetime(2026, 11, 10, 14, 0, tzinfo=EASTERN_TZ),
+        accident_date=date(2026, 11, 10),
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="John Driver",
+        accident_status=AccidentRecord.AccidentStatus.NO_CLAIM,
+        incident_type="Rear End",
+        secondary_note="Claim - third party attorney letter",
+        lease_type="DOV",
+        driver_role="Primary",
+    )
+    # Record B: Bekman's STATUS_SET = CLAIM, ISUR_CL_NOTE explicitly says 'No Claim'
+    rec_b = AccidentRecord.objects.create(
+        external_key="CAU-2",
+        accident_datetime=datetime(2026, 11, 15, 16, 0, tzinfo=EASTERN_TZ),
+        accident_date=date(2026, 11, 15),
+        medallion_no="1A32",
+        driver_hack="5410001",
+        driver_name="John Driver",
+        accident_status=AccidentRecord.AccidentStatus.CLAIM,
+        incident_type="Sideswipe",
+        secondary_note="No Claim against us",
+        lease_type="DOV",
+        driver_role="Primary",
+    )
+    assert rec_a.has_claim_note is True
+    assert rec_b.has_claim_note is False
+
+    DriverWatchListEntry.objects.create(
+        driver_hack="5410001",
+        driver_name="John Driver",
+        baseline_accidents=0,
+    )
+
+    analytics = build_accidents_analytics()
+    k = analytics["kpis"]
+    assert k["total_accidents"] == 2
+    assert k["open_claims"] == 1  # Strictly Bekman's STATUS_SET=CLAIM
+    assert k["no_claim_count"] == 1
+    assert k["claim_rate_pct"] == Decimal("50.00")
+    assert k["claims_against_us_count"] == 1  # Strictly ISUR_CL_NOTE 'Claim'
+    assert k["claims_against_us_rate_pct"] == Decimal("50.00")
+
+    assert analytics["monthly_trend"][0]["claims_against_us"] == 1
+    assert analytics["by_lease_type"][0]["claims_against_us"] == 1
+    assert analytics["by_driver_role"][0]["claims_against_us"] == 1
+    rear_end = next(r for r in analytics["by_incident_type"] if r["incident_type"] == "Rear End")
+    assert rear_end["claims_against_us"] == 1
+    assert rear_end["claims"] == 0
+    assert analytics["worst_drivers"][0]["claims_against_us"] == 1
+
+    wl = build_peters_watch_list()
+    assert wl["rows"][0]["claims_against_us"] == 1
+
+    # Filtered log view & CSV export
+    ops_ro = _make_user("cau_ro", "ReadOnly", module_levels={"insurance_ops": "READ_ONLY"})
+    client.force_login(ops_ro)
+    resp_log = client.get(
+        reverse("insurance:ops_dashboard"),
+        {"tab": "accidents", "sub": "log", "range": "all", "claim_against_us": "yes"},
+    )
+    assert resp_log.status_code == 200
+    html = resp_log.content.decode("utf-8")
+    assert "Claims Against Us" in html
+    assert "Claim Against Us" in html
+    assert "Rear End" in html
+    assert "Sideswipe" not in html
+
+    resp_csv = client.get(
+        reverse("insurance:export_accidents"),
+        {"range": "all", "claim_against_us": "yes"},
+    )
+    assert resp_csv.status_code == 200
+    csv_body = resp_csv.content.decode("utf-8")
+    assert "Claim Against Us" in csv_body
+    assert "Rear End" in csv_body
+    assert "Sideswipe" not in csv_body
+
+
+
 
 

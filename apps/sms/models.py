@@ -1020,3 +1020,37 @@ class MonthlyOutreachRule(models.Model):
 
     def __str__(self) -> str:
         return f"{self.title} ({self.get_channel_display()} · {self.schedule_display})"
+
+
+class SmsUnsubscribedPhone(models.Model):
+    """
+    Tracks active driver phone numbers rejected or restricted by JustCall (DNM / Blacklist / Unsubscribed)
+    so staff can run JustCall API unblock attempts and see carrier-level STOP blocks immediately.
+    """
+
+    phone = models.CharField(max_length=25, unique=True)
+    restriction_type = models.CharField(max_length=40, blank=True, default="dnm")
+    last_error = models.CharField(max_length=350, blank=True, default="")
+    first_detected_at = models.DateTimeField(auto_now_add=True)
+    last_detected_at = models.DateTimeField(auto_now=True)
+    last_unblock_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_unblock_result = models.CharField(max_length=350, blank=True, default="")
+    is_resolved = models.BooleanField(default=False, db_index=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-last_detected_at", "phone"]
+        verbose_name = "Unsubscribed SMS Phone"
+        verbose_name_plural = "Unsubscribed SMS Phones"
+
+    def __str__(self) -> str:
+        state = "Resolved" if self.is_resolved else self.restriction_type.upper()
+        return f"{self.phone} ({state})"
+

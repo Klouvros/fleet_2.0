@@ -1449,6 +1449,9 @@ def ops_dashboard(request):
             acc_sub = "summary"
         range_preset, date_from, date_to = _resolve_accident_date_range(request)
         status_f = (request.GET.get("status") or "").strip().upper()
+        claim_against_us_f = (request.GET.get("claim_against_us") or "").strip().lower()
+        if claim_against_us_f not in ("yes", "no"):
+            claim_against_us_f = ""
         lease_f = (request.GET.get("lease_type") or "").strip()
         role_f = (request.GET.get("role") or "").strip()
         cause_f = (request.GET.get("cause") or "").strip()
@@ -1466,6 +1469,7 @@ def ops_dashboard(request):
             date_from=date_from,
             date_to=date_to,
             status_filter=status_f,
+            claim_against_us_filter=claim_against_us_f,
             lease_filter=lease_f,
             role_filter=role_f,
             cause_filter=cause_f,
@@ -1486,6 +1490,7 @@ def ops_dashboard(request):
                     "medallion": "current_medallion",
                     "total": "total_accidents",
                     "claims": "claims",
+                    "claims_against_us": "claims_against_us",
                     "last_accident": "last_accident_date",
                 },
             )
@@ -1498,6 +1503,7 @@ def ops_dashboard(request):
                 "date_from_str": date_from.isoformat() if date_from else "",
                 "date_to_str": date_to.isoformat() if date_to else "",
                 "status_filter": status_f,
+                "claim_against_us_filter": claim_against_us_f,
                 "lease_filter": lease_f,
                 "role_filter": role_f,
                 "cause_filter": cause_f,
@@ -2481,6 +2487,11 @@ def export_accidents_csv(request):
     status_f = (request.GET.get("status") or "").strip().upper()
     if status_f:
         qs = qs.filter(accident_status=status_f)
+    cau_f = (request.GET.get("claim_against_us") or "").strip().lower()
+    if cau_f == "yes":
+        qs = qs.filter(has_claim_note=True)
+    elif cau_f == "no":
+        qs = qs.filter(has_claim_note=False)
     today_str = eastern_today().isoformat()
     response = HttpResponse(content_type="text/csv")
     response["Content-Disposition"] = f'attachment; filename="insurance_accidents_{today_str}.csv"'
@@ -2492,8 +2503,9 @@ def export_accidents_csv(request):
             "Driver Hack",
             "Driver Name",
             "Status",
+            "Claim Against Us",
             "Incident Type",
-            "Secondary Note",
+            "Claim Note",
             "Lease Type",
             "Driver Role",
             "Source",
@@ -2507,6 +2519,7 @@ def export_accidents_csv(request):
                 _sanitize_csv(rec.driver_hack),
                 _sanitize_csv(rec.driver_name),
                 _sanitize_csv(rec.get_accident_status_display()),
+                "Yes" if rec.has_claim_note else "No",
                 _sanitize_csv(rec.incident_type),
                 _sanitize_csv(rec.secondary_note),
                 _sanitize_csv(rec.lease_type),
@@ -2611,6 +2624,7 @@ def export_watch_list_csv(request):
             "Total Accidents",
             "New Accidents",
             "Claims",
+            "Claims Against Us",
             "Last Accident",
             "Status",
             "Note 1",
@@ -2630,6 +2644,7 @@ def export_watch_list_csv(request):
                 r["total_accidents"],
                 r["new_accidents"],
                 r["total_claims"],
+                r["claims_against_us"],
                 r["last_accident_date"].isoformat() if r["last_accident_date"] else "",
                 _sanitize_csv(r["status_label"]),
                 _sanitize_csv(r["note_1"]),

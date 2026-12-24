@@ -56,6 +56,7 @@ from apps.sms.models import (
     SmsMediaAsset,
     SmsMessageLog,
     SmsTemplate,
+    SmsUnsubscribedPhone,
 )
 from apps.sms.monthly_services import (
     apply_past_time_save_guard,
@@ -79,8 +80,10 @@ from apps.sms.services import (
     compute_sms_body_hash,
     estimate_sms_segments,
     get_active_fleet_sms_drivers,
+    get_active_unsubscribed_drivers,
     get_sms_segments_sent_today,
     has_recent_duplicate_sms,
+    mark_phone_subscribed,
     parse_eastern_schedule_datetime,
     parse_pasted_tokens,
     preview_daily_automations,
@@ -90,6 +93,8 @@ from apps.sms.services import (
     sanitize_csv_cell,
     sanitize_sms_gsm7,
     save_uploaded_mms_files,
+    sync_justcall_restricted_contacts,
+    unblock_justcall_contact,
 )
 
 VALID_SMS_TABS = (
@@ -376,6 +381,8 @@ def dashboard(request):
     active_email_count = EmailCampaign.objects.filter(
         status__in=[EmailCampaign.Status.QUEUED, EmailCampaign.Status.SENDING]
     ).count()
+    active_unsubscribed_drivers = get_active_unsubscribed_drivers()
+    active_unsubscribed_count = len(active_unsubscribed_drivers)
 
     context = {
         "active_tab": tab,
@@ -384,6 +391,8 @@ def dashboard(request):
         "sent_last_24h": get_emails_sent_last_24h(),
         "can_write": can_write,
         "is_admin": is_admin,
+        "active_unsubscribed_drivers": active_unsubscribed_drivers,
+        "active_unsubscribed_count": active_unsubscribed_count,
         "merge_tags": MERGE_TAGS,
         "inline_image_positions": InlineImagePosition.choices,
         "default_preview_email": (request.user.email or "").strip(),
@@ -1452,6 +1461,123 @@ def send_direct_sms(request):
     else:
         messages.error(request, f"Direct SMS failed: {res['error']}")
     return redirect(reverse("sms:dashboard") + "?tab=direct")
+
+
+# ============================================================================
+# Active Unsubscribed Drivers — JustCall Blacklist/DNM Sync & Unblock
+# ============================================================================
+
+@sms_write_required
+@require_POST
+def unsubscribed_sync_and_unblock(request):
+    """Fetch JustCall DNM/Blacklist contacts and attempt unblock on all active drivers found."""
+    res = sync_justcall_restricted_contacts(auto_unblock_active=True, actor=request.user)
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id="justcall_unsubscribed_sync",
+        action="SMS_JUSTCALL_UNSUBSCRIBE_SYNC",
+        diff_json={
+            k: v
+            for k, v in res.items()
+            if k in ("success", "fetched_total", "active_restricted_found", "unblocked_count", "unblock_failed_count", "error")
+        },
+    )
+    if not res["success"]:
+        messages.error(request, f"JustCall restricted-contacts sync failed: {res['error']}")
+    elif res["active_restricted_found"] == 0:
+        messages.success(
+            request,
+            f"Checked {res['fetched_total']} JustCall restricted contact(s): 0 active drivers are currently restricted.",
+        )
+    else:
+        msg = (
+            f"Checked {res['fetched_total']} JustCall restricted contact(s): "
+            f"{res['active_restricted_found']} active driver(s) found — "
+            f"{res['unblocked_count']} unblocked via JustCall API"
+        )
+        if res["unblock_failed_count"] > 0:
+            msg += f", {res['unblock_failed_count']} still restricted (may require driver to text START)."
+            messages.warning(request, msg)
+        else:
+            messages.success(request, msg + ".")
+    return redirect(reverse("sms:dashboard") + "?tab=logs")
+
+
+@sms_write_required
+@require_POST
+def unsubscribed_unblock_single(request, pk: int):
+    """Attempt to remove a single active driver's phone from JustCall DNM / Blacklist."""
+    entry = get_object_or_404(SmsUnsubscribedPhone, pk=pk)
+    res = unblock_justcall_contact(entry.phone)
+    if res["success"]:
+        mark_phone_subscribed(
+            entry.phone,
+            resolved_by=request.user,
+            note="Unblocked manually via JustCall API",
+        )
+        messages.success(
+            request,
+            f"Removed {entry.phone} from JustCall DNM/Blacklist. "
+            "Note: if the driver previously replied STOP at the carrier level, they must also text START to re-enable carrier delivery.",
+        )
+    else:
+        messages.error(request, f"JustCall unblock failed for {entry.phone}: {res['error']}")
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id=str(entry.pk),
+        action="SMS_JUSTCALL_UNBLOCK_ATTEMPT",
+        diff_json={
+            "phone": entry.phone,
+            "success": res["success"],
+            "error": res.get("error", ""),
+        },
+    )
+    return redirect(reverse("sms:dashboard") + "?tab=logs")
+
+
+@sms_write_required
+@require_POST
+def unsubscribed_unblock_all(request):
+    """Attempt JustCall DNM / Blacklist unblock for every currently flagged active driver."""
+    active_flagged = get_active_unsubscribed_drivers()
+    if not active_flagged:
+        messages.info(request, "No active drivers are currently flagged as unsubscribed.")
+        return redirect(reverse("sms:dashboard") + "?tab=logs")
+
+    unblocked = 0
+    failed = 0
+    for row in active_flagged:
+        res = unblock_justcall_contact(row["phone"])
+        if res["success"]:
+            mark_phone_subscribed(
+                row["phone"],
+                resolved_by=request.user,
+                note="Bulk unblocked via JustCall API",
+            )
+            unblocked += 1
+        else:
+            failed += 1
+
+    AuditLog.objects.create(
+        actor=request.user,
+        module="sms",
+        record_id="bulk_unblock",
+        action="SMS_JUSTCALL_UNBLOCK_BULK",
+        diff_json={"attempted": len(active_flagged), "unblocked": unblocked, "failed": failed},
+    )
+    if failed == 0:
+        messages.success(
+            request,
+            f"Removed {unblocked} active driver phone(s) from JustCall DNM/Blacklist.",
+        )
+    else:
+        messages.warning(
+            request,
+            f"Unblocked {unblocked} active driver phone(s); {failed} failed (may require carrier START opt-in).",
+        )
+    return redirect(reverse("sms:dashboard") + "?tab=logs")
 
 
 # ============================================================================

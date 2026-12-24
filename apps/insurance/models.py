@@ -24,6 +24,26 @@ DEFAULT_SURCHARGE_REASON_OPTIONS = (
 )
 
 
+_CLAIM_NOTE_NEGATED_RE = re.compile(
+    r"\b(?:no|non|not\s+a|without)\s*-?\s*claims?\b",
+    re.IGNORECASE,
+)
+_CLAIM_NOTE_WORD_RE = re.compile(r"\bclaims?\b", re.IGNORECASE)
+
+
+def note_indicates_claim(text: str | None) -> bool:
+    """
+    Return True when Bekman's ISUR_CL_NOTE (`secondary_note`) labels a claim against us.
+    Ignores explicit negations like 'No Claim', 'No Claims', 'Non-claim', 'Not a claim',
+    and partial substrings like 'Disclaimer'.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    cleaned = _CLAIM_NOTE_NEGATED_RE.sub(" ", raw)
+    return bool(_CLAIM_NOTE_WORD_RE.search(cleaned))
+
+
 def normalize_medallion_excel(raw: str | None) -> str:
     """
     Normalize medallion numbers, repairing Excel scientific notation corruption
@@ -889,6 +909,7 @@ class AccidentRecord(models.Model):
     )
     incident_type = models.CharField(max_length=120, blank=True, default="", db_index=True)
     secondary_note = models.CharField(max_length=255, blank=True, default="")
+    has_claim_note = models.BooleanField(default=False, db_index=True)
     lease_type = models.CharField(max_length=30, blank=True, default="", db_index=True)
     driver_role = models.CharField(max_length=24, blank=True, default="", db_index=True)
     location = models.CharField(max_length=200, blank=True, default="")
@@ -918,6 +939,7 @@ class AccidentRecord(models.Model):
         self.driver_hack = normalize_hack_license(self.driver_hack)
         self.driver_name = (self.driver_name or "").strip()[:150]
         self.lease_type = normalize_lease_type(self.lease_type)
+        self.has_claim_note = note_indicates_claim(self.secondary_note)
         if not self.external_key:
             self.external_key = f"MAN-{uuid.uuid4().hex[:12]}"
         if self.accident_datetime and not self.accident_date:
