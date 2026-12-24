@@ -2,6 +2,7 @@ import csv
 from datetime import date, datetime, time as dt_time, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import io
+import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -9,6 +10,8 @@ import zipfile
 
 from django.db import transaction
 from django.utils import timezone
+import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 
 from apps.core.cache_utils import invalidate_insurance_cache
 from apps.core.models import AuditLog
@@ -17,6 +20,7 @@ from apps.insurance.models import (
     AccidentRecord,
     DdcComplianceItem,
     DriverWatchListEntry,
+    HerefordImportRun,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
@@ -25,12 +29,14 @@ from apps.insurance.models import (
     WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
+    extract_hereford_base_policy,
     normalize_derived_policy,
     normalize_hack_license,
     normalize_lease_type,
     normalize_medallion_excel,
     note_indicates_claim,
 )
+from apps.pos_mirror.models import PosMedallion
 from apps.insurance.wc_batches import (
     DEFAULT_ELENITSA_WEEKLY_AMOUNT,
     build_wc_medallion_lookup_maps,
@@ -84,7 +90,7 @@ def _to_decimal(raw, default: Decimal = ZERO) -> Decimal:
 
 
 def _to_date(raw) -> date | None:
-    if raw is None or raw == "":
+    if raw is None or raw == "" or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
         return raw.date()
@@ -850,10 +856,17 @@ def _import_liability_rows(
         raise ValueError("No valid Liability policy rows found in the uploaded statement.")
 
     cfg = InsuranceSettings.get_solo()
-    existing = {p.derived_policy.upper(): p for p in LiabilityPolicy.objects.all()}
-    before_active = [p for p in existing.values() if p.is_active]
+    all_existing = list(LiabilityPolicy.objects.all())
+    existing_by_pol: dict[str, LiabilityPolicy] = {
+        p.policy_number.upper(): p for p in all_existing
+    }
+    existing_by_derived: dict[str, LiabilityPolicy] = {}
+    for p in sorted(all_existing, key=lambda x: (not x.is_active, x.pk)):
+        existing_by_derived.setdefault(p.derived_policy.upper(), p)
+
+    before_active = [p for p in all_existing if p.is_active]
     before_count = len(before_active)
-    before_total = _q2(sum((Decimal(p.annual_premium) for p in before_active), ZERO))
+    before_total = _q2(sum((Decimal(p.annual_premium or ZERO) for p in before_active), ZERO))
     before_monthly_net = (
         _q4((before_total / Decimal(before_count)) * cfg.net_factor / TWELVE)
         if before_count > 0
@@ -862,9 +875,11 @@ def _import_liability_rows(
 
     created_count = 0
     updated_count = 0
-    projected_active: dict[str, Decimal] = {p.derived_policy.upper(): Decimal(p.annual_premium) for p in before_active}
+    projected_active: dict[str, Decimal] = {
+        p.derived_policy.upper(): Decimal(p.annual_premium or ZERO) for p in before_active
+    }
     for dkey, item in parsed.items():
-        if dkey in existing:
+        if item["policy_number"] in existing_by_pol or dkey in existing_by_derived:
             updated_count += 1
         else:
             created_count += 1
@@ -887,9 +902,9 @@ def _import_liability_rows(
     if not dry_run:
         with transaction.atomic():
             for dkey, item in parsed.items():
-                obj = existing.get(dkey)
+                obj = existing_by_pol.get(item["policy_number"]) or existing_by_derived.get(dkey)
                 if obj is None:
-                    LiabilityPolicy.objects.create(
+                    obj = LiabilityPolicy.objects.create(
                         derived_policy=dkey,
                         policy_number=item["policy_number"],
                         medallion_no=item["medallion_no"],
@@ -901,8 +916,11 @@ def _import_liability_rows(
                         is_active=True,
                         updated_by=actor,
                     )
+                    existing_by_pol[obj.policy_number.upper()] = obj
+                    existing_by_derived[dkey] = obj
                 else:
-                    obj.policy_number = item["policy_number"]
+                    if item["policy_number"] not in existing_by_pol:
+                        obj.policy_number = item["policy_number"]
                     if item["insured_name"]:
                         obj.insured_name = item["insured_name"]
                     if item["medallion_no"]:
@@ -1771,9 +1789,9 @@ def preload_insurance_workbook(
         with transaction.atomic():
             for dkey, item in liab_parsed.items():
                 LiabilityPolicy.objects.update_or_create(
-                    derived_policy=dkey,
+                    policy_number=item["policy_number"],
                     defaults={
-                        "policy_number": item["policy_number"],
+                        "derived_policy": dkey,
                         "medallion_no": item["medallion_no"],
                         "insured_name": item["insured_name"],
                         "lease_type": item["lease_type"],
@@ -2106,4 +2124,416 @@ def preload_wc_workbook(
         "workbook_benchmark": {
             "total_wc_annual": wb_total_benchmark,
         },
+    }
+
+
+# ============================================================================
+# 4. Automated Hereford PolicyListReport Streaming Importer (Bearer API)
+# ============================================================================
+
+HEREFORD_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB hard ceiling
+
+_HEREFORD_REQUIRED_HEADERS = {
+    "classification": "Classification",
+    "status": "Status",
+    "effectivedate": "Effective_date",
+    "annualpremium": "AnnualPremium",
+    "policynumber": "PolicyNumber",
+    "insuredtype": "InsuredType",
+    "insuredname": "InsuredName",
+}
+
+_HTML_SNIFF_MARKERS = (b"<!doctype", b"<html", b"<head", b"<body", b"<script")
+
+
+def _norm_hereford_header(raw) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
+
+
+def _to_nullable_decimal(raw) -> Decimal | None:
+    """Parse numeric or currency string to quantized Decimal, or None when blank/null."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Decimal):
+        return _q2(raw)
+    if isinstance(raw, (int, float)):
+        if math.isnan(raw) or math.isinf(raw):
+            return None
+        return _q2(Decimal(str(raw)))
+    text = str(raw).strip()
+    if not text or text.startswith("#") or text.upper() in ("-", "—", "N/A", "NA", "NONE", "NULL"):
+        return None
+    neg = False
+    if text.startswith("(") and text.endswith(")"):
+        neg = True
+        text = text[1:-1]
+    text = text.replace("$", "").replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        d = Decimal(text)
+        return _q2(-d if neg else d)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _is_hereford_in_force(status: str | None) -> bool:
+    return re.sub(r"[\s_-]+", "", (status or "").strip().lower()) == "inforce"
+
+
+def _parse_hereford_policy_list_stream(row_iter) -> tuple[dict[str, dict], int]:
+    """
+    Consume a streaming iterator of rows from PolicyListReport (.xlsx or .csv).
+    Validates exact required headers and parses each row while handling live data quirks.
+    """
+    header_map: dict[str, int] | None = None
+    for row in row_iter:
+        if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+            continue
+        hmap: dict[str, int] = {}
+        for idx, cell in enumerate(row):
+            nh = _norm_hereford_header(cell)
+            if nh and nh not in hmap:
+                hmap[nh] = idx
+        header_map = hmap
+        break
+
+    if not header_map:
+        raise ValueError("Uploaded file contains no header row.")
+
+    missing = [
+        label
+        for key, label in _HEREFORD_REQUIRED_HEADERS.items()
+        if key not in header_map
+    ]
+    if missing:
+        raise ValueError(
+            f"Missing required Hereford PolicyListReport header(s): {', '.join(missing)}."
+        )
+
+    c_class = header_map["classification"]
+    c_status = header_map["status"]
+    c_eff = header_map["effectivedate"]
+    c_prem = header_map["annualpremium"]
+    c_pol = header_map["policynumber"]
+    c_ins_type = header_map["insuredtype"]
+    c_ins_name = header_map["insuredname"]
+
+    parsed_by_policy: dict[str, dict] = {}
+    rows_read = 0
+
+    for row in row_iter:
+        if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+            continue
+        row_len = len(row)
+        raw_pol = row[c_pol] if c_pol < row_len else None
+        policy_number = str(raw_pol or "").strip().upper()
+        if not policy_number or policy_number in ("POLICYNUMBER", "POLICY NUMBER", "TOTAL", "GRAND TOTAL"):
+            continue
+        policy_number = policy_number[:40]
+        base_policy = extract_hereford_base_policy(policy_number)
+        if not base_policy:
+            continue
+
+        rows_read += 1
+        classification = str((row[c_class] if c_class < row_len else "") or "").strip()[:120]
+        status = str((row[c_status] if c_status < row_len else "") or "").strip()[:50]
+        effective_date = _to_date(row[c_eff] if c_eff < row_len else None)
+        annual_premium = _to_nullable_decimal(row[c_prem] if c_prem < row_len else None)
+        insured_type = str((row[c_ins_type] if c_ins_type < row_len else "") or "").strip()[:120]
+        insured_name = str((row[c_ins_name] if c_ins_name < row_len else "") or "").strip()[:150]
+
+        parsed_by_policy[policy_number] = {
+            "policy_number": policy_number,
+            "base_policy": base_policy,
+            "classification": classification,
+            "status": status,
+            "effective_date": effective_date,
+            "annual_premium": annual_premium,
+            "insured_type": insured_type,
+            "insured_name": insured_name,
+        }
+
+    if rows_read == 0:
+        raise ValueError("Uploaded PolicyListReport contains no policy rows.")
+
+    return parsed_by_policy, rows_read
+
+
+def import_hereford_policy_list_report(
+    file_source,
+    filename: str = "PolicyListReport.xlsx",
+    *,
+    source: str = "API_BEARER",
+) -> dict:
+    """
+    Streaming, memory-safe Hereford Liability PolicyListReport importer for 2 GB RAM Droplet.
+    - Parses .xlsx strictly via openpyxl(read_only=True, data_only=True) or streaming .csv.
+    - Rejects > 10 MB uploads, HTML/non-ZIP spoofed files, and invalid headers with ValueError.
+    - Bulk-fetches pos_mirror INSPOLICY links + existing LiabilityPolicy rows (<= 4 fetch/upsert
+      queries total) and performs idempotent bulk_create/bulk_update keyed on policy_number.
+    - Matches medallions STRICTLY by policy_number or base_policy (never insured_name).
+    - Sets is_active=True ONLY on the latest In-Force term matched to an active pos_mirror medallion
+      (protecting C-Suite Run-Rate P&L from non-fleet / Luxury Car Service / unmatched rows).
+    - Suppresses per-row post_save signals/alerts; bumps insurance cache once on commit.
+    """
+    clean_name = Path(filename or "PolicyListReport.xlsx").name[:255]
+    lower_name = clean_name.lower()
+    if not (lower_name.endswith(".xlsx") or lower_name.endswith(".csv")):
+        raise ValueError("Unsupported file format. Only .xlsx and .csv files are accepted.")
+
+    if isinstance(file_source, bytes):
+        if len(file_source) > HEREFORD_MAX_UPLOAD_BYTES:
+            raise ValueError("Uploaded file exceeds 10 MB limit.")
+        raw_stream = io.BytesIO(file_source)
+    else:
+        size = getattr(file_source, "size", None)
+        if size is not None and size > HEREFORD_MAX_UPLOAD_BYTES:
+            raise ValueError("Uploaded file exceeds 10 MB limit.")
+        raw_stream = getattr(file_source, "file", file_source)
+
+    raw_stream.seek(0)
+    head = raw_stream.read(1024)
+    raw_stream.seek(0)
+
+    if not head:
+        raise ValueError("Uploaded file is empty.")
+
+    stripped_head = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if stripped_head.startswith(b"<") or any(marker in stripped_head for marker in _HTML_SNIFF_MARKERS):
+        raise ValueError("Uploaded file appears to be HTML rather than a Hereford spreadsheet.")
+
+    if lower_name.endswith(".xlsx"):
+        if not head.startswith(b"PK\x03\x04"):
+            raise ValueError("Uploaded .xlsx file is not a valid Excel workbook.")
+        wb = None
+        try:
+            wb = openpyxl.load_workbook(raw_stream, read_only=True, data_only=True)
+            ws = wb.active
+            if ws is None:
+                raise ValueError("Uploaded .xlsx workbook contains no worksheets.")
+            parsed_by_policy, rows_read = _parse_hereford_policy_list_stream(
+                ws.iter_rows(values_only=True)
+            )
+        except ValueError:
+            raise
+        except (InvalidFileException, zipfile.BadZipFile, ET.ParseError, OSError, KeyError) as exc:
+            raise ValueError(
+                "Uploaded .xlsx file could not be parsed as a valid Excel workbook."
+            ) from exc
+        finally:
+            if wb is not None:
+                wb.close()
+    else:
+        wrapper = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", errors="replace", newline="")
+        try:
+            parsed_by_policy, rows_read = _parse_hereford_policy_list_stream(csv.reader(wrapper))
+        finally:
+            wrapper.detach()
+
+    # Query 1: Bulk-fetch active pos_mirror medallion INSPOLICY links (strictly policy-based)
+    pos_rows = list(
+        PosMedallion.objects.exclude(ins_policy__isnull=True)
+        .exclude(ins_policy="")
+        .values_list("medallion_no", "ins_policy", "status_id", "status")
+    )
+    exact_cands: dict[str, set[str]] = {}
+    base_cands: dict[str, set[str]] = {}
+    for med_raw, ins_pol_raw, status_id, status_txt in pos_rows:
+        is_pos_active = (status_id == 0) or ((status_txt or "").strip().upper() == "ACTIVE")
+        if not is_pos_active:
+            continue
+        med = (med_raw or "").strip().upper()[:20]
+        pol_clean = (ins_pol_raw or "").strip().upper()
+        if not med or not pol_clean:
+            continue
+        exact_cands.setdefault(pol_clean, set()).add(med)
+        base_pol = extract_hereford_base_policy(pol_clean)
+        if base_pol:
+            base_cands.setdefault(base_pol, set()).add(med)
+
+    # Strictly unambiguous 1-to-1 policy -> medallion maps (never guess on collisions or InsuredName)
+    med_by_exact: dict[str, str] = {
+        k: next(iter(v)) for k, v in exact_cands.items() if len(v) == 1
+    }
+    med_by_base: dict[str, str] = {
+        k: next(iter(v)) for k, v in base_cands.items() if len(v) == 1
+    }
+
+    # Resolve medallion links, In-Force metrics, and winning active term per base_policy
+    in_force_count = 0
+    total_in_force_premium = ZERO
+    matched_in_force_meds: set[str] = set()
+    unmatched_in_force_count = 0
+    winning_active_by_base: dict[str, tuple[date, str]] = {}
+
+    for pno, item in parsed_by_policy.items():
+        bpol = item["base_policy"]
+        linked_med = med_by_exact.get(pno) or med_by_base.get(bpol) or ""
+        item["linked_medallion"] = linked_med
+        is_in_force = _is_hereford_in_force(item["status"])
+        item["is_in_force"] = is_in_force
+
+        if is_in_force:
+            in_force_count += 1
+            if item["annual_premium"] is not None:
+                total_in_force_premium += item["annual_premium"]
+            if linked_med:
+                matched_in_force_meds.add(linked_med)
+                cand_key = (item["effective_date"] or date.min, pno)
+                prev_win = winning_active_by_base.get(bpol)
+                if prev_win is None or cand_key > prev_win:
+                    winning_active_by_base[bpol] = cand_key
+            else:
+                unmatched_in_force_count += 1
+
+    total_in_force_premium = _q2(total_in_force_premium)
+    matched_medallions_count = len(matched_in_force_meds)
+    winning_active_policies = {win_pno for _dt, win_pno in winning_active_by_base.values()}
+
+    # Query 2: Bulk-fetch existing LiabilityPolicy rows keyed by policy_number
+    existing_all = list(LiabilityPolicy.objects.all())
+    existing_by_pol: dict[str, LiabilityPolicy] = {
+        p.policy_number.upper(): p for p in existing_all
+    }
+
+    today = eastern_today()
+    now_ts = timezone.now()
+    to_create: list[LiabilityPolicy] = []
+    to_update: list[LiabilityPolicy] = []
+    created_count = 0
+    updated_count = 0
+
+    for pno, item in parsed_by_policy.items():
+        should_be_active = pno in winning_active_policies
+        existing_obj = existing_by_pol.get(pno)
+        if existing_obj is None:
+            to_create.append(
+                LiabilityPolicy(
+                    policy_number=pno,
+                    derived_policy=item["base_policy"],
+                    medallion_no=item["linked_medallion"],
+                    classification=item["classification"],
+                    status=item["status"],
+                    insured_type=item["insured_type"],
+                    insured_name=item["insured_name"],
+                    effective_date=item["effective_date"],
+                    annual_premium=item["annual_premium"],
+                    statement_as_of=today,
+                    is_active=should_be_active,
+                    updated_at=now_ts,
+                )
+            )
+            created_count += 1
+        else:
+            existing_prem = (
+                _q2(existing_obj.annual_premium)
+                if existing_obj.annual_premium is not None
+                else None
+            )
+            changed = (
+                existing_obj.derived_policy != item["base_policy"]
+                or existing_obj.medallion_no != item["linked_medallion"]
+                or existing_obj.classification != item["classification"]
+                or existing_obj.status != item["status"]
+                or existing_obj.insured_type != item["insured_type"]
+                or existing_obj.insured_name != item["insured_name"]
+                or existing_obj.effective_date != item["effective_date"]
+                or existing_prem != item["annual_premium"]
+                or bool(existing_obj.is_active) != should_be_active
+            )
+            if changed:
+                existing_obj.derived_policy = item["base_policy"]
+                existing_obj.medallion_no = item["linked_medallion"]
+                existing_obj.classification = item["classification"]
+                existing_obj.status = item["status"]
+                existing_obj.insured_type = item["insured_type"]
+                existing_obj.insured_name = item["insured_name"]
+                existing_obj.effective_date = item["effective_date"]
+                existing_obj.annual_premium = item["annual_premium"]
+                existing_obj.statement_as_of = today
+                existing_obj.is_active = should_be_active
+                existing_obj.updated_at = now_ts
+                to_update.append(existing_obj)
+                updated_count += 1
+
+    # Deactivate legacy non-suffixed / superseded active rows for base policies now covered by a winning term
+    for existing_obj in existing_all:
+        pno_upper = existing_obj.policy_number.upper()
+        if (
+            pno_upper not in parsed_by_policy
+            and existing_obj.is_active
+            and existing_obj.derived_policy.upper() in winning_active_by_base
+        ):
+            existing_obj.is_active = False
+            existing_obj.updated_at = now_ts
+            to_update.append(existing_obj)
+
+    update_fields = [
+        "derived_policy",
+        "medallion_no",
+        "classification",
+        "status",
+        "insured_type",
+        "insured_name",
+        "effective_date",
+        "annual_premium",
+        "statement_as_of",
+        "is_active",
+        "updated_at",
+    ]
+
+    with transaction.atomic():
+        # Queries 3 & 4: Bulk upsert (bypasses per-row post_save signal spam)
+        if to_create:
+            LiabilityPolicy.objects.bulk_create(to_create, batch_size=2000)
+        if to_update:
+            LiabilityPolicy.objects.bulk_update(to_update, fields=update_fields, batch_size=2000)
+
+        updated_cfg = InsuranceSettings.objects.filter(pk=1).update(
+            last_liability_upload_at=now_ts,
+            updated_at=now_ts,
+        )
+        if not updated_cfg:
+            InsuranceSettings.objects.create(pk=1, last_liability_upload_at=now_ts)
+
+        HerefordImportRun.objects.create(
+            filename=clean_name,
+            rows_read=rows_read,
+            created=created_count,
+            updated=updated_count,
+            in_force_count=in_force_count,
+            total_in_force_premium=total_in_force_premium,
+            matched_medallions_count=matched_medallions_count,
+            unmatched_in_force_count=unmatched_in_force_count,
+            source=source,
+        )
+
+        AuditLog.objects.create(
+            actor=None,
+            module="insurance_finance",
+            record_id="hereford_policy_list_api",
+            action="HEREFORD_LIABILITY_API_IMPORTED",
+            diff_json={
+                "filename": clean_name,
+                "rows_read": rows_read,
+                "created": created_count,
+                "updated": updated_count,
+                "in_force_count": in_force_count,
+                "in_force_premium": f"{total_in_force_premium:.2f}",
+                "matched_medallions": matched_medallions_count,
+                "unmatched_in_force": unmatched_in_force_count,
+            },
+        )
+        transaction.on_commit(invalidate_insurance_cache)
+
+    return {
+        "ok": True,
+        "rows_read": rows_read,
+        "created": created_count,
+        "updated": updated_count,
+        "in_force_count": in_force_count,
+        "in_force_premium": f"{total_in_force_premium:.2f}",
+        "matched_medallions": matched_medallions_count,
+        "unmatched_in_force": unmatched_in_force_count,
     }

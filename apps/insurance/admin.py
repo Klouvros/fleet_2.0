@@ -4,6 +4,7 @@ from apps.insurance.models import (
     AccidentRecord,
     DdcComplianceItem,
     DriverWatchListEntry,
+    HerefordImportRun,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
@@ -31,15 +32,36 @@ class InsuranceSettingsAdmin(admin.ModelAdmin):
 @admin.register(LiabilityPolicy)
 class LiabilityPolicyAdmin(admin.ModelAdmin):
     list_display = (
+        "policy_number",
         "derived_policy",
         "medallion_no",
+        "status",
+        "classification",
         "insured_name",
         "lease_type",
         "annual_premium",
         "is_active",
     )
-    list_filter = ("is_active", "lease_type")
+    list_filter = ("is_active", "status", "classification", "lease_type")
     search_fields = ("derived_policy", "policy_number", "medallion_no", "insured_name")
+
+
+@admin.register(HerefordImportRun)
+class HerefordImportRunAdmin(admin.ModelAdmin):
+    list_display = (
+        "imported_at",
+        "filename",
+        "rows_read",
+        "created",
+        "updated",
+        "in_force_count",
+        "total_in_force_premium",
+        "matched_medallions_count",
+        "unmatched_in_force_count",
+        "source",
+    )
+    list_filter = ("source",)
+    search_fields = ("filename",)
 
 
 @admin.register(WorkersCompPolicy)

@@ -74,6 +74,16 @@ def normalize_derived_policy(policy_number: str | None) -> str:
     return cleaned[:10]
 
 
+def extract_hereford_base_policy(policy_number: str | None) -> str:
+    """Extract Hereford base policy prefix before '-' (matches 10-char pos_mirror INSPOLICY)."""
+    cleaned = (policy_number or "").strip().upper()
+    if not cleaned:
+        return ""
+    if "-" in cleaned:
+        return cleaned.split("-", 1)[0].strip()[:20]
+    return cleaned[:10]
+
+
 def normalize_lease_type(raw: str | None) -> str:
     """Normalize lease type tokens to canonical DOV / WKLY / MANAGER / MOD or uppercase string."""
     val = (raw or "").strip().upper()
@@ -236,16 +246,19 @@ class InsuranceSettings(models.Model):
 
 
 class LiabilityPolicy(models.Model):
-    """Commercial Auto Liability policy record (sourced from Hereford Liability statement / Insurance Policies)."""
+    """Commercial Auto Liability policy record (sourced from Hereford Liability statement / PolicyListReport)."""
 
-    derived_policy = models.CharField(max_length=20, unique=True)
-    policy_number = models.CharField(max_length=40, db_index=True)
+    derived_policy = models.CharField(max_length=20, db_index=True)
+    policy_number = models.CharField(max_length=40, unique=True)
     medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
+    classification = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    status = models.CharField(max_length=50, blank=True, default="", db_index=True)
+    insured_type = models.CharField(max_length=120, blank=True, default="")
     insured_name = models.CharField(max_length=150, blank=True, default="")
     lease_type = models.CharField(max_length=30, blank=True, default="", db_index=True)
     effective_date = models.DateField(null=True, blank=True)
     annual_premium = models.DecimalField(
-        max_digits=12, decimal_places=2, default=Decimal("0.00")
+        max_digits=12, decimal_places=2, null=True, blank=True, default=None
     )
     regular_rate_override = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
@@ -263,9 +276,17 @@ class LiabilityPolicy(models.Model):
     )
 
     class Meta:
-        ordering = ["medallion_no", "derived_policy"]
+        ordering = ["medallion_no", "derived_policy", "policy_number"]
         verbose_name = "Liability Policy"
         verbose_name_plural = "Liability Policies"
+
+    @property
+    def base_policy(self) -> str:
+        return self.derived_policy
+
+    @property
+    def linked_medallion(self) -> str:
+        return self.medallion_no
 
     def save(self, *args, **kwargs):
         self.policy_number = (self.policy_number or "").strip().upper()
@@ -273,7 +294,13 @@ class LiabilityPolicy(models.Model):
             self.derived_policy = normalize_derived_policy(self.policy_number)
         else:
             self.derived_policy = normalize_derived_policy(self.derived_policy)
+        if not self.policy_number and self.derived_policy:
+            self.policy_number = self.derived_policy
         self.medallion_no = (self.medallion_no or "").strip().upper()
+        self.insured_name = (self.insured_name or "").strip()[:150]
+        self.classification = (self.classification or "").strip()[:120]
+        self.status = (self.status or "").strip()[:50]
+        self.insured_type = (self.insured_type or "").strip()[:120]
         self.lease_type = normalize_lease_type(self.lease_type)
         super().save(*args, **kwargs)
 
@@ -295,7 +322,36 @@ class LiabilityPolicy(models.Model):
 
     def __str__(self) -> str:
         med = f" ({self.medallion_no})" if self.medallion_no else ""
-        return f"{self.derived_policy}{med} - ${self.annual_premium}"
+        prem = f"${self.annual_premium}" if self.annual_premium is not None else "N/A"
+        return f"{self.policy_number}{med} - {prem}"
+
+
+class HerefordImportRun(models.Model):
+    """Audit trail for automated/API Hereford Liability PolicyListReport imports."""
+
+    imported_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    filename = models.CharField(max_length=255, blank=True, default="")
+    rows_read = models.PositiveIntegerField(default=0)
+    created = models.PositiveIntegerField(default=0)
+    updated = models.PositiveIntegerField(default=0)
+    in_force_count = models.PositiveIntegerField(default=0)
+    total_in_force_premium = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    matched_medallions_count = models.PositiveIntegerField(default=0)
+    unmatched_in_force_count = models.PositiveIntegerField(default=0)
+    source = models.CharField(max_length=32, default="API_BEARER")
+
+    class Meta:
+        ordering = ["-imported_at", "-id"]
+        verbose_name = "Hereford Import Run"
+        verbose_name_plural = "Hereford Import Runs"
+
+    def __str__(self) -> str:
+        return (
+            f"Hereford Import ({self.filename or 'upload'}) - "
+            f"{self.rows_read} rows, {self.in_force_count} in-force"
+        )
 
 
 class WorkersCompPolicy(models.Model):

@@ -1,3 +1,4 @@
+{% load est_time %}
 <!-- Compact Clickable Finance KPI Strip -->
 <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2">
     <a href="{% url 'insurance:finance_dashboard' %}?tab=liability"
@@ -102,10 +103,21 @@
                 <div class="mt-1 text-xl font-bold {% if wc.pending_cancellations_count > 0 %}text-red-800{% else %}text-emerald-700{% endif %}">{{ wc.pending_cancellations_count }}</div>
             </a>
         </div>
-        <div class="text-xs text-slate-500 flex flex-wrap gap-x-4 gap-y-1 pt-1 border-t border-slate-100">
-            <span>Liability upload: {% if cfg.last_liability_upload_at %}{{ cfg.last_liability_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
-            <span>WC upload: {% if cfg.last_wc_upload_at %}{{ cfg.last_wc_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
-            <span>WC Due upload: {% if cfg.last_wc_due_upload_at %}{{ cfg.last_wc_due_upload_at|date:"M j, Y g:i A T" }}{% else %}Not uploaded{% endif %}</span>
+        <div class="text-xs text-slate-500 flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2 border-t border-slate-100">
+            {% if latest_hereford_run %}
+                <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"
+                      title="File: {{ latest_hereford_run.filename }} &middot; +{{ latest_hereford_run.created }} created / {{ latest_hereford_run.updated }} updated">
+                    Hereford API Sync: {{ latest_hereford_run.imported_at|est_datetime }}
+                    &middot; {{ latest_hereford_run.in_force_count }} in-force ({{ latest_hereford_run.matched_medallions_count }} matched{% if latest_hereford_run.unmatched_in_force_count %}, {{ latest_hereford_run.unmatched_in_force_count }} unmatched{% endif %})
+                </span>
+            {% else %}
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                    Hereford API Sync: Not run yet
+                </span>
+            {% endif %}
+            <span>Liability upload: {% if cfg.last_liability_upload_at %}{{ cfg.last_liability_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>
+            <span>WC upload: {% if cfg.last_wc_upload_at %}{{ cfg.last_wc_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>
+            <span>WC Due upload: {% if cfg.last_wc_due_upload_at %}{{ cfg.last_wc_due_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>
         </div>
     </section>
 </div>

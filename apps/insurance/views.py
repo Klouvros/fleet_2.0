@@ -2,16 +2,18 @@ import csv
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import secrets
 import uuid
 import zipfile
 
 from django.conf import settings
 from django.contrib import messages
 from django.db import transaction
-from django.http import HttpResponse, HttpResponseForbidden
+from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.cache_utils import (
@@ -38,7 +40,9 @@ from apps.insurance.forms import (
     WorkersCompPolicyForm,
 )
 from apps.insurance.importers import (
+    HEREFORD_MAX_UPLOAD_BYTES,
     import_accidents_file,
+    import_hereford_policy_list_report,
     import_hereford_statement,
     preload_insurance_workbook,
     preload_wc_workbook,
@@ -47,6 +51,7 @@ from apps.insurance.models import (
     AccidentRecord,
     DdcComplianceItem,
     DriverWatchListEntry,
+    HerefordImportRun,
     InsuranceSettings,
     LiabilityPolicy,
     MedallionInsuranceLink,
@@ -264,6 +269,8 @@ def finance_dashboard(request):
         "is_superuser": bool(request.user.is_superuser),
         "can_view_ops_surcharges": user_can_view_insurance_ops(request.user),
     }
+    if tab == "summary":
+        context["latest_hereford_run"] = HerefordImportRun.objects.first()
     if tab == "settings":
         context["settings_form"] = InsuranceSettingsForm(instance=cfg)
 
@@ -2792,3 +2799,59 @@ def test_bekmans_surcharge_note_view(request):
             "parsed": parsed,
         },
     )
+
+
+# ============================================================================
+# Automated Hereford Liability PolicyListReport API (Bearer Token Auth)
+# ============================================================================
+
+
+@csrf_exempt
+@require_POST
+def hereford_liability_import_api(request):
+    """
+    POST /api/insurance/hereford-import/
+    Bearer-token authenticated streaming importer for Hereford PolicyListReport (.xlsx / .csv).
+    """
+    expected_token = (getattr(settings, "HEREFORD_IMPORT_TOKEN", "") or "").strip()
+    if not expected_token:
+        return JsonResponse(
+            {"ok": False, "error": "Hereford import token is not configured."},
+            status=503,
+        )
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return JsonResponse(
+            {"ok": False, "error": "Missing or malformed Authorization Bearer token."},
+            status=401,
+        )
+    provided_token = parts[1].strip()
+    if not provided_token or not secrets.compare_digest(provided_token, expected_token):
+        return JsonResponse(
+            {"ok": False, "error": "Invalid bearer token."},
+            status=401,
+        )
+
+    upload = request.FILES.get("file")
+    if upload is None:
+        return JsonResponse(
+            {"ok": False, "error": "Missing multipart upload field 'file'."},
+            status=400,
+        )
+    if (getattr(upload, "size", 0) or 0) > HEREFORD_MAX_UPLOAD_BYTES:
+        return JsonResponse(
+            {"ok": False, "error": "Uploaded file exceeds 10 MB limit."},
+            status=400,
+        )
+
+    try:
+        summary = import_hereford_policy_list_report(
+            upload,
+            upload.name or "PolicyListReport.xlsx",
+        )
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+
+    return JsonResponse(summary, status=200)
