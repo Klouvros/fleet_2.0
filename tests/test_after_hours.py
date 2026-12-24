@@ -236,6 +236,8 @@ def test_inbound_pos_driver_match_query_ceiling_and_all_string_vars(
     assert dv["driver_name"] == "Carlos Mendez"
     assert dv["driver_hack_license"] == "5899101"
     assert dv["driver_medallion"] == "4Y88"
+    assert dv["medallion_count"] == "1"
+    assert dv["driver_medallions_list"] == "4Y88"
     assert "ATA Towing Inc" in dv["towing_partners_spoken"]
     assert dv["curb_support_number"] == "+18884327031"
     assert dv["curb_meter_shop_number"] == "+17187888585"
@@ -786,4 +788,228 @@ def test_rbac_readonly_blocks_post_and_hides_buttons_and_non_admin_blocked_from_
         {"test_phone": "+17185551234"},
     )
     assert tl_resp.status_code == 200
-    assert "dynamic_variables" in tl_resp.content.decode("utf-8")
+    tl_body = tl_resp.content.decode("utf-8")
+    assert "dynamic_variables" in tl_body
+    assert "medallion_count" in tl_body
+    assert "driver_medallions_list" in tl_body
+
+
+# ============================================================================
+# 5. Multi-Medallion Managers, Shared Phones & Post-Call Medallion Resolution
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_multi_medallion_manager_never_guesses_single_medallion(
+    client,
+    sync_writer_conn,
+    django_assert_max_num_queries,
+):
+    _configure_after_hours()
+    mgr_driver_id = 990201
+    mgr_hack = "5899201"
+    mgr_meds = [(990201, "1A10"), (990202, "1B10"), (990203, "1C10")]
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = %s;", (mgr_hack,))
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s;", (mgr_driver_id,))
+        for tid, _ in mgr_meds:
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = %s;", (tid,))
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_medallions
+                    (taxi_id, medallion_no, plate, status_id, status, owner_id, owner_name)
+                VALUES (%s, %s, 'YMGR01', 0, 'ACTIVE', 1, 'QML FLEET LLC')
+                """,
+                (tid, _),
+            )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers
+                (driver_id, first_name, last_name, cell_phone, hack_license,
+                 status_id, medallion_no, plate, lease_type_txt)
+            VALUES (%s, 'Victor', 'Reyes', '(718) 555-3333', %s, 0, '1A10', 'YMGR01', 'MANAGER')
+            """,
+            (mgr_driver_id, mgr_hack),
+        )
+        for _tid, med_no in mgr_meds:
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (medallion_no, hack_license, driver_name, status_id)
+                VALUES (%s, %s, 'Victor Reyes', 0)
+                """,
+                (med_no, mgr_hack),
+            )
+    sync_writer_conn.commit()
+
+    try:
+        with django_assert_max_num_queries(4):
+            resp = _post_signed(
+                client,
+                reverse("after_hours_api:inbound"),
+                {"call_inbound": {"from_number": "+17185553333"}},
+            )
+        assert resp.status_code == 200
+        ci = resp.json()["call_inbound"]
+        dv = ci["dynamic_variables"]
+        meta = ci["metadata"]
+
+        assert dv["driver_found"] == "true"
+        assert dv["driver_name"] == "Victor Reyes"
+        assert dv["driver_hack_license"] == mgr_hack
+        assert dv["driver_medallion"] == ""
+        assert dv["medallion_count"] == "3"
+        assert dv["driver_medallions_list"] == "1A10, 1B10, 1C10"
+        assert all(isinstance(v, str) for v in dv.values())
+        assert meta["matched_driver_id"] == ""
+        assert meta["matched_medallion"] == ""
+
+        # Verify Test Lookup UI displays medallion_count and driver_medallions_list clearly
+        admin_user = _make_staff_user("ah_mgr_ui", is_admin=True, module_level=ACCESS_EDIT)
+        client.force_login(admin_user)
+        tl_resp = client.post(
+            reverse("after_hours_settings:test_lookup"),
+            {"test_phone": "718-555-3333"},
+        )
+        assert tl_resp.status_code == 200
+        tl_html = tl_resp.content.decode("utf-8")
+        assert "Medallions: 3" in tl_html
+        assert "1A10, 1B10, 1C10" in tl_html
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = %s;", (mgr_hack,))
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s;", (mgr_driver_id,))
+            for tid, _ in mgr_meds:
+                cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = %s;", (tid,))
+        sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+def test_shared_phone_between_two_drivers_returns_blank_name_and_medallion(
+    client,
+    sync_writer_conn,
+    django_assert_max_num_queries,
+):
+    _configure_after_hours()
+    d1_id, d2_id = 990301, 990302
+    h1, h2 = "5899301", "5899302"
+    t1, t2 = 990301, 990302
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license IN (%s, %s);", (h1, h2))
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (%s, %s);", (d1_id, d2_id))
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (%s, %s);", (t1, t2))
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions (taxi_id, medallion_no, plate, status_id, status, owner_id, owner_name)
+            VALUES (%s, '2A20', 'YSH01', 0, 'ACTIVE', 1, 'QML FLEET LLC'),
+                   (%s, '2B20', 'YSH02', 0, 'ACTIVE', 1, 'QML FLEET LLC')
+            """,
+            (t1, t2),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers
+                (driver_id, first_name, last_name, cell_phone, hack_license, status_id, medallion_no)
+            VALUES (%s, 'Ali', 'Hassan', '917-555-4444', %s, 0, '2A20'),
+                   (%s, 'Omar', 'Farooq', '(917) 555-4444', %s, 1, '2B20')
+            """,
+            (d1_id, h1, d2_id, h2),
+        )
+    sync_writer_conn.commit()
+
+    try:
+        with django_assert_max_num_queries(4):
+            resp = _post_signed(
+                client,
+                reverse("after_hours_api:inbound"),
+                {"call_inbound": {"from_number": "+19175554444"}},
+            )
+        assert resp.status_code == 200
+        ci = resp.json()["call_inbound"]
+        dv = ci["dynamic_variables"]
+        meta = ci["metadata"]
+
+        assert dv["driver_found"] == "true"
+        assert dv["driver_name"] == ""
+        assert dv["driver_hack_license"] == ""
+        assert dv["driver_medallion"] == ""
+        assert dv["medallion_count"] == "2"
+        assert dv["driver_medallions_list"] == "2A20, 2B20"
+        assert meta["matched_driver_id"] == ""
+        assert meta["matched_medallion"] == ""
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license IN (%s, %s);", (h1, h2))
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (%s, %s);", (d1_id, d2_id))
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id IN (%s, %s);", (t1, t2))
+        sync_writer_conn.commit()
+
+
+@pytest.mark.django_db
+@patch("apps.after_hours.services.send_configured_email", return_value=1)
+def test_post_call_webhook_resolves_reported_medallion_from_pos_mirror(
+    mock_send_email,
+    client,
+    sync_writer_conn,
+):
+    _configure_after_hours()
+    t_id = 990401
+    d_other_id, d_caller_id = 990401, 990402
+    h_other, h_caller = "5899401", "5899402"
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license IN (%s, %s);", (h_other, h_caller))
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (%s, %s);", (d_other_id, d_caller_id))
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = %s;", (t_id,))
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions
+                (taxi_id, medallion_no, plate, status_id, status, owner_id, owner_name)
+            VALUES (%s, '1B10', 'Y1B10', 0, 'ACTIVE', 1, 'QML FLEET LLC')
+            """,
+            (t_id,),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers
+                (driver_id, first_name, last_name, cell_phone, hack_license, status_id, medallion_no)
+            VALUES (%s, 'Other', 'Driver', '718-555-9001', %s, 0, '1B10'),
+                   (%s, 'Victor', 'Reyes', '718-555-3333', %s, 1, '1B10')
+            """,
+            (d_other_id, h_other, d_caller_id, h_caller),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_driver_lease_cards
+                (medallion_no, hack_license, driver_name, status_id)
+            VALUES ('1B10', %s, 'Other Driver', 0),
+                   ('1B10', %s, 'Victor Reyes', 1)
+            """,
+            (h_other, h_caller),
+        )
+    sync_writer_conn.commit()
+
+    try:
+        # Multi-medallion inbound passed blank metadata; post-call reports "1b 10"
+        payload = _make_analyzed_payload(
+            "call_resolve_1b10",
+            category=CallCategory.VEHICLE_WILL_NOT_RUN_TOW,
+            from_number="+17185553333",
+            medallion_number="1b 10",
+            metadata={"matched_driver_id": "", "matched_medallion": ""},
+        )
+        resp = _post_signed(client, reverse("after_hours_api:webhook"), payload)
+        assert resp.status_code == 200
+        log = AfterHoursCallLog.objects.get(retell_call_id="call_resolve_1b10")
+        assert log.medallion_reported == "1B10"
+        assert log.matched_medallion == "1B10"
+        # Prefer the driver on medallion 1B10 whose phone matches caller from_number (+17185553333)
+        assert log.matched_driver_id == str(d_caller_id)
+    finally:
+        with sync_writer_conn.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license IN (%s, %s);", (h_other, h_caller))
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (%s, %s);", (d_other_id, d_caller_id))
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = %s;", (t_id,))
+        sync_writer_conn.commit()

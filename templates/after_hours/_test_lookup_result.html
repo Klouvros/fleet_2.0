@@ -1,16 +1,32 @@
+{% with dv=payload.call_inbound.dynamic_variables %}
 <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span class="font-semibold text-slate-800">
             Preview for <code class="font-mono">{{ test_phone|default:"(empty)" }}</code>
         </span>
-        {% if payload.call_inbound.dynamic_variables.driver_found == "true" %}
-            <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">
-                Matched: {{ payload.call_inbound.dynamic_variables.driver_name|default:"Driver" }}
-                {% if payload.call_inbound.dynamic_variables.driver_medallion %}({{ payload.call_inbound.dynamic_variables.driver_medallion }}){% endif %}
-            </span>
-        {% else %}
-            <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">Unknown Caller</span>
-        {% endif %}
+        <div class="flex flex-wrap items-center gap-1.5">
+            {% if dv.driver_found == "true" %}
+                <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">
+                    {% if dv.driver_name %}
+                        Matched: {{ dv.driver_name }}
+                    {% else %}
+                        Fleet Caller (Shared Phone)
+                    {% endif %}
+                    {% if dv.driver_medallion %}({{ dv.driver_medallion }}){% endif %}
+                </span>
+                <span class="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-mono font-semibold">
+                    Medallions: {{ dv.medallion_count }}
+                </span>
+                {% if dv.driver_medallions_list %}
+                    <span class="px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 font-mono text-[11px]">
+                        {{ dv.driver_medallions_list }}
+                    </span>
+                {% endif %}
+            {% else %}
+                <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">Unknown Caller</span>
+            {% endif %}
+        </div>
     </div>
     <pre class="overflow-x-auto rounded bg-slate-900 text-slate-100 p-3 text-[11px] font-mono leading-relaxed">{{ pretty_json }}</pre>
 </div>
+{% endwith %}

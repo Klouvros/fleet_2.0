@@ -219,10 +219,20 @@ def format_towing_partners_sms(cfg: AfterHoursSettings) -> str:
     return "\n".join(lines)
 
 
+def _format_pos_driver_name(first_name, middle_initial, last_name, nickname) -> str:
+    parts = [
+        str(p).strip()
+        for p in (first_name, middle_initial, last_name)
+        if p and str(p).strip()
+    ]
+    return " ".join(parts) or str(nickname or "").strip()
+
+
 def lookup_caller_by_phone(raw_phone: str | None) -> dict:
     """
-    Fast caller lookup against pos_mirror (PosDriver + active PosDriverLeaseCard + active PosMedallion)
-    with fallback to CrmContact. Strictly <= 2 DB queries.
+    Fast caller lookup against pos_mirror (ALL matching PosDriver rows + bulk active
+    PosDriverLeaseCard & active PosMedallion check) with fallback to CrmContact.
+    Strictly <= 2 DB queries and zero medallion guessing for multi-medallion / shared phones.
     """
     empty_result = {
         "driver_found": False,
@@ -230,137 +240,248 @@ def lookup_caller_by_phone(raw_phone: str | None) -> dict:
         "driver_name": "",
         "driver_hack_license": "",
         "driver_medallion": "",
+        "medallion_count": 0,
+        "active_medallions": [],
         "source": "none",
     }
     last10 = normalize_phone_last10(raw_phone)
     if not last10:
         return empty_result
 
-    # 1) Single parameterized query joining pos_drivers -> active lease card -> active medallion
-    pos_sql = """
+    # 1) Fetch ALL matching pos_drivers rows for this 10-digit phone (1 query)
+    pos_drivers_sql = """
         SELECT
-            d.driver_id,
-            d.first_name,
-            d.middle_initial,
-            d.last_name,
-            d.nickname,
-            d.hack_license,
-            d.medallion_no,
-            d.status_id,
-            lc.medallion_no AS lease_medallion_no,
-            lc.status_id AS lease_status_id,
-            m_lc.medallion_no AS active_lease_med,
-            m_drv.medallion_no AS active_drv_med
-        FROM pos_mirror.pos_drivers d
-        LEFT JOIN LATERAL (
-            SELECT medallion_no, status_id
-            FROM pos_mirror.pos_driver_lease_cards
-            WHERE COALESCE(d.hack_license, '') <> ''
-              AND UPPER(TRIM(hack_license)) = UPPER(TRIM(d.hack_license))
-              AND status_id IN (0, 1)
-            ORDER BY status_id ASC, card_dated DESC NULLS LAST
-            LIMIT 1
-        ) lc ON TRUE
-        LEFT JOIN LATERAL (
-            SELECT medallion_no
-            FROM pos_mirror.pos_medallions
-            WHERE COALESCE(lc.medallion_no, '') <> ''
-              AND UPPER(TRIM(medallion_no)) = UPPER(TRIM(lc.medallion_no))
-              AND (status_id = 0 OR UPPER(TRIM(status)) = 'ACTIVE')
-            LIMIT 1
-        ) m_lc ON TRUE
-        LEFT JOIN LATERAL (
-            SELECT medallion_no
-            FROM pos_mirror.pos_medallions
-            WHERE COALESCE(d.medallion_no, '') <> ''
-              AND UPPER(TRIM(medallion_no)) = UPPER(TRIM(d.medallion_no))
-              AND (status_id = 0 OR UPPER(TRIM(status)) = 'ACTIVE')
-            LIMIT 1
-        ) m_drv ON TRUE
-        WHERE RIGHT(REGEXP_REPLACE(COALESCE(d.cell_phone, ''), '\\D', '', 'g'), 10) = %s
-           OR RIGHT(REGEXP_REPLACE(COALESCE(d.home_phone, ''), '\\D', '', 'g'), 10) = %s
-        ORDER BY
-            CASE
-                WHEN d.status_id = 0 THEN 0
-                WHEN lc.status_id = 0 THEN 1
-                WHEN d.status_id = 1 THEN 2
-                WHEN lc.status_id = 1 THEN 3
-                ELSE 4
-            END,
-            CASE WHEN m_lc.medallion_no IS NOT NULL OR m_drv.medallion_no IS NOT NULL THEN 0 ELSE 1 END,
-            d.driver_id DESC
-        LIMIT 1
-    """
-    try:
-        with connection.cursor() as cur:
-            cur.execute(pos_sql, [last10, last10])
-            row = cur.fetchone()
-    except DatabaseError:
-        logger.exception("pos_mirror inbound driver lookup failed")
-        row = None
-
-    if row is not None:
-        (
             driver_id,
             first_name,
             middle_initial,
             last_name,
             nickname,
             hack_license,
-            drv_medallion,
-            _status_id,
-            lease_medallion,
-            _lease_status_id,
-            active_lease_med,
-            active_drv_med,
-        ) = row
-        name_parts = [p.strip() for p in (first_name, middle_initial, last_name) if p and str(p).strip()]
-        full_name = " ".join(name_parts) or (str(nickname or "").strip())
-        medallion = (
-            str(active_lease_med or "").strip()
-            or str(active_drv_med or "").strip()
-            or str(lease_medallion or "").strip()
-            or str(drv_medallion or "").strip()
-        ).upper()
+            medallion_no,
+            status_id
+        FROM pos_mirror.pos_drivers
+        WHERE RIGHT(REGEXP_REPLACE(COALESCE(cell_phone, ''), '\\D', '', 'g'), 10) = %s
+           OR RIGHT(REGEXP_REPLACE(COALESCE(home_phone, ''), '\\D', '', 'g'), 10) = %s
+        ORDER BY
+            CASE WHEN status_id = 0 THEN 0 WHEN status_id = 1 THEN 1 ELSE 2 END,
+            driver_id DESC
+    """
+    try:
+        with connection.cursor() as cur:
+            cur.execute(pos_drivers_sql, [last10, last10])
+            pos_rows = cur.fetchall()
+    except DatabaseError:
+        logger.exception("pos_mirror inbound driver lookup failed")
+        pos_rows = []
+
+    if pos_rows:
+        # Prioritize active drivers (status_id IN (0, 1)); fall back to inactive only if zero active exist
+        active_rows = [row for row in pos_rows if row[7] in (0, 1)]
+        selected_rows = active_rows if active_rows else pos_rows
+
+        names_by_lower: dict[str, str] = {}
+        hacks_seen: list[str] = []
+        driver_meds_seen: list[str] = []
+        for row in selected_rows:
+            full_name = _format_pos_driver_name(row[1], row[2], row[3], row[4])
+            if full_name:
+                low_key = " ".join(full_name.lower().split())
+                names_by_lower.setdefault(low_key, full_name)
+            hk = str(row[5] or "").strip().upper()
+            if hk and hk not in hacks_seen:
+                hacks_seen.append(hk)
+            med_no = re.sub(r"\s+", "", str(row[6] or "")).upper()
+            if med_no and med_no not in driver_meds_seen:
+                driver_meds_seen.append(med_no)
+
+        distinct_names = list(names_by_lower.values())
+        distinct_hacks = hacks_seen
+
+        # 2) Single bulk query resolving all distinct ACTIVE medallions via PosDriver.medallion_no
+        #    and active PosDriverLeaseCard (status_id IN (0, 1)) joined to active PosMedallion
+        active_medallions: list[str] = []
+        if driver_meds_seen or distinct_hacks:
+            active_meds_sql = """
+                SELECT DISTINCT UPPER(REPLACE(TRIM(m.medallion_no), ' ', '')) AS med_no
+                FROM pos_mirror.pos_medallions m
+                WHERE (m.status_id = 0 OR UPPER(TRIM(m.status)) = 'ACTIVE')
+                  AND (
+                      UPPER(REPLACE(TRIM(m.medallion_no), ' ', '')) = ANY(%s)
+                      OR UPPER(REPLACE(TRIM(m.medallion_no), ' ', '')) IN (
+                          SELECT UPPER(REPLACE(TRIM(lc.medallion_no), ' ', ''))
+                          FROM pos_mirror.pos_driver_lease_cards lc
+                          WHERE lc.status_id IN (0, 1)
+                            AND UPPER(TRIM(lc.hack_license)) = ANY(%s)
+                            AND COALESCE(lc.medallion_no, '') <> ''
+                      )
+                  )
+                ORDER BY 1 ASC
+            """
+            try:
+                with connection.cursor() as cur:
+                    cur.execute(active_meds_sql, [driver_meds_seen, distinct_hacks])
+                    active_medallions = [str(r[0]).strip().upper() for r in cur.fetchall() if r[0]]
+            except DatabaseError:
+                logger.exception("pos_mirror bulk active medallion lookup failed")
+                active_medallions = []
+
+        is_ambiguous = len(active_medallions) > 1 or len(distinct_names) > 1
+        if len(active_medallions) == 1 and len(distinct_names) == 1:
+            return {
+                "driver_found": True,
+                "driver_id": str(selected_rows[0][0]),
+                "driver_name": distinct_names[0],
+                "driver_hack_license": distinct_hacks[0] if len(distinct_hacks) == 1 else "",
+                "driver_medallion": active_medallions[0],
+                "medallion_count": 1,
+                "active_medallions": active_medallions,
+                "source": "pos_driver",
+            }
+        if is_ambiguous:
+            return {
+                "driver_found": True,
+                "driver_id": "",
+                "driver_name": distinct_names[0] if len(distinct_names) == 1 else "",
+                "driver_hack_license": distinct_hacks[0] if len(distinct_hacks) == 1 else "",
+                "driver_medallion": "",
+                "medallion_count": len(active_medallions),
+                "active_medallions": active_medallions,
+                "source": "pos_driver",
+            }
+        # Single person (or unnamed) with 0 active medallions
         return {
             "driver_found": True,
-            "driver_id": str(driver_id),
-            "driver_name": full_name,
-            "driver_hack_license": str(hack_license or "").strip().upper(),
-            "driver_medallion": medallion,
+            "driver_id": str(selected_rows[0][0]) if len(distinct_names) <= 1 else "",
+            "driver_name": distinct_names[0] if len(distinct_names) == 1 else "",
+            "driver_hack_license": distinct_hacks[0] if len(distinct_hacks) == 1 else "",
+            "driver_medallion": "",
+            "medallion_count": 0,
+            "active_medallions": [],
             "source": "pos_driver",
         }
 
-    # 2) Fallback: CrmContact phone lookup (1 query, only when pos_drivers missed)
+    # 3) Fallback: CrmContact phone lookup (1 query, only when pos_drivers missed)
     crm_table = connection.ops.quote_name(CrmContact._meta.db_table)
     crm_sql = f"""
         SELECT id, first_name, last_name, hack_license
         FROM {crm_table}
         WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
         ORDER BY updated_at DESC, id DESC
-        LIMIT 1
+        LIMIT 10
     """
     try:
         with connection.cursor() as cur:
             cur.execute(crm_sql, [last10])
-            crm_row = cur.fetchone()
+            crm_rows = cur.fetchall()
     except DatabaseError:
         logger.exception("CrmContact inbound lookup failed")
-        crm_row = None
+        crm_rows = []
 
-    if crm_row is not None:
-        crm_id, c_first, c_last, c_hack = crm_row
-        full_name = " ".join(p.strip() for p in (c_first, c_last) if p and str(p).strip())
+    if crm_rows:
+        crm_names_by_lower: dict[str, str] = {}
+        crm_hacks: list[str] = []
+        for crm_id, c_first, c_last, c_hack in crm_rows:
+            fn = " ".join(p.strip() for p in (c_first, c_last) if p and str(p).strip())
+            if fn:
+                crm_names_by_lower.setdefault(" ".join(fn.lower().split()), fn)
+            hk = str(c_hack or "").strip().upper()
+            if hk and hk not in crm_hacks:
+                crm_hacks.append(hk)
+        distinct_crm_names = list(crm_names_by_lower.values())
         return {
             "driver_found": True,
-            "driver_id": f"crm:{crm_id}",
-            "driver_name": full_name,
-            "driver_hack_license": str(c_hack or "").strip().upper(),
+            "driver_id": f"crm:{crm_rows[0][0]}" if len(distinct_crm_names) <= 1 else "",
+            "driver_name": distinct_crm_names[0] if len(distinct_crm_names) == 1 else "",
+            "driver_hack_license": crm_hacks[0] if len(crm_hacks) == 1 else "",
             "driver_medallion": "",
+            "medallion_count": 0,
+            "active_medallions": [],
             "source": "crm_contact",
         }
 
     return empty_result
+
+
+def resolve_medallion_from_pos_mirror(
+    raw_medallion: str | None,
+    *,
+    from_number: str | None = None,
+) -> dict | None:
+    """
+    Single lightweight query resolving a reported medallion number against pos_mirror
+    (PosMedallion + active PosDriverLeaseCard / PosDriver), preferring a driver whose
+    phone matches `from_number` when multiple drivers share the medallion.
+    """
+    norm_med = re.sub(r"\s+", "", str(raw_medallion or "")).upper()[:30]
+    if not norm_med:
+        return None
+    last10 = normalize_phone_last10(from_number)
+
+    sql = """
+        SELECT
+            UPPER(REPLACE(TRIM(m.medallion_no), ' ', '')) AS medallion_no,
+            d_pick.driver_id,
+            d_pick.hack_license,
+            d_pick.full_name
+        FROM pos_mirror.pos_medallions m
+        LEFT JOIN LATERAL (
+            SELECT
+                d.driver_id,
+                UPPER(TRIM(COALESCE(d.hack_license, ''))) AS hack_license,
+                LTRIM(RTRIM(CONCAT(
+                    COALESCE(d.first_name, ''),
+                    CASE WHEN COALESCE(d.middle_initial, '') <> '' THEN CONCAT(' ', d.middle_initial) ELSE '' END,
+                    CASE WHEN COALESCE(d.last_name, '') <> '' THEN CONCAT(' ', d.last_name) ELSE '' END
+                ))) AS full_name
+            FROM pos_mirror.pos_drivers d
+            LEFT JOIN pos_mirror.pos_driver_lease_cards lc
+              ON COALESCE(d.hack_license, '') <> ''
+             AND UPPER(TRIM(lc.hack_license)) = UPPER(TRIM(d.hack_license))
+             AND UPPER(REPLACE(TRIM(lc.medallion_no), ' ', '')) = UPPER(REPLACE(TRIM(m.medallion_no), ' ', ''))
+             AND lc.status_id IN (0, 1)
+            WHERE UPPER(REPLACE(TRIM(COALESCE(d.medallion_no, '')), ' ', '')) = UPPER(REPLACE(TRIM(m.medallion_no), ' ', ''))
+               OR lc.id IS NOT NULL
+            ORDER BY
+                CASE
+                    WHEN %s <> '' AND (
+                        RIGHT(REGEXP_REPLACE(COALESCE(d.cell_phone, ''), '\\D', '', 'g'), 10) = %s
+                        OR RIGHT(REGEXP_REPLACE(COALESCE(d.home_phone, ''), '\\D', '', 'g'), 10) = %s
+                    ) THEN 0
+                    ELSE 1
+                END,
+                CASE
+                    WHEN d.status_id = 0 THEN 0
+                    WHEN lc.status_id = 0 THEN 1
+                    WHEN d.status_id = 1 THEN 2
+                    WHEN lc.status_id = 1 THEN 3
+                    ELSE 4
+                END,
+                d.driver_id DESC
+            LIMIT 1
+        ) d_pick ON TRUE
+        WHERE UPPER(REPLACE(TRIM(m.medallion_no), ' ', '')) = %s
+        ORDER BY
+            CASE WHEN m.status_id = 0 OR UPPER(TRIM(m.status)) = 'ACTIVE' THEN 0 ELSE 1 END,
+            m.taxi_id DESC
+        LIMIT 1
+    """
+    try:
+        with connection.cursor() as cur:
+            cur.execute(sql, [last10, last10, last10, norm_med])
+            row = cur.fetchone()
+    except DatabaseError:
+        logger.exception("pos_mirror medallion resolution failed for %s", norm_med)
+        return None
+
+    if row is None:
+        return None
+    med_no, drv_id, hack_lic, full_name = row
+    return {
+        "medallion_no": str(med_no or "").strip().upper(),
+        "driver_id": str(drv_id) if drv_id is not None else "",
+        "hack_license": str(hack_lic or "").strip().upper(),
+        "driver_name": " ".join(str(full_name or "").split()),
+    }
 
 
 def build_inbound_webhook_response(
@@ -385,11 +506,17 @@ def build_inbound_webhook_response(
         else settings_obj.curb_support_dtmf_after_hours
     )
 
+    active_medallions = match.get("active_medallions") or []
+    medallion_count_str = str(int(match.get("medallion_count") or 0))
+    driver_medallions_list_str = ", ".join(active_medallions[:20])
+
     dynamic_variables = {
         "driver_found": "true" if match["driver_found"] else "false",
         "driver_name": str(match["driver_name"] or ""),
         "driver_hack_license": str(match["driver_hack_license"] or ""),
         "driver_medallion": str(match["driver_medallion"] or ""),
+        "medallion_count": medallion_count_str,
+        "driver_medallions_list": driver_medallions_list_str,
         "towing_partners_spoken": str(format_towing_partners_spoken(settings_obj) or ""),
         "curb_support_number": str(settings_obj.curb_support_number or ""),
         "curb_support_dtmf": str(support_dtmf or ""),
@@ -405,6 +532,7 @@ def build_inbound_webhook_response(
         "matched_driver_id": str(match["driver_id"] or ""),
         "matched_medallion": str(match["driver_medallion"] or ""),
         "matched_source": str(match["source"] or "none"),
+        "medallion_count": medallion_count_str,
         "curb_meter_shop_open": "true" if meter_open else "false",
         "curb_support_business_hours": "true" if support_biz else "false",
     }
@@ -839,12 +967,16 @@ def process_retell_webhook_event(
         or dyn_vars.get("driver_hack_license")
         or ""
     ).strip().upper()[:40]
-    medallion_reported = str(
-        custom.get("medallion_number")
-        or custom.get("medallion_reported")
-        or custom.get("medallion")
-        or ""
-    ).strip().upper()[:30]
+    medallion_reported = re.sub(
+        r"\s+",
+        "",
+        str(
+            custom.get("medallion_number")
+            or custom.get("medallion_reported")
+            or custom.get("medallion")
+            or ""
+        ),
+    ).upper()[:30]
     summary = str(
         custom.get("issue_summary")
         or call_analysis.get("call_summary")
@@ -858,6 +990,15 @@ def process_retell_webhook_event(
         or call.get("transfer_destination")
         or ""
     ).strip()[:64]
+
+    # When medallion_reported is present and differs from (or fills) matched_medallion,
+    # resolve the true medallion & driver from pos_mirror before taking the row lock.
+    med_resolution = None
+    if should_analyze and medallion_reported and (not meta_medallion or meta_medallion != medallion_reported):
+        med_resolution = resolve_medallion_from_pos_mirror(
+            medallion_reported,
+            from_number=from_number,
+        )
 
     now = timezone.now()
     email_plan: tuple[int, list[str], tuple[str, str, str]] | None = None
@@ -886,7 +1027,7 @@ def process_retell_webhook_event(
 
         if meta_driver_id:
             log.matched_driver_id = meta_driver_id
-        elif fallback_match and fallback_match["driver_found"] and not log.matched_driver_id:
+        elif fallback_match and fallback_match["driver_id"] and not log.matched_driver_id:
             log.matched_driver_id = fallback_match["driver_id"][:40]
 
         if meta_medallion:
@@ -898,6 +1039,19 @@ def process_retell_webhook_event(
             caller_name = fallback_match["driver_name"][:150]
         if not hack_license and fallback_match and fallback_match["driver_hack_license"]:
             hack_license = fallback_match["driver_hack_license"][:40]
+
+        if should_analyze and medallion_reported and (
+            not log.matched_medallion
+            or re.sub(r"\s+", "", log.matched_medallion).upper() != medallion_reported
+        ):
+            if med_resolution is not None:
+                log.matched_medallion = med_resolution["medallion_no"][:30]
+                if med_resolution["driver_id"]:
+                    log.matched_driver_id = med_resolution["driver_id"][:40]
+                if not hack_license and med_resolution["hack_license"]:
+                    hack_license = med_resolution["hack_license"][:40]
+                if not caller_name and med_resolution["driver_name"]:
+                    caller_name = med_resolution["driver_name"][:150]
 
         if event == "call_ended":
             log.ended_event_received_at = log.ended_event_received_at or now
