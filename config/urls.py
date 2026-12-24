@@ -4,11 +4,13 @@ from django.urls import include, path
 from django.views.generic import RedirectView
 
 from apps.core import views as core_views
+from apps.crm import lead_views as crm_lead_views
 from apps.sms import views as sms_views
 
 urlpatterns = [
     path("", RedirectView.as_view(url="/ops/", permanent=False), name="root"),
     path("healthz/", core_views.healthz, name="healthz"),
+    path("apply/", crm_lead_views.public_lead_apply, name="public_lead_apply"),
     path("api/voice/after-hours/", include("apps.after_hours.api_urls")),
     path("api/insurance/", include("apps.insurance.api_urls")),
     path("api/crm/", include("apps.crm.api_urls")),

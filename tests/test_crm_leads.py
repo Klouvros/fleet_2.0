@@ -886,3 +886,253 @@ def test_winback_seeder_active_driver_removed_not_approved_dirty_hacks_and_dup_p
             cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s)", [test_driver_ids])
         seeded_pos_mirror.commit()
 
+
+# ============================================================================
+# 7. Admin UI Win-Back Seed Modal, Quick Add, Streaming CSV Import & Public /apply/
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_admin_winback_seed_ui_rbac_clamp_lock_and_dry_run(client):
+    from django.core.cache import cache
+    from apps.core.models import AuditLog
+
+    admin_user = _make_user("wb_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    non_admin = _make_user("wb_ops", modules={"crm": ACCESS_EDIT})
+    setter = _make_user("wb_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    url = reverse("crm:lead_seed_winback")
+
+    # Non-admin CRM user and setter both get 403
+    client.force_login(non_admin)
+    assert client.post(url, {"days_inactive": "60", "limit": "50"}).status_code == 403
+
+    client.force_login(setter)
+    assert client.post(url, {"days_inactive": "60", "limit": "50"}).status_code == 403
+
+    # Admin: limit > 200 clamped to 200, days_inactive < 14 clamped to 14, dry_run=1 creates 0 rows
+    client.force_login(admin_user)
+    captured_kwargs = {}
+
+    def _fake_seed(**kwargs):
+        captured_kwargs.update(kwargs)
+        return {
+            "dry_run": kwargs["dry_run"],
+            "dormant_scanned": 500,
+            "candidates_eligible_for_tlc": 200,
+            "candidates_checked_tlc": 120,
+            "tlc_verified_eligible": 25,
+            "tlc_inactive_skipped": 95,
+            "created": 0,
+            "would_create": 25,
+            "skipped": {"active_driver": 40},
+            "errors": [],
+        }
+
+    with patch("apps.crm.lead_views.seed_qml_winback_leads", side_effect=_fake_seed):
+        r1 = client.post(
+            url,
+            {"days_inactive": "3", "limit": "9999", "dry_run": "1", "assign_to": str(setter.pk)},
+            follow=True,
+        )
+    assert r1.status_code == 200
+    assert captured_kwargs["days_inactive"] == 14
+    assert captured_kwargs["limit"] == 200
+    assert captured_kwargs["dry_run"] is True
+    assert captured_kwargs["assign_to"] == setter
+    assert CrmLead.objects.count() == 0
+    assert AuditLog.objects.filter(action="CRM_WINBACK_SEED_RUN").exists()
+    assert "Win-Back Batch Summary" in r1.content.decode("utf-8")
+
+    # 60s cache lock blocks concurrent overlap
+    cache.set("crm_winback_seed_lock", "other_admin", timeout=60)
+    with patch("apps.crm.lead_views.seed_qml_winback_leads") as mock_seed:
+        r_locked = client.post(url, {"days_inactive": "60", "limit": "50"}, follow=True)
+        assert mock_seed.call_count == 0
+    assert "already in progress" in r_locked.content.decode("utf-8")
+    cache.delete("crm_winback_seed_lock")
+
+
+@pytest.mark.django_db
+def test_admin_csv_import_and_quick_add_suppression_and_rbac(client, seeded_pos_mirror):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    admin_user = _make_user("csv_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    ops_edit = _make_user("csv_ops_edit", modules={"crm": ACCESS_EDIT})
+    ops_ro = _make_user("csv_ops_ro", modules={"crm": ACCESS_READ_ONLY})
+    setter = _make_user("csv_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+
+    csv_url = reverse("crm:lead_import_csv")
+    create_url = reverse("crm:lead_create")
+
+    # RBAC: setter & non-admin blocked from CSV import; setter & READ_ONLY blocked from Quick Add
+    client.force_login(setter)
+    assert client.post(csv_url, {}).status_code == 403
+    assert client.post(create_url, {"phone": "9175557001"}).status_code == 403
+
+    client.force_login(ops_ro)
+    assert client.post(create_url, {"phone": "9175557001"}).status_code == 403
+
+    client.force_login(ops_edit)
+    assert client.post(csv_url, {}).status_code == 403
+
+    # Seed 1 active pos_mirror driver, 1 NotApprovedDriver (REMOVED), 1 DNC, 1 existing CrmLead
+    test_id = 99301
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s", [test_id])
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers
+                    (driver_id, first_name, last_name, cell_phone, hack_license, status_id)
+                VALUES (%s, 'Active', 'CsvSkip', '9175557101', '5537101', 0)
+                """,
+                [test_id],
+            )
+        seeded_pos_mirror.commit()
+
+        NotApprovedDriver.objects.create(
+            driver_hack="5537102",
+            driver_name="Declined Csv",
+            reason="Loss run",
+            disposition=NotApprovedDriver.Disposition.REMOVED,
+        )
+        CrmLeadSuppression.objects.create(phone="9175557103", reason="DNC list")
+        CrmLead.objects.create(full_name="Already Exists", phone="9175557104")
+
+        # Quick Add blocks NotApprovedDriver and accepts valid walk-in with campaign_tag
+        client.force_login(ops_edit)
+        r_qa_bad = client.post(
+            create_url,
+            {"full_name": "Declined Walkin", "phone": "9175557199", "hack_license": "5537102"},
+            follow=True,
+        )
+        assert not CrmLead.objects.filter(phone="+19175557199").exists()
+        assert "Insurance Not Approved" in r_qa_bad.content.decode("utf-8")
+
+        client.force_login(admin_user)
+        csv_content = (
+            "\ufeffName,Cell,TLC,Email,Notes\n"
+            "Active Skip,917-555-7101,5537101,a@ex.com,active\n"
+            "Declined Skip,917-555-7102,5537102,b@ex.com,declined\n"
+            "DNC Skip,917-555-7103,5537103,c@ex.com,dnc\n"
+            "Existing Skip,917-555-7104,5537104,d@ex.com,dup db\n"
+            "Good Driver One,917-555-7105,5537105,e@ex.com,From Mustafa\n"
+            "Dup In File,917-555-7105,5537106,f@ex.com,dup file\n"
+            "Bad Phone,123,5537107,g@ex.com,bad phone\n"
+        ).encode("utf-8")
+        upload = SimpleUploadedFile("mustafa_dec.csv", csv_content, content_type="text/csv")
+
+        resp_csv = client.post(
+            csv_url,
+            {
+                "csv_file": upload,
+                "source": CrmLead.Source.TAXI_SCHOOL,
+                "campaign_tag": "Mustafa Dec",
+                "assign_to": str(setter.pk),
+            },
+            follow=True,
+        )
+        assert resp_csv.status_code == 200
+        body = resp_csv.content.decode("utf-8")
+        assert "CSV Import Summary" in body
+        assert CrmLead.objects.filter(phone="+19175557105").count() == 1
+        lead = CrmLead.objects.get(phone="+19175557105")
+        assert lead.source == CrmLead.Source.TAXI_SCHOOL
+        assert lead.campaign_tag == "Mustafa Dec"
+        assert lead.assigned_to == setter
+        assert not CrmLead.objects.filter(phone="+19175557101").exists()
+        assert not CrmLead.objects.filter(phone="+19175557102").exists()
+        assert not CrmLead.objects.filter(phone="+19175557103").exists()
+    finally:
+        seeded_pos_mirror.rollback()
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s", [test_id])
+        seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_public_apply_form_attribution_honeypot_rate_limit_and_ops_lock(client):
+    # Unauthenticated user can access /apply/ while /ops/* remains locked
+    r_ops = client.get("/ops/crm/leads/")
+    assert r_ops.status_code == 302
+    assert "/login/" in r_ops["Location"]
+
+    r_get = client.get("/apply/?src=flyer_qr&campaign=astoria")
+    assert r_get.status_code == 200
+    assert "917-310-0331" in r_get.content.decode("utf-8")
+
+    # Valid submission creates HOT FLYER_QR lead with campaign_tag='astoria'
+    r_post1 = client.post(
+        "/apply/?src=flyer_qr&campaign=astoria",
+        {
+            "src": "flyer_qr",
+            "campaign": "astoria",
+            "full_name": "Astoria Applicant",
+            "phone": "917-555-8801",
+            "hack_license": "5888801",
+            "preferred_lease_type": "WAV",
+            "referred_by": "Med 1A22",
+            "website_url": "",
+        },
+        REMOTE_ADDR="203.0.113.10",
+    )
+    assert r_post1.status_code == 200
+    html1 = r_post1.content.decode("utf-8")
+    assert "Thank You" in html1
+    assert "21-03 44th Avenue" in html1
+
+    lead = CrmLead.objects.get(phone="+19175558801")
+    assert lead.source == CrmLead.Source.FLYER_QR
+    assert lead.campaign_tag == "astoria"
+    assert lead.priority == CrmLead.Priority.HOT
+    assert lead.preferred_lease_type == CrmLead.PreferredLeaseType.WAV
+    assert lead.referred_by_driver_id == "Med 1A22"
+
+    # Repeat submission updates idempotently (still 1 row)
+    r_post2 = client.post(
+        "/apply/?src=flyer_qr&campaign=astoria",
+        {
+            "src": "flyer_qr",
+            "campaign": "astoria",
+            "full_name": "Astoria Applicant",
+            "phone": "9175558801",
+            "preferred_lease_type": "WAV",
+        },
+        REMOTE_ADDR="203.0.113.10",
+    )
+    assert r_post2.status_code == 200
+    assert CrmLead.objects.filter(phone="+19175558801").count() == 1
+
+    # Honeypot bot submission is silently dropped without creating a row
+    r_bot = client.post(
+        "/apply/?src=fb_group&campaign=spam",
+        {
+            "full_name": "Bot Spammer",
+            "phone": "917-555-8899",
+            "website_url": "https://spam.example.com",
+        },
+        REMOTE_ADDR="203.0.113.11",
+    )
+    assert r_bot.status_code == 200
+    assert not CrmLead.objects.filter(phone="+19175558899").exists()
+
+    # IP rate limit (max 10/hr -> 11th returns 429)
+    for i in range(10):
+        resp_i = client.post(
+            "/apply/",
+            {
+                "full_name": f"Rate Driver {i}",
+                "phone": f"91755599{i:02d}",
+            },
+            REMOTE_ADDR="203.0.113.77",
+        )
+        assert resp_i.status_code == 200
+    resp_11 = client.post(
+        "/apply/",
+        {"full_name": "Rate Driver 11", "phone": "9175559999"},
+        REMOTE_ADDR="203.0.113.77",
+    )
+    assert resp_11.status_code == 429
+    assert not CrmLead.objects.filter(phone="+19175559999").exists()
+
+

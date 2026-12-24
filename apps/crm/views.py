@@ -1366,6 +1366,20 @@ def crm_settings_view(request):
             }
         )
 
+    from apps.crm.lead_services import CHANNEL_LINK_DEFINITIONS
+
+    base_url = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
+    channel_links = [
+        {
+            "label": ch["label"],
+            "src": ch["src"],
+            "sample_campaign": ch["sample_campaign"],
+            "url": f"{base_url}/apply/?src={ch['src']}&campaign={ch['sample_campaign']}",
+            "base_src_url": f"{base_url}/apply/?src={ch['src']}",
+        }
+        for ch in CHANNEL_LINK_DEFINITIONS
+    ]
+
     return render(
         request,
         "crm/crm_settings.html",
@@ -1377,6 +1391,8 @@ def crm_settings_view(request):
             "smtp_ready": smtp_ready,
             "smtp_master_enabled": smtp.master_enabled,
             "grouped_categories": grouped_categories,
+            "channel_links": channel_links,
+            "public_apply_base_url": f"{base_url}/apply/",
         },
     )
 

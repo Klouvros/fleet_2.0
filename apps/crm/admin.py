@@ -70,9 +70,9 @@ class CrmCaseAdmin(admin.ModelAdmin):
 
 @admin.register(CrmLead)
 class CrmLeadAdmin(admin.ModelAdmin):
-    list_display = ("id", "full_name", "phone", "hack_license", "source", "status", "priority", "assigned_to", "tlc_status_verified", "attempt_count")
+    list_display = ("id", "full_name", "phone", "hack_license", "source", "campaign_tag", "status", "priority", "assigned_to", "tlc_status_verified", "attempt_count")
     list_filter = ("status", "source", "priority", "tlc_status_verified", "preferred_lease_type")
-    search_fields = ("full_name", "phone", "email", "hack_license")
+    search_fields = ("full_name", "phone", "email", "hack_license", "campaign_tag")
 
 
 @admin.register(CrmLeadSuppression)

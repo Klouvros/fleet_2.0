@@ -10,6 +10,8 @@ QML Driver Leasing Leads & Appointments domain services:
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import re
 from datetime import date, datetime, timedelta
@@ -110,8 +112,125 @@ INBOUND_SOURCES = frozenset(
         CrmLead.Source.WALK_IN,
         CrmLead.Source.PAID_ADS,
         CrmLead.Source.REFERRAL,
+        CrmLead.Source.FB_GROUP,
+        CrmLead.Source.WHATSAPP,
+        CrmLead.Source.FLYER_QR,
+        CrmLead.Source.TAXI_SCHOOL,
+        CrmLead.Source.LISTING_SITE,
+        CrmLead.Source.SOCIAL_VIDEO,
     }
 )
+
+CSV_MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
+CSV_MAX_ROWS = 5000
+
+PUBLIC_SOURCE_ALIAS_MAP: dict[str, str] = {
+    "flyer_qr": CrmLead.Source.FLYER_QR,
+    "flyer": CrmLead.Source.FLYER_QR,
+    "qr": CrmLead.Source.FLYER_QR,
+    "fb_group": CrmLead.Source.FB_GROUP,
+    "fb": CrmLead.Source.FB_GROUP,
+    "facebook": CrmLead.Source.FB_GROUP,
+    "whatsapp": CrmLead.Source.WHATSAPP,
+    "wa": CrmLead.Source.WHATSAPP,
+    "taxi_school": CrmLead.Source.TAXI_SCHOOL,
+    "school": CrmLead.Source.TAXI_SCHOOL,
+    "listing_site": CrmLead.Source.LISTING_SITE,
+    "listing": CrmLead.Source.LISTING_SITE,
+    "taxify": CrmLead.Source.LISTING_SITE,
+    "nyctaxicab": CrmLead.Source.LISTING_SITE,
+    "social_video": CrmLead.Source.SOCIAL_VIDEO,
+    "video": CrmLead.Source.SOCIAL_VIDEO,
+    "tiktok": CrmLead.Source.SOCIAL_VIDEO,
+    "reels": CrmLead.Source.SOCIAL_VIDEO,
+    "youtube": CrmLead.Source.SOCIAL_VIDEO,
+    "referral": CrmLead.Source.REFERRAL,
+    "ref": CrmLead.Source.REFERRAL,
+    "paid_ads": CrmLead.Source.PAID_ADS,
+    "ads": CrmLead.Source.PAID_ADS,
+    "web_form": CrmLead.Source.WEB_FORM,
+    "web": CrmLead.Source.WEB_FORM,
+}
+
+CHANNEL_LINK_DEFINITIONS: tuple[dict[str, str], ...] = (
+    {"label": "Flyers / QR Codes (Astoria, LIC, Airports)", "src": "flyer_qr", "sample_campaign": "astoria"},
+    {"label": "Facebook Groups", "src": "fb_group", "sample_campaign": "nyc_tlc_drivers"},
+    {"label": "WhatsApp Groups & Broadcasts", "src": "whatsapp", "sample_campaign": "driver_group"},
+    {"label": "Taxi Schools", "src": "taxi_school", "sample_campaign": "master_cabbie"},
+    {"label": "Listing Sites (Taxify / NYC Taxi Cab)", "src": "listing_site", "sample_campaign": "taxify"},
+    {"label": "Social Video (TikTok / IG Reels / YouTube)", "src": "social_video", "sample_campaign": "wav_sienna"},
+    {"label": "Driver Referrals", "src": "referral", "sample_campaign": "fleet_bonus"},
+    {"label": "Paid Ads", "src": "paid_ads", "sample_campaign": "google_search"},
+    {"label": "Direct Website / General", "src": "web_form", "sample_campaign": "qml_site"},
+)
+
+
+def resolve_public_source(raw_src: str | None) -> str:
+    """Map URL `?src=` parameter cleanly onto a CrmLead.Source value (default WEB_FORM)."""
+    key = re.sub(r"[^a-z0-9_]+", "_", str(raw_src or "").strip().lower()).strip("_")
+    if key in PUBLIC_SOURCE_ALIAS_MAP:
+        return PUBLIC_SOURCE_ALIAS_MAP[key]
+    upper = key.upper()
+    if upper in {c[0] for c in CrmLead.Source.choices}:
+        return upper
+    return CrmLead.Source.WEB_FORM
+
+
+def _load_not_approved_hack_keys() -> set[str]:
+    """Return normalized hack match keys for all non-REINSTATED NotApprovedDriver entries."""
+    blocked: set[str] = set()
+    for raw_h in (
+        NotApprovedDriver.objects.exclude(
+            disposition=NotApprovedDriver.Disposition.REINSTATED
+        ).values_list("driver_hack", flat=True)
+    ):
+        blocked.update(_hack_match_keys(raw_h))
+    return blocked
+
+
+def _load_active_qml_driver_sets() -> tuple[set[str], set[str], set[int]]:
+    """
+    Load active QML driver hack match keys, normalized phones, and driver IDs in 4 lightweight
+    pos_mirror queries (shared by CSV import and win-back seeder).
+    """
+    def _fetch():
+        active_hack_keys: set[str] = set()
+        for raw_h in (
+            PosDriverLeaseCard.objects.filter(Q(status_id__in=[0, 1]) | Q(status_id__isnull=True))
+            .exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .values_list("hack_license", flat=True)
+        ):
+            active_hack_keys.update(_hack_match_keys(raw_h))
+
+        active_driver_ids: set[int] = {
+            int(did)
+            for did in PosMedallion.objects.active()
+            .exclude(current_driver_id__isnull=True)
+            .exclude(current_driver_id=0)
+            .values_list("current_driver_id", flat=True)
+        }
+        active_driver_ids.update(
+            int(did)
+            for did in PosDriverPreset.objects.active_medallion_leases(as_of=eastern_today())
+            .values_list("driver_id", flat=True)
+            .distinct()
+        )
+
+        active_phones: set[str] = set()
+        for drv_id, raw_hk, cell, home, status_id in PosDriver.objects.filter(
+            Q(status_id__in=[0, 1]) | Q(driver_id__in=active_driver_ids)
+        ).values_list("driver_id", "hack_license", "cell_phone", "home_phone", "status_id"):
+            active_driver_ids.add(drv_id)
+            active_hack_keys.update(_hack_match_keys(raw_hk))
+            for p_raw in (cell, home):
+                p_norm = normalize_lead_phone(p_raw)
+                if p_norm:
+                    active_phones.add(p_norm)
+
+        return active_hack_keys, active_phones, active_driver_ids
+
+    return _safe_mirror_fetch(_fetch, (set(), set(), set()))
 
 
 def _is_active_qml_driver(*, phone: str = "", hack_license: str = "") -> bool:
@@ -174,6 +293,7 @@ def ingest_lead(
     email: str = "",
     hack_license: str = "",
     source: str = CrmLead.Source.WEB_FORM,
+    campaign_tag: str = "",
     priority: str | None = None,
     preferred_lease_type: str = CrmLead.PreferredLeaseType.UNDECIDED,
     notes: str = "",
@@ -185,16 +305,19 @@ def ingest_lead(
     tlc_verified_at: datetime | None = None,
     tlc_license_type: str = "",
     skip_active_drivers: bool | None = None,
+    skip_not_approved: bool = True,
     idempotency_key: str = "",
     actor=None,
 ) -> dict:
     """
-    Canonical intake pipeline for all lead sources (Win-Back, Retell AI, Website Webhook, Manual).
+    Canonical intake pipeline for all lead sources (Win-Back, Retell AI, Website Webhook,
+    Public /apply/, Quick Add, CSV Import).
     Enforces:
       1) Canonical phone normalization (+1XXXXXXXXXX).
       2) Global CrmLeadSuppression (DNC) check.
-      3) Active pos_mirror driver suppression (for non-inbound/cold sources unless overridden).
-      4) Idempotency by source_event_key and deduplication by phone (bumping priority to HOT on repeat).
+      3) Insurance NotApprovedDriver (non-REINSTATED) check when skip_not_approved=True.
+      4) Active pos_mirror driver suppression (for non-inbound/cold sources unless overridden).
+      5) Idempotency by source_event_key and deduplication by phone (bumping priority to HOT on repeat).
     """
     norm_phone = normalize_lead_phone(phone)
     if not norm_phone:
@@ -211,7 +334,18 @@ def ingest_lead(
         clean_lease_type = CrmLead.PreferredLeaseType.UNDECIDED
 
     if priority is None:
-        if clean_source in (CrmLead.Source.AFTER_HOURS_AI, CrmLead.Source.WEB_FORM, CrmLead.Source.WALK_IN, CrmLead.Source.PAID_ADS):
+        if clean_source in (
+            CrmLead.Source.AFTER_HOURS_AI,
+            CrmLead.Source.WEB_FORM,
+            CrmLead.Source.WALK_IN,
+            CrmLead.Source.PAID_ADS,
+            CrmLead.Source.FB_GROUP,
+            CrmLead.Source.WHATSAPP,
+            CrmLead.Source.FLYER_QR,
+            CrmLead.Source.TAXI_SCHOOL,
+            CrmLead.Source.LISTING_SITE,
+            CrmLead.Source.SOCIAL_VIDEO,
+        ):
             clean_priority = CrmLead.Priority.HOT
         elif clean_source == CrmLead.Source.REFERRAL:
             clean_priority = CrmLead.Priority.WARM
@@ -224,6 +358,7 @@ def ingest_lead(
             clean_priority = CrmLead.Priority.STANDARD
 
     clean_hack = normalize_crm_hack(hack_license)
+    clean_campaign = (campaign_tag or "").strip()[:80]
     clean_name = (full_name or "").strip()[:150]
     clean_email = (email or "").strip()[:150]
     clean_notes = (notes or "").strip()
@@ -253,6 +388,18 @@ def ingest_lead(
             "lead": None,
             "reason": "Phone number is on the Do-Not-Call suppression list.",
         }
+
+    # 2b. Insurance Not Approved check (blocks ACTIVE_BLOCK + REMOVED drivers)
+    if skip_not_approved and clean_hack:
+        alert = get_not_approved_driver_alert(clean_hack)
+        if alert:
+            return {
+                "ok": False,
+                "outcome": "skipped_not_approved",
+                "created": False,
+                "lead": None,
+                "reason": f"Driver hack {clean_hack} is on Insurance Not Approved ({alert.get('reason') or 'Declined'}).",
+            }
 
     # 3. Active QML driver check (cold/win-back sources never cold-call active QML drivers)
     enforce_active_skip = (
@@ -314,6 +461,9 @@ def ingest_lead(
             if clean_hack and not existing.hack_license:
                 existing.hack_license = clean_hack
                 update_fields.append("hack_license")
+            if clean_campaign and not existing.campaign_tag:
+                existing.campaign_tag = clean_campaign
+                update_fields.append("campaign_tag")
             if (
                 clean_lease_type != CrmLead.PreferredLeaseType.UNDECIDED
                 and existing.preferred_lease_type == CrmLead.PreferredLeaseType.UNDECIDED
@@ -365,6 +515,7 @@ def ingest_lead(
                 email=clean_email,
                 hack_license=clean_hack,
                 source=clean_source,
+                campaign_tag=clean_campaign,
                 status=CrmLead.Status.NEW,
                 priority=clean_priority,
                 preferred_lease_type=clean_lease_type,
@@ -1268,7 +1419,7 @@ def compute_lead_funnel_metrics() -> dict:
     ]
 
     grouped = list(
-        CrmLead.objects.values("assigned_to__username", "source").annotate(
+        CrmLead.objects.values("assigned_to__username", "source", "campaign_tag").annotate(
             total=Count("id"),
             dialed=Count("id", filter=Q(attempt_count__gt=0)),
             contacted=Count("id", filter=Q(status__in=contacted_statuses)),
@@ -1283,11 +1434,13 @@ def compute_lead_funnel_metrics() -> dict:
     overall = {k: 0 for k in metric_keys}
     setter_buckets: dict[str, dict] = {}
     source_buckets: dict[str, dict] = {}
+    campaign_buckets: dict[str, dict] = {}
     source_labels = dict(CrmLead.Source.choices)
 
     for row in grouped:
         setter_lbl = row["assigned_to__username"] or "Unassigned"
         src_key = row["source"]
+        camp_key = (row["campaign_tag"] or "").strip()
         sb = setter_buckets.setdefault(
             setter_lbl, {"setter_label": setter_lbl, **{k: 0 for k in metric_keys}}
         )
@@ -1299,11 +1452,19 @@ def compute_lead_funnel_metrics() -> dict:
                 **{k: 0 for k in metric_keys},
             },
         )
+        camp_b = None
+        if camp_key:
+            camp_b = campaign_buckets.setdefault(
+                camp_key,
+                {"campaign_tag": camp_key, **{k: 0 for k in metric_keys}},
+            )
         for k in metric_keys:
             val = int(row[k] or 0)
             overall[k] += val
             sb[k] += val
             src_b[k] += val
+            if camp_b is not None:
+                camp_b[k] += val
 
     by_setter = sorted(
         setter_buckets.values(),
@@ -1313,12 +1474,201 @@ def compute_lead_funnel_metrics() -> dict:
         source_buckets.values(),
         key=lambda r: (-r["total"], r["source_label"]),
     )
+    by_campaign = sorted(
+        campaign_buckets.values(),
+        key=lambda r: (-r["total"], r["campaign_tag"]),
+    )[:12]
 
     return {
         "overall": overall,
         "by_setter": by_setter,
         "by_source": by_source,
+        "by_campaign": by_campaign,
     }
+
+
+# ============================================================================
+# Streaming Admin CSV Import (max 5 MB / 5,000 rows)
+# ============================================================================
+
+_CSV_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "full_name": ("full_name", "name", "driver_name", "driver", "contact_name"),
+    "first_name": ("first_name", "first", "fname"),
+    "last_name": ("last_name", "last", "lname"),
+    "phone": ("phone", "cell", "cell_phone", "mobile", "phone_number", "telephone", "tel"),
+    "hack_license": ("hack", "hack_license", "tlc", "tlc_license", "tlc_number", "license_number", "prof_lic", "hack_no"),
+    "email": ("email", "email_address", "driver_email"),
+    "notes": ("notes", "note", "comments", "comment"),
+    "referred_by_driver_id": ("referred_by", "referred_by_driver_id", "referrer"),
+    "preferred_lease_type": ("preferred_lease_type", "lease_type", "lease"),
+}
+
+
+def _normalize_csv_header(raw: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+
+
+def _extract_csv_field(norm_row: dict[str, str], field: str) -> str:
+    for alias in _CSV_HEADER_ALIASES.get(field, ()):
+        val = norm_row.get(alias)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def import_leads_csv(
+    uploaded_file,
+    *,
+    source: str = CrmLead.Source.CSV_IMPORT,
+    campaign_tag: str = "",
+    assign_to=None,
+    actor=None,
+) -> dict:
+    """
+    Streaming Admin CSV importer (max 5 MB, max 5,000 rows) for external lists
+    (Mustafa's lists, taxi school sheets, partner rosters).
+    Preloads active QML drivers, NotApprovedDriver, CrmLeadSuppression, and existing
+    CrmLead phones once so even 5,000 rows run safely on a 2 GB Droplet.
+    """
+    file_size = getattr(uploaded_file, "size", None)
+    if file_size is not None and file_size > CSV_MAX_FILE_BYTES:
+        raise ValueError("CSV file exceeds the 5 MB upload limit.")
+
+    valid_sources = {c[0] for c in CrmLead.Source.choices}
+    clean_source = (source or CrmLead.Source.CSV_IMPORT).strip().upper()
+    if clean_source not in valid_sources:
+        clean_source = CrmLead.Source.CSV_IMPORT
+    clean_campaign = (campaign_tag or "").strip()[:80]
+
+    # Preload exclusion sets once (4 lightweight queries total)
+    active_hack_keys, active_phones, _active_ids = _load_active_qml_driver_sets()
+    blocked_hack_keys = _load_not_approved_hack_keys()
+    suppressed_phones = set(CrmLeadSuppression.objects.values_list("phone", flat=True))
+    existing_phones = set(CrmLead.objects.values_list("phone", flat=True))
+
+    raw_stream = getattr(uploaded_file, "file", uploaded_file)
+    if hasattr(raw_stream, "seek"):
+        raw_stream.seek(0)
+
+    if isinstance(raw_stream, io.StringIO):
+        text_stream = raw_stream
+        owns_wrapper = False
+    else:
+        text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", errors="replace", newline="")
+        owns_wrapper = True
+
+    summary = {
+        "total_rows": 0,
+        "created": 0,
+        "skipped_active_driver": 0,
+        "skipped_not_approved": 0,
+        "skipped_dnc": 0,
+        "skipped_duplicate_phone": 0,
+        "skipped_invalid_phone": 0,
+        "truncated_at_limit": False,
+        "source": clean_source,
+        "campaign_tag": clean_campaign,
+    }
+
+    seen_csv_phones: set[str] = set()
+    try:
+        reader = csv.DictReader(text_stream)
+        if not reader.fieldnames:
+            raise ValueError("CSV file has no header row.")
+
+        for idx, raw_row in enumerate(reader):
+            if idx >= CSV_MAX_ROWS:
+                summary["truncated_at_limit"] = True
+                break
+            if not raw_row or not any(str(v or "").strip() for v in raw_row.values()):
+                continue
+
+            summary["total_rows"] += 1
+            norm_row = {
+                _normalize_csv_header(k): str(v or "").strip()
+                for k, v in raw_row.items()
+                if k is not None
+            }
+
+            raw_phone = _extract_csv_field(norm_row, "phone")
+            norm_phone = normalize_lead_phone(raw_phone)
+            if not norm_phone:
+                summary["skipped_invalid_phone"] += 1
+                continue
+
+            raw_hack = _extract_csv_field(norm_row, "hack_license")
+            row_hk_keys = _hack_match_keys(raw_hack)
+
+            # 1. Global DNC check
+            if norm_phone in suppressed_phones:
+                summary["skipped_dnc"] += 1
+                continue
+
+            # 2. Active QML driver check (hack or phone)
+            if (row_hk_keys & active_hack_keys) or (norm_phone in active_phones):
+                summary["skipped_active_driver"] += 1
+                continue
+
+            # 3. Insurance Not Approved check (ACTIVE_BLOCK + REMOVED)
+            if row_hk_keys & blocked_hack_keys:
+                summary["skipped_not_approved"] += 1
+                continue
+
+            # 4. Existing DB lead or duplicate phone within CSV
+            if norm_phone in existing_phones or norm_phone in seen_csv_phones:
+                summary["skipped_duplicate_phone"] += 1
+                continue
+
+            full_name = _extract_csv_field(norm_row, "full_name")
+            if not full_name:
+                fn = _extract_csv_field(norm_row, "first_name")
+                ln = _extract_csv_field(norm_row, "last_name")
+                full_name = " ".join(p for p in (fn, ln) if p).strip()
+
+            raw_lease = _extract_csv_field(norm_row, "preferred_lease_type").upper()
+            lease_map = {
+                "DOV": CrmLead.PreferredLeaseType.SHIFT,
+                "SHIFT": CrmLead.PreferredLeaseType.SHIFT,
+                "WEEKLY": CrmLead.PreferredLeaseType.WEEKLY,
+                "LTO": CrmLead.PreferredLeaseType.LTO,
+                "LEASE TO OWN": CrmLead.PreferredLeaseType.LTO,
+                "LEASE-TO-OWN": CrmLead.PreferredLeaseType.LTO,
+                "WAV": CrmLead.PreferredLeaseType.WAV,
+            }
+            lease_type = lease_map.get(raw_lease, CrmLead.PreferredLeaseType.UNDECIDED)
+
+            res = ingest_lead(
+                phone=norm_phone,
+                full_name=full_name,
+                email=_extract_csv_field(norm_row, "email"),
+                hack_license=raw_hack,
+                source=clean_source,
+                campaign_tag=clean_campaign,
+                priority=CrmLead.Priority.STANDARD,
+                preferred_lease_type=lease_type,
+                notes=_extract_csv_field(norm_row, "notes"),
+                referred_by_driver_id=_extract_csv_field(norm_row, "referred_by_driver_id"),
+                assigned_to=assign_to,
+                skip_active_drivers=False,
+                skip_not_approved=False,
+                actor=actor,
+            )
+            if res.get("created"):
+                summary["created"] += 1
+                seen_csv_phones.add(norm_phone)
+                existing_phones.add(norm_phone)
+            elif res.get("outcome") == "suppressed_dnc":
+                summary["skipped_dnc"] += 1
+            else:
+                summary["skipped_duplicate_phone"] += 1
+    finally:
+        if owns_wrapper:
+            try:
+                text_stream.detach()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return summary
 
 
 def get_ordered_setter_queue_queryset(user, *, is_crm_manager: bool = False, setter_id: int | None = None):

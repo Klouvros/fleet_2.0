@@ -9,15 +9,34 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
             <h1 class="text-lg font-bold text-slate-900">QML Driver Leasing Leads</h1>
-            <p class="text-xs text-slate-500">Manage Win-Back, After-Hours AI, and Inbound leads, bulk-assign to setters, and monitor conversion funnel.</p>
+            <p class="text-xs text-slate-500">Manage Win-Back, After-Hours AI, CSV, and multi-channel inbound leads, bulk-assign to setters, and track conversion funnel.</p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'crm:dashboard' %}"
                class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
                 &larr; CRM Dashboard
             </a>
+            {% if can_edit %}
+            <button type="button"
+                    onclick="document.getElementById('modal-quick-add').classList.remove('hidden')"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
+                + Quick Add Lead
+            </button>
+            {% endif %}
+            {% if is_admin %}
+            <button type="button"
+                    onclick="document.getElementById('modal-seed-winback').classList.remove('hidden')"
+                    class="px-3 py-1.5 rounded-lg bg-indigo-700 text-white text-xs font-semibold hover:bg-indigo-800">
+                Seed Win-Back
+            </button>
+            <button type="button"
+                    onclick="document.getElementById('modal-import-csv').classList.remove('hidden')"
+                    class="px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100">
+                Import CSV
+            </button>
+            {% endif %}
             <a href="{% url 'crm:lead_queue' %}"
-               class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800">
+               class="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100">
                 Setter Power Queue
             </a>
             <a href="{% url 'crm:appointments_board' %}"
@@ -30,6 +49,64 @@
             </a>
         </div>
     </div>
+
+    {% if winback_summary %}
+    <!-- Win-Back Seed Result Summary Banner -->
+    <div class="rounded-xl border {% if winback_summary.errors %}border-red-200 bg-red-50{% else %}border-indigo-200 bg-indigo-50/70{% endif %} p-3.5 text-xs space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-slate-900">
+                {% if winback_summary.dry_run %}[DRY RUN] {% endif %}Win-Back Batch Summary
+                (Inactive &ge; {{ winback_summary.days_inactive }}d, Limit {{ winback_summary.limit }}, Assign: {{ winback_summary.assign_to }})
+            </div>
+            <div class="font-mono text-[11px] text-slate-700">
+                Scanned: <strong>{{ winback_summary.scanned }}</strong> &middot;
+                TLC Checked: <strong>{{ winback_summary.checked_tlc }}</strong> &middot;
+                TLC Active: <strong class="text-emerald-700">{{ winback_summary.tlc_active }}</strong> &middot;
+                {% if winback_summary.dry_run %}
+                    Would Create: <strong class="text-indigo-700">{{ winback_summary.would_create }}</strong>
+                {% else %}
+                    Created: <strong class="text-emerald-700">{{ winback_summary.created }}</strong>
+                {% endif %}
+            </div>
+        </div>
+        <div class="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
+            <span>Active Drivers Skipped: <strong>{{ winback_summary.skipped.active_driver|default:0 }}</strong></span>
+            <span>Invalid Hack: <strong>{{ winback_summary.skipped.invalid_hack|default:0 }}</strong></span>
+            <span>Recent Activity: <strong>{{ winback_summary.skipped.recent_activity|default:0 }}</strong></span>
+            <span>Insurance Declined: <strong>{{ winback_summary.skipped.insurance_declined|default:0 }}</strong></span>
+            <span>Alert/Debt: <strong>{{ winback_summary.skipped.alert_or_debt|default:0 }}</strong></span>
+            <span>Invalid Phone: <strong>{{ winback_summary.skipped.invalid_phone|default:0 }}</strong></span>
+            <span>DNC/Existing: <strong>{{ winback_summary.skipped.dnc_or_existing|default:0 }}</strong></span>
+            <span>Dup Phone: <strong>{{ winback_summary.skipped.duplicate_phone|default:0 }}</strong></span>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if csv_import_summary %}
+    <!-- CSV Import Summary Banner -->
+    <div class="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs space-y-1">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-slate-900">
+                CSV Import Summary &mdash; {{ csv_import_summary.filename }}
+                (Source: {{ csv_import_summary.source }}{% if csv_import_summary.campaign_tag %}, Tag: {{ csv_import_summary.campaign_tag }}{% endif %}, Assign: {{ csv_import_summary.assign_to }})
+            </div>
+            <div class="font-mono text-[11px] text-slate-800">
+                Rows: <strong>{{ csv_import_summary.total_rows }}</strong> &middot;
+                Created: <strong class="text-emerald-800">{{ csv_import_summary.created }}</strong>
+            </div>
+        </div>
+        <div class="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
+            <span>Active QML Skipped: <strong>{{ csv_import_summary.skipped_active_driver }}</strong></span>
+            <span>Insurance Declined: <strong>{{ csv_import_summary.skipped_not_approved }}</strong></span>
+            <span>DNC Skipped: <strong>{{ csv_import_summary.skipped_dnc }}</strong></span>
+            <span>Duplicate Phones: <strong>{{ csv_import_summary.skipped_duplicate_phone }}</strong></span>
+            <span>Invalid Phones: <strong>{{ csv_import_summary.skipped_invalid_phone }}</strong></span>
+            {% if csv_import_summary.truncated_at_limit %}
+                <span class="font-semibold text-amber-800">(Capped at 5,000 rows)</span>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
 
     <!-- Conversion Funnel KPI Strip -->
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
@@ -59,7 +136,7 @@
         </div>
     </div>
 
-    <!-- Funnel Breakdown by Setter & by Source -->
+    <!-- Funnel Breakdown by Setter & by Channel/Source -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
             <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 uppercase tracking-wider">
@@ -99,13 +176,13 @@
 
         <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
             <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 uppercase tracking-wider">
-                Funnel by Source
+                Funnel by Channel / Source
             </div>
             <div class="overflow-x-auto">
                 <table class="w-full text-xs">
                     <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
                         <tr>
-                            <th class="px-3 py-1.5 text-left font-semibold">Source</th>
+                            <th class="px-3 py-1.5 text-left font-semibold">Channel</th>
                             <th class="px-2 py-1.5 text-right font-semibold">Leads</th>
                             <th class="px-2 py-1.5 text-right font-semibold">Dialed</th>
                             <th class="px-2 py-1.5 text-right font-semibold">Contacted</th>
@@ -134,11 +211,28 @@
         </div>
     </div>
 
+    {% if funnel.by_campaign %}
+    <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 uppercase tracking-wider">
+            Top Campaign Tags
+        </div>
+        <div class="px-3.5 py-2 flex flex-wrap gap-2 text-xs">
+            {% for c in funnel.by_campaign %}
+            <a href="?campaign={{ c.campaign_tag|urlencode }}"
+               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800">
+                <span class="font-semibold">{{ c.campaign_tag }}</span>
+                <span class="font-mono text-[11px] text-slate-500">{{ c.total }}L / {{ c.booked }}B / {{ c.won }}W</span>
+            </a>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
     <!-- Filters Bar -->
     <form method="get" class="bg-white rounded-xl border border-slate-200 p-3 flex flex-wrap items-end gap-2 text-xs">
-        <div class="flex-1 min-w-[180px]">
+        <div class="flex-1 min-w-[160px]">
             <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Search</label>
-            <input type="text" name="q" value="{{ filters.q }}" placeholder="Name, phone, hack #..."
+            <input type="text" name="q" value="{{ filters.q }}" placeholder="Name, phone, hack #, tag..."
                    class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
         </div>
         <div>
@@ -151,13 +245,18 @@
             </select>
         </div>
         <div>
-            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Source</label>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Channel / Source</label>
             <select name="source" class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
-                <option value="">All Sources</option>
+                <option value="">All Channels</option>
                 {% for val, lbl in source_choices %}
                     <option value="{{ val }}" {% if filters.source == val %}selected{% endif %}>{{ lbl }}</option>
                 {% endfor %}
             </select>
+        </div>
+        <div>
+            <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Campaign Tag</label>
+            <input type="text" name="campaign" value="{{ filters.campaign }}" placeholder="e.g. Mustafa"
+                   class="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
         </div>
         <div>
             <label class="block text-[10px] font-semibold uppercase text-slate-500 mb-1">Priority</label>
@@ -193,42 +292,6 @@
             Reset
         </a>
     </form>
-
-    {% if can_edit %}
-    <!-- Manual Add Lead Collapsible -->
-    <details class="bg-white rounded-xl border border-slate-200 p-3">
-        <summary class="text-xs font-bold text-slate-800 cursor-pointer select-none">+ Add Walk-In / Referral / Manual Lead</summary>
-        <form method="post" action="{% url 'crm:lead_create' %}" class="mt-3 grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
-            {% csrf_token %}
-            <input type="text" name="full_name" placeholder="Driver Full Name" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
-            <input type="text" name="phone" required placeholder="Phone (10-digit)*" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
-            <input type="text" name="hack_license" placeholder="TLC Hack #" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
-            <input type="email" name="email" placeholder="Email (optional)" class="rounded-lg border border-slate-300 px-2.5 py-1.5">
-            <select name="source" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                {% for val, lbl in source_choices %}
-                    <option value="{{ val }}" {% if val == 'WALK_IN' %}selected{% endif %}>{{ lbl }}</option>
-                {% endfor %}
-            </select>
-            <select name="preferred_lease_type" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                {% for val, lbl in lease_type_choices %}
-                    <option value="{{ val }}">{{ lbl }}</option>
-                {% endfor %}
-            </select>
-            <select name="assigned_to" class="rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                <option value="">Unassigned</option>
-                {% for u in staff_users %}
-                    <option value="{{ u.pk }}">{{ u.username }}</option>
-                {% endfor %}
-            </select>
-            <input type="text" name="notes" placeholder="Notes..." class="rounded-lg border border-slate-300 px-2.5 py-1.5">
-            <div class="md:col-span-4">
-                <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800">
-                    Save Lead
-                </button>
-            </div>
-        </form>
-    </details>
-    {% endif %}
 
     <!-- Bulk Assign & Leads Table -->
     <form method="post" action="{% url 'crm:lead_bulk_assign' %}" class="bg-white rounded-xl border border-slate-200 overflow-hidden">
@@ -267,7 +330,7 @@
                         {% if can_edit %}<th class="px-3 py-2 w-8 text-left"><input type="checkbox" onclick="document.querySelectorAll('.lead-cb').forEach(c => c.checked = this.checked)"></th>{% endif %}
                         <th class="px-3 py-2 text-left font-semibold">Driver / Phone</th>
                         <th class="px-3 py-2 text-left font-semibold">Hack # / TLC</th>
-                        <th class="px-3 py-2 text-left font-semibold">Priority &amp; Source</th>
+                        <th class="px-3 py-2 text-left font-semibold">Channel &amp; Tag</th>
                         <th class="px-3 py-2 text-left font-semibold">Lease Type</th>
                         <th class="px-3 py-2 text-left font-semibold">Status</th>
                         <th class="px-3 py-2 text-left font-semibold">Assigned Setter</th>
@@ -298,14 +361,19 @@
                             {% endif %}
                         </td>
                         <td class="px-3 py-2">
-                            {% if lead.priority == 'HOT' %}
-                                <span class="inline-flex px-1.5 py-0.5 rounded bg-red-100 text-red-800 font-bold text-[10px]">HOT</span>
-                            {% elif lead.priority == 'WARM' %}
-                                <span class="inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">WARM</span>
-                            {% else %}
-                                <span class="inline-flex px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">STD</span>
+                            <div class="flex flex-wrap items-center gap-1">
+                                {% if lead.priority == 'HOT' %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded bg-red-100 text-red-800 font-bold text-[10px]">HOT</span>
+                                {% elif lead.priority == 'WARM' %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">WARM</span>
+                                {% else %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">STD</span>
+                                {% endif %}
+                                <span class="text-[11px] font-medium text-slate-700">{{ lead.get_source_display }}</span>
+                            </div>
+                            {% if lead.campaign_tag %}
+                                <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-medium">{{ lead.campaign_tag }}</span>
                             {% endif %}
-                            <div class="text-[11px] text-slate-600 mt-0.5">{{ lead.get_source_display }}</div>
                         </td>
                         <td class="px-3 py-2 text-slate-700">{{ lead.get_preferred_lease_type_display }}</td>
                         <td class="px-3 py-2">
@@ -338,4 +406,178 @@
         {% endif %}
     </form>
 </div>
+
+{% if can_edit %}
+<!-- Quick Add Lead Modal -->
+<div id="modal-quick-add" class="hidden fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 class="text-base font-bold text-slate-900">Quick Add Leasing Lead</h2>
+            <button type="button" onclick="document.getElementById('modal-quick-add').classList.add('hidden')"
+                    class="text-slate-400 hover:text-slate-700 text-lg font-bold">&times;</button>
+        </div>
+        <form method="post" action="{% url 'crm:lead_create' %}" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            {% csrf_token %}
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Full Name</label>
+                <input type="text" name="full_name" placeholder="Driver Full Name" class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Mobile Phone *</label>
+                <input type="text" name="phone" required placeholder="917-555-0199" class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">TLC Hack #</label>
+                <input type="text" name="hack_license" placeholder="e.g. 5410001" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Email (optional)</label>
+                <input type="email" name="email" placeholder="driver@example.com" class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Channel / Source</label>
+                <select name="source" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    {% for val, lbl in source_choices %}
+                        <option value="{{ val }}" {% if val == 'WALK_IN' %}selected{% endif %}>{{ lbl }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Preferred Lease</label>
+                <select name="preferred_lease_type" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    {% for val, lbl in lease_type_choices %}
+                        <option value="{{ val }}">{{ lbl }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Referred By (Driver ID / Name)</label>
+                <input type="text" name="referred_by_driver_id" placeholder="Optional referrer" class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Campaign Tag</label>
+                <input type="text" name="campaign_tag" placeholder="e.g. Garage Walk-In" class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Assign Setter</label>
+                <select name="assigned_to" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    <option value="">Unassigned</option>
+                    {% for u in staff_users %}
+                        <option value="{{ u.pk }}">{{ u.username }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Notes</label>
+                <input type="text" name="notes" placeholder="Vehicle interest, timing..." class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div class="sm:col-span-2 flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onclick="document.getElementById('modal-quick-add').classList.add('hidden')"
+                        class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100">Cancel</button>
+                <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800">Save Lead</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
+
+{% if is_admin %}
+<!-- Admin Seed Win-Back Modal -->
+<div id="modal-seed-winback" class="hidden fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-5 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 class="text-base font-bold text-slate-900">Seed Dormant Win-Back Batch</h2>
+            <button type="button" onclick="document.getElementById('modal-seed-winback').classList.add('hidden')"
+                    class="text-slate-400 hover:text-slate-700 text-lg font-bold">&times;</button>
+        </div>
+        <p class="text-xs text-slate-500">
+            Finds dormant Bekman's drivers (excluding active fleet, DNC, and Insurance Not Approved), verifies active TLC licenses via NYC Open Data, and seeds verified leads.
+        </p>
+        <form method="post" action="{% url 'crm:lead_seed_winback' %}" class="space-y-3 text-xs">
+            {% csrf_token %}
+            <div class="grid grid-cols-2 gap-3">
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Days Inactive (min 14)</label>
+                    <input type="number" name="days_inactive" value="60" min="14" max="3650" required
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Batch Limit (10–200)</label>
+                    <input type="number" name="limit" value="100" min="10" max="200" required
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+                </div>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Auto-Assign to Setter (optional)</label>
+                <select name="assign_to" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    <option value="">Leave Unassigned</option>
+                    {% for u in staff_users %}
+                        <option value="{{ u.pk }}">{{ u.username }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                <input type="checkbox" name="dry_run" value="1" class="h-4 w-4 rounded border-slate-300">
+                <span>Dry Run (preview counts without inserting rows)</span>
+            </label>
+            <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onclick="document.getElementById('modal-seed-winback').classList.add('hidden')"
+                        class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100">Cancel</button>
+                <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-700 text-white font-semibold hover:bg-indigo-800">Run Win-Back Seed</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Admin CSV Import Modal -->
+<div id="modal-import-csv" class="hidden fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-5 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 class="text-base font-bold text-slate-900">Import External Leads CSV</h2>
+            <button type="button" onclick="document.getElementById('modal-import-csv').classList.add('hidden')"
+                    class="text-slate-400 hover:text-slate-700 text-lg font-bold">&times;</button>
+        </div>
+        <p class="text-xs text-slate-500">
+            Max 5 MB / 5,000 rows. Accepts flexible columns (<code>name</code>, <code>phone</code>/<code>cell</code>, <code>hack</code>/<code>tlc</code>, <code>email</code>, <code>notes</code>). Automatically skips active QML drivers, Insurance Not Approved, DNC, and duplicate phones.
+        </p>
+        <form method="post" action="{% url 'crm:lead_import_csv' %}" enctype="multipart/form-data" class="space-y-3 text-xs">
+            {% csrf_token %}
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">CSV File *</label>
+                <input type="file" name="csv_file" accept=".csv,text/csv" required
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Channel / Source</label>
+                    <select name="source" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                        {% for val, lbl in source_choices %}
+                            <option value="{{ val }}" {% if val == 'CSV_IMPORT' %}selected{% endif %}>{{ lbl }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Campaign Tag</label>
+                    <input type="text" name="campaign_tag" placeholder="e.g. Mustafa, Taxi School"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+                </div>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Auto-Assign to Setter (optional)</label>
+                <select name="assign_to" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    <option value="">Leave Unassigned</option>
+                    {% for u in staff_users %}
+                        <option value="{{ u.pk }}">{{ u.username }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onclick="document.getElementById('modal-import-csv').classList.add('hidden')"
+                        class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100">Cancel</button>
+                <button type="submit" class="px-4 py-1.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800">Upload &amp; Import CSV</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
 {% endblock %}

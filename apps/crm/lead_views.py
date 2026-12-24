@@ -5,12 +5,15 @@ Calendar Settings, and Bearer-Token Inbound Lead Intake Webhook.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from datetime import datetime, timedelta
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Count, Q
@@ -18,18 +21,23 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.models import AuditLog, User as CoreUser
+from apps.core.permissions import admin_required
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
 from apps.crm.calendar_services import build_google_calendar_url
 from apps.crm.lead_services import (
+    CSV_MAX_FILE_BYTES,
     book_lead_appointment,
     compute_lead_funnel_metrics,
     get_ordered_setter_queue_queryset,
+    import_leads_csv,
     ingest_lead,
     record_lead_disposition,
+    resolve_public_source,
+    seed_qml_winback_leads,
     update_appointment_outcome,
     verify_lead_tlc_live,
 )
@@ -40,6 +48,7 @@ from apps.crm.models import (
     CrmLeadActivity,
     CrmSettings,
     SalesRepCalendarProfile,
+    normalize_lead_phone,
 )
 from apps.crm.permissions import (
     crm_access_required,
@@ -129,6 +138,7 @@ def lead_intake_api(request):
         hack_license=str(data.get("hack_license") or data.get("hack") or ""),
         preferred_lease_type=str(data.get("preferred_lease_type") or CrmLead.PreferredLeaseType.UNDECIDED),
         source=str(data.get("source") or CrmLead.Source.WEB_FORM),
+        campaign_tag=str(data.get("campaign_tag") or data.get("campaign") or ""),
         notes=str(data.get("notes") or ""),
         referred_by_driver_id=str(data.get("referred_by_driver_id") or ""),
         skip_active_drivers=False,
@@ -167,6 +177,7 @@ def lead_list(request):
     priority_filter = (request.GET.get("priority") or "").strip().upper()
     assigned_filter = (request.GET.get("assigned_to") or "").strip()
     tlc_filter = (request.GET.get("tlc_verified") or "").strip().lower()
+    campaign_filter = (request.GET.get("campaign") or "").strip()
     query = (request.GET.get("q") or "").strip()
 
     qs = CrmLead.objects.select_related("assigned_to", "converted_contact")
@@ -184,12 +195,15 @@ def lead_list(request):
         qs = qs.filter(tlc_status_verified=True)
     elif tlc_filter == "no":
         qs = qs.filter(tlc_status_verified=False)
+    if campaign_filter:
+        qs = qs.filter(campaign_tag__icontains=campaign_filter)
     if query:
         qs = qs.filter(
             Q(full_name__icontains=query)
             | Q(phone__icontains=query)
             | Q(hack_license__icontains=query)
             | Q(email__icontains=query)
+            | Q(campaign_tag__icontains=query)
         )
 
     sort_key = (request.GET.get("sort") or "created").strip().lower()
@@ -209,12 +223,14 @@ def lead_list(request):
     qs = qs.order_by(order_col, "-id")
 
     pg = _build_pagination_context(qs, request, per_page=50)
-    funnel = cached_call(CACHE_NS_CRM, "leads_funnel_v1", compute_lead_funnel_metrics, timeout=120)
+    funnel = cached_call(CACHE_NS_CRM, "leads_funnel_v2", compute_lead_funnel_metrics, timeout=120)
     staff_users = list(
         User.objects.filter(is_active=True, user_type=CoreUser.UserType.STAFF)
         .only("id", "username", "first_name", "last_name")
         .order_by("username")
     )
+    winback_summary = request.session.pop("crm_winback_summary", None)
+    csv_import_summary = request.session.pop("crm_csv_import_summary", None)
 
     return render(
         request,
@@ -228,12 +244,15 @@ def lead_list(request):
             "source_choices": CrmLead.Source.choices,
             "priority_choices": CrmLead.Priority.choices,
             "lease_type_choices": CrmLead.PreferredLeaseType.choices,
+            "winback_summary": winback_summary,
+            "csv_import_summary": csv_import_summary,
             "filters": {
                 "status": status_filter,
                 "source": source_filter,
                 "priority": priority_filter,
                 "assigned_to": assigned_filter,
                 "tlc_verified": tlc_filter,
+                "campaign": campaign_filter,
                 "q": query,
             },
             "can_edit": user_can_edit_crm(request.user),
@@ -245,13 +264,14 @@ def lead_list(request):
 @crm_edit_required
 @require_POST
 def lead_create_manual(request):
-    """Allow CRM managers to add a manual Walk-In / Referral / Phone lead directly."""
+    """Quick Add Lead modal for walk-ins, garage referrals, and taxi school contacts."""
     res = ingest_lead(
         phone=request.POST.get("phone"),
         full_name=request.POST.get("full_name") or "",
         email=request.POST.get("email") or "",
         hack_license=request.POST.get("hack_license") or "",
         source=request.POST.get("source") or CrmLead.Source.WALK_IN,
+        campaign_tag=request.POST.get("campaign_tag") or "",
         preferred_lease_type=request.POST.get("preferred_lease_type") or CrmLead.PreferredLeaseType.UNDECIDED,
         notes=request.POST.get("notes") or "",
         referred_by_driver_id=request.POST.get("referred_by_driver_id") or "",
@@ -261,6 +281,7 @@ def lead_create_manual(request):
             else None
         ),
         skip_active_drivers=False,
+        skip_not_approved=True,
         actor=request.user,
     )
     if res["ok"]:
@@ -268,6 +289,170 @@ def lead_create_manual(request):
         messages.success(request, f"{verb} lead for {res['lead'].full_name or res['lead'].phone_display}.")
     else:
         messages.error(request, res.get("reason") or "Could not create lead.")
+    return redirect("crm:lead_list")
+
+
+WINBACK_SEED_LOCK_KEY = "crm_winback_seed_lock"
+WINBACK_SEED_LOCK_TTL = 60
+
+
+@admin_required
+@require_POST
+def lead_seed_winback_view(request):
+    """
+    Admin-only UI endpoint for seeding a clamped batch of dormant Bekman's win-back leads
+    without SSH. Guarded by a 60s cache lock and hard-clamped to limit 10..200.
+    """
+    raw_days = (request.POST.get("days_inactive") or "60").strip()
+    raw_limit = (request.POST.get("limit") or "100").strip()
+    assign_id = (request.POST.get("assign_to") or "").strip()
+    dry_run = request.POST.get("dry_run") in ("1", "true", "on", "yes")
+
+    try:
+        days_inactive = max(14, min(int(raw_days), 3650))
+    except ValueError:
+        days_inactive = 60
+
+    try:
+        limit = max(10, min(int(raw_limit), 200))
+    except ValueError:
+        limit = 100
+
+    assign_user = None
+    if assign_id.isdigit():
+        assign_user = User.objects.filter(
+            pk=int(assign_id),
+            is_active=True,
+            user_type=CoreUser.UserType.STAFF,
+        ).first()
+
+    if not cache.add(WINBACK_SEED_LOCK_KEY, request.user.username, timeout=WINBACK_SEED_LOCK_TTL):
+        messages.error(
+            request,
+            "A Win-Back seed batch is already in progress. Please wait up to 60 seconds and try again.",
+        )
+        return redirect("crm:lead_list")
+
+    try:
+        res = seed_qml_winback_leads(
+            days_inactive=days_inactive,
+            limit=limit,
+            assign_to=assign_user,
+            dry_run=dry_run,
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="crm",
+            record_id="winback_seed",
+            action="CRM_WINBACK_SEED_RUN",
+            diff_json={
+                "days_inactive": days_inactive,
+                "limit": limit,
+                "assign_to": assign_user.username if assign_user else None,
+                "dry_run": dry_run,
+                "checked_tlc": res.get("candidates_checked_tlc", 0),
+                "tlc_active": res.get("tlc_verified_eligible", 0),
+                "created": res.get("created", 0),
+                "would_create": res.get("would_create", 0),
+                "errors": res.get("errors", []),
+            },
+        )
+        request.session["crm_winback_summary"] = {
+            "dry_run": dry_run,
+            "days_inactive": days_inactive,
+            "limit": limit,
+            "assign_to": assign_user.username if assign_user else "Unassigned",
+            "scanned": res.get("dormant_scanned", 0),
+            "eligible_for_tlc": res.get("candidates_eligible_for_tlc", 0),
+            "checked_tlc": res.get("candidates_checked_tlc", 0),
+            "tlc_active": res.get("tlc_verified_eligible", 0),
+            "tlc_inactive": res.get("tlc_inactive_skipped", 0),
+            "created": res.get("created", 0),
+            "would_create": res.get("would_create", 0),
+            "skipped": res.get("skipped", {}),
+            "errors": res.get("errors", []),
+        }
+        if res.get("errors"):
+            messages.error(request, f"Win-Back seed encountered an API error: {res['errors'][0]}")
+        elif dry_run:
+            messages.success(
+                request,
+                f"[DRY RUN] Checked {res['candidates_checked_tlc']} TLC licenses: "
+                f"{res['would_create']} active driver(s) eligible to seed (0 written).",
+            )
+        else:
+            messages.success(
+                request,
+                f"Seeded {res['created']} new Win-Back lead(s) "
+                f"(checked {res['candidates_checked_tlc']} TLC licenses, {res['tlc_verified_eligible']} active).",
+            )
+    finally:
+        cache.delete(WINBACK_SEED_LOCK_KEY)
+
+    return redirect("crm:lead_list")
+
+
+@admin_required
+@require_POST
+def lead_import_csv_view(request):
+    """
+    Admin-only streaming CSV import endpoint (max 5 MB / 5,000 rows) for external lists
+    (Mustafa's lists, taxi school sheets, etc.).
+    """
+    uploaded = request.FILES.get("csv_file")
+    if uploaded is None:
+        messages.error(request, "Select a .csv file to import.")
+        return redirect("crm:lead_list")
+
+    if (getattr(uploaded, "size", 0) or 0) > CSV_MAX_FILE_BYTES:
+        messages.error(request, "CSV file exceeds the 5 MB limit.")
+        return redirect("crm:lead_list")
+
+    source = (request.POST.get("source") or CrmLead.Source.CSV_IMPORT).strip().upper()
+    campaign_tag = (request.POST.get("campaign_tag") or "").strip()[:80]
+    assign_id = (request.POST.get("assign_to") or "").strip()
+    assign_user = (
+        User.objects.filter(
+            pk=int(assign_id),
+            is_active=True,
+            user_type=CoreUser.UserType.STAFF,
+        ).first()
+        if assign_id.isdigit()
+        else None
+    )
+
+    try:
+        summary = import_leads_csv(
+            uploaded,
+            source=source,
+            campaign_tag=campaign_tag,
+            assign_to=assign_user,
+            actor=request.user,
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="crm",
+            record_id="csv_import",
+            action="CRM_LEADS_CSV_IMPORT",
+            diff_json={
+                "filename": (getattr(uploaded, "name", "") or "")[:120],
+                **summary,
+            },
+        )
+        request.session["crm_csv_import_summary"] = {
+            "filename": (getattr(uploaded, "name", "") or "upload.csv")[:120],
+            "assign_to": assign_user.username if assign_user else "Unassigned",
+            **summary,
+        }
+        messages.success(
+            request,
+            f"CSV Import complete: created {summary['created']} lead(s) out of {summary['total_rows']} row(s).",
+        )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        messages.error(request, f"CSV import failed: {exc}")
+
     return redirect("crm:lead_list")
 
 
@@ -690,3 +875,133 @@ def calendar_settings_save(request, user_id: int):
 
     messages.success(request, f"Saved calendar profile for {target_user.username}.")
     return redirect("crm:calendar_settings")
+
+
+# ============================================================================
+# 6. Public Mobile-First Driver Lead Form (/apply/, outside /ops/)
+# ============================================================================
+
+PUBLIC_APPLY_RL_MAX = 10
+PUBLIC_APPLY_RL_WINDOW_SECONDS = 3600
+
+PUBLIC_LEASE_CHOICES = (
+    (CrmLead.PreferredLeaseType.WEEKLY, "Weekly Lease"),
+    (CrmLead.PreferredLeaseType.SHIFT, "DOV / Shift"),
+    (CrmLead.PreferredLeaseType.LTO, "Lease-to-Own"),
+    (CrmLead.PreferredLeaseType.WAV, "WAV (Wheelchair Accessible)"),
+    (CrmLead.PreferredLeaseType.UNDECIDED, "Not Sure Yet"),
+)
+
+
+def _get_client_ip(request) -> str:
+    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return (request.META.get("REMOTE_ADDR") or "unknown").strip()
+
+
+@require_http_methods(["GET", "POST"])
+def public_lead_apply(request):
+    """
+    Unauthenticated, mobile-first QML Driver Leasing inquiry form mounted at /apply/.
+    Protected by Django CSRF, hidden honeypot field, and cache-based IP rate limiting (10/hr).
+    """
+    raw_src = (request.POST.get("src") or request.GET.get("src") or "").strip()[:40]
+    raw_campaign = (request.POST.get("campaign") or request.GET.get("campaign") or "").strip()[:80]
+    resolved_source = resolve_public_source(raw_src)
+
+    cfg = CrmSettings.get_solo()
+    office_phone = cfg.effective_leasing_callback_phone
+    office_address = DEFAULT_QML_OFFICE_LOCATION
+
+    base_ctx = {
+        "src": raw_src,
+        "campaign": raw_campaign,
+        "lease_choices": PUBLIC_LEASE_CHOICES,
+        "office_phone": office_phone,
+        "office_address": office_address,
+        "submitted": False,
+        "error_message": "",
+        "form_values": {},
+    }
+
+    if request.method == "GET":
+        return render(request, "crm/public_apply.html", base_ctx)
+
+    # 1. Honeypot bot check -> silently show thank-you without touching DB
+    if (request.POST.get("website_url") or "").strip():
+        return render(request, "crm/public_apply.html", {**base_ctx, "submitted": True})
+
+    # 2. Per-IP rate limit (max 10 POST submissions/IP/hour)
+    ip_hash = hashlib.sha256(_get_client_ip(request).encode("utf-8")).hexdigest()[:24]
+    rl_key = f"crm:apply_rl:{ip_hash}"
+    current_hits = int(cache.get(rl_key) or 0)
+    if current_hits >= PUBLIC_APPLY_RL_MAX:
+        return render(
+            request,
+            "crm/public_apply.html",
+            {
+                **base_ctx,
+                "error_message": (
+                    "Too many submissions from your connection. "
+                    f"Please call our leasing office directly at {office_phone}."
+                ),
+            },
+            status=429,
+        )
+
+    full_name = (request.POST.get("full_name") or "").strip()[:150]
+    raw_phone = (request.POST.get("phone") or "").strip()[:40]
+    hack_license = (request.POST.get("hack_license") or "").strip()[:40]
+    preferred_lease = (request.POST.get("preferred_lease_type") or CrmLead.PreferredLeaseType.UNDECIDED).strip().upper()
+    referred_by = (request.POST.get("referred_by") or "").strip()[:40]
+
+    form_values = {
+        "full_name": full_name,
+        "phone": raw_phone,
+        "hack_license": hack_license,
+        "preferred_lease_type": preferred_lease,
+        "referred_by": referred_by,
+    }
+
+    if not full_name:
+        return render(
+            request,
+            "crm/public_apply.html",
+            {**base_ctx, "form_values": form_values, "error_message": "Please enter your full name."},
+            status=400,
+        )
+
+    if not normalize_lead_phone(raw_phone):
+        return render(
+            request,
+            "crm/public_apply.html",
+            {
+                **base_ctx,
+                "form_values": form_values,
+                "error_message": "Please enter a valid 10-digit US mobile phone number.",
+            },
+            status=400,
+        )
+
+    cache.set(rl_key, current_hits + 1, timeout=PUBLIC_APPLY_RL_WINDOW_SECONDS)
+
+    ingest_lead(
+        phone=raw_phone,
+        full_name=full_name,
+        hack_license=hack_license,
+        source=resolved_source,
+        campaign_tag=raw_campaign,
+        priority=CrmLead.Priority.HOT,
+        preferred_lease_type=preferred_lease,
+        referred_by_driver_id=referred_by,
+        notes=f"Public /apply/ form submission (src={raw_src or 'direct'}, campaign={raw_campaign or '-'}).",
+        skip_active_drivers=False,
+        skip_not_approved=False,
+    )
+
+    return render(
+        request,
+        "crm/public_apply.html",
+        {**base_ctx, "submitted": True, "applicant_name": full_name},
+    )

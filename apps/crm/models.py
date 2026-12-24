@@ -759,6 +759,12 @@ class CrmLead(models.Model):
         WALK_IN = "WALK_IN", "Walk-In"
         PAID_ADS = "PAID_ADS", "Paid Ads"
         CSV_IMPORT = "CSV_IMPORT", "CSV Import"
+        FB_GROUP = "FB_GROUP", "Facebook Group"
+        WHATSAPP = "WHATSAPP", "WhatsApp"
+        FLYER_QR = "FLYER_QR", "Flyer / QR Code"
+        TAXI_SCHOOL = "TAXI_SCHOOL", "Taxi School"
+        LISTING_SITE = "LISTING_SITE", "Listing Site"
+        SOCIAL_VIDEO = "SOCIAL_VIDEO", "Social Video"
 
     class Status(models.TextChoices):
         NEW = "NEW", "New"
@@ -792,6 +798,12 @@ class CrmLead(models.Model):
         max_length=24,
         choices=Source.choices,
         default=Source.WEB_FORM,
+        db_index=True,
+    )
+    campaign_tag = models.CharField(
+        max_length=80,
+        blank=True,
+        default="",
         db_index=True,
     )
     status = models.CharField(
@@ -872,6 +884,7 @@ class CrmLead(models.Model):
         self.full_name = (self.full_name or "").strip()[:150]
         self.email = (self.email or "").strip()[:150]
         self.hack_license = normalize_crm_hack(self.hack_license)
+        self.campaign_tag = (self.campaign_tag or "").strip()[:80]
         self.tlc_license_type = (self.tlc_license_type or "").strip()[:60]
         self.referred_by_driver_id = (self.referred_by_driver_id or "").strip()[:40]
         super().save(*args, **kwargs)
