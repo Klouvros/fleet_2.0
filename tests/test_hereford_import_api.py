@@ -449,3 +449,83 @@ def test_finance_dashboard_displays_hereford_sync_badge_and_enforces_rbac(
     html = resp_ok.content.decode("utf-8")
     assert "Hereford API Sync:" in html
     assert "1 in-force (1 matched)" in html
+
+
+@pytest.mark.django_db
+def test_hereford_xlsx_magic_bytes_skip_html_check_vs_html_renamed_to_xlsx(
+    client, settings, sync_writer_conn
+):
+    """Valid PK\\x03\\x04 .xlsx (even with HTML-like bytes in ZIP metadata) returns 200; HTML renamed to .xlsx returns 400."""
+    import zipfile
+
+    settings.HEREFORD_IMPORT_TOKEN = "sniff-test-token-456"
+    url = reverse("insurance_api:hereford_import")
+    auth = {"HTTP_AUTHORIZATION": "Bearer sniff-test-token-456"}
+
+    _seed_pos_medallions(
+        sync_writer_conn,
+        [(900401, "5E12", "SNIFF TEST LLC", "PCA3000001", 0, "ACTIVE")],
+    )
+
+    # Build a minimal valid .xlsx starting with PK\x03\x04 and inject an uncompressed ZIP entry
+    # whose filename contains "<head" / "<html" inside the first 2048 bytes to guarantee
+    # valid OOXML workbooks never trigger HTML false positives.
+    base_xlsx = _build_xlsx_bytes(
+        [
+            [
+                "Yellow Medallion",
+                "In-Force",
+                "03/01/2026",
+                "9671",
+                "PCA3000001-1",
+                "Corporation",
+                "SNIFF TEST LLC",
+            ]
+        ]
+    )
+    patched_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base_xlsx), "r") as zin, zipfile.ZipFile(
+        patched_buf, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        zout.writestr("custom_<html>_<head>_noop.txt", b"ignored", compress_type=zipfile.ZIP_STORED)
+        for info in zin.infolist():
+            zout.writestr(info, zin.read(info.filename))
+    valid_xlsx_bytes = patched_buf.getvalue()
+    assert valid_xlsx_bytes.startswith(b"PK\x03\x04")
+    assert b"<html" in valid_xlsx_bytes[:2048].lower()
+
+    resp_valid = client.post(
+        url,
+        {
+            "file": SimpleUploadedFile(
+                "PolicyListReport.xlsx",
+                valid_xlsx_bytes,
+                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        **auth,
+    )
+    assert resp_valid.status_code == 200
+    assert resp_valid.json()["ok"] is True
+    assert resp_valid.json()["rows_read"] == 1
+    assert resp_valid.json()["matched_medallions"] == 1
+
+    # HTML document renamed to .xlsx -> 400 with HTML error
+    html_as_xlsx = SimpleUploadedFile(
+        "PolicyListReport.xlsx",
+        b"  <!DOCTYPE html>\n<html><head><title>Login</title></head><body>Sign in</body></html>",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    resp_html_xlsx = client.post(url, {"file": html_as_xlsx}, **auth)
+    assert resp_html_xlsx.status_code == 400
+    assert "HTML" in resp_html_xlsx.json()["error"]
+
+    # HTML document renamed to .csv -> 400 with HTML error
+    html_as_csv = SimpleUploadedFile(
+        "PolicyListReport.csv",
+        b"<html><body>Session expired</body></html>",
+        content_type="text/csv",
+    )
+    resp_html_csv = client.post(url, {"file": html_as_csv}, **auth)
+    assert resp_html_csv.status_code == 400
+    assert "HTML" in resp_html_csv.json()["error"]

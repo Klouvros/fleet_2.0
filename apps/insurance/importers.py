@@ -2143,7 +2143,7 @@ _HEREFORD_REQUIRED_HEADERS = {
     "insuredname": "InsuredName",
 }
 
-_HTML_SNIFF_MARKERS = (b"<!doctype", b"<html", b"<head", b"<body", b"<script")
+_CSV_HTML_PREFIXES = (b"<html", b"<!doctype html", b"<head", b"<body")
 
 
 def _norm_hereford_header(raw) -> str:
@@ -2293,18 +2293,19 @@ def import_hereford_policy_list_report(
         raw_stream = getattr(file_source, "file", file_source)
 
     raw_stream.seek(0)
-    head = raw_stream.read(1024)
+    head = raw_stream.read(2048)
     raw_stream.seek(0)
 
     if not head:
         raise ValueError("Uploaded file is empty.")
 
-    stripped_head = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
-    if stripped_head.startswith(b"<") or any(marker in stripped_head for marker in _HTML_SNIFF_MARKERS):
-        raise ValueError("Uploaded file appears to be HTML rather than a Hereford spreadsheet.")
-
     if lower_name.endswith(".xlsx"):
         if not head.startswith(b"PK\x03\x04"):
+            head_lower = head.lower()
+            if b"<html" in head_lower or b"<!doctype html" in head_lower:
+                raise ValueError(
+                    "Uploaded file appears to be HTML rather than a Hereford spreadsheet."
+                )
             raise ValueError("Uploaded .xlsx file is not a valid Excel workbook.")
         wb = None
         try:
@@ -2325,6 +2326,11 @@ def import_hereford_policy_list_report(
             if wb is not None:
                 wb.close()
     else:
+        csv_head_stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        if csv_head_stripped.startswith(_CSV_HTML_PREFIXES) or b"<html" in head[:512].lower():
+            raise ValueError(
+                "Uploaded file appears to be HTML rather than a Hereford spreadsheet."
+            )
         wrapper = io.TextIOWrapper(raw_stream, encoding="utf-8-sig", errors="replace", newline="")
         try:
             parsed_by_policy, rows_read = _parse_hereford_policy_list_stream(csv.reader(wrapper))
