@@ -26,7 +26,13 @@ from apps.crm.calendar_services import (
     build_google_calendar_url,
     send_due_appointment_reminders,
 )
-from apps.crm.lead_services import ingest_lead, seed_qml_winback_leads
+from apps.crm.lead_services import (
+    SOCRATA_MAX_BATCH_SIZE,
+    ingest_lead,
+    query_socrata_tlc_batch,
+    sanitize_tlc_hack_digits,
+    seed_qml_winback_leads,
+)
 from apps.crm.models import (
     CrmAppointment,
     CrmContact,
@@ -712,3 +718,171 @@ def test_views_stay_within_10_sql_query_budget(client, django_assert_max_num_que
     with django_assert_max_num_queries(10):
         r3 = client.get(reverse("crm:lead_queue"))
     assert r3.status_code == 200
+
+
+# ============================================================================
+# 6. Dirty Hack Sanitization, Socrata <= 75 Batching & Real Active Driver Checks
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_socrata_dirty_hacks_small_batches_leading_zeros_and_error_snippet():
+    # Sanitizer rejects garbage, apostrophes, N/A, all-zeros, <6 digits, >7 digits
+    assert sanitize_tlc_hack_digits("O'BRIEN") == ""
+    assert sanitize_tlc_hack_digits("N/A") == ""
+    assert sanitize_tlc_hack_digits("0000000") == ""
+    assert sanitize_tlc_hack_digits("000000") == ""
+    assert sanitize_tlc_hack_digits("12345") == ""
+    assert sanitize_tlc_hack_digits("12345678") == ""
+    assert sanitize_tlc_hack_digits(" 047316 ") == "047316"
+    assert sanitize_tlc_hack_digits("5322785.0") == "5322785"
+
+    # Passing 140 hacks (including dirty strings) chunks into <= 75 per GET request
+    # with valid jb3k-j3gp columns and explicit $limit=500
+    future_exp = (date.today() + timedelta(days=365)).isoformat()
+    input_hacks = (
+        ["O'MALLEY", "N/A", "0000000", "123", "047316"]
+        + [f"560{i:04d}" for i in range(139)]
+    )
+    captured_calls = []
+
+    def _fake_get(url, params=None, headers=None, timeout=None):
+        captured_calls.append(params)
+        # Verify no invalid columns and safe URL/batch size
+        assert "last_date_updated" not in params["$select"]
+        assert params["$select"] == "license_number,name,type,expiration_date,last_updated_date"
+        assert params["$limit"] == 500
+        assert "O'MALLEY" not in params["$where"]
+        assert "0000000" not in params["$where"]
+        # Count quoted values in `$where` (<= 75 + small padding variants)
+        return _mock_socrata_response(
+            [
+                {
+                    "license_number": "047316",
+                    "name": "HARRIS,JEFFREY",
+                    "type": "MEDALLION TAXI DRIVER",
+                    "expiration_date": f"{future_exp}T00:00:00.000",
+                    "last_updated_date": "2026-12-23T00:00:00.000",
+                }
+            ]
+        )
+
+    with patch("apps.crm.lead_services.requests.get", side_effect=_fake_get):
+        found, err = query_socrata_tlc_batch(input_hacks, batch_size=200)  # clamped to <= 75
+
+    assert err is None
+    # 140 valid hacks with clamp 75 -> 2 GET calls (75 + 65)
+    assert len(captured_calls) == 2
+    assert "047316" in found
+    assert found["047316"]["active"] is True
+    assert found["047316"]["license_type"] == "MEDALLION TAXI DRIVER"
+
+    # HTTP 400 response body snippet is surfaced verbatim in error string
+    bad_resp = MagicMock()
+    bad_resp.status_code = 400
+    bad_resp.text = '{"code":"query.soql.no-such-column","message":"No such column foo"}'
+    with patch("apps.crm.lead_services.requests.get", return_value=bad_resp):
+        _, err_400 = query_socrata_tlc_batch(["5322785"])
+    assert err_400 is not None
+    assert "HTTP 400" in err_400
+    assert "query.soql.no-such-column" in err_400
+
+
+@pytest.mark.django_db
+def test_winback_seeder_active_driver_removed_not_approved_dirty_hacks_and_dup_phone_split(seeded_pos_mirror):
+    test_driver_ids = [99201, 99202, 99203, 99204, 99205, 99206, 99207, 99208, 99209, 99210, 99211]
+    test_hacks = [
+        "5512001", "5512002", "0552003", "5512004", "5512005",
+        "5512006", "O'BAD", "0000000", "5512009", "5512010", "5512011",
+    ]
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s) OR hack_license = '552003'", [test_hacks])
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s)", [test_driver_ids])
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 99204")
+            old_hire = timezone.now() - timedelta(days=400)
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers
+                    (driver_id, first_name, last_name, cell_phone, hack_license, date_hire, status_id, balance, alert)
+                VALUES
+                    -- Active primary (status_id=0) -> active_driver
+                    (99201, 'Act', 'Primary', '9175552001', '5512001', %s, 0, 0, FALSE),
+                    -- Active secondary (status_id=1) -> active_driver
+                    (99202, 'Act', 'Secondary', '9175552002', '5512002', %s, 1, 0, FALSE),
+                    -- Inactive row BUT leading-zero active lease card ('552003' vs '0552003') -> active_driver
+                    (99203, 'Act', 'LeaseCard', '9175552003', '0552003', %s, 2, 0, FALSE),
+                    -- Inactive row BUT current_driver_id on active medallion -> active_driver
+                    (99204, 'Act', 'MedDriver', '9175552004', '5512004', %s, 2, 0, FALSE),
+                    -- Inactive row sharing phone with active primary 99201 -> active_driver
+                    (99205, 'Act', 'SharedPhone', '9175552001', '5512005', %s, 2, 0, FALSE),
+                    -- Dormant driver with NotApprovedDriver(REMOVED) -> insurance_declined
+                    (99206, 'Declined', 'Removed', '9175552006', '5512006', %s, 2, 0, FALSE),
+                    -- Dirty hack strings -> invalid_hack
+                    (99207, 'Dirty', 'Quote', '9175552007', 'O''BAD', %s, 2, 0, FALSE),
+                    (99208, 'Dirty', 'Zeros', '9175552008', '0000000', %s, 2, 0, FALSE),
+                    -- Two dormant drivers sharing same phone -> 1 eligible + 1 duplicate_phone (NOT dnc_or_existing)
+                    (99209, 'DupPhone', 'One', '9175552009', '5512009', %s, 2, 0, FALSE),
+                    (99210, 'DupPhone', 'Two', '9175552009', '5512010', %s, 2, 0, FALSE),
+                    -- Dormant driver with NotApprovedDriver(REINSTATED) -> eligible!
+                    (99211, 'Reinstated', 'Ok', '9175552011', '5512011', %s, 2, 0, FALSE)
+                """,
+                [old_hire] * 11,
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (medallion_no, hack_license, driver_name, status_id)
+                VALUES ('9W03', '552003', 'Act LeaseCard', 0)
+                ON CONFLICT (medallion_no, hack_license) DO NOTHING
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_medallions
+                    (taxi_id, medallion_no, status_id, status, owner_id, owner_name, current_driver_id)
+                VALUES (99204, '9W04', 0, 'ACTIVE', 1, 'QML Test', 99204)
+                ON CONFLICT (taxi_id) DO NOTHING
+                """
+            )
+        seeded_pos_mirror.commit()
+
+        NotApprovedDriver.objects.create(
+            driver_hack="5512006",
+            driver_name="Declined Removed",
+            reason="Removed after loss run",
+            disposition=NotApprovedDriver.Disposition.REMOVED,
+        )
+        NotApprovedDriver.objects.create(
+            driver_hack="5512011",
+            driver_name="Reinstated Ok",
+            reason="Cleared by carrier",
+            disposition=NotApprovedDriver.Disposition.REINSTATED,
+        )
+
+        future_exp = (date.today() + timedelta(days=365)).isoformat()
+        mock_rows = [
+            {"license_number": "5512010", "name": "TWO, DUPPHONE", "type": "MEDALLION TAXI DRIVER", "expiration_date": f"{future_exp}T00:00:00.000"},
+            {"license_number": "5512011", "name": "OK, REINSTATED", "type": "MEDALLION TAXI DRIVER", "expiration_date": f"{future_exp}T00:00:00.000"},
+        ]
+
+        with patch("apps.crm.lead_services.requests.get", return_value=_mock_socrata_response(mock_rows)):
+            res = seed_qml_winback_leads(days_inactive=60, limit=50, dry_run=True)
+
+        assert res["errors"] == []
+        # All 5 synthetic active drivers (plus seeded_pos_mirror active drivers) are caught in active_driver
+        assert res["skipped"]["active_driver"] >= 5
+        assert res["skipped"]["invalid_hack"] >= 2
+        assert res["skipped"]["insurance_declined"] >= 1
+        assert res["skipped"]["duplicate_phone"] >= 1
+        assert res["skipped"]["dnc_or_existing"] == 0
+        # Eligible: 5512010 (first of dup phone due to -driver_id ordering) and 5512011 (REINSTATED)
+        assert res["would_create"] == 2
+    finally:
+        seeded_pos_mirror.rollback()
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s) OR hack_license = '552003'", [test_hacks])
+            cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 99204")
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s)", [test_driver_ids])
+        seeded_pos_mirror.commit()
+

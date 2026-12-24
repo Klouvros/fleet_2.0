@@ -32,8 +32,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--batch-size",
             type=int,
-            default=200,
-            help="Hack licenses per NYC Open Data Socrata batch (200–500, default: 200).",
+            default=60,
+            help="Hack licenses per NYC Open Data Socrata batch (1–75, default: 60).",
         )
         parser.add_argument(
             "--assign-to",
@@ -89,6 +89,7 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"{prefix}Win-back scan complete: scanned={res['dormant_scanned']}, "
+                f"eligible_for_tlc={res.get('candidates_eligible_for_tlc', 0)}, "
                 f"checked_tlc={res['candidates_checked_tlc']}, "
                 f"tlc_active={res['tlc_verified_eligible']}, "
                 f"tlc_inactive={res['tlc_inactive_skipped']}, "

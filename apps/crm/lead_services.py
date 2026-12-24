@@ -41,10 +41,61 @@ from apps.crm.models import (
 from apps.crm.services import NYC_TLC_API_URL, _parse_iso_date_prefix, _persist_tlc_result, _safe_mirror_fetch
 from apps.insurance.models import NotApprovedDriver
 from apps.insurance.services import get_not_approved_driver_alert
-from apps.pos_mirror.models import PosDriver, PosDriverLeaseCard, PosReceiptSummary
+from apps.pos_mirror.models import (
+    PosDriver,
+    PosDriverLeaseCard,
+    PosDriverPreset,
+    PosMedallion,
+    PosReceiptSummary,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
+
+SOCRATA_DEFAULT_BATCH_SIZE = 60
+SOCRATA_MAX_BATCH_SIZE = 75
+SOCRATA_DEFAULT_LIMIT = 500
+
+
+def sanitize_tlc_hack_digits(raw: str | None) -> str:
+    """
+    Strictly sanitize a TLC hack license to digits-only for NYC Open Data Socrata queries.
+    Returns '' for empty, all-zero (e.g. '0000000'), or non-TLC lengths (< 6 or > 7 digits)
+    so dirty Bekman's strings (apostrophes, 'N/A', garbage) can never break SoQL syntax.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    digits = re.sub(r"\D", "", text)
+    if len(digits) < 6 or len(digits) > 7:
+        return ""
+    if not digits.lstrip("0"):
+        return ""
+    return digits
+
+
+def _hack_match_keys(raw: str | None) -> set[str]:
+    """
+    Build whitespace/leading-zero-tolerant comparison keys for cross-referencing hack licenses
+    across pos_drivers, pos_driver_lease_cards, pos_receipt_summaries, and NotApprovedDriver.
+    """
+    keys: set[str] = set()
+    norm = normalize_crm_hack(raw)
+    if norm:
+        keys.add(norm)
+    digits = sanitize_tlc_hack_digits(raw)
+    if digits:
+        keys.add(digits)
+        stripped = digits.lstrip("0")
+        if stripped:
+            keys.add(stripped)
+            if len(stripped) <= 6:
+                keys.add(stripped.zfill(6))
+            if len(stripped) <= 7:
+                keys.add(stripped.zfill(7))
+    return keys
 
 PRIORITY_RANK: dict[str, int] = {
     CrmLead.Priority.HOT: 3,
@@ -66,24 +117,34 @@ INBOUND_SOURCES = frozenset(
 def _is_active_qml_driver(*, phone: str = "", hack_license: str = "") -> bool:
     """
     Check pos_mirror read-only tables to see if this hack_license or phone belongs
-    to a currently active QML driver (status_id IN (0, 1) on PosDriverLeaseCard or PosDriver).
+    to a currently active QML driver (matching apps/sms & apps/insurance conventions:
+    active PosDriver status_id IN (0, 1), active PosDriverLeaseCard status_id IN (0, 1) / NULL,
+    active PosMedallion.current_driver_id, or leading-zero-normalized hack/phone match).
     """
-    hk = normalize_crm_hack(hack_license)
+    hk_keys = _hack_match_keys(hack_license)
     norm_phone = normalize_lead_phone(phone)
     last10 = norm_phone[-10:] if len(norm_phone) >= 10 else ""
 
     def _check() -> bool:
-        if hk:
-            if PosDriverLeaseCard.objects.filter(
-                hack_license__iexact=hk,
-                status_id__in=[0, 1],
-            ).exists():
-                return True
-            if PosDriver.objects.filter(
-                hack_license__iexact=hk,
-                status_id__in=[0, 1],
-            ).exists():
-                return True
+        if hk_keys:
+            lc_hacks = (
+                PosDriverLeaseCard.objects.filter(Q(status_id__in=[0, 1]) | Q(status_id__isnull=True))
+                .exclude(hack_license__isnull=True)
+                .exclude(hack_license="")
+                .values_list("hack_license", flat=True)
+            )
+            for raw_h in lc_hacks:
+                if _hack_match_keys(raw_h) & hk_keys:
+                    return True
+            drv_hacks = (
+                PosDriver.objects.filter(status_id__in=[0, 1])
+                .exclude(hack_license__isnull=True)
+                .exclude(hack_license="")
+                .values_list("hack_license", flat=True)
+            )
+            for raw_h in drv_hacks:
+                if _hack_match_keys(raw_h) & hk_keys:
+                    return True
         if last10:
             with connection.cursor() as cur:
                 cur.execute(
@@ -339,13 +400,17 @@ def query_socrata_tlc_batch(
     hacks: list[str],
     *,
     timeout: int = 10,
+    batch_size: int = SOCRATA_DEFAULT_BATCH_SIZE,
 ) -> tuple[dict[str, dict], str | None]:
     """
-    Cross-match a batch of normalized hack numbers against NYC Open Data jb3k-j3gp
-    using `$where=license_number in(...)`. Never downloads full dataset into RAM.
+    Cross-match a list of hack numbers against NYC Open Data jb3k-j3gp using
+    `$where=license_number in(...)` in small URL-safe chunks (<= 75 per GET request).
+    Strictly sanitizes every hack to 6–7 digits, queries real jb3k-j3gp columns only,
+    handles leading-zero / 6-vs-7-digit variants cleanly, and includes the response
+    body snippet on any HTTP error. Never downloads full dataset into RAM.
     """
-    clean_hacks = sorted({normalize_crm_hack(h) for h in hacks if normalize_crm_hack(h)})
-    if not clean_hacks:
+    sanitized_hacks = sorted({sanitize_tlc_hack_digits(h) for h in hacks if sanitize_tlc_hack_digits(h)})
+    if not sanitized_hacks:
         return {}, None
 
     cfg = CrmSettings.get_solo()
@@ -353,60 +418,96 @@ def query_socrata_tlc_batch(
     if cfg.tlc_api_app_token:
         headers["X-App-Token"] = cfg.tlc_api_app_token.strip()
 
-    in_clause = ",".join(f"'{hk}'" for hk in clean_hacks)
-    try:
-        resp = requests.get(
-            NYC_TLC_API_URL,
-            params={
-                "$select": "license_number,name,type,expiration_date,last_date_updated,last_updated_date",
-                "$where": f"license_number in ({in_clause})",
-                "$limit": max(500, len(clean_hacks) * 2),
-            },
-            headers=headers,
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
-            return {}, f"NYC Open Data TLC API returned HTTP {resp.status_code}"
-        payload = resp.json()
-        if not isinstance(payload, list):
-            return {}, "Unexpected JSON response from NYC Open Data TLC API"
-    except Exception as exc:  # noqa: BLE001
-        return {}, f"TLC API request failed: {exc}"
-
+    eff_chunk = max(1, min(int(batch_size or SOCRATA_DEFAULT_BATCH_SIZE), SOCRATA_MAX_BATCH_SIZE))
     today = eastern_today()
-    found_map: dict[str, dict] = {}
-    for row in payload:
-        if not isinstance(row, dict):
-            continue
-        hk = normalize_crm_hack(row.get("license_number"))
-        if not hk:
-            continue
-        raw_name = str(row.get("name") or "").strip()
-        if "," in raw_name:
-            parts = [p.strip() for p in raw_name.split(",") if p.strip()]
-            tlc_name = f"{parts[1]} {parts[0]}".strip() if len(parts) >= 2 else raw_name
-        else:
-            tlc_name = raw_name
-        exp_date = _parse_iso_date_prefix(row.get("expiration_date"))
-        upd_date = _parse_iso_date_prefix(
-            row.get("last_date_updated") or row.get("last_updated_date")
-        )
-        lic_type = str(row.get("type") or "").strip()[:60]
-        is_active = bool(exp_date is None or exp_date >= today)
-        parsed = {
-            "found": True,
-            "active": is_active,
-            "tlc_name": tlc_name,
-            "expiration_date": exp_date.isoformat() if exp_date else None,
-            "expiration_date_obj": exp_date,
-            "last_updated": upd_date.isoformat() if upd_date else None,
-            "license_type": lic_type,
-            "error": None,
-        }
-        prev = found_map.get(hk)
-        if prev is None or (parsed["active"] and not prev["active"]):
-            found_map[hk] = parsed
+    found_by_exact: dict[str, dict] = {}
+    found_by_stripped: dict[str, dict] = {}
 
+    for start in range(0, len(sanitized_hacks), eff_chunk):
+        chunk = sanitized_hacks[start : start + eff_chunk]
+        # Build safe digit-only query variants for 6-digit / leading-zero TLC numbers
+        query_values: list[str] = []
+        seen_vals: set[str] = set()
+        for hk in chunk:
+            candidates = [hk]
+            if len(hk) == 6:
+                candidates.append(hk.zfill(7))
+            elif len(hk) == 7 and hk.startswith("0"):
+                candidates.append(hk[1:])
+            for val in candidates:
+                if val not in seen_vals:
+                    seen_vals.add(val)
+                    query_values.append(val)
+
+        in_clause = ",".join(f"'{val}'" for val in query_values)
+        try:
+            resp = requests.get(
+                NYC_TLC_API_URL,
+                params={
+                    "$select": "license_number,name,type,expiration_date,last_updated_date",
+                    "$where": f"license_number in ({in_clause})",
+                    "$limit": SOCRATA_DEFAULT_LIMIT,
+                },
+                headers=headers,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                snippet = (getattr(resp, "text", "") or "").strip()[:300]
+                err_msg = (
+                    f"NYC Open Data TLC API returned HTTP {resp.status_code}"
+                    + (f": {snippet}" if snippet else "")
+                )
+                logger.warning(err_msg)
+                return {}, err_msg
+            payload = resp.json()
+            if not isinstance(payload, list):
+                return {}, "Unexpected JSON response from NYC Open Data TLC API"
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"TLC API request failed: {exc}"
+            logger.warning(err_msg)
+            return {}, err_msg
+
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            row_digits = sanitize_tlc_hack_digits(row.get("license_number"))
+            if not row_digits:
+                continue
+            raw_name = str(row.get("name") or "").strip()
+            if "," in raw_name:
+                parts = [p.strip() for p in raw_name.split(",") if p.strip()]
+                tlc_name = f"{parts[1]} {parts[0]}".strip() if len(parts) >= 2 else raw_name
+            else:
+                tlc_name = raw_name
+            exp_date = _parse_iso_date_prefix(row.get("expiration_date"))
+            upd_date = _parse_iso_date_prefix(row.get("last_updated_date"))
+            lic_type = str(row.get("type") or "").strip()[:60]
+            is_active = bool(exp_date is None or exp_date >= today)
+            parsed = {
+                "found": True,
+                "active": is_active,
+                "license_number": row_digits,
+                "tlc_name": tlc_name,
+                "expiration_date": exp_date.isoformat() if exp_date else None,
+                "expiration_date_obj": exp_date,
+                "last_updated": upd_date.isoformat() if upd_date else None,
+                "license_type": lic_type,
+                "error": None,
+            }
+            prev = found_by_exact.get(row_digits)
+            if prev is None or (parsed["active"] and not prev["active"]):
+                found_by_exact[row_digits] = parsed
+            stripped_key = row_digits.lstrip("0")
+            prev_s = found_by_stripped.get(stripped_key)
+            if prev_s is None or (parsed["active"] and not prev_s["active"]):
+                found_by_stripped[stripped_key] = parsed
+
+    # Map results cleanly back onto every requested sanitized hack (handling leading zeros)
+    found_map: dict[str, dict] = {}
+    for hk in sanitized_hacks:
+        rec = found_by_exact.get(hk) or found_by_stripped.get(hk.lstrip("0"))
+        if rec is not None:
+            found_map[hk] = rec
     return found_map, None
 
 
@@ -415,9 +516,9 @@ def verify_lead_tlc_live(lead: CrmLead, *, actor=None, hack_override: str = "") 
     1-click POST TLC verification for a single lead against Socrata jb3k-j3gp (5s timeout).
     Never called on GET. Persists CrmLead + CrmTlcStatus + CrmLeadActivity(TLC_CHECK).
     """
-    hk = normalize_crm_hack(hack_override or lead.hack_license)
+    hk = sanitize_tlc_hack_digits(hack_override or lead.hack_license)
     if not hk:
-        return {"ok": False, "error": "Enter a TLC Hack License number before verifying."}
+        return {"ok": False, "error": "Enter a valid 6- or 7-digit TLC Hack License number before verifying."}
 
     if hack_override and hk != lead.hack_license:
         lead.hack_license = hk
@@ -839,16 +940,17 @@ def seed_qml_winback_leads(
     *,
     days_inactive: int = 60,
     limit: int = 200,
-    batch_size: int = 200,
+    batch_size: int = SOCRATA_DEFAULT_BATCH_SIZE,
     assign_to=None,
     dry_run: bool = False,
     exclude_negative_balance: bool | None = None,
     max_debt_threshold: Decimal | None = None,
 ) -> dict:
     """
-    Identify dormant former Bekman's drivers (no active lease card, inactive >= days_inactive,
-    not DNC, not NotApprovedDriver, not alert-flagged), verify active TLC license in batches
-    against NYC Open Data jb3k-j3gp (zero full-file RAM load), and seed CrmLead rows.
+    Identify dormant former Bekman's drivers (no active status, no active lease card,
+    no active medallion/preset assignment, inactive >= days_inactive, not DNC, not
+    NotApprovedDriver [ACTIVE_BLOCK or REMOVED], not alert-flagged), verify active TLC
+    license in small URL-safe batches (50–75) against NYC Open Data jb3k-j3gp, and seed CrmLead rows.
     """
     cfg = CrmSettings.get_solo()
     eff_exclude_debt = (
@@ -863,38 +965,44 @@ def seed_qml_winback_leads(
     )
 
     cutoff_date = eastern_today() - timedelta(days=max(1, int(days_inactive)))
-    cutoff_dt = datetime(cutoff_date.year, cutoff_date.month, cutoff_date.day, tzinfo=EASTERN_TZ)
 
-    # 1. Gather exclusions from pos_mirror & ops
+    # 1. Gather authoritative active-driver sets & full pos_drivers roster from pos_mirror
     def _fetch_mirror_sets():
-        active_lc_hacks = {
-            normalize_crm_hack(h)
-            for h in PosDriverLeaseCard.objects.filter(status_id__in=[0, 1])
+        active_lc_hack_keys: set[str] = set()
+        for raw_h in (
+            PosDriverLeaseCard.objects.filter(Q(status_id__in=[0, 1]) | Q(status_id__isnull=True))
             .exclude(hack_license__isnull=True)
             .exclude(hack_license="")
             .values_list("hack_license", flat=True)
-            if normalize_crm_hack(h)
+        ):
+            active_lc_hack_keys.update(_hack_match_keys(raw_h))
+
+        active_med_driver_ids: set[int] = {
+            int(did)
+            for did in PosMedallion.objects.active()
+            .exclude(current_driver_id__isnull=True)
+            .exclude(current_driver_id=0)
+            .values_list("current_driver_id", flat=True)
         }
-        recent_receipt_hacks = {
-            normalize_crm_hack(h)
-            for h in PosReceiptSummary.objects.filter(receipt_date__gte=cutoff_date)
+
+        active_preset_driver_ids: set[int] = {
+            int(did)
+            for did in PosDriverPreset.objects.active_medallion_leases(as_of=eastern_today())
+            .values_list("driver_id", flat=True)
+            .distinct()
+        }
+
+        recent_receipt_hack_keys: set[str] = set()
+        for raw_h in (
+            PosReceiptSummary.objects.filter(receipt_date__gte=cutoff_date)
             .exclude(hack_license="")
             .values_list("hack_license", flat=True)
             .distinct()
-            if normalize_crm_hack(h)
-        }
-        active_drv_hacks = {
-            normalize_crm_hack(h)
-            for h in PosDriver.objects.filter(status_id__in=[0, 1])
-            .exclude(hack_license__isnull=True)
-            .exclude(hack_license="")
-            .values_list("hack_license", flat=True)
-            if normalize_crm_hack(h)
-        }
-        dormant_rows = list(
-            PosDriver.objects.exclude(status_id__in=[0, 1])
-            .exclude(hack_license__isnull=True)
-            .exclude(hack_license="")
+        ):
+            recent_receipt_hack_keys.update(_hack_match_keys(raw_h))
+
+        all_driver_rows = list(
+            PosDriver.objects.all()
             .order_by("-driver_id")
             .values_list(
                 "driver_id",
@@ -906,36 +1014,84 @@ def seed_qml_winback_leads(
                 "email",
                 "hack_license",
                 "date_hire",
+                "status_id",
                 "balance",
                 "alert",
                 "pause",
             )
         )
-        return active_lc_hacks, recent_receipt_hacks, active_drv_hacks, dormant_rows
+        return (
+            active_lc_hack_keys,
+            active_med_driver_ids | active_preset_driver_ids,
+            recent_receipt_hack_keys,
+            all_driver_rows,
+        )
 
-    active_lc_hacks, recent_receipt_hacks, active_drv_hacks, dormant_rows = _safe_mirror_fetch(
-        _fetch_mirror_sets, (set(), set(), set(), [])
-    )
+    (
+        active_hack_keys,
+        active_driver_ids,
+        recent_receipt_hack_keys,
+        all_driver_rows,
+    ) = _safe_mirror_fetch(_fetch_mirror_sets, (set(), set(), set(), []))
 
-    blocked_hacks = {
-        normalize_crm_hack(h)
-        for h in NotApprovedDriver.objects.filter(
-            disposition=NotApprovedDriver.Disposition.ACTIVE_BLOCK
+    # Expand active_hack_keys & active_phones from every active PosDriver row (status_id IN (0, 1)
+    # or matched via active lease card / active medallion / active lease preset) BEFORE scanning
+    active_phones: set[str] = set()
+    for (
+        drv_id,
+        _fn,
+        _ln,
+        _nick,
+        cell,
+        home,
+        _email,
+        raw_hk,
+        _date_hire,
+        status_id,
+        _balance,
+        _alert,
+        _pause,
+    ) in all_driver_rows:
+        row_hk_keys = _hack_match_keys(raw_hk)
+        is_row_active = (
+            status_id in (0, 1)
+            or drv_id in active_driver_ids
+            or bool(row_hk_keys & active_hack_keys)
+        )
+        if is_row_active:
+            active_driver_ids.add(drv_id)
+            active_hack_keys.update(row_hk_keys)
+            for p_raw in (cell, home):
+                p_norm = normalize_lead_phone(p_raw)
+                if p_norm:
+                    active_phones.add(p_norm)
+
+    # Match apps/insurance/services.py::get_not_approved_driver_alert:
+    # Exclude ALL NotApprovedDriver rows except REINSTATED (covers both ACTIVE_BLOCK and REMOVED).
+    blocked_hack_keys: set[str] = set()
+    for raw_h in (
+        NotApprovedDriver.objects.exclude(
+            disposition=NotApprovedDriver.Disposition.REINSTATED
         ).values_list("driver_hack", flat=True)
-        if normalize_crm_hack(h)
-    }
+    ):
+        blocked_hack_keys.update(_hack_match_keys(raw_h))
+
     suppressed_phones = set(CrmLeadSuppression.objects.values_list("phone", flat=True))
     existing_lead_phones = set(CrmLead.objects.values_list("phone", flat=True))
 
     candidates_by_hack: dict[str, dict] = {}
+    seen_hack_canonical: set[str] = set()
     seen_phones: set[str] = set()
     skipped_counts = {
         "active_driver": 0,
+        "invalid_hack": 0,
+        "duplicate_hack": 0,
         "recent_activity": 0,
-        "invalid_phone": 0,
-        "alert_or_debt": 0,
         "insurance_declined": 0,
+        "alert_or_debt": 0,
+        "invalid_phone": 0,
         "dnc_or_existing": 0,
+        "duplicate_phone": 0,
     }
 
     for (
@@ -948,17 +1104,37 @@ def seed_qml_winback_leads(
         email,
         raw_hk,
         date_hire,
+        status_id,
         balance,
         alert_flag,
         pause_flag,
-    ) in dormant_rows:
-        hk = normalize_crm_hack(raw_hk)
-        if not hk or hk in candidates_by_hack:
-            continue
-        if hk in active_lc_hacks or hk in active_drv_hacks:
+    ) in all_driver_rows:
+        row_hk_keys = _hack_match_keys(raw_hk)
+        norm_phone = normalize_lead_phone(cell) or normalize_lead_phone(home)
+
+        # 1. Active QML driver check ALWAYS runs first (status, lease card, medallion, preset, or shared phone)
+        if (
+            status_id in (0, 1)
+            or drv_id in active_driver_ids
+            or bool(row_hk_keys & active_hack_keys)
+            or (norm_phone and norm_phone in active_phones)
+        ):
             skipped_counts["active_driver"] += 1
             continue
-        if hk in recent_receipt_hacks:
+
+        # 2. Strict 6-7 digit non-zero TLC hack check (blocks dirty Bekman's strings before Socrata)
+        hk = sanitize_tlc_hack_digits(raw_hk)
+        if not hk:
+            skipped_counts["invalid_hack"] += 1
+            continue
+
+        canonical_hk = hk.lstrip("0")
+        if canonical_hk in seen_hack_canonical:
+            skipped_counts["duplicate_hack"] += 1
+            continue
+
+        # 3. Recent lease/receipt activity check
+        if row_hk_keys & recent_receipt_hack_keys:
             skipped_counts["recent_activity"] += 1
             continue
         if date_hire is not None:
@@ -966,9 +1142,13 @@ def seed_qml_winback_leads(
             if hire_date >= cutoff_date:
                 skipped_counts["recent_activity"] += 1
                 continue
-        if hk in blocked_hacks:
+
+        # 4. Insurance Not Approved check (ACTIVE_BLOCK + REMOVED)
+        if row_hk_keys & blocked_hack_keys:
             skipped_counts["insurance_declined"] += 1
             continue
+
+        # 5. Bekman's alert / negative balance policy
         if alert_flag:
             skipped_counts["alert_or_debt"] += 1
             continue
@@ -976,15 +1156,19 @@ def seed_qml_winback_leads(
             skipped_counts["alert_or_debt"] += 1
             continue
 
-        norm_phone = normalize_lead_phone(cell) or normalize_lead_phone(home)
+        # 6. Phone validation, DNC/existing lead suppression, and in-run duplicate phone split
         if not norm_phone:
             skipped_counts["invalid_phone"] += 1
             continue
-        if norm_phone in suppressed_phones or norm_phone in existing_lead_phones or norm_phone in seen_phones:
+        if norm_phone in suppressed_phones or norm_phone in existing_lead_phones:
             skipped_counts["dnc_or_existing"] += 1
+            continue
+        if norm_phone in seen_phones:
+            skipped_counts["duplicate_phone"] += 1
             continue
 
         full_name = " ".join(p for p in ((fn or "").strip(), (ln or "").strip()) if p).strip() or (nick or "").strip()
+        seen_hack_canonical.add(canonical_hk)
         seen_phones.add(norm_phone)
         candidates_by_hack[hk] = {
             "driver_id": drv_id,
@@ -995,7 +1179,7 @@ def seed_qml_winback_leads(
         }
 
     candidate_hacks = list(candidates_by_hack.keys())
-    eff_batch_size = max(1, min(int(batch_size or 200), 500))
+    eff_batch_size = max(1, min(int(batch_size or SOCRATA_DEFAULT_BATCH_SIZE), SOCRATA_MAX_BATCH_SIZE))
     eff_limit = max(1, int(limit or 200))
 
     verified_candidates: list[tuple[dict, dict]] = []
@@ -1007,7 +1191,7 @@ def seed_qml_winback_leads(
         if len(verified_candidates) >= eff_limit:
             break
         chunk = candidate_hacks[start : start + eff_batch_size]
-        found_map, api_err = query_socrata_tlc_batch(chunk, timeout=10)
+        found_map, api_err = query_socrata_tlc_batch(chunk, timeout=10, batch_size=eff_batch_size)
         if api_err:
             api_errors.append(api_err)
             break
@@ -1044,7 +1228,8 @@ def seed_qml_winback_leads(
 
     return {
         "dry_run": dry_run,
-        "dormant_scanned": len(dormant_rows),
+        "dormant_scanned": len(all_driver_rows),
+        "candidates_eligible_for_tlc": len(candidate_hacks),
         "candidates_checked_tlc": min(len(candidate_hacks), len(verified_candidates) + tlc_inactive_count),
         "tlc_verified_eligible": len(verified_candidates),
         "tlc_inactive_skipped": tlc_inactive_count,
