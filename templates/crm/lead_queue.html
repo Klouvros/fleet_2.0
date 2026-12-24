@@ -58,6 +58,15 @@
                 </select>
             </form>
             {% endif %}
+
+            {% if can_edit %}
+            <button type="button"
+                    id="btn-log-new-lead"
+                    onclick="document.getElementById('modal-log-new-lead').classList.remove('hidden')"
+                    class="ml-1 px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-bold hover:bg-emerald-800 shadow-sm transition whitespace-nowrap">
+                + Log New Lead
+            </button>
+            {% endif %}
         </div>
     </div>
 
@@ -338,8 +347,8 @@
                         </div>
                         <div>
                             <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Sales Rep *</label>
-                            <select name="sales_rep_id" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
-                                <option value="">-- Select Sales Rep --</option>
+                            <select id="book-rep-select" name="sales_rep_id" required class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                                <option value="FIRST_AVAILABLE">First Available (Auto-Assign)</option>
                                 {% for rep in sales_reps %}
                                     <option value="{{ rep.pk }}">{{ rep.get_full_name|default:rep.username }}</option>
                                 {% endfor %}
@@ -347,8 +356,19 @@
                         </div>
                         <div>
                             <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Date &amp; Time (ET) *</label>
-                            <input type="datetime-local" name="scheduled_at" value="{{ default_appt_dt_local }}" required
+                            <input id="book-scheduled-at" type="datetime-local" name="scheduled_at" value="{{ default_appt_dt_local }}" required
                                    class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white">
+                        </div>
+
+                        <!-- Compact PII-Free Rep Availability Strip -->
+                        <div class="sm:col-span-2 rounded-xl border border-emerald-200 bg-white p-2.5 space-y-1.5">
+                            <div class="flex items-center justify-between gap-2 text-[11px]">
+                                <span class="font-bold text-slate-700 uppercase tracking-wider">Rep Availability (<span id="rep-avail-date">{{ default_appt_date }}</span> ET)</span>
+                                <span id="rep-avail-status" class="text-[10px] text-slate-500">Booked times only (no driver PII)</span>
+                            </div>
+                            <div id="rep-availability-strip" class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                                <div class="text-slate-400">Select a date to load availability...</div>
+                            </div>
                         </div>
                         <div>
                             <label class="block text-[10px] font-semibold uppercase text-slate-600 mb-1">Location</label>
@@ -383,6 +403,77 @@
     </div>
 </div>
 
+{% if can_edit %}
+<!-- Sandboxed '+ Log New Lead' Modal (Setter Call Mode) -->
+<div id="modal-log-new-lead" class="hidden fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg p-5 space-y-4">
+        <div class="flex items-center justify-between">
+            <div>
+                <h2 class="text-base font-bold text-slate-900">Log New Inbound Lead</h2>
+                <p class="text-[11px] text-slate-500">Creates a HOT lead assigned to you and opens it immediately in Call Mode.</p>
+            </div>
+            <button type="button" onclick="document.getElementById('modal-log-new-lead').classList.add('hidden')"
+                    class="text-slate-400 hover:text-slate-700 text-lg font-bold">&times;</button>
+        </div>
+
+        <form method="post" action="{% url 'crm:lead_queue_create' %}" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            {% csrf_token %}
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Driver Full Name *</label>
+                <input type="text" name="full_name" required placeholder="e.g. John Doe"
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Mobile Phone *</label>
+                <input type="text" name="phone" required placeholder="917-555-0199"
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono">
+            </div>
+            <div class="sm:col-span-2">
+                <label class="block font-semibold text-slate-700 mb-1">Lead Source (Where did they find us?) *</label>
+                <select name="source" required class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    <option value="">-- Select Lead Source --</option>
+                    {% for src_label in lead_source_options %}
+                        <option value="{{ src_label }}">{{ src_label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">TLC Hack # (optional)</label>
+                <input type="text" name="hack_license" placeholder="e.g. 5410001"
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono">
+            </div>
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">Preferred Lease Type</label>
+                <select name="preferred_lease_type" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
+                    <option value="UNDECIDED">Undecided</option>
+                    {% for val, lbl in lease_type_choices %}
+                        <option value="{{ val }}">{{ lbl }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="sm:col-span-2">
+                <label class="block font-semibold text-slate-700 mb-1">Referred By (Driver ID / Name, optional)</label>
+                <input type="text" name="referred_by_driver_id" placeholder="Optional referrer"
+                       class="w-full rounded-lg border border-slate-300 px-2.5 py-2">
+            </div>
+            <div class="sm:col-span-2">
+                <label class="block font-semibold text-slate-700 mb-1">Quick Notes</label>
+                <textarea name="notes" rows="2" placeholder="What vehicle or shift are they looking for?"
+                          class="w-full rounded-lg border border-slate-300 px-2.5 py-2"></textarea>
+            </div>
+            <div class="sm:col-span-2 flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onclick="document.getElementById('modal-log-new-lead').classList.add('hidden')"
+                        class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100">Cancel</button>
+                <button type="submit"
+                        class="px-4 py-1.5 rounded-lg bg-emerald-700 text-white font-bold hover:bg-emerald-800">
+                    Save &amp; Open in Call Mode
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
+
 <script>
 (function () {
     const hackTop = document.getElementById("call-mode-hack");
@@ -391,8 +482,16 @@
     const notesEl = document.getElementById("call-mode-notes");
     const bookNotesEl = document.getElementById("book-notes-input");
     const bookLeaseSel = document.getElementById("book-lease-select");
+    const bookSchedEl = document.getElementById("book-scheduled-at");
+    const availStrip = document.getElementById("rep-availability-strip");
+    const availDateEl = document.getElementById("rep-avail-date");
+    const availStatusEl = document.getElementById("rep-avail-status");
     const dispForm = document.getElementById("call-mode-disposition-form");
     const bookForm = document.getElementById("call-mode-book-form");
+    const availBaseUrl = "{% url 'crm:lead_queue_availability' %}";
+
+    let lastLoadedDate = "";
+    let lastAvailData = null;
 
     function getSelectedLease() {
         const checked = document.querySelector(".call-mode-lease-radio:checked");
@@ -415,14 +514,98 @@
         }
     }
 
+    function parseHHMMToMins(hhmm) {
+        const parts = (hhmm || "").split(":");
+        if (parts.length < 2) return null;
+        return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
+    }
+
+    function renderAvailability(data) {
+        if (!availStrip) return;
+        const reps = (data && data.reps) || [];
+        if (availDateEl && data && data.date) {
+            availDateEl.textContent = data.date;
+        }
+        if (!reps.length) {
+            availStrip.innerHTML = '<div class="text-amber-700">No active leasing sales reps enabled.</div>';
+            return;
+        }
+        let pickedStart = null;
+        let pickedEnd = null;
+        if (bookSchedEl && bookSchedEl.value && bookSchedEl.value.indexOf("T") !== -1) {
+            pickedStart = parseHHMMToMins(bookSchedEl.value.split("T")[1].slice(0, 5));
+            if (pickedStart !== null) pickedEnd = pickedStart + 30;
+        }
+
+        availStrip.innerHTML = reps.map(function (rep) {
+            let hasConflict = false;
+            const slotsHtml = rep.busy_slots.length
+                ? rep.busy_slots.map(function (s) {
+                    const sMin = parseHHMMToMins(s.start_hhmm);
+                    const eMin = parseHHMMToMins(s.end_hhmm);
+                    const overlap = pickedStart !== null && sMin !== null && eMin !== null && sMin < pickedEnd && eMin > pickedStart;
+                    if (overlap) hasConflict = true;
+                    const cls = overlap
+                        ? "bg-red-100 text-red-800 border-red-300 font-bold"
+                        : "bg-slate-100 text-slate-700 border-slate-200";
+                    return '<span class="inline-flex px-1.5 py-0.5 rounded border text-[10px] font-mono ' + cls + '">' +
+                        s.start_et + '&ndash;' + s.end_et + '</span>';
+                }).join(" ")
+                : '<span class="inline-flex px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">All Open</span>';
+
+            const cardCls = hasConflict
+                ? "border-red-300 bg-red-50/40"
+                : "border-slate-200 bg-slate-50/50";
+            return (
+                '<div class="rounded-lg border p-2 space-y-1 ' + cardCls + '">' +
+                    '<div class="flex items-center justify-between gap-1">' +
+                        '<span class="font-bold text-slate-900 truncate">' + rep.name + '</span>' +
+                        '<span class="text-[10px] font-mono text-slate-500">' + rep.booked_count + ' booked</span>' +
+                    '</div>' +
+                    '<div class="flex flex-wrap gap-1">' + slotsHtml + '</div>' +
+                '</div>'
+            );
+        }).join("");
+    }
+
+    function loadAvailability(force) {
+        if (!availStrip || !bookSchedEl) return;
+        const val = (bookSchedEl.value || "").trim();
+        const datePart = val.length >= 10 ? val.slice(0, 10) : "{{ default_appt_date }}";
+        if (!force && datePart === lastLoadedDate && lastAvailData) {
+            renderAvailability(lastAvailData);
+            return;
+        }
+        lastLoadedDate = datePart;
+        if (availStatusEl) availStatusEl.textContent = "Loading...";
+        fetch(availBaseUrl + "?date=" + encodeURIComponent(datePart))
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                lastAvailData = data;
+                if (availStatusEl) availStatusEl.textContent = "Busy ET slots only";
+                renderAvailability(data);
+            })
+            .catch(function () {
+                if (availStatusEl) availStatusEl.textContent = "Could not load availability";
+            });
+    }
+
     window.toggleBookingPanel = function () {
         const panel = document.getElementById("call-mode-book-panel");
         if (!panel) return;
         panel.classList.toggle("hidden");
         if (!panel.classList.contains("hidden")) {
             syncSharedToBooking();
+            loadAvailability(true);
         }
     };
+
+    if (bookSchedEl) {
+        bookSchedEl.addEventListener("change", function () { loadAvailability(false); });
+        bookSchedEl.addEventListener("input", function () {
+            if (lastAvailData) renderAvailability(lastAvailData);
+        });
+    }
 
     if (hackTop) {
         hackTop.addEventListener("input", function () {

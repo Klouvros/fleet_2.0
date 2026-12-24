@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
 
 from django.conf import settings
@@ -33,12 +33,14 @@ from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
 from apps.crm.calendar_services import build_google_calendar_url
 from apps.crm.lead_services import (
     CSV_MAX_FILE_BYTES,
+    LEGACY_SOURCE_CODES,
     book_lead_appointment,
     clear_all_leads,
     compute_lead_funnel_metrics,
     convert_lead_to_opportunity,
     get_crm_subnav_counts,
     get_ordered_setter_queue_queryset,
+    get_sales_rep_day_availability,
     import_leads_csv,
     ingest_lead,
     record_lead_disposition,
@@ -50,7 +52,9 @@ from apps.crm.lead_services import (
 from apps.insurance.services import get_not_approved_driver_alert
 from apps.crm.models import (
     DEFAULT_QML_OFFICE_LOCATION,
+    SEED_DROPDOWN_OPTIONS,
     CrmAppointment,
+    CrmDropdownOption,
     CrmLead,
     CrmLeadActivity,
     CrmSettings,
@@ -200,7 +204,7 @@ def lead_list(request):
     if quick_filter not in ("", "all", "hot", "new", "callbacks", "booked", "converted"):
         quick_filter = ""
     status_filter = (request.GET.get("status") or "").strip().upper()
-    source_filter = (request.GET.get("source") or "").strip().upper()
+    source_filter = (request.GET.get("source") or "").strip()
     priority_filter = (request.GET.get("priority") or "").strip().upper()
     assigned_filter = (request.GET.get("assigned_to") or "").strip()
     tlc_filter = (request.GET.get("tlc_verified") or "").strip().lower()
@@ -236,7 +240,10 @@ def lead_list(request):
     if status_filter:
         qs = qs.filter(status=status_filter)
     if source_filter:
-        qs = qs.filter(source=source_filter)
+        if source_filter.upper() in LEGACY_SOURCE_CODES:
+            qs = qs.filter(source=source_filter.upper())
+        else:
+            qs = qs.filter(source__iexact=source_filter)
     if priority_filter:
         qs = qs.filter(priority=priority_filter)
     if assigned_filter == "unassigned":
@@ -314,6 +321,7 @@ def lead_list(request):
             "staff_users": staff_users,
             "status_choices": CrmLead.Status.choices,
             "source_choices": CrmLead.Source.choices,
+            "lead_source_options": crm_subnav["lead_source_options"],
             "priority_choices": CrmLead.Priority.choices,
             "lease_type_choices": CrmLead.PreferredLeaseType.choices,
             "winback_summary": winback_summary,
@@ -724,9 +732,10 @@ def lead_queue(request):
     today_ny = eastern_today()
     today_start = datetime(today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ)
 
-    # 1. Single combined query for Top Bar filter counts + Today's Dials & Bookings
+    # 1. Single combined query for Top Bar filter counts + Today's Dials & Bookings + active LEAD_SOURCE options
     lead_tbl = CrmLead._meta.db_table
     act_tbl = CrmLeadActivity._meta.db_table
+    opt_tbl = CrmDropdownOption._meta.db_table
     lead_where = "status NOT IN ('WON', 'LOST', 'DO_NOT_CALL', 'APPOINTMENT_BOOKED', 'SHOWED')"
     lead_params: list = []
     act_where = "created_at >= %s"
@@ -751,11 +760,18 @@ def lead_queue(request):
                 (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where} AND (next_follow_up_at IS NOT NULL OR status = 'CONTACTED')),
                 (SELECT COUNT(*) FROM {lead_tbl} WHERE {lead_where}),
                 (SELECT COUNT(*) FROM {act_tbl} WHERE {act_where} AND activity_type = 'CALL'),
-                (SELECT COUNT(*) FROM {act_tbl} WHERE {act_where} AND activity_type = 'BOOKING')
+                (SELECT COUNT(*) FROM {act_tbl} WHERE {act_where} AND activity_type = 'BOOKING'),
+                ARRAY(
+                    SELECT label FROM {opt_tbl}
+                    WHERE category = 'LEAD_SOURCE' AND is_active = TRUE
+                    ORDER BY sort_order, label
+                )
             """,
             [*lead_params, now, *lead_params, *lead_params, *lead_params, *act_params, *act_params],
         )
-        stat_row = cur.fetchone() or (0,) * 6
+        stat_row = cur.fetchone() or (0,) * 6 + ([],)
+
+    lead_source_options = list(stat_row[6] or []) or list(SEED_DROPDOWN_OPTIONS.get("LEAD_SOURCE", []))
 
     queue_counts = {
         "due_now": int(stat_row[0] or 0),
@@ -848,9 +864,133 @@ def lead_queue(request):
                 (CrmLead.PreferredLeaseType.LTO, "LTO"),
                 (CrmLead.PreferredLeaseType.WAV, "WAV"),
             ],
+            "lead_source_options": lead_source_options,
             "default_location": DEFAULT_QML_OFFICE_LOCATION,
             "default_appt_dt_local": default_appt_dt.strftime("%Y-%m-%dT%H:%M"),
+            "default_appt_date": default_appt_dt.strftime("%Y-%m-%d"),
         },
+    )
+
+
+@crm_lead_queue_edit_required
+@require_POST
+def lead_queue_create(request):
+    """
+    Sandboxed '+ Log New Lead' endpoint inside Setter Call Mode.
+    Requires full_name, valid US phone, and dynamic LEAD_SOURCE.
+    Protects cross-setter privacy on phone collisions without leaking existing lead details.
+    """
+    is_manager = bool(getattr(request, "is_crm_manager", False))
+    full_name = (request.POST.get("full_name") or "").strip()[:150]
+    raw_phone = (request.POST.get("phone") or "").strip()
+    source = (request.POST.get("source") or "").strip()[:80]
+    hack_license = (request.POST.get("hack_license") or "").strip()
+    preferred_lease_type = (
+        request.POST.get("preferred_lease_type") or CrmLead.PreferredLeaseType.UNDECIDED
+    ).strip().upper()
+    referred_by = (request.POST.get("referred_by_driver_id") or "").strip()[:40]
+    notes = (request.POST.get("notes") or "").strip()
+
+    if not full_name:
+        messages.error(request, "Driver full name is required to log a new lead.")
+        return redirect("crm:lead_queue")
+
+    norm_phone = normalize_lead_phone(raw_phone)
+    if not norm_phone:
+        messages.error(request, "Enter a valid 10-digit US phone number.")
+        return redirect("crm:lead_queue")
+
+    if not source:
+        messages.error(request, "Select a Lead Source before saving.")
+        return redirect("crm:lead_queue")
+
+    # Cross-setter collision guard: never expose or reassign another setter's / unassigned lead
+    if not is_manager:
+        existing = (
+            CrmLead.objects.only("id", "assigned_to_id", "status", "priority")
+            .filter(phone=norm_phone)
+            .first()
+        )
+        if existing is not None and existing.assigned_to_id != request.user.pk:
+            if existing.status == CrmLead.Status.DO_NOT_CALL:
+                messages.error(request, "This phone number is on the Do-Not-Call list.")
+            else:
+                with transaction.atomic():
+                    if existing.priority != CrmLead.Priority.HOT:
+                        CrmLead.objects.filter(pk=existing.pk).update(
+                            priority=CrmLead.Priority.HOT,
+                            updated_at=timezone.now(),
+                        )
+                    CrmLeadActivity.objects.create(
+                        lead_id=existing.pk,
+                        actor=request.user,
+                        activity_type=CrmLeadActivity.ActivityType.NOTE,
+                        notes=(
+                            f"Duplicate inbound inquiry logged by {request.user.username} "
+                            f"(source: {source}). {notes[:250]}"
+                        ).strip(),
+                    )
+                    AuditLog.objects.create(
+                        actor=request.user,
+                        module="crm",
+                        record_id=f"lead:{existing.pk}",
+                        action="CRM_LEAD_SETTER_COLLISION_LOGGED",
+                        diff_json={"source": source, "by_setter": request.user.username},
+                    )
+                invalidate_crm_cache()
+                messages.warning(
+                    request,
+                    "This phone number is already in the QML lead system under another queue. A manager has been notified.",
+                )
+            return redirect("crm:lead_queue")
+
+    res = ingest_lead(
+        phone=norm_phone,
+        full_name=full_name,
+        hack_license=hack_license,
+        source=source,
+        priority=CrmLead.Priority.HOT,
+        preferred_lease_type=preferred_lease_type,
+        referred_by_driver_id=referred_by,
+        notes=notes,
+        assigned_to=request.user,
+        skip_active_drivers=True,
+        skip_not_approved=True,
+        actor=request.user,
+    )
+    if not res.get("ok"):
+        messages.error(request, res.get("reason") or "Could not log new lead.")
+        return redirect("crm:lead_queue")
+
+    lead = res["lead"]
+    verb = "Logged new HOT lead" if res.get("created") else "Updated your existing lead"
+    messages.success(request, f"{verb}: {lead.full_name or lead.phone_display} ({lead.get_source_display()}).")
+    params = {"filter": "hot", "lead": str(lead.pk)}
+    return redirect(f"{reverse('crm:lead_queue')}?{urlencode(params)}")
+
+
+@crm_lead_queue_access_required
+@require_GET
+def lead_queue_availability(request):
+    """
+    Lightweight PII-free JSON availability endpoint for Call Mode & staff booking (<= 2 SQL queries).
+    Returns ONLY active sales reps and their booked ET time ranges — zero driver PII.
+    """
+    raw_date = (request.GET.get("date") or "").strip()
+    target_date = eastern_today()
+    if raw_date:
+        try:
+            target_date = date.fromisoformat(raw_date[:10])
+        except ValueError:
+            return JsonResponse({"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)."}, status=400)
+
+    reps = get_sales_rep_day_availability(target_date)
+    return JsonResponse(
+        {
+            "ok": True,
+            "date": target_date.isoformat(),
+            "reps": reps,
+        }
     )
 
 
@@ -922,9 +1062,10 @@ def lead_queue_book_appointment(request, pk: int):
         return denied
 
     sales_rep_id = (request.POST.get("sales_rep_id") or "").strip()
+    auto_first = sales_rep_id.upper() == "FIRST_AVAILABLE"
     sales_rep = (
         User.objects.filter(pk=int(sales_rep_id), is_active=True).first()
-        if sales_rep_id.isdigit()
+        if (not auto_first and sales_rep_id.isdigit())
         else None
     )
     scheduled_at = _parse_eastern_datetime_local(request.POST.get("scheduled_at"))
@@ -936,6 +1077,7 @@ def lead_queue_book_appointment(request, pk: int):
             lead,
             actor=request.user,
             sales_rep=sales_rep,
+            auto_assign_first_available=auto_first,
             scheduled_at=scheduled_at,
             hack_license=request.POST.get("hack_license") or "",
             preferred_lease_type=request.POST.get("preferred_lease_type") or "",
@@ -944,12 +1086,13 @@ def lead_queue_book_appointment(request, pk: int):
             location=request.POST.get("location") or DEFAULT_QML_OFFICE_LOCATION,
             notes=request.POST.get("notes") or "",
         )
+        rep_label = appt.sales_rep.get_full_name() or appt.sales_rep.username
         sms_note = "Confirmation SMS queued." if notif.get("confirmation_sms_queued") else "SMS not queued."
         cal_ok = notif.get("calendar", {}).get("email_sent")
         cal_note = "Sales Rep invite sent." if cal_ok else "Sales Rep email pending/unconfigured."
         messages.success(
             request,
-            f"Appointment booked for {format_est_datetime(appt.scheduled_at)}. {cal_note} {sms_note}",
+            f"Appointment booked with {rep_label} for {format_est_datetime(appt.scheduled_at)}. {cal_note} {sms_note}",
         )
     except ValueError as exc:
         messages.error(request, str(exc))

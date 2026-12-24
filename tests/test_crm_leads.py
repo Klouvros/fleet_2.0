@@ -1468,4 +1468,316 @@ def test_admin_clear_all_leads_rbac_confirmation_and_preservation(client):
     assert CrmLeadSuppression.objects.count() == 0
 
 
+# ============================================================================
+# 11. Admin-Editable Lead Sources, Setter '+ Log New Lead' & Rep Availability
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_admin_custom_lead_source_immediately_available_in_setter_log_new_lead(client):
+    from apps.crm.lead_services import compute_lead_funnel_metrics
+    from apps.crm.models import CrmDropdownOption
+
+    admin = _make_user("src_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    setter = _make_user("src_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+
+    # Admin adds a brand-new Lead Source right from /ops/settings/crm/
+    client.force_login(admin)
+    r_add = client.post(
+        reverse("crm_settings:dropdown_create"),
+        {
+            "category": CrmDropdownOption.Category.LEAD_SOURCE,
+            "label": "Astoria Coffee Shop Flyer",
+            "sort_order": "5",
+        },
+    )
+    assert r_add.status_code == 302
+    assert CrmDropdownOption.objects.filter(
+        category=CrmDropdownOption.Category.LEAD_SOURCE,
+        label="Astoria Coffee Shop Flyer",
+        is_active=True,
+    ).exists()
+
+    # Immediately visible in Setter Call Mode '+ Log New Lead' dropdown (zero deploy)
+    client.force_login(setter)
+    q_resp = client.get(reverse("crm:lead_queue"))
+    assert q_resp.status_code == 200
+    assert "Astoria Coffee Shop Flyer" in q_resp.content.decode("utf-8")
+
+    # Setter logs a new inbound lead using that custom source
+    r_create = client.post(
+        reverse("crm:lead_queue_create"),
+        {
+            "full_name": "Astoria Driver",
+            "phone": "917-555-7501",
+            "source": "Astoria Coffee Shop Flyer",
+            "preferred_lease_type": "WEEKLY",
+            "notes": "Saw flyer at coffee shop",
+        },
+    )
+    assert r_create.status_code == 302
+    lead = CrmLead.objects.get(phone="+19175557501")
+    assert lead.source == "Astoria Coffee Shop Flyer"
+    assert lead.get_source_display() == "Astoria Coffee Shop Flyer"
+    assert lead.priority == CrmLead.Priority.HOT
+    assert lead.assigned_to_id == setter.pk
+    assert f"filter=hot&lead={lead.pk}" in r_create["Location"]
+
+    # Custom source shows up cleanly in conversion funnel breakdown
+    funnel = compute_lead_funnel_metrics()
+    src_labels = [row["source_label"] for row in funnel["by_source"]]
+    assert "Astoria Coffee Shop Flyer" in src_labels
+
+
+@pytest.mark.django_db
+def test_setter_log_new_lead_validation_dnc_active_driver_readonly_and_collision_privacy(
+    client, seeded_pos_mirror
+):
+    setter_a = _make_user("log_setter_a", modules={"crm_leads_setter": ACCESS_EDIT})
+    setter_b = _make_user("log_setter_b", modules={"crm_leads_setter": ACCESS_EDIT})
+    ro_setter = _make_user("log_ro_setter", modules={"crm_leads_setter": ACCESS_READ_ONLY})
+
+    # 1. READ_ONLY hides '+ Log New Lead' and blocks POST with 403
+    client.force_login(ro_setter)
+    ro_html = client.get(reverse("crm:lead_queue")).content.decode("utf-8")
+    assert "+ Log New Lead" not in ro_html
+    assert (
+        client.post(
+            reverse("crm:lead_queue_create"),
+            {"full_name": "Blocked RO", "phone": "9175557601", "source": "Walk-In"},
+        ).status_code
+        == 403
+    )
+
+    # 2. Missing required source is rejected cleanly
+    client.force_login(setter_a)
+    r_missing = client.post(
+        reverse("crm:lead_queue_create"),
+        {"full_name": "No Source Driver", "phone": "9175557602", "source": ""},
+    )
+    assert r_missing.status_code == 302
+    assert not CrmLead.objects.filter(phone="+19175557602").exists()
+
+    # 3. DNC suppressed phone is blocked
+    CrmLeadSuppression.objects.create(phone="9175557603", reason="Opted out")
+    r_dnc = client.post(
+        reverse("crm:lead_queue_create"),
+        {"full_name": "DNC Driver", "phone": "9175557603", "source": "Bumper Sticker Ad"},
+    )
+    assert r_dnc.status_code == 302
+    assert not CrmLead.objects.filter(phone="+19175557603").exists()
+
+    # 4. Active QML driver in pos_mirror is blocked
+    with seeded_pos_mirror.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (driver_id, first_name, last_name, cell_phone, hack_license, status_id)
+            VALUES (997604, 'Active', 'QMLDriver', '917-555-7604', '5760404', 0)
+            ON CONFLICT (driver_id) DO NOTHING
+            """
+        )
+    seeded_pos_mirror.commit()
+    try:
+        r_active = client.post(
+            reverse("crm:lead_queue_create"),
+            {
+                "full_name": "Active QML Driver",
+                "phone": "917-555-7604",
+                "hack_license": "5760404",
+                "source": "Airport",
+            },
+        )
+        assert r_active.status_code == 302
+        assert not CrmLead.objects.filter(phone="+19175557604").exists()
+    finally:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = 997604")
+        seeded_pos_mirror.commit()
+
+    # 5. Cross-setter collision NEVER leaks another setter's lead details or reassigns it
+    other_lead = CrmLead.objects.create(
+        full_name="Private Setter B Driver",
+        phone="917-555-7610",
+        hack_license="5761010",
+        notes="TOP SECRET NOTES FOR SETTER B",
+        assigned_to=setter_b,
+        priority=CrmLead.Priority.STANDARD,
+    )
+    r_coll = client.post(
+        reverse("crm:lead_queue_create"),
+        {
+            "full_name": "Caller Trying Same Phone",
+            "phone": "917-555-7610",
+            "source": "Facebook",
+            "notes": "Called back from FB",
+        },
+        follow=True,
+    )
+    assert r_coll.status_code == 200
+    coll_html = r_coll.content.decode("utf-8")
+    assert "Private Setter B Driver" not in coll_html
+    assert "TOP SECRET NOTES FOR SETTER B" not in coll_html
+    assert "log_setter_b" not in coll_html
+    assert "already in the QML lead system under another queue" in coll_html
+
+    other_lead.refresh_from_db()
+    assert other_lead.assigned_to_id == setter_b.pk  # Still owned by setter_b
+    assert other_lead.priority == CrmLead.Priority.HOT  # Manager/owner sees repeat HOT bump
+
+
+@pytest.mark.django_db
+def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_available(
+    client, django_assert_max_num_queries
+):
+    from apps.crm.lead_services import book_lead_appointment, get_sales_rep_day_availability
+
+    setter = _make_user("avail_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    unauth = _make_user("avail_unauth", modules={"contracts": ACCESS_EDIT})
+    renu = _make_user("renu", is_sales_rep=True)
+    renu.first_name = "Renu"
+    renu.save(update_fields=["first_name"])
+    evan = _make_user("evan", is_sales_rep=True)
+    evan.first_name = "Evan"
+    evan.save(update_fields=["first_name"])
+    tommy = _make_user("tommy", is_sales_rep=True)
+    tommy.first_name = "Tommy"
+    tommy.save(update_fields=["first_name"])
+
+    target_dt_1000 = timezone.datetime(2026, 12, 29, 10, 0, tzinfo=EASTERN_TZ)
+    target_dt_1015 = timezone.datetime(2026, 12, 29, 10, 15, tzinfo=EASTERN_TZ)
+    target_dt_1030 = timezone.datetime(2026, 12, 29, 10, 30, tzinfo=EASTERN_TZ)
+    target_dt_1400 = timezone.datetime(2026, 12, 29, 14, 0, tzinfo=EASTERN_TZ)
+
+    lead_secret = CrmLead.objects.create(
+        full_name="Confidential Driver XYZ",
+        phone="917-555-7701",
+        hack_license="5770101",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        assigned_to=setter,
+    )
+    lead_2 = CrmLead.objects.create(
+        full_name="Driver Two",
+        phone="917-555-7702",
+        hack_license="5770202",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        assigned_to=setter,
+    )
+    lead_3 = CrmLead.objects.create(
+        full_name="Driver Three",
+        phone="917-555-7703",
+        hack_license="5770303",
+        preferred_lease_type=CrmLead.PreferredLeaseType.SHIFT,
+        assigned_to=setter,
+    )
+    lead_4 = CrmLead.objects.create(
+        full_name="Driver Four",
+        phone="917-555-7704",
+        hack_license="5770404",
+        preferred_lease_type=CrmLead.PreferredLeaseType.LTO,
+        assigned_to=setter,
+    )
+
+    # Book Renu 10:00-10:30 ET and Evan 2:00-2:30 PM ET (so Tommy has 0, Evan has 1, Renu has 1)
+    CrmAppointment.objects.create(
+        lead=lead_secret,
+        sales_rep=renu,
+        booked_by=setter,
+        scheduled_at=target_dt_1000,
+        duration_minutes=30,
+        status=CrmAppointment.Status.BOOKED,
+    )
+    CrmAppointment.objects.create(
+        lead=lead_secret,
+        sales_rep=evan,
+        booked_by=setter,
+        scheduled_at=target_dt_1400,
+        duration_minutes=30,
+        status=CrmAppointment.Status.CONFIRMED,
+    )
+
+    # 1. Service executes strictly <= 2 SQL queries
+    with django_assert_max_num_queries(2):
+        avail_data = get_sales_rep_day_availability(date(2026, 12, 29))
+    assert len(avail_data) == 3
+
+    # 2. Availability JSON endpoint: 403 for unauthorized, 200 for setter, ZERO driver PII
+    client.force_login(unauth)
+    assert client.get(reverse("crm:lead_queue_availability") + "?date=2026-12-29").status_code == 403
+
+    client.force_login(setter)
+    r_avail = client.get(reverse("crm:lead_queue_availability") + "?date=2026-12-29")
+    assert r_avail.status_code == 200
+    raw_json = r_avail.content.decode("utf-8")
+    assert "Confidential Driver XYZ" not in raw_json
+    assert "917-555-7701" not in raw_json
+    assert "5770101" not in raw_json
+    payload = r_avail.json()
+    by_name = {r["name"]: r for r in payload["reps"]}
+    assert by_name["Renu"]["busy_slots"][0]["start_et"] == "10:00 AM"
+    assert by_name["Renu"]["busy_slots"][0]["end_et"] == "10:30 AM"
+    assert by_name["Tommy"]["booked_count"] == 0
+
+    # 3. Double-booking Renu at 10:15 AM (overlaps 10:00-10:30) is blocked & lists free reps
+    with pytest.raises(ValueError) as exc_info:
+        book_lead_appointment(
+            lead_2,
+            actor=setter,
+            sales_rep=renu,
+            scheduled_at=target_dt_1015,
+            hack_license="5770202",
+            preferred_lease_type="WEEKLY",
+        )
+    err_msg = str(exc_info.value)
+    assert "Renu is already booked" in err_msg
+    assert "Evan" in err_msg and "Tommy" in err_msg
+
+    # 4. Back-to-back adjacent slot (10:30 AM for Renu) succeeds cleanly
+    with patch("apps.crm.lead_services.dispatch_booking_notifications", return_value={"calendar": {}, "confirmation_sms_queued": False}):
+        appt_adj, _ = book_lead_appointment(
+            lead_2,
+            actor=setter,
+            sales_rep=renu,
+            scheduled_at=target_dt_1030,
+            hack_license="5770202",
+            preferred_lease_type="WEEKLY",
+        )
+    assert appt_adj.sales_rep_id == renu.pk
+
+    # 5. First Available at 10:00 AM picks Tommy (open & fewest appointments that day: 0 vs Evan's 1)
+    with patch("apps.crm.lead_services.dispatch_booking_notifications", return_value={"calendar": {}, "confirmation_sms_queued": False}):
+        r_auto = client.post(
+            reverse("crm:lead_queue_book", args=[lead_3.pk]),
+            {
+                "sales_rep_id": "FIRST_AVAILABLE",
+                "scheduled_at": "2026-12-29T10:00",
+                "hack_license": "5770303",
+                "preferred_lease_type": "SHIFT",
+                "filter": "due",
+            },
+        )
+    assert r_auto.status_code == 302
+    appt_auto = CrmAppointment.objects.get(lead=lead_3)
+    assert appt_auto.sales_rep_id == tommy.pk
+
+    # 6. Now book Evan at 10:00 AM -> all 3 reps busy at 10:00 AM -> First Available rejects cleanly
+    CrmAppointment.objects.create(
+        lead=lead_secret,
+        sales_rep=evan,
+        booked_by=setter,
+        scheduled_at=target_dt_1000,
+        duration_minutes=30,
+        status=CrmAppointment.Status.BOOKED,
+    )
+    with pytest.raises(ValueError, match="All leasing sales reps are already booked"):
+        book_lead_appointment(
+            lead_4,
+            actor=setter,
+            auto_assign_first_available=True,
+            scheduled_at=target_dt_1000,
+            hack_license="5770404",
+            preferred_lease_type="LTO",
+        )
+
+
+
 

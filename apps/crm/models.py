@@ -75,6 +75,23 @@ SEED_DROPDOWN_OPTIONS: dict[str, list[str]] = {
         "Flyer",
         "Other",
     ],
+    "LEAD_SOURCE": [
+        "Worked at QML (Win-Back)",
+        "After-Hours AI",
+        "Bumper Sticker Ad",
+        "Referral",
+        "Facebook",
+        "WhatsApp",
+        "Flyer Run",
+        "Taxi School",
+        "Airport",
+        "Taxify.com",
+        "NYC Taxi Cab",
+        "Social Video",
+        "Website Form",
+        "Walk-In",
+        "Other",
+    ],
     "LOST_REASON": [
         "Price",
         "Chose Uber / Lyft",
@@ -247,6 +264,7 @@ class CrmDropdownOption(models.Model):
     class Category(models.TextChoices):
         OPPORTUNITY_STAGE = "OPPORTUNITY_STAGE", "Opportunity Stage"
         OPPORTUNITY_SOURCE = "OPPORTUNITY_SOURCE", "Opportunity / Lead Source"
+        LEAD_SOURCE = "LEAD_SOURCE", "Leasing Lead Source"
         LOST_REASON = "LOST_REASON", "Lost Reason"
         LEASE_TYPE = "LEASE_TYPE", "Lease Type"
         VEHICLE_MODEL = "VEHICLE_MODEL", "Vehicle Model"
@@ -795,8 +813,7 @@ class CrmLead(models.Model):
     hack_license = models.CharField(max_length=40, blank=True, default="", db_index=True)
 
     source = models.CharField(
-        max_length=24,
-        choices=Source.choices,
+        max_length=80,
         default=Source.WEB_FORM,
         db_index=True,
     )
@@ -891,6 +908,7 @@ class CrmLead(models.Model):
         self.full_name = (self.full_name or "").strip()[:150]
         self.email = (self.email or "").strip()[:150]
         self.hack_license = normalize_crm_hack(self.hack_license)
+        self.source = (self.source or self.Source.WEB_FORM).strip()[:80]
         self.campaign_tag = (self.campaign_tag or "").strip()[:80]
         self.tlc_license_type = (self.tlc_license_type or "").strip()[:60]
         self.referred_by_driver_id = (self.referred_by_driver_id or "").strip()[:40]
@@ -904,6 +922,11 @@ class CrmLead(models.Model):
     @property
     def phone_display(self) -> str:
         return format_lead_phone_display(self.phone)
+
+    def get_source_display(self) -> str:
+        """Map legacy CrmLead.Source codes cleanly while displaying Admin-added custom labels verbatim."""
+        legacy_map = dict(self.Source.choices)
+        return legacy_map.get(self.source, self.source or "Other")
 
     def __str__(self) -> str:
         who = self.full_name or self.phone_display

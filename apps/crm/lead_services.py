@@ -29,8 +29,10 @@ from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
 from apps.crm.calendar_services import dispatch_booking_notifications
 from apps.crm.models import (
     DEFAULT_QML_OFFICE_LOCATION,
+    SEED_DROPDOWN_OPTIONS,
     CrmAppointment,
     CrmContact,
+    CrmDropdownOption,
     CrmLead,
     CrmLeadActivity,
     CrmLeadSuppression,
@@ -105,6 +107,109 @@ PRIORITY_RANK: dict[str, int] = {
     CrmLead.Priority.WARM: 2,
     CrmLead.Priority.STANDARD: 1,
 }
+
+COLD_SOURCES = frozenset(
+    {
+        CrmLead.Source.WINBACK_POS,
+        CrmLead.Source.CSV_IMPORT,
+    }
+)
+
+LEGACY_SOURCE_CODES = frozenset(c[0] for c in CrmLead.Source.choices)
+
+
+def normalize_lead_source(raw: str | None, *, default: str = CrmLead.Source.WEB_FORM) -> str:
+    """
+    Preserve canonical legacy CrmLead.Source codes (e.g. WINBACK_POS, WEB_FORM, FLYER_QR)
+    while allowing any Admin-configured LEAD_SOURCE label (up to 80 chars) verbatim.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    upper = text.upper()
+    if upper in LEGACY_SOURCE_CODES:
+        return upper
+    return text[:80]
+
+
+def get_active_lead_source_options() -> list[str]:
+    """Return active Admin-managed LEAD_SOURCE dropdown options (cached under CACHE_NS_CRM)."""
+    return cached_call(
+        CACHE_NS_CRM,
+        "active_lead_source_options",
+        lambda: CrmDropdownOption.get_active_labels(CrmDropdownOption.Category.LEAD_SOURCE),
+        timeout=120,
+    )
+
+
+def _rep_display_name(user) -> str:
+    full = (user.get_full_name() or "").strip()
+    return full or user.username
+
+
+def _format_et_time_12h(dt: datetime) -> str:
+    et = dt.astimezone(EASTERN_TZ)
+    return et.strftime("%I:%M %p").lstrip("0")
+
+
+def get_sales_rep_day_availability(target_date: date) -> list[dict]:
+    """
+    Return PII-free busy time slots for each active leasing sales rep on target_date (ET).
+    Strictly <= 2 SQL queries, zero driver names/phones/hacks/notes.
+    """
+    from apps.core.models import User as CoreUser
+
+    day_start = datetime(target_date.year, target_date.month, target_date.day, tzinfo=EASTERN_TZ)
+    day_end = day_start + timedelta(days=1)
+
+    reps = list(
+        User.objects.filter(
+            is_active=True,
+            user_type=CoreUser.UserType.STAFF,
+            sales_rep_calendar_profile__is_leasing_sales_rep=True,
+        )
+        .only("id", "username", "first_name", "last_name")
+        .order_by("first_name", "username", "id")
+    )
+    if not reps:
+        return []
+
+    rep_ids = [r.pk for r in reps]
+    appts = list(
+        CrmAppointment.objects.filter(
+            sales_rep_id__in=rep_ids,
+            status__in=[CrmAppointment.Status.BOOKED, CrmAppointment.Status.CONFIRMED],
+            scheduled_at__gte=day_start,
+            scheduled_at__lt=day_end,
+        )
+        .order_by("scheduled_at", "id")
+        .values_list("sales_rep_id", "scheduled_at", "duration_minutes")
+    )
+
+    slots_by_rep: dict[int, list[dict]] = {rid: [] for rid in rep_ids}
+    for rep_id, sched_at, dur_mins in appts:
+        dur = max(15, int(dur_mins or 30))
+        start_et_dt = sched_at.astimezone(EASTERN_TZ)
+        end_et_dt = (sched_at + timedelta(minutes=dur)).astimezone(EASTERN_TZ)
+        slots_by_rep[rep_id].append(
+            {
+                "start_et": _format_et_time_12h(start_et_dt),
+                "end_et": _format_et_time_12h(end_et_dt),
+                "start_hhmm": start_et_dt.strftime("%H:%M"),
+                "end_hhmm": end_et_dt.strftime("%H:%M"),
+            }
+        )
+
+    return [
+        {
+            "id": rep.pk,
+            "name": _rep_display_name(rep),
+            "booked_count": len(slots_by_rep[rep.pk]),
+            "busy_slots": slots_by_rep[rep.pk],
+        }
+        for rep in reps
+    ]
+
 
 INBOUND_SOURCES = frozenset(
     {
@@ -324,10 +429,7 @@ def ingest_lead(
     if not norm_phone:
         return {"ok": False, "outcome": "invalid_phone", "lead": None, "reason": "Valid 10-digit US phone required."}
 
-    valid_sources = {c[0] for c in CrmLead.Source.choices}
-    clean_source = (source or CrmLead.Source.WEB_FORM).strip().upper()
-    if clean_source not in valid_sources:
-        clean_source = CrmLead.Source.WEB_FORM
+    clean_source = normalize_lead_source(source, default=CrmLead.Source.WEB_FORM)
 
     valid_lease_types = {c[0] for c in CrmLead.PreferredLeaseType.choices}
     clean_lease_type = (preferred_lease_type or CrmLead.PreferredLeaseType.UNDECIDED).strip().upper()
@@ -335,23 +437,12 @@ def ingest_lead(
         clean_lease_type = CrmLead.PreferredLeaseType.UNDECIDED
 
     if priority is None:
-        if clean_source in (
-            CrmLead.Source.AFTER_HOURS_AI,
-            CrmLead.Source.WEB_FORM,
-            CrmLead.Source.WALK_IN,
-            CrmLead.Source.PAID_ADS,
-            CrmLead.Source.FB_GROUP,
-            CrmLead.Source.WHATSAPP,
-            CrmLead.Source.FLYER_QR,
-            CrmLead.Source.TAXI_SCHOOL,
-            CrmLead.Source.LISTING_SITE,
-            CrmLead.Source.SOCIAL_VIDEO,
-        ):
-            clean_priority = CrmLead.Priority.HOT
-        elif clean_source == CrmLead.Source.REFERRAL:
+        if clean_source in COLD_SOURCES:
+            clean_priority = CrmLead.Priority.STANDARD
+        elif clean_source == CrmLead.Source.REFERRAL or clean_source.lower() == "referral":
             clean_priority = CrmLead.Priority.WARM
         else:
-            clean_priority = CrmLead.Priority.STANDARD
+            clean_priority = CrmLead.Priority.HOT
     else:
         valid_priorities = {c[0] for c in CrmLead.Priority.choices}
         clean_priority = priority.strip().upper()
@@ -404,7 +495,7 @@ def ingest_lead(
 
     # 3. Active QML driver check (cold/win-back sources never cold-call active QML drivers)
     enforce_active_skip = (
-        (clean_source not in INBOUND_SOURCES)
+        (clean_source in COLD_SOURCES)
         if skip_active_drivers is None
         else bool(skip_active_drivers)
     )
@@ -859,7 +950,7 @@ def book_lead_appointment(
     lead: CrmLead,
     *,
     actor,
-    sales_rep,
+    sales_rep=None,
     scheduled_at: datetime,
     hack_license: str = "",
     preferred_lease_type: str = "",
@@ -867,12 +958,14 @@ def book_lead_appointment(
     duration_minutes: int = 30,
     location: str = DEFAULT_QML_OFFICE_LOCATION,
     notes: str = "",
+    auto_assign_first_available: bool = False,
 ) -> tuple[CrmAppointment, dict]:
     """
     Gate and book an in-office QML leasing appointment:
       - Requires valid hack_license and preferred_lease_type != UNDECIDED.
       - Hard-blocks drivers on insurance.NotApprovedDriver (ACTIVE_BLOCK).
-      - Requires active sales_rep flagged as is_leasing_sales_rep=True.
+      - Requires active sales_rep flagged as is_leasing_sales_rep=True (or auto_assign_first_available=True).
+      - Enforces atomic server-side double-booking prevention for active BOOKED/CONFIRMED slots.
       - Commits appointment + lead status + BOOKING activity atomically, then triggers
         post-commit Gmail API .ics email + 1-segment GSM-7 confirmation SMS.
     """
@@ -895,19 +988,27 @@ def book_lead_appointment(
             f"Insurance Declined ({reason}) — escalate to Sales Manager before booking."
         )
 
-    if sales_rep is None or not sales_rep.is_active:
-        raise ValueError("Select an active Leasing Sales Rep.")
-    rep_profile = SalesRepCalendarProfile.objects.filter(
-        user_id=sales_rep.pk,
-        is_leasing_sales_rep=True,
-    ).first()
-    if rep_profile is None:
-        raise ValueError("Selected user is not enabled as a Leasing Sales Rep.")
+    if not auto_assign_first_available:
+        if sales_rep is None or not sales_rep.is_active:
+            raise ValueError("Select an active Leasing Sales Rep.")
+        rep_profile = SalesRepCalendarProfile.objects.filter(
+            user_id=sales_rep.pk,
+            is_leasing_sales_rep=True,
+        ).first()
+        if rep_profile is None:
+            raise ValueError("Selected user is not enabled as a Leasing Sales Rep.")
 
     if scheduled_at is None:
         raise ValueError("Appointment date and time (ET) are required.")
     if timezone.is_naive(scheduled_at):
         scheduled_at = timezone.make_aware(scheduled_at, EASTERN_TZ)
+
+    eff_duration = max(15, min(int(duration_minutes or 30), 180))
+    new_start = scheduled_at
+    new_end = scheduled_at + timedelta(minutes=eff_duration)
+    et_day = scheduled_at.astimezone(EASTERN_TZ).date()
+    day_start = datetime(et_day.year, et_day.month, et_day.day, tzinfo=EASTERN_TZ)
+    day_end = day_start + timedelta(days=1)
 
     with transaction.atomic():
         locked = CrmLead.objects.select_for_update().get(pk=lead.pk)
@@ -915,6 +1016,64 @@ def book_lead_appointment(
             raise ValueError("Cannot book an appointment for a Do-Not-Call lead.")
         if CrmLeadSuppression.objects.filter(phone=locked.phone).exists():
             raise ValueError("Cannot book an appointment for a suppressed DNC phone number.")
+
+        # Lock active rep profiles to prevent concurrent double-booking race conditions
+        active_rep_ids = list(
+            SalesRepCalendarProfile.objects.select_for_update()
+            .filter(is_leasing_sales_rep=True, user__is_active=True)
+            .values_list("user_id", flat=True)
+        )
+        active_reps = list(
+            User.objects.filter(pk__in=active_rep_ids)
+            .only("id", "username", "first_name", "last_name", "email")
+            .order_by("first_name", "username", "id")
+        )
+        if not active_reps:
+            raise ValueError("No active Leasing Sales Reps are enabled in Calendar Settings.")
+
+        existing_appts = list(
+            CrmAppointment.objects.filter(
+                sales_rep_id__in=active_rep_ids,
+                status__in=[CrmAppointment.Status.BOOKED, CrmAppointment.Status.CONFIRMED],
+                scheduled_at__gte=day_start - timedelta(hours=4),
+                scheduled_at__lt=day_end + timedelta(hours=4),
+            ).values_list("sales_rep_id", "scheduled_at", "duration_minutes")
+        )
+
+        day_counts: dict[int, int] = {r.pk: 0 for r in active_reps}
+        conflicts_by_rep: dict[int, tuple[datetime, datetime]] = {}
+        for rep_id, ex_start, ex_dur in existing_appts:
+            ex_end = ex_start + timedelta(minutes=max(15, int(ex_dur or 30)))
+            if day_start <= ex_start < day_end:
+                day_counts[rep_id] = day_counts.get(rep_id, 0) + 1
+            # Half-open interval overlap: adjacent slots (10:00-10:30 & 10:30-11:00) do NOT conflict
+            if ex_start < new_end and ex_end > new_start and rep_id not in conflicts_by_rep:
+                conflicts_by_rep[rep_id] = (ex_start, ex_end)
+
+        free_reps = [r for r in active_reps if r.pk not in conflicts_by_rep]
+
+        if auto_assign_first_available:
+            if not free_reps:
+                raise ValueError(
+                    f"All leasing sales reps are already booked at {_format_et_time_12h(new_start)} ET. Please choose another time."
+                )
+            sales_rep = min(
+                free_reps,
+                key=lambda r: (day_counts.get(r.pk, 0), _rep_display_name(r).lower(), r.pk),
+            )
+        else:
+            if sales_rep.pk in conflicts_by_rep:
+                c_start, c_end = conflicts_by_rep[sales_rep.pk]
+                free_names = ", ".join(_rep_display_name(r) for r in free_reps)
+                suggestion = (
+                    f"Free reps at this time: {free_names}."
+                    if free_names
+                    else "No other sales reps are free at this time — please choose another slot."
+                )
+                raise ValueError(
+                    f"{_rep_display_name(sales_rep)} is already booked "
+                    f"({_format_et_time_12h(c_start)}–{_format_et_time_12h(c_end)} ET). {suggestion}"
+                )
 
         if full_name.strip():
             locked.full_name = full_name.strip()[:150]
@@ -931,7 +1090,7 @@ def book_lead_appointment(
             sales_rep=sales_rep,
             booked_by=actor,
             scheduled_at=scheduled_at,
-            duration_minutes=max(15, min(int(duration_minutes or 30), 180)),
+            duration_minutes=eff_duration,
             location=(location or DEFAULT_QML_OFFICE_LOCATION).strip()[:255],
             status=CrmAppointment.Status.BOOKED,
             sales_outcome_notes=(notes or "").strip(),
@@ -951,6 +1110,7 @@ def book_lead_appointment(
             diff_json={
                 "lead_id": locked.pk,
                 "sales_rep": sales_rep.username,
+                "auto_assigned": bool(auto_assign_first_available),
                 "scheduled_at": scheduled_at.isoformat(),
                 "hack_license": eff_hack,
                 "preferred_lease_type": eff_lease,
@@ -1251,14 +1411,15 @@ def clear_all_leads(*, clear_suppressions: bool = False, actor=None) -> dict[str
     return deleted
 
 
-def _compute_crm_subnav_counts_uncached(today_start: datetime, tomorrow_start: datetime) -> dict[str, int]:
-    """Single-query scalar-subquery aggregation for CRM sub-navigation badges & wipe modal counts."""
+def _compute_crm_subnav_counts_uncached(today_start: datetime, tomorrow_start: datetime) -> dict:
+    """Single-query scalar-subquery aggregation for CRM sub-navigation badges, wipe counts & active LEAD_SOURCE options."""
     opp_tbl = CrmOpportunity._meta.db_table
     lead_tbl = CrmLead._meta.db_table
     appt_tbl = CrmAppointment._meta.db_table
     act_tbl = CrmLeadActivity._meta.db_table
     supp_tbl = CrmLeadSuppression._meta.db_table
     contact_tbl = CrmContact._meta.db_table
+    opt_tbl = CrmDropdownOption._meta.db_table
 
     with connection.cursor() as cur:
         cur.execute(
@@ -1272,11 +1433,18 @@ def _compute_crm_subnav_counts_uncached(today_start: datetime, tomorrow_start: d
                 (SELECT COUNT(*) FROM {lead_tbl}),
                 (SELECT COUNT(*) FROM {appt_tbl}),
                 (SELECT COUNT(*) FROM {act_tbl}),
-                (SELECT COUNT(*) FROM {supp_tbl})
+                (SELECT COUNT(*) FROM {supp_tbl}),
+                ARRAY(
+                    SELECT label FROM {opt_tbl}
+                    WHERE category = 'LEAD_SOURCE' AND is_active = TRUE
+                    ORDER BY sort_order, label
+                )
             """,
             [today_start, tomorrow_start],
         )
-        row = cur.fetchone() or (0,) * 9
+        row = cur.fetchone() or (0,) * 9 + ([],)
+
+    lead_source_options = list(row[9] or []) or list(SEED_DROPDOWN_OPTIONS.get("LEAD_SOURCE", []))
 
     return {
         "open_opps": int(row[0] or 0),
@@ -1288,6 +1456,7 @@ def _compute_crm_subnav_counts_uncached(today_start: datetime, tomorrow_start: d
         "wipe_appointments": int(row[6] or 0),
         "wipe_activities": int(row[7] or 0),
         "wipe_suppressions": int(row[8] or 0),
+        "lead_source_options": lead_source_options,
     }
 
 
@@ -1826,10 +1995,7 @@ def import_leads_csv(
     if file_size is not None and file_size > CSV_MAX_FILE_BYTES:
         raise ValueError("CSV file exceeds the 5 MB upload limit.")
 
-    valid_sources = {c[0] for c in CrmLead.Source.choices}
-    clean_source = (source or CrmLead.Source.CSV_IMPORT).strip().upper()
-    if clean_source not in valid_sources:
-        clean_source = CrmLead.Source.CSV_IMPORT
+    clean_source = normalize_lead_source(source, default=CrmLead.Source.CSV_IMPORT)
     clean_campaign = (campaign_tag or "").strip()[:80]
 
     # Preload exclusion sets once (4 lightweight queries total)
