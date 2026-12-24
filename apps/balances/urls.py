@@ -12,4 +12,7 @@ urlpatterns = [
     path("print/", views.print_balances, name="print"),
     path("sheet/<int:pk>/delete/", views.delete_sheet, name="delete_sheet"),
     path("entry/<int:pk>/update/", views.update_entry, name="update_entry"),
+    path("at-risk/export/", views.export_at_risk_csv, name="at_risk_export"),
+    path("at-risk/send-sms/", views.send_at_risk_sms, name="at_risk_send_sms"),
+    path("at-risk/settings/", views.update_at_risk_settings, name="at_risk_settings"),
 ]

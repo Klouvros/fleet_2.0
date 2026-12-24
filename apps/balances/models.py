@@ -1,7 +1,14 @@
 from datetime import date
+from decimal import Decimal
 
 from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+
+DEFAULT_AT_RISK_SMS_TEMPLATE = (
+    "Hi {NAME}, med {MEDALLION} has {OPEN_CC} open CC vs {WEEKLY_CHARGES} weekly due "
+    "(short {SHORTFALL}). Please cover before Mon to avoid a balance. - QML"
+)
 
 
 def format_week_title(week_date: date) -> str:
@@ -97,3 +104,77 @@ class WeeklyBalanceEntry(models.Model):
 
     def __str__(self) -> str:
         return f"{self.medallion_no or '-'} · {self.driver_name} ({self.monday_balance})"
+
+
+class BalanceRiskSettings(models.Model):
+    """Singleton (pk=1) Admin-managed thresholds & SMS template for At-Risk Next Week balances."""
+
+    min_shortfall_threshold = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("150.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    high_risk_pace_pct = models.PositiveSmallIntegerField(
+        default=60,
+        validators=[MinValueValidator(1), MaxValueValidator(100)],
+    )
+    watch_pace_pct = models.PositiveSmallIntegerField(
+        default=85,
+        validators=[MinValueValidator(1), MaxValueValidator(100)],
+    )
+    include_savings_presets = models.BooleanField(default=False)
+    excluded_lease_types = models.CharField(max_length=120, blank=True, default="")
+    default_sms_template = models.TextField(default=DEFAULT_AT_RISK_SMS_TEMPLATE)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_balance_risk_settings",
+    )
+
+    class Meta:
+        verbose_name = "Balance Risk Settings"
+        verbose_name_plural = "Balance Risk Settings"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        if self.min_shortfall_threshold is None or self.min_shortfall_threshold < Decimal("0.00"):
+            self.min_shortfall_threshold = Decimal("0.00")
+        self.high_risk_pace_pct = max(1, min(100, int(self.high_risk_pace_pct or 60)))
+        self.watch_pace_pct = max(
+            self.high_risk_pace_pct,
+            min(100, int(self.watch_pace_pct or 85)),
+        )
+        cleaned_excluded = [
+            tok.strip().upper()
+            for tok in (self.excluded_lease_types or "").split(",")
+            if tok.strip()
+        ]
+        self.excluded_lease_types = ",".join(dict.fromkeys(cleaned_excluded))[:120]
+        if not (self.default_sms_template or "").strip():
+            self.default_sms_template = DEFAULT_AT_RISK_SMS_TEMPLATE
+        else:
+            self.default_sms_template = self.default_sms_template.strip()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls) -> "BalanceRiskSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    @property
+    def excluded_lease_type_set(self) -> set[str]:
+        return {
+            tok.strip().upper()
+            for tok in (self.excluded_lease_types or "").split(",")
+            if tok.strip()
+        }
+
+    def __str__(self) -> str:
+        return (
+            f"Balance Risk Settings (Shortfall >= ${self.min_shortfall_threshold}, "
+            f"High < {self.high_risk_pace_pct}%, Watch < {self.watch_pace_pct}%)"
+        )

@@ -1,71 +1,119 @@
 <tr id="surcharge-row-{{ row.medallion_no }}"
-    class="hover:bg-slate-50 {% if row.surcharge_exempt %}bg-emerald-50/25{% elif row.surcharged_no_reason %}bg-rose-50/25{% elif row.under_charged %}bg-amber-50/30{% elif row.should_not_be_surcharged %}bg-sky-50/25{% endif %}">
-    <!-- Medallion / Lease / Policy -->
-    <td class="px-4 py-2.5 align-top">
-        <div class="font-mono font-bold text-slate-900">{{ row.medallion_no }}</div>
-        <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">
-            {{ row.lease_type|default:"—" }}
-        </span>
-        {% if row.liability_policy_no %}
-            <div class="font-mono text-[11px] text-slate-500 mt-0.5">{{ row.liability_policy_no }}</div>
+    {% if oob %}hx-swap-oob="outerHTML"{% endif %}
+    class="hover:bg-slate-50/90 leading-tight {% if row.surcharge_exempt %}bg-emerald-50/20{% elif row.surcharged_no_reason %}bg-rose-50/20{% elif row.under_charged %}bg-amber-50/25{% elif row.should_not_be_surcharged %}bg-sky-50/20{% endif %}">
+    <!-- Policy / Medallion -->
+    <td class="px-2.5 py-1.5 align-top whitespace-nowrap">
+        <div class="flex items-center gap-1.5">
+            <span class="font-mono font-bold text-slate-900">{{ row.medallion_no }}</span>
+            {% if row.derived_liability_policy %}
+                <span class="font-mono text-[11px] text-slate-500">{{ row.derived_liability_policy }}</span>
+            {% endif %}
+        </div>
+        {% if row.liability_policy_no and row.liability_policy_no != row.derived_liability_policy %}
+            <div class="text-[10px] font-mono text-slate-400">{{ row.liability_policy_no }}</div>
         {% endif %}
+        {% if row.effective_date %}
+            <div class="text-[10px] text-slate-400">Eff {{ row.effective_date|date:"m/d/Y" }}</div>
+        {% endif %}
+    </td>
+
+    <!-- Insured -->
+    <td class="px-2.5 py-1.5 align-top text-xs text-slate-700 max-w-[140px]">
+        <div class="truncate" title="{{ row.insured_name }}">{{ row.insured_name|default:"—" }}</div>
+    </td>
+
+    <!-- Lease / Longevity -->
+    <td class="px-2.5 py-1.5 align-top whitespace-nowrap">
+        <div class="flex items-center gap-1">
+            <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">{{ row.lease_type|default:"—" }}</span>
+            {% if row.is_rate_overridden %}
+                <span class="px-1 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold">Override</span>
+            {% elif row.has_longevity %}
+                <span class="px-1 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold"
+                      title="{% if row.hire_date %}Hired {{ row.hire_date|date:'m/d/Y' }} (2+ yrs as of {{ row.longevity_anchor|date:'m/d/Y' }}){% else %}No hire date in Bekman's &rarr; defaults to 2+ yr rate{% endif %}">
+                    2+ Yr
+                </span>
+            {% else %}
+                <span class="px-1 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-semibold"
+                      title="Hired {{ row.hire_date|date:'m/d/Y' }} (< 2 yrs as of {{ row.longevity_anchor|date:'m/d/Y' }})">
+                    &lt; 2 Yr
+                </span>
+            {% endif %}
+        </div>
+        <div class="text-[10px] text-slate-400 mt-0.5">
+            {% if row.hire_date %}Hired {{ row.hire_date|date:"m/d/Y" }}{% else %}Hire blank (&rarr; 2+ yr){% endif %}
+        </div>
     </td>
 
     <!-- Current Drivers (Bekman's) -->
-    <td class="px-4 py-2.5 align-top text-xs">
+    <td class="px-2.5 py-1.5 align-top max-w-[200px]">
         {% for d in row.drivers %}
-            <div class="text-slate-800 flex flex-wrap items-center gap-1">
-                <span class="font-medium">{{ d.name|default:d.hack }}</span>
-                {% if d.hack %}<span class="font-mono text-slate-400">({{ d.hack }})</span>{% endif %}
+            <div class="text-[11px] text-slate-800 flex items-center gap-1 truncate" title="{{ d.name|default:d.hack }}{% if d.hack %} ({{ d.hack }}){% endif %} &middot; {{ d.role }}">
+                <span class="font-medium truncate">{{ d.name|default:d.hack }}</span>
+                {% if d.hack %}<span class="font-mono text-[10px] text-slate-400 shrink-0">({{ d.hack }})</span>{% endif %}
                 {% if d.role == 'Primary' %}
-                    <span class="px-1 py-0.2 rounded bg-slate-100 text-slate-600 text-[9px] font-semibold uppercase">Primary</span>
+                    <span class="px-1 rounded bg-slate-100 text-slate-600 text-[9px] font-semibold shrink-0">P</span>
                 {% elif d.role %}
-                    <span class="text-[10px] text-slate-400">{{ d.role }}</span>
+                    <span class="text-[9px] text-slate-400 shrink-0">S</span>
                 {% endif %}
             </div>
         {% empty %}
-            <span class="text-slate-400">No active driver</span>
+            <span class="text-[11px] text-slate-400">No active driver</span>
         {% endfor %}
     </td>
 
-    <!-- Carrier Surcharge -->
-    <td class="px-4 py-2.5 align-top text-right font-mono text-xs whitespace-nowrap">
-        {% if row.carrier_surcharge_annual > 0 %}
-            <div class="font-semibold text-amber-800">${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk</div>
-            <div class="text-[11px] text-slate-400">${{ row.carrier_surcharge_annual|floatformat:"0g" }}/yr</div>
+    <!-- Annual Premium -->
+    <td class="px-2.5 py-1.5 align-top text-right font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+        {% if row.annual_premium is not None %}
+            ${{ row.annual_premium|floatformat:"2g" }}
         {% else %}
-            <span class="text-slate-400">$0.00</span>
+            <span class="text-slate-400 font-normal">—</span>
         {% endif %}
     </td>
 
-    <!-- Bekman's Primary Driver Note Surcharge -->
-    <td class="px-4 py-2.5 align-top text-xs max-w-xs">
-        {% if row.bekmans_weekly > 0 %}
-            <div class="flex flex-wrap items-baseline gap-1.5">
-                <span class="font-mono font-bold text-slate-900">${{ row.bekmans_weekly|floatformat:2 }}/wk</span>
-                <span class="font-mono text-[11px] text-slate-400">(${{ row.bekmans_annual|floatformat:"0g" }}/yr)</span>
-            </div>
-            {% if row.parsed_bekmans_note.matched_snippets %}
-                <div class="mt-1 flex flex-wrap gap-1">
-                    {% for snip in row.parsed_bekmans_note.matched_snippets %}
-                        <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono text-[10px]">{{ snip }}</span>
-                    {% endfor %}
-                </div>
-            {% endif %}
-        {% elif row.raw_bekmans_note %}
-            <span class="text-slate-400 font-mono">$0.00</span>
-            <div class="text-[11px] text-slate-500 truncate mt-0.5" title="{{ row.raw_bekmans_note }}">{{ row.raw_bekmans_note }}</div>
+    <!-- Regular Base -->
+    <td class="px-2.5 py-1.5 align-top text-right font-mono text-xs text-slate-500 whitespace-nowrap">
+        {% if row.regular_rate is not None %}
+            ${{ row.regular_rate|floatformat:"2g" }}
         {% else %}
             <span class="text-slate-400">—</span>
         {% endif %}
     </td>
 
-    <!-- Exceptions & Signals -->
-    <td class="px-4 py-2.5 align-top text-xs space-y-1">
-        <div class="flex flex-wrap gap-1">
+    <!-- Carrier Surcharge -->
+    <td class="px-2.5 py-1.5 align-top text-right font-mono text-xs whitespace-nowrap">
+        {% if row.carrier_surcharge_annual > 0 %}
+            <div class="font-bold {% if row.surcharged_no_reason %}text-rose-800{% else %}text-amber-800{% endif %}">
+                +${{ row.carrier_surcharge_annual|floatformat:"0g" }}/yr
+            </div>
+            <div class="text-[10px] {% if row.surcharged_no_reason %}text-rose-600{% else %}text-slate-500{% endif %}">
+                ${{ row.carrier_surcharge_weekly|floatformat:2 }}/wk
+            </div>
+        {% else %}
+            <span class="text-slate-400">$0.00</span>
+        {% endif %}
+    </td>
+
+    <!-- Bekman's Billed / Wk -->
+    <td class="px-2.5 py-1.5 align-top text-right font-mono text-xs whitespace-nowrap"
+        {% if row.raw_bekmans_note %}title="Primary pos_note: {{ row.raw_bekmans_note }}"{% endif %}>
+        {% if row.bekmans_weekly > 0 %}
+            <div class="font-bold text-slate-900">${{ row.bekmans_weekly|floatformat:2 }}/wk</div>
+            <div class="text-[10px] text-slate-400">${{ row.bekmans_annual|floatformat:"0g" }}/yr</div>
+        {% else %}
+            <span class="text-slate-400">$0.00</span>
+            {% if row.parsed_bekmans_note.ignored_snippets %}
+                <div class="font-sans text-[10px] text-amber-600" title="{{ row.parsed_bekmans_note.ignored_snippets|join:' | ' }}">Note ignored</div>
+            {% endif %}
+        {% endif %}
+    </td>
+
+    <!-- Compact Reasons, Notes & Flags -->
+    <td class="px-2.5 py-1.5 align-top max-w-[260px]">
+        <div class="flex flex-wrap items-center gap-1">
             {% if row.surcharge_exempt %}
                 <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold"
-                      {% if row.surcharge_exempt_note %}title="{{ row.surcharge_exempt_note }}"{% endif %}>
+                      {% if row.surcharge_exempt_note %}title="Admin Exempt: {{ row.surcharge_exempt_note }}"{% endif %}>
                     Admin Exempt
                 </span>
             {% endif %}
@@ -74,9 +122,18 @@
                     No Reason
                 </span>
             {% endif %}
+            {% for sr in row.active_reasons %}
+                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium {% if sr.scope == 'DRIVER' %}bg-indigo-50 text-indigo-800 border-indigo-200{% else %}bg-slate-100 text-slate-700 border-slate-200{% endif %}"
+                      title="{{ sr.target_label }}: {{ sr.reason_label }}{% if sr.reason_note %} — {{ sr.reason_note }}{% endif %}">
+                    <span class="font-semibold">{{ sr.reason_label }}</span>
+                    {% if sr.scope == 'DRIVER' and sr.driver_name %}
+                        <span class="text-[9px] opacity-75">({{ sr.driver_name|truncatechars:14 }})</span>
+                    {% endif %}
+                </span>
+            {% endfor %}
             {% if row.under_charged %}
                 <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">
-                    Under-Charged (-${{ row.under_charged_gap|floatformat:"0g" }}/yr)
+                    Under -${{ row.under_charged_gap|floatformat:"0g" }}/yr
                 </span>
             {% endif %}
             {% if row.should_not_be_surcharged %}
@@ -86,7 +143,7 @@
             {% endif %}
             {% if row.has_not_approved_driver %}
                 <a href="{% url 'insurance:ops_dashboard' %}?tab=not_approved&filter=still_active"
-                   class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">Not Approved Driver</a>
+                   class="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">Not Approved</a>
             {% endif %}
             {% if row.has_open_ddc %}
                 <a href="{% url 'insurance:ops_dashboard' %}?tab=ddc&q={{ row.medallion_no|urlencode }}"
@@ -94,233 +151,29 @@
             {% endif %}
             {% if row.has_watch_list_new_accidents %}
                 <a href="{% url 'insurance:ops_dashboard' %}?tab=watch_list&filter=new_accidents"
-                   class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold">Watch List: New Acc</a>
+                   class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold">Watch List</a>
             {% endif %}
         </div>
-        {% if row.surcharge_exempt and row.surcharge_exempt_note %}
-            <div class="text-[11px] text-emerald-800">Exemption: {{ row.surcharge_exempt_note }}</div>
+        {% if row.staff_notes %}
+            <div class="mt-0.5 text-[11px] text-slate-500 truncate" title="{{ row.staff_notes }}">
+                Note: {{ row.staff_notes }}
+            </div>
+        {% elif row.surcharge_exempt and row.surcharge_exempt_note %}
+            <div class="mt-0.5 text-[11px] text-emerald-800 truncate" title="{{ row.surcharge_exempt_note }}">
+                Exempt: {{ row.surcharge_exempt_note }}
+            </div>
         {% endif %}
     </td>
 
-    <!-- Surcharge Reasons, Staff Notes & Admin Exemption -->
-    <td class="px-4 py-2.5 align-top text-xs min-w-[290px] space-y-2">
-        <!-- Scoped Surcharge Reasons (Specific Driver or Medallion-Level) -->
-        <div class="space-y-1.5">
-            {% if row.active_reasons %}
-                <div class="space-y-1">
-                    {% for sr in row.active_reasons %}
-                        <div class="rounded border {% if sr.scope == 'DRIVER' %}border-indigo-200 bg-indigo-50/60{% else %}border-slate-200 bg-slate-50{% endif %} px-2 py-1">
-                            <div class="flex items-start justify-between gap-1.5">
-                                <div class="min-w-0">
-                                    <span class="inline-block px-1 py-0.2 rounded text-[9px] font-bold uppercase tracking-wide {% if sr.scope == 'DRIVER' %}bg-indigo-100 text-indigo-800{% else %}bg-slate-200 text-slate-700{% endif %}">
-                                        {{ sr.target_label }}
-                                    </span>
-                                    <span class="font-semibold text-slate-900 ml-1">{{ sr.reason_label }}</span>
-                                    {% if sr.reason_note %}
-                                        <div class="text-[11px] text-slate-600 mt-0.5">{{ sr.reason_note }}</div>
-                                    {% endif %}
-                                </div>
-                                {% if can_edit %}
-                                    <form method="post"
-                                          action="{% url 'insurance:surcharge_reason_remove' sr.pk %}"
-                                          hx-post="{% url 'insurance:surcharge_reason_remove' sr.pk %}"
-                                          hx-target="#surcharge-row-{{ row.medallion_no }}"
-                                          hx-swap="outerHTML"
-                                          class="shrink-0">
-                                        {% csrf_token %}
-                                        <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                                        <input type="hidden" name="next_q" value="{{ query }}">
-                                        <button type="submit"
-                                                title="Remove reason"
-                                                class="px-1.5 py-0.5 rounded text-[10px] font-bold text-slate-400 hover:text-red-700 hover:bg-red-50">
-                                            &times;
-                                        </button>
-                                    </form>
-                                {% endif %}
-                            </div>
-                            {% if can_edit %}
-                                <details class="mt-1">
-                                    <summary class="cursor-pointer text-[10px] font-semibold text-slate-500 hover:text-slate-800">
-                                        Edit reason
-                                    </summary>
-                                    <form method="post"
-                                          action="{% url 'insurance:surcharge_reason_update' sr.pk %}"
-                                          hx-post="{% url 'insurance:surcharge_reason_update' sr.pk %}"
-                                          hx-target="#surcharge-row-{{ row.medallion_no }}"
-                                          hx-swap="outerHTML"
-                                          class="mt-1.5 space-y-1.5 pt-1.5 border-t border-slate-200/70">
-                                        {% csrf_token %}
-                                        <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                                        <input type="hidden" name="next_q" value="{{ query }}">
-                                        <select name="target"
-                                                class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                                            <option value="MEDALLION" {% if sr.scope == 'MEDALLION' %}selected{% endif %}>Medallion-Level</option>
-                                            {% for d in row.drivers %}
-                                                {% if d.hack %}
-                                                    <option value="DRIVER:{{ d.hack }}" {% if sr.scope == 'DRIVER' and sr.driver_hack == d.hack %}selected{% endif %}>
-                                                        Driver: {{ d.name|default:d.hack }} ({{ d.hack }}){% if d.role %} &middot; {{ d.role }}{% endif %}
-                                                    </option>
-                                                {% endif %}
-                                            {% endfor %}
-                                        </select>
-                                        <select name="reason_label"
-                                                class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                                            {% for opt in board.reason_options %}
-                                                <option value="{{ opt }}" {% if sr.reason_label == opt %}selected{% endif %}>{{ opt }}</option>
-                                            {% endfor %}
-                                            {% if sr.reason_label and sr.reason_label not in board.reason_options %}
-                                                <option value="{{ sr.reason_label }}" selected>{{ sr.reason_label }}</option>
-                                            {% endif %}
-                                        </select>
-                                        <input type="text"
-                                               name="reason_note"
-                                               value="{{ sr.reason_note }}"
-                                               maxlength="255"
-                                               placeholder="Optional detail..."
-                                               class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                                        <button type="submit"
-                                                class="px-2.5 py-1 rounded bg-slate-900 text-white text-[10px] font-semibold hover:bg-slate-800">
-                                            Update Reason
-                                        </button>
-                                    </form>
-                                </details>
-                            {% endif %}
-                        </div>
-                    {% endfor %}
-                </div>
-            {% endif %}
-
-            {% if can_edit %}
-                <details class="text-[11px]">
-                    <summary class="cursor-pointer font-semibold text-indigo-700 hover:text-indigo-900">
-                        + Add Reason
-                    </summary>
-                    <form method="post"
-                          action="{% url 'insurance:surcharge_reason_create' row.medallion_no %}"
-                          hx-post="{% url 'insurance:surcharge_reason_create' row.medallion_no %}"
-                          hx-target="#surcharge-row-{{ row.medallion_no }}"
-                          hx-swap="outerHTML"
-                          class="mt-1.5 p-2 rounded border border-indigo-200 bg-indigo-50/40 space-y-1.5">
-                        {% csrf_token %}
-                        <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                        <input type="hidden" name="next_q" value="{{ query }}">
-                        <select name="target"
-                                class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                            <option value="MEDALLION">Medallion-Level</option>
-                            {% for d in row.drivers %}
-                                {% if d.hack %}
-                                    <option value="DRIVER:{{ d.hack }}">
-                                        Driver: {{ d.name|default:d.hack }} ({{ d.hack }}){% if d.role %} &middot; {{ d.role }}{% endif %}
-                                    </option>
-                                {% endif %}
-                            {% endfor %}
-                        </select>
-                        <select name="reason_label"
-                                class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                            {% for opt in board.reason_options %}
-                                <option value="{{ opt }}">{{ opt }}</option>
-                            {% endfor %}
-                        </select>
-                        <input type="text"
-                               name="custom_reason"
-                               maxlength="120"
-                               placeholder="Custom reason (if Other)..."
-                               class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                        <input type="text"
-                               name="reason_note"
-                               maxlength="255"
-                               placeholder="Optional detail note..."
-                               class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
-                        <button type="submit"
-                                class="px-2.5 py-1 rounded bg-indigo-700 text-white text-[10px] font-semibold hover:bg-indigo-800">
-                            Save Reason
-                        </button>
-                    </form>
-                </details>
-            {% endif %}
-            {% if saved_reason %}
-                <div class="text-[10px] font-semibold text-emerald-700">Reason saved</div>
-            {% endif %}
-        </div>
-
-        <!-- Staff Notes (Preserved) -->
-        {% if can_edit %}
-            <div class="pt-1.5 border-t border-slate-100">
-                <form method="post"
-                      action="{% url 'insurance:medallion_staff_notes_save' row.medallion_no %}"
-                      hx-post="{% url 'insurance:medallion_staff_notes_save' row.medallion_no %}"
-                      hx-target="#surcharge-row-{{ row.medallion_no }}"
-                      hx-swap="outerHTML"
-                      class="flex items-start gap-1.5">
-                    {% csrf_token %}
-                    <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                    <input type="hidden" name="next_q" value="{{ query }}">
-                    <textarea name="staff_notes"
-                              rows="1"
-                              placeholder="Add note..."
-                              class="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900">{{ row.staff_notes }}</textarea>
-                    <button type="submit"
-                            class="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 whitespace-nowrap">
-                        Save
-                    </button>
-                </form>
-                {% if saved_note %}
-                    <div class="text-[10px] font-semibold text-emerald-700 mt-0.5">Saved</div>
-                {% endif %}
-            </div>
-
-            {% if is_ops_admin %}
-                <div class="pt-1.5 border-t border-slate-100">
-                    {% if row.surcharge_exempt %}
-                        <form method="post"
-                              action="{% url 'insurance:medallion_admin_exemption_toggle' row.medallion_no %}"
-                              hx-post="{% url 'insurance:medallion_admin_exemption_toggle' row.medallion_no %}"
-                              hx-target="#surcharge-row-{{ row.medallion_no }}"
-                              hx-swap="outerHTML"
-                              class="flex items-center justify-between gap-1.5">
-                            {% csrf_token %}
-                            <input type="hidden" name="action" value="revoke">
-                            <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                            <input type="hidden" name="next_q" value="{{ query }}">
-                            <span class="text-[10px] font-semibold text-emerald-800 truncate">
-                                Admin Exempt{% if row.surcharge_exempt_note %}: {{ row.surcharge_exempt_note }}{% endif %}
-                            </span>
-                            <button type="submit"
-                                    class="px-2 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap">
-                                Remove Exempt
-                            </button>
-                        </form>
-                    {% else %}
-                        <details class="text-[11px]">
-                            <summary class="cursor-pointer font-semibold text-slate-600 hover:text-slate-900">
-                                + Admin Exemption
-                            </summary>
-                            <form method="post"
-                                  action="{% url 'insurance:medallion_admin_exemption_toggle' row.medallion_no %}"
-                                  hx-post="{% url 'insurance:medallion_admin_exemption_toggle' row.medallion_no %}"
-                                  hx-target="#surcharge-row-{{ row.medallion_no }}"
-                                  hx-swap="outerHTML"
-                                  class="mt-1.5 flex items-center gap-1.5">
-                                {% csrf_token %}
-                                <input type="hidden" name="action" value="grant">
-                                <input type="hidden" name="next_filter" value="{{ board.filter_mode }}">
-                                <input type="hidden" name="next_q" value="{{ query }}">
-                                <input type="text"
-                                       name="surcharge_exempt_note"
-                                       maxlength="255"
-                                       placeholder="Exemption note (optional)..."
-                                       class="flex-1 rounded border border-emerald-300 bg-white px-2 py-1 text-[11px] text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-600">
-                                <button type="submit"
-                                        class="px-2 py-1 rounded bg-emerald-700 text-white text-[10px] font-semibold hover:bg-emerald-800 whitespace-nowrap">
-                                    Mark Exempt
-                                </button>
-                            </form>
-                        </details>
-                    {% endif %}
-                </div>
-            {% endif %}
-        {% else %}
-            <div class="text-slate-700 whitespace-pre-line">{{ row.staff_notes|default:"—" }}</div>
-        {% endif %}
+    <!-- Action: Open Slide-Over Drawer -->
+    <td class="px-2.5 py-1.5 align-top text-right whitespace-nowrap">
+        <button type="button"
+                hx-get="{% url 'insurance:surcharge_drawer' row.medallion_no %}?filter={{ board.filter_mode }}&lease_type={{ lease_type_filter|urlencode }}&q={{ query|urlencode }}"
+                hx-target="#surcharge-drawer-body"
+                hx-swap="innerHTML"
+                onclick="window.openSurchargeDrawer()"
+                class="px-2 py-1 rounded-md text-[11px] font-semibold transition {% if row.surcharged_no_reason and can_edit %}bg-indigo-600 text-white hover:bg-indigo-700{% else %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-100{% endif %}">
+            {% if row.surcharged_no_reason and can_edit %}+ Reason{% elif can_edit %}Manage{% else %}View{% endif %}
+        </button>
     </td>
 </tr>

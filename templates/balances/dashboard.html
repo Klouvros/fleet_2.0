@@ -9,7 +9,11 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
             <h1 class="text-lg font-bold text-slate-900">Driver Balances</h1>
-            {% if selected_sheet %}
+            {% if active_tab == "at_risk" %}
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-300">
+                    Day {{ at_risk.days_elapsed }} of 7 ({{ at_risk.weekday_label }}) &middot; Target Pace {{ at_risk.week_pct_elapsed }}%
+                </span>
+            {% elif selected_sheet %}
                 <span class="text-xs text-slate-500">
                     Pulled {{ selected_sheet.pulled_at|date:"M j, g:i A T" }}
                 </span>
@@ -17,66 +21,105 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
-            {% if sheets %}
-                <form method="get" action="{% url 'balances:dashboard' %}" class="flex items-center gap-1">
-                    {% if min_owed_str %}
-                        <input type="hidden" name="min_owed" value="{{ min_owed_str }}">
-                    {% endif %}
-                    <select name="week"
-                            id="id_week_select"
-                            onchange="this.form.submit()"
-                            aria-label="Week"
-                            class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900">
-                        {% for s in sheets %}
-                            <option value="{{ s.week_date|date:'Y-m-d' }}" {% if selected_sheet and s.pk == selected_sheet.pk %}selected{% endif %}>
-                                {{ s.title }} ({{ s.week_date|date:"Y-m-d" }})
-                            </option>
-                        {% endfor %}
-                    </select>
-                </form>
-            {% endif %}
-
-            {% if current_week_exists %}
-                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
-                    <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
-                    Current Week Active
-                </span>
-            {% elif can_write %}
-                <form method="post" action="{% url 'balances:start_week' %}">
-                    {% csrf_token %}
-                    <button type="submit"
-                            class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
-                        + Start New Weekly Sheet
-                    </button>
-                </form>
-            {% endif %}
-
-            {% if selected_sheet %}
-                <a href="{% url 'balances:print' %}?{{ export_query_string }}"
-                   target="_blank"
-                   class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
-                    Print List
-                </a>
-                <a href="{% url 'balances:export' %}?{{ export_query_string }}"
+            {% if active_tab == "at_risk" %}
+                {% if can_access_sms and sms_handoff_url %}
+                    <a href="{{ sms_handoff_url }}"
+                       class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
+                        Open in SMS Composer
+                    </a>
+                {% endif %}
+                <a href="{% url 'balances:at_risk_export' %}{% if at_risk_export_qs %}?{{ at_risk_export_qs }}{% endif %}"
                    class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
                     Download CSV
                 </a>
                 {% if is_admin %}
-                    <form method="post"
-                          action="{% url 'balances:delete_sheet' selected_sheet.pk %}"
-                          onsubmit="return confirm('Permanently delete {{ selected_sheet.title|escapejs }} and all its entries?');">
+                    <button type="button"
+                            onclick="document.getElementById('at-risk-settings-panel').classList.toggle('hidden')"
+                            class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
+                        Risk Settings
+                    </button>
+                {% endif %}
+            {% else %}
+                {% if sheets %}
+                    <form method="get" action="{% url 'balances:dashboard' %}" class="flex items-center gap-1">
+                        {% if min_owed_str %}
+                            <input type="hidden" name="min_owed" value="{{ min_owed_str }}">
+                        {% endif %}
+                        <select name="week"
+                                id="id_week_select"
+                                onchange="this.form.submit()"
+                                aria-label="Week"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900">
+                            {% for s in sheets %}
+                                <option value="{{ s.week_date|date:'Y-m-d' }}" {% if selected_sheet and s.pk == selected_sheet.pk %}selected{% endif %}>
+                                    {{ s.title }} ({{ s.week_date|date:"Y-m-d" }})
+                                </option>
+                            {% endfor %}
+                        </select>
+                    </form>
+                {% endif %}
+
+                {% if current_week_exists %}
+                    <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                        Current Week Active
+                    </span>
+                {% elif can_write %}
+                    <form method="post" action="{% url 'balances:start_week' %}">
                         {% csrf_token %}
                         <button type="submit"
-                                class="px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-600 hover:text-white text-xs font-semibold text-red-700 transition">
-                            Delete Sheet
+                                class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition whitespace-nowrap">
+                            + Start New Weekly Sheet
                         </button>
                     </form>
+                {% endif %}
+
+                {% if selected_sheet %}
+                    <a href="{% url 'balances:print' %}?{{ export_query_string }}"
+                       target="_blank"
+                       class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
+                        Print List
+                    </a>
+                    <a href="{% url 'balances:export' %}?{{ export_query_string }}"
+                       class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition whitespace-nowrap">
+                        Download CSV
+                    </a>
+                    {% if is_admin %}
+                        <form method="post"
+                              action="{% url 'balances:delete_sheet' selected_sheet.pk %}"
+                              onsubmit="return confirm('Permanently delete {{ selected_sheet.title|escapejs }} and all its entries?');">
+                            {% csrf_token %}
+                            <button type="submit"
+                                    class="px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-600 hover:text-white text-xs font-semibold text-red-700 transition">
+                                Delete Sheet
+                            </button>
+                        </form>
+                    {% endif %}
                 {% endif %}
             {% endif %}
         </div>
     </div>
 
-    {% if not selected_sheet %}
+    <!-- Module Tabs -->
+    <div class="border-b border-slate-200 flex items-center gap-1">
+        <a href="{% url 'balances:dashboard' %}"
+           class="px-3.5 py-2 text-xs font-semibold border-b-2 transition whitespace-nowrap {% if active_tab != 'at_risk' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Weekly Collections
+        </a>
+        <a href="{% url 'balances:dashboard' %}?tab=at_risk"
+           class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border-b-2 transition whitespace-nowrap {% if active_tab == 'at_risk' %}border-red-600 text-red-700{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            <span>At-Risk Next Week</span>
+            {% if active_tab == "at_risk" and at_risk_kpis.flagged_count > 0 %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-700 border border-red-200">
+                    {{ at_risk_kpis.flagged_count }}
+                </span>
+            {% endif %}
+        </a>
+    </div>
+
+    {% if active_tab == "at_risk" %}
+        {% include "balances/_at_risk_tab.html" %}
+    {% elif not selected_sheet %}
         <section class="w-full bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
             <h2 class="text-base font-semibold text-slate-900">No Weekly Balance Sheets Yet</h2>
             <p class="text-xs text-slate-600 mt-1">

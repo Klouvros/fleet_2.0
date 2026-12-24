@@ -48,51 +48,64 @@
         <!-- Compact Clickable Surcharge Scorecards -->
         {% include "insurance/_surcharge_kpis.html" with oob=False %}
 
-        <!-- Search & Export Bar -->
+        <!-- Search, Lease Type Filter & Export Bar -->
         <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div class="text-xs font-semibold text-slate-600">
-                    {% if board.filter_mode == 'active' %}Bekman's Surcharged{% elif board.filter_mode == 'no_reason' %}Surcharged — No Reason{% elif board.filter_mode == 'under_charged' %}Under-Charged{% elif board.filter_mode == 'should_not' %}Should Not Be Surcharged{% elif board.filter_mode == 'admin_exempt' %}Admin Exempt{% else %}All Medallions{% endif %}
+            <div class="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 {% if board.filter_mode == 'no_reason' %}bg-rose-50/40{% endif %}">
+                <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span class="font-semibold text-slate-800">
+                        {% if board.filter_mode == 'active' %}Bekman's Surcharged{% elif board.filter_mode == 'no_reason' %}Surcharged — No Reason{% elif board.filter_mode == 'under_charged' %}Under-Charged{% elif board.filter_mode == 'should_not' %}Should Not Be Surcharged{% elif board.filter_mode == 'admin_exempt' %}Admin Exempt{% else %}All Medallions{% endif %}
+                    </span>
                     <span class="text-slate-400 font-normal">({{ surcharges_pg.total_count }})</span>
-                    <span class="text-[11px] font-normal text-slate-400 ml-1.5">&middot; Surcharges read from Bekman's Primary driver notes</span>
+                    <span class="text-[11px] font-normal text-slate-400">&middot; Surcharges parsed from Bekman's Primary driver <span class="font-mono">pos_note</span></span>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-1.5">
-                    <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex items-center gap-1.5">
+                    <form method="get" action="{% url 'insurance:ops_dashboard' %}" class="flex flex-wrap items-center gap-1.5">
                         <input type="hidden" name="tab" value="surcharges">
                         <input type="hidden" name="filter" value="{{ board.filter_mode }}">
-                        <input type="search" name="q" value="{{ query }}" placeholder="Search med, policy #, driver, hack, notes..."
-                               class="w-60 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <select name="lease_type" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs">
+                            <option value="">All Lease Types</option>
+                            <option value="DOV" {% if lease_type_filter == 'DOV' %}selected{% endif %}>DOV</option>
+                            <option value="WKLY" {% if lease_type_filter == 'WKLY' %}selected{% endif %}>WKLY</option>
+                            <option value="MANAGER" {% if lease_type_filter == 'MANAGER' %}selected{% endif %}>MANAGER</option>
+                            <option value="MOD" {% if lease_type_filter == 'MOD' %}selected{% endif %}>MOD</option>
+                        </select>
+                        <input type="search" name="q" value="{{ query }}" placeholder="Search med, policy, insured, driver, notes..."
+                               class="w-56 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
                         <button type="submit" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                             Search
                         </button>
                     </form>
-                    <a href="{% url 'insurance:export_surcharges' %}?filter={{ board.filter_mode }}&q={{ query|urlencode }}"
+                    <a href="{% url 'insurance:export_surcharges' %}?filter={{ board.filter_mode }}&lease_type={{ lease_type_filter|urlencode }}&q={{ query|urlencode }}"
                        class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">
                         Download CSV
                     </a>
                 </div>
             </div>
 
-            <!-- Medallion-First Table -->
+            <!-- Compact Flagged-Analysis Style Medallion Table -->
             <div class="overflow-x-auto">
-                <table class="w-full divide-y divide-slate-200 text-sm">
-                    <thead class="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <table class="w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
-                            {% sort_th "Medallion / Lease" "medallion" th_class="px-4 py-2.5" %}
-                            <th class="px-4 py-2.5">Current Drivers (Bekman's)</th>
-                            {% sort_th "Carrier Surcharge" "carrier" align="right" th_class="px-4 py-2.5 text-right" %}
-                            {% sort_th "Bekman's Primary Surcharge" "bekmans" th_class="px-4 py-2.5" %}
-                            <th class="px-4 py-2.5">Exceptions &amp; Signals</th>
-                            <th class="px-4 py-2.5">Surcharge Reasons, Notes &amp; Exemption</th>
+                            {% sort_th "Policy / Medallion" "medallion" th_class="px-2.5 py-2 whitespace-nowrap" %}
+                            {% sort_th "Insured" "insured" th_class="px-2.5 py-2 whitespace-nowrap" %}
+                            {% sort_th "Lease / Longevity" "hire_date" th_class="px-2.5 py-2 whitespace-nowrap" %}
+                            <th class="px-2.5 py-2 whitespace-nowrap">Current Drivers (Bekman's)</th>
+                            {% sort_th "Annual Prem" "annual" align="right" th_class="px-2.5 py-2 text-right whitespace-nowrap" %}
+                            {% sort_th "Regular Base" "regular" align="right" th_class="px-2.5 py-2 text-right whitespace-nowrap" %}
+                            {% sort_th "Carrier Surcharge" "carrier" align="right" th_class="px-2.5 py-2 text-right whitespace-nowrap" %}
+                            {% sort_th "Bekman's / Wk" "bekmans" align="right" th_class="px-2.5 py-2 text-right whitespace-nowrap" %}
+                            <th class="px-2.5 py-2">Reasons, Notes &amp; Flags</th>
+                            <th class="px-2.5 py-2 text-right whitespace-nowrap">Action</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">
                         {% for row in surcharges_pg.items %}
-                            {% include "insurance/_surcharge_row.html" %}
+                            {% include "insurance/_surcharge_row.html" with oob=False %}
                         {% empty %}
                             <tr>
-                                <td colspan="6" class="px-5 py-10 text-center text-sm text-slate-500">
+                                <td colspan="10" class="px-5 py-10 text-center text-sm text-slate-500">
                                     No medallions match this filter.
                                 </td>
                             </tr>
@@ -102,6 +115,50 @@
             </div>
             {% include "includes/_pagination_bar.html" with pg=surcharges_pg label="medallions" %}
         </section>
+
+        <!-- Slide-Over Medallion Management Drawer -->
+        <div id="surcharge-drawer-root" class="fixed inset-0 z-50 hidden" aria-hidden="true">
+            <div id="surcharge-drawer-backdrop"
+                 onclick="window.closeSurchargeDrawer()"
+                 class="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] transition-opacity"></div>
+            <div class="fixed inset-y-0 right-0 flex max-w-full pl-8">
+                <aside id="surcharge-drawer-panel"
+                       class="relative w-screen max-w-lg bg-white shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden">
+                    <div id="surcharge-drawer-body" class="flex-1 overflow-y-auto p-5">
+                        <div class="py-12 text-center text-xs text-slate-400">Loading medallion details&hellip;</div>
+                    </div>
+                </aside>
+            </div>
+        </div>
+
+        <script>
+            (function () {
+                const root = document.getElementById("surcharge-drawer-root");
+                const body = document.getElementById("surcharge-drawer-body");
+                window.openSurchargeDrawer = function () {
+                    if (!root) return;
+                    root.classList.remove("hidden");
+                    root.setAttribute("aria-hidden", "false");
+                    document.body.classList.add("overflow-hidden");
+                };
+                window.closeSurchargeDrawer = function () {
+                    if (!root) return;
+                    root.classList.add("hidden");
+                    root.setAttribute("aria-hidden", "true");
+                    document.body.classList.remove("overflow-hidden");
+                };
+                document.addEventListener("keydown", function (ev) {
+                    if (ev.key === "Escape" && root && !root.classList.contains("hidden")) {
+                        window.closeSurchargeDrawer();
+                    }
+                });
+                if (body) {
+                    body.addEventListener("htmx:beforeRequest", function () {
+                        window.openSurchargeDrawer();
+                    });
+                }
+            })();
+        </script>
     {% endif %}
 </div>
 {% endblock %}

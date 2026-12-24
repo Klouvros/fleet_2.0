@@ -21,13 +21,30 @@ def user_can_write_balances(user) -> bool:
     return can_edit_module(user, "balances")
 
 
+def user_can_send_balance_sms(user) -> bool:
+    """Return True if user has EDIT access on BOTH balances and sms modules."""
+    return bool(can_edit_module(user, "balances") and can_edit_module(user, "sms"))
+
+
 def balances_write_required(view_func):
     """Enforce balances module EDIT access (NONE or READ_ONLY -> 403)."""
     return require_module_access("balances", require_edit=True)(view_func)
 
 
+def balances_sms_required(view_func):
+    """Enforce EDIT access on BOTH balances and sms modules (strictest RBAC)."""
+
+    @require_module_access("balances", require_edit=True)
+    @require_module_access("sms", require_edit=True)
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        return view_func(request, *args, **kwargs)
+
+    return _wrapped
+
+
 def balances_admin_required(view_func):
-    """Enforce Admin-only + EDIT access on destructive Driver Balances actions (sheet delete)."""
+    """Enforce Admin-only + EDIT access on destructive/config Driver Balances actions."""
 
     @require_module_access("balances", require_edit=True)
     @wraps(view_func)

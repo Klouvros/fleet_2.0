@@ -1,5 +1,32 @@
 {% load fleet_tables %}
 <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <!-- Fleet Surcharge Collected vs. Carrier Surcharged Ribbon -->
+    <div class="px-3.5 py-2 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+                <span class="text-slate-500">Collected from Drivers:</span>
+                <span class="font-mono font-bold text-indigo-900">${{ liab.total_driver_surcharge_annual|floatformat:"2g" }}/yr</span>
+                <span class="font-mono text-[11px] text-slate-500">(${{ liab.total_driver_surcharge_weekly|floatformat:"2g" }}/wk)</span>
+            </span>
+            <span class="text-slate-300">|</span>
+            <span>
+                <span class="text-slate-500">Carrier Surcharging Us:</span>
+                <span class="font-mono font-bold text-amber-900">${{ liab.total_carrier_surcharge_annual|floatformat:"2g" }}/yr</span>
+                <span class="font-mono text-[11px] text-slate-500">(${{ liab.total_carrier_surcharge_weekly|floatformat:"2g" }}/wk)</span>
+            </span>
+            <span class="text-slate-300">|</span>
+            <span>
+                <span class="text-slate-500">Net Fleet:</span>
+                <span class="font-mono font-bold {% if liab.net_surcharge_recovery_annual >= 0 %}text-emerald-700{% else %}text-rose-700{% endif %}">
+                    {% if liab.net_surcharge_recovery_annual > 0 %}+{% endif %}${{ liab.net_surcharge_recovery_annual|floatformat:"2g" }}/yr
+                </span>
+                <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold font-mono {% if liab.net_surcharge_recovery_annual >= 0 %}bg-emerald-100 text-emerald-800{% else %}bg-rose-100 text-rose-800{% endif %}">
+                    {{ liab.surcharge_recovery_pct|floatformat:1 }}%
+                </span>
+            </span>
+        </div>
+    </div>
+
     <div class="px-3.5 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
             <a href="{% url 'insurance:finance_dashboard' %}?tab=liability"

@@ -1,0 +1,9 @@
+{% include "insurance/_surcharge_drawer.html" %}
+{% if has_table_row %}
+<table class="hidden" aria-hidden="true">
+    <tbody>
+        {% include "insurance/_surcharge_row.html" with oob=True %}
+    </tbody>
+</table>
+{% endif %}
+{% include "insurance/_surcharge_kpis.html" with oob=True %}

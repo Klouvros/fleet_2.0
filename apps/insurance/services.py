@@ -210,30 +210,76 @@ def reconcile_departed_driver_surcharge_reasons(*, actor=None) -> dict:
 
 
 # ============================================================================
-# 1. Bekman's Lease-Note Surcharge Parser
+# 1. Bekman's Primary Driver Note (`pos_note`) Surcharge Parser
 # ============================================================================
 
-# Ordered regex patterns capturing dollar amounts tied to real fleet surcharge phrasings
-# (including common typos like SURCAHRGE / SURCHAGE).
-_SURCHARGE_PATTERNS = (
-    # e.g. "INCLUDES $35 MANAGER INSURANCE SURCHARGE", "$50 PROBATION SURCAHRGE", "$50 INSURANCE SURCHARGE"
-    re.compile(
-        r"(?:INCLUDES\s+)?(?P<amt>\$\s*\d+(?:\.\d{1,2})?)\s*(?:/\s*WK|WK|WEEKLY)?\s*"
-        r"(?:[A-Z0-9+/&-]+\s+){0,4}?(?:SURC[AH]{1,3}R?G\w*|EXTRA\s+INS\w*|INSURANCE\s+SUR\w*)",
-        re.IGNORECASE,
-    ),
-    # e.g. "INCLUDES $30 INSURANCE FOR PROBATION", "INCLUDES $35 MANAGER INSURANCE"
-    re.compile(
-        r"INCLUDES\s+(?P<amt>\$\s*\d+(?:\.\d{1,2})?)\s*(?:[A-Z0-9+/&-]+\s+){0,3}?(?:INSURANCE|PROBATION|MANAGER|SURC\w*)",
-        re.IGNORECASE,
-    ),
-    # e.g. "EXTRA INSURANCE FOR INEXP $50", "SURCHARGE FOR ACCIDENT $40", "2 OR 3 DRIVER $50", "PKD $50"
-    re.compile(
-        r"(?:EXTRA\s+INSURANCE|INSURANCE\s+SUR\w*|SURC[AH]{1,3}R?G\w*|2\s*OR\s*3\s*DRIV\w*|2\+\s*DRIV\w*|MULTI[- ]?DRIV\w*|PKD|BKD)"
-        r"[^$\n;,.]{0,45}?(?P<amt>\$\s*\d+(?:\.\d{1,2})?)",
-        re.IGNORECASE,
-    ),
+# Realistic ceiling for any single weekly insurance surcharge line item.
+# Blocks full weekly lease rates ($550-$1,000+, e.g. "2 OR 3 DRIVERS $906")
+# and security deposits ($500-$1,500) from being miscounted as surcharges.
+MAX_WEEKLY_SURCHARGE_AMOUNT = Decimal("300.00")
+_MAX_KEYWORD_GAP_CHARS = 32
+
+# Split notes into independent clauses without breaking decimal amounts ($35.50)
+# or common abbreviations ("INS.", "SUR.", "WK.", "DEP.", "MGR.", "DR.").
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\r?\n|\||;|,|(?<!\bINS)(?<!\bSUR)(?<!\bSURCH)(?<!\bDR)(?<!\bWK)(?<!\bMO)(?<!\bYR)(?<!\bINC)(?<!\bINCL)(?<!\bDEP)(?<!\bMGR)(?<!\bNO)\.(?=\s+|$))",
+    re.IGNORECASE,
 )
+
+_DOLLAR_AMOUNT_RE = re.compile(r"\$\s*(?P<num>\d{1,5}(?:,\d{3})*(?:\.\d{1,2})?)")
+
+# Built-in surcharge keyword tokens (including common typos like SURCAHRGE / SURCHAGE).
+_BUILTIN_KEYWORD_PATTERNS = (
+    ("SURCHARGE", re.compile(r"(?<!\w)SURC[AH]{1,3}R?G\w*", re.IGNORECASE)),
+    ("EXTRA INS", re.compile(r"(?<!\w)EXTRA\s+INS(?:URANCE|\.)?\w*", re.IGNORECASE)),
+    ("INSURANCE SUR", re.compile(r"(?<!\w)INS(?:URANCE|\.)?\s+SUR\w*", re.IGNORECASE)),
+    ("2 OR 3 DRIV", re.compile(r"(?<!\w)2\s*OR\s*3\s*DRIV\w*", re.IGNORECASE)),
+    ("2+ DRIV", re.compile(r"(?<!\w)2\+\s*DRIV\w*", re.IGNORECASE)),
+    ("MULTI-DRIV", re.compile(r"(?<!\w)MULTI[- ]?DRIV\w*", re.IGNORECASE)),
+    ("PKD", re.compile(r"(?<!\w)PKD(?!\w)", re.IGNORECASE)),
+    ("BKD", re.compile(r"(?<!\w)BKD(?!\w)", re.IGNORECASE)),
+)
+
+# Narrow fallback for phrasing like "INCLUDES $30 INSURANCE FOR PROBATION" / "INCLUDES $35 MANAGER INSURANCE"
+_INCLUDES_INSURANCE_RE = re.compile(
+    r"\bINCL(?:UDES|\.)?\s+(?P<amt>\$\s*\d+(?:\.\d{1,2})?)\s*(?:/\s*WK|WK|WEEKLY)?\s*"
+    r"(?:[A-Z0-9+/&.-]+\s+){0,3}?INS(?:URANCE|\.)?(?!\s*(?:DEPOSIT|DEP\b|DEDUCTIBLE))",
+    re.IGNORECASE,
+)
+
+# Explicit negation / removal / superseded phrases right before an amount or keyword
+_AMT_NEGATION_BEFORE_RE = re.compile(
+    r"\b(?:NO|NOT|WITHOUT|REMOVED?|WAIVED?|STOP(?:PED)?|ENDED?|CANCEL(?:LED|ED)?|DROP(?:PED)?|"
+    r"NO\s+LONGER|WAS|OLD|FORMERLY|PREVIOUSLY|FROM)\s*[:=-]?\s*$",
+    re.IGNORECASE,
+)
+_KW_NEGATION_BEFORE_RE = re.compile(
+    r"\b(?:NO|NOT|WITHOUT|REMOVED?|WAIVED?|STOP(?:PED)?|ENDED?|CANCEL(?:LED|ED)?|DROP(?:PED)?|NO\s+LONGER)\s*[:=-]?\s*$",
+    re.IGNORECASE,
+)
+_KW_NEGATION_AFTER_RE = re.compile(
+    r"^\s*[-:/]?\s*(?:WAS\s+)?(?:REMOVED?|WAIVED?|STOP(?:PED)?|ENDED?|CANCEL(?:LED|ED)?|DROP(?:PED)?)\b",
+    re.IGNORECASE,
+)
+
+# Non-weekly units immediately following an amount (e.g. "$1560/YR", "$200/MO")
+_NON_WEEKLY_UNIT_AFTER_RE = re.compile(
+    r"^\s*(?:/\s*(?:YR|YEAR|YRS|MO|MON|MONTH|MOS)\b|ANNUAL(?:LY)?\b|YEARLY\b|MONTHLY\b|PER\s+(?:YEAR|YR|MONTH|MO)\b)",
+    re.IGNORECASE,
+)
+
+# Explicit non-surcharge labels immediately before or after an amount
+_NON_SURCHARGE_LABEL_BEFORE_RE = re.compile(
+    r"\b(?:WEEKLY\s+LEASE|DOV\s+LEASE|WKLY\s+LEASE|MOD\s+LEASE|MANAGER\s+LEASE|LEASE(?:\s+(?:IS|AT|RATE|OF))?|"
+    r"TOTAL(?:\s+(?:IS|LEASE|RATE|WEEKLY))?|NEW\s+RATE|BASE\s+RATE|DEPOSIT|DEP\.?|DEDUCTIBLE|"
+    r"BALANCE|BAL\.?|SAVINGS|EZ[- ]?PASS|TICKET|RENT|CHECKOUT)\s*[:=-]?\s*$",
+    re.IGNORECASE,
+)
+_NON_SURCHARGE_LABEL_AFTER_RE = re.compile(
+    r"^\s*(?:/\s*WK|WK|WEEKLY)?\s*(?:(?:DOV|WKLY|MOD|MANAGER)\s+)?(?:WEEKLY\s+LEASE|LEASE|TOTAL|DEPOSIT|DEP\.?|DEDUCTIBLE|BALANCE|SAVINGS|EZ[- ]?PASS|TICKET)\b(?!\s*SURC)",
+    re.IGNORECASE,
+)
+_CHAINED_PLUS_RE = re.compile(r"^\s*(?:/\s*WK|WK|WEEKLY)?\s*(?:\+|&|\bAND\b)\s*$", re.IGNORECASE)
 
 
 def _split_surcharge_keywords(raw_text: str | None) -> list[str]:
@@ -258,28 +304,20 @@ def get_configured_bekmans_surcharge_keywords() -> list[str]:
 
 def compile_bekmans_keyword_patterns(
     keywords: list[str] | None = None,
-) -> list[tuple[str, re.Pattern, re.Pattern]]:
+) -> list[tuple[str, re.Pattern]]:
     kw_list = (
         _split_surcharge_keywords(",".join(keywords))
         if keywords is not None
         else get_configured_bekmans_surcharge_keywords()
     )
-    compiled: list[tuple[str, re.Pattern, re.Pattern]] = []
+    compiled: list[tuple[str, re.Pattern]] = []
     for term in kw_list:
         parts = [re.escape(part) for part in term.split() if part]
         if not parts:
             continue
         kw_pat = r"\s+".join(parts)
-        p_amt_before = re.compile(
-            rf"(?P<amt>\$\s*\d+(?:\.\d{{1,2}})?)\s*(?:/\s*WK|WK|WEEKLY)?\s*"
-            rf"[^$\n;,.]{{0,45}}?{kw_pat}",
-            re.IGNORECASE,
-        )
-        p_amt_after = re.compile(
-            rf"{kw_pat}[^$\n;,.]{{0,45}}?(?P<amt>\$\s*\d+(?:\.\d{{1,2}})?)",
-            re.IGNORECASE,
-        )
-        compiled.append((term, p_amt_before, p_amt_after))
+        prefix = r"(?<!\w)" if term[0].isalnum() else ""
+        compiled.append((term, re.compile(rf"{prefix}{kw_pat}", re.IGNORECASE)))
     return compiled
 
 
@@ -287,13 +325,22 @@ def parse_bekmans_surcharge_note(
     note_text: str | None,
     *,
     keywords: list[str] | None = None,
-    _compiled_keywords: list[tuple[str, re.Pattern, re.Pattern]] | None = None,
+    _compiled_keywords: list[tuple[str, re.Pattern]] | None = None,
+    max_weekly_amount: Decimal = MAX_WEEKLY_SURCHARGE_AMOUNT,
 ) -> dict:
     """
-    Extract all weekly surcharge dollar amounts from Bekman's lease/driver notes
-    using both built-in surcharge regexes and Admin-editable `InsuranceSettings`
-    keywords (`re.escape`-safe). Deduplicates by exact `$amount` character position
-    so stacked surcharges sum cleanly without double-counting any single amount.
+    Extract weekly surcharge dollar amounts from Bekman's Primary driver `pos_note`
+    using clause-scoped matching with built-in patterns and Admin-editable keywords.
+
+    Guards against common false positives:
+    - Never crosses clause boundaries (`\\n`, `|`, `;`, `,`, sentence `. `).
+    - Rejects amounts above `max_weekly_amount` (default $300/wk) so full weekly
+      leases (e.g. "2 OR 3 DRIVERS $906") and deposits are never summed as surcharges.
+    - Skips negated/removed/superseded phrases ("NO SURCHARGE", "REMOVED $50", "WAS $35 NOW $50").
+    - Skips amounts labeled as non-surcharge items (LEASE, TOTAL, DEPOSIT, /YR, /MO).
+    - Binds each keyword occurrence to at most its closest adjacent `$amount` (unless
+      chained directly with `+` / `AND`), preventing a single keyword from grabbing
+      both a surcharge before it and an unrelated amount after it.
     """
     text = (note_text or "").strip()
     if not text or "$" not in text:
@@ -303,47 +350,200 @@ def parse_bekmans_surcharge_note(
             "amounts": [],
             "matched_snippets": [],
             "matched_keywords": [],
+            "ignored_snippets": [],
         }
-
-    found_by_pos: dict[int, tuple[Decimal, str]] = {}
-    matched_keywords: list[str] = []
-    seen_kw: set[str] = set()
-
-    def _record_match(match: re.Match) -> bool:
-        amt_start = match.start("amt")
-        raw_num = match.group("amt").replace("$", "").strip()
-        try:
-            val = _q2(Decimal(raw_num))
-        except (InvalidOperation, ValueError):
-            return False
-        if val <= ZERO or val > Decimal("2000.00"):
-            return False
-        if amt_start not in found_by_pos:
-            snippet = " ".join(match.group(0).split())[:100]
-            found_by_pos[amt_start] = (val, snippet)
-        return True
-
-    for pattern in _SURCHARGE_PATTERNS:
-        for match in pattern.finditer(text):
-            _record_match(match)
 
     compiled_kws = (
         _compiled_keywords
         if _compiled_keywords is not None
         else compile_bekmans_keyword_patterns(keywords)
     )
-    for term, p_before, p_after in compiled_kws:
-        for pat in (p_before, p_after):
-            for match in pat.finditer(text):
-                if _record_match(match):
-                    ku = term.upper()
+
+    matched_items: list[tuple[Decimal, str]] = []
+    matched_keywords: list[str] = []
+    seen_kw: set[str] = set()
+    ignored_snippets: list[str] = []
+
+    def _add_ignored(snippet: str, reason: str) -> None:
+        clean = " ".join(snippet.split())[:80]
+        entry = f"{clean} ({reason})"
+        if entry not in ignored_snippets:
+            ignored_snippets.append(entry)
+
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c and c.strip()]
+    for clause in clauses:
+        if "$" not in clause:
+            continue
+
+        # 1. Extract and validate all $amount tokens in this clause
+        raw_amts: list[dict] = []
+        for m in _DOLLAR_AMOUNT_RE.finditer(clause):
+            raw_num = m.group("num").replace(",", "").strip()
+            try:
+                val = _q2(Decimal(raw_num))
+            except (InvalidOperation, ValueError):
+                continue
+            if val <= ZERO:
+                continue
+            start, end = m.start(), m.end()
+            # Slice local context without crossing another '$' token
+            prev_dollar = clause.rfind("$", 0, start)
+            ctx_before = clause[(prev_dollar + 1 if prev_dollar >= 0 else 0) : start]
+            next_dollar = clause.find("$", end)
+            ctx_after = clause[end : (next_dollar if next_dollar >= 0 else len(clause))]
+
+            is_non_weekly = bool(_NON_WEEKLY_UNIT_AFTER_RE.search(ctx_after[:24]))
+            ignore_reason = ""
+            if is_non_weekly:
+                ignore_reason = "non-weekly period"
+            elif val > max_weekly_amount:
+                ignore_reason = f"above ${max_weekly_amount:,.0f}/wk cap"
+            elif _AMT_NEGATION_BEFORE_RE.search(ctx_before[-28:]):
+                ignore_reason = "negated/superseded"
+            elif _NON_SURCHARGE_LABEL_BEFORE_RE.search(ctx_before[-24:]) or _NON_SURCHARGE_LABEL_AFTER_RE.search(ctx_after[:28]):
+                ignore_reason = "non-surcharge label"
+
+            raw_amts.append(
+                {
+                    "idx": len(raw_amts),
+                    "val": val,
+                    "start": start,
+                    "end": end,
+                    "raw": m.group(0),
+                    "is_non_weekly": is_non_weekly,
+                    "ignore_reason": ignore_reason,
+                }
+            )
+
+        if not raw_amts:
+            continue
+
+        # 2. Collect non-negated keyword occurrences in this clause
+        kw_hits: list[dict] = []
+        seen_kw_spans: set[tuple[int, int]] = set()
+
+        def _collect_kw(term: str, pat: re.Pattern, *, is_configured: bool) -> None:
+            for km in pat.finditer(clause):
+                ks, ke = km.start(), km.end()
+                if (ks, ke) in seen_kw_spans:
+                    continue
+                before_kw = clause[max(0, ks - 24) : ks]
+                after_kw = clause[ke : min(len(clause), ke + 24)]
+                if _KW_NEGATION_BEFORE_RE.search(before_kw) or _KW_NEGATION_AFTER_RE.search(after_kw):
+                    continue
+                seen_kw_spans.add((ks, ke))
+                kw_hits.append(
+                    {
+                        "term": term,
+                        "start": ks,
+                        "end": ke,
+                        "is_configured": is_configured,
+                    }
+                )
+
+        for term, pat in compiled_kws:
+            _collect_kw(term, pat, is_configured=True)
+        for term, pat in _BUILTIN_KEYWORD_PATTERNS:
+            _collect_kw(term, pat, is_configured=False)
+
+        # 3. Record why ignored amounts near a keyword were skipped (for staff visibility)
+        for a in raw_amts:
+            if not a["ignore_reason"]:
+                continue
+            for kh in kw_hits:
+                gap = (
+                    kh["start"] - a["end"]
+                    if a["end"] <= kh["start"]
+                    else (a["start"] - kh["end"] if kh["end"] <= a["start"] else 0)
+                )
+                if 0 <= gap <= _MAX_KEYWORD_GAP_CHARS:
+                    s_lo = min(a["start"], kh["start"])
+                    s_hi = max(a["end"], kh["end"])
+                    _add_ignored(clause[s_lo:s_hi], a["ignore_reason"])
+                    break
+
+        valid_amts = [a for a in raw_amts if not a["ignore_reason"]]
+        if not valid_amts:
+            continue
+
+        # 4. Bind each keyword occurrence to at most its single closest valid $amount
+        #    (never crossing another '$' amount except an ignored non-weekly conversion
+        #    like "($1560/YR)"; ties prefer amount before keyword).
+        bound_by_amt_idx: dict[int, tuple[Decimal, str]] = {}
+
+        def _has_blocking_amount_between(lo: int, hi: int) -> bool:
+            for other in raw_amts:
+                if lo <= other["start"] and other["end"] <= hi:
+                    if not other["is_non_weekly"]:
+                        return True
+            return False
+
+        for kh in sorted(kw_hits, key=lambda item: (item["start"], item["end"])):
+            best_amt = None
+            best_score = None
+            for a in valid_amts:
+                if a["end"] <= kh["start"]:
+                    if _has_blocking_amount_between(a["end"], kh["start"]):
+                        continue
+                    gap = kh["start"] - a["end"]
+                    side_tiebreak = 0  # prefer "$50 SURCHARGE" over "SURCHARGE ... $50"
+                elif kh["end"] <= a["start"]:
+                    if _has_blocking_amount_between(kh["end"], a["start"]):
+                        continue
+                    gap = a["start"] - kh["end"]
+                    side_tiebreak = 1
+                else:
+                    continue
+                if gap > _MAX_KEYWORD_GAP_CHARS:
+                    continue
+                score = (gap, side_tiebreak)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_amt = a
+
+            if best_amt is not None:
+                s_lo = min(best_amt["start"], kh["start"])
+                s_hi = max(best_amt["end"], kh["end"])
+                snippet = " ".join(clause[s_lo:s_hi].split())[:100]
+                if best_amt["idx"] not in bound_by_amt_idx:
+                    bound_by_amt_idx[best_amt["idx"]] = (best_amt["val"], snippet)
+                if kh["is_configured"]:
+                    ku = kh["term"].upper()
                     if ku not in seen_kw:
                         seen_kw.add(ku)
-                        matched_keywords.append(term)
+                        matched_keywords.append(kh["term"])
 
-    ordered = [found_by_pos[pos] for pos in sorted(found_by_pos.keys())]
-    amounts = [item[0] for item in ordered]
-    snippets = [item[1] for item in ordered]
+        # 5. Narrow built-in fallback for "INCLUDES $30 INSURANCE ..."
+        for im in _INCLUDES_INSURANCE_RE.finditer(clause):
+            amt_start = im.start("amt")
+            a = next((x for x in valid_amts if x["start"] == amt_start), None)
+            if a is not None and a["idx"] not in bound_by_amt_idx:
+                bound_by_amt_idx[a["idx"]] = (a["val"], " ".join(im.group(0).split())[:100])
+
+        # 6. Handle directly chained stacked amounts like "SURCHARGE $50 + $35"
+        if bound_by_amt_idx:
+            changed = True
+            while changed:
+                changed = False
+                for a in valid_amts:
+                    if a["idx"] in bound_by_amt_idx:
+                        continue
+                    prev_idx = a["idx"] - 1
+                    if prev_idx in bound_by_amt_idx:
+                        prev_a = raw_amts[prev_idx]
+                        between = clause[prev_a["end"] : a["start"]]
+                        if _CHAINED_PLUS_RE.match(between):
+                            bound_by_amt_idx[a["idx"]] = (
+                                a["val"],
+                                " ".join(clause[prev_a["start"] : a["end"]].split())[:100],
+                            )
+                            changed = True
+
+        for amt_idx in sorted(bound_by_amt_idx.keys()):
+            matched_items.append(bound_by_amt_idx[amt_idx])
+
+    amounts = [item[0] for item in matched_items]
+    snippets = [item[1] for item in matched_items]
     total = _q2(sum(amounts, ZERO))
     return {
         "detected": bool(amounts),
@@ -351,6 +551,7 @@ def parse_bekmans_surcharge_note(
         "amounts": amounts,
         "matched_snippets": snippets,
         "matched_keywords": matched_keywords,
+        "ignored_snippets": ignored_snippets,
     }
 
 
@@ -417,33 +618,26 @@ def _load_bekmans_insurance_maps() -> dict:
     except DatabaseError:
         pass
 
-    # Active lease preset notes indexed by driver_id (non-deleted, non-paused)
-    presets_by_driver_id: dict[int, list[str]] = defaultdict(list)
-    try:
-        if driver_by_id:
-            with transaction.atomic():
-                presets = list(
-                    PosDriverPreset.objects.filter(driver_id__in=driver_by_id.keys())
-                    .exclude(deleted=True)
-                    .exclude(pause=True)
-                )
-            for p in presets:
-                if p.note and p.note.strip():
-                    presets_by_driver_id[p.driver_id].append(p.note.strip())
-    except DatabaseError:
-        pass
+    # Bekman's surcharge notes are read STRICTLY from Primary driver `pos_note`
+    # (status_id == 0) — never from PosDriverPreset, Secondary drivers, or medallion notes.
+    note_sources_by_med: dict[str, list[dict]] = defaultdict(list)
 
     def _collect_primary_driver_notes(med_key: str, drv: PosDriver | None) -> None:
         if drv is None:
             return
-        if drv.pos_note and drv.pos_note.strip():
-            notes_by_med[med_key].append(drv.pos_note.strip())
-        for p_note in presets_by_driver_id.get(drv.driver_id, ()):
-            notes_by_med[med_key].append(p_note)
+        note_txt = (drv.pos_note or "").strip()
+        if note_txt:
+            notes_by_med[med_key].append(note_txt)
+            note_sources_by_med[med_key].append(
+                {
+                    "source": "Primary Driver Note",
+                    "driver_name": (drv.full_name or drv.nickname or "").strip(),
+                    "driver_hack": _norm_hack(drv.hack_license),
+                    "note": note_txt,
+                }
+            )
 
     # Primary source of truth for currently driving drivers: pos_driver_lease_cards
-    # Bekman's surcharge notes are read STRICTLY from Primary drivers (status_id == 0)
-    # and their active lease presets (never Secondary drivers or medallion notes).
     seen_med_hack: set[tuple[str, str]] = set()
     primary_found_meds: set[str] = set()
     try:
@@ -514,7 +708,16 @@ def _load_bekmans_insurance_maps() -> dict:
             and med not in primary_found_meds
             and not drivers_by_med.get(med)
         ):
-            notes_by_med[med].append(lnk.bekmans_lease_note.strip())
+            fb_note = lnk.bekmans_lease_note.strip()
+            notes_by_med[med].append(fb_note)
+            note_sources_by_med[med].append(
+                {
+                    "source": "Workbook Fallback",
+                    "driver_name": (lnk.bekmans_primary_driver_name or "").strip(),
+                    "driver_hack": _norm_hack(lnk.bekmans_primary_hack),
+                    "note": fb_note,
+                }
+            )
         if not drivers_by_med.get(med) and (lnk.bekmans_primary_driver_name or lnk.bekmans_primary_hack):
             hk = _norm_hack(lnk.bekmans_primary_hack)
             drivers_by_med[med].append(
@@ -581,6 +784,7 @@ def _load_bekmans_insurance_maps() -> dict:
         "active_meds_by_hack": active_meds_by_hack,
         "lease_type_by_med": lease_type_by_med,
         "combined_note_by_med": combined_note_by_med,
+        "note_sources_by_med": dict(note_sources_by_med),
         "liab_policy_no_by_med": liab_policy_no_by_med,
         "liab_policy_candidates_by_med": liab_policy_candidates_by_med,
         "med_by_derived_liab": med_by_derived_liab,
@@ -643,15 +847,17 @@ def _compute_liability_summary_uncached(
         settings_obj.get_bekmans_surcharge_keywords()
     )
 
-    # Surcharges are managed in Bekman's Primary driver notes (not Fleet 2.0 MedallionSurcharge).
+    # Surcharges are read from Bekman's Primary driver `pos_note` (not Fleet 2.0 MedallionSurcharge).
     note_by_med = maps["combined_note_by_med"]
     link_by_med = maps["link_by_med"]
     billed_weekly_by_med: dict[str, Decimal] = {}
+    parsed_note_by_med: dict[str, dict] = {}
     for med, raw_note in note_by_med.items():
         if raw_note:
             parsed = parse_bekmans_surcharge_note(
                 raw_note, _compiled_keywords=compiled_keywords
             )
+            parsed_note_by_med[med] = parsed
             if parsed["total_weekly"] > ZERO:
                 billed_weekly_by_med[med] = parsed["total_weekly"]
 
@@ -671,6 +877,7 @@ def _compute_liability_summary_uncached(
     total_unrecovered_surcharge_annual = ZERO
     total_no_reason_surcharge_annual = ZERO
     surcharged_count = 0
+    carrier_surcharged_any_count = 0
     under_billed_count = 0
     no_reason_count = 0
     covered_meds: set[str] = set()
@@ -719,6 +926,7 @@ def _compute_liability_summary_uncached(
         total_annual += premium
         if carrier_surcharge_annual > ZERO:
             total_carrier_surcharge_annual += carrier_surcharge_annual
+            carrier_surcharged_any_count += 1
         if is_surcharged:
             surcharged_count += 1
         if is_under_billed:
@@ -749,6 +957,8 @@ def _compute_liability_summary_uncached(
                 "carrier_surcharge_weekly": carrier_surcharge_weekly,
                 "billed_weekly": billed_wk,
                 "billed_annual": billed_yr,
+                "raw_bekmans_note": note_by_med.get(resolved_med, "") if resolved_med else "",
+                "parsed_bekmans_note": parsed_note_by_med.get(resolved_med) if resolved_med else None,
                 "gap_annual": gap_annual,
                 "is_surcharged": is_surcharged,
                 "is_surcharged_any": is_surcharged_any,
@@ -787,6 +997,41 @@ def _compute_liability_summary_uncached(
         pol_cands = maps.get("liab_policy_candidates_by_med", {}).get(med, [])
         if med not in covered_meds and not any(c in covered_derived for c in pol_cands):
             missing_liability_meds.append(med)
+
+    # Fleet-wide Surcharges Collected from Drivers (Bekman's Primary `pos_note`) vs. Carrier Surcharges
+    collection_universe = set(fleet_meds) | covered_meds
+    total_driver_surcharge_weekly = ZERO
+    driver_surcharged_count = 0
+    for med in collection_universe:
+        wk = billed_weekly_by_med.get(med, ZERO)
+        if wk > ZERO:
+            total_driver_surcharge_weekly += wk
+            driver_surcharged_count += 1
+    total_driver_surcharge_weekly = _q2(total_driver_surcharge_weekly)
+    total_driver_surcharge_annual = _q2(total_driver_surcharge_weekly * FIFTY_TWO)
+
+    total_carrier_surcharge_annual = _q2(total_carrier_surcharge_annual)
+    total_carrier_surcharge_weekly = (
+        _q2(total_carrier_surcharge_annual / FIFTY_TWO)
+        if total_carrier_surcharge_annual > ZERO
+        else ZERO
+    )
+    net_surcharge_recovery_annual = _q2(
+        total_driver_surcharge_annual - total_carrier_surcharge_annual
+    )
+    net_surcharge_recovery_weekly = _q2(
+        total_driver_surcharge_weekly - total_carrier_surcharge_weekly
+    )
+    if total_carrier_surcharge_annual > ZERO:
+        surcharge_recovery_pct = round(
+            float((total_driver_surcharge_annual / total_carrier_surcharge_annual) * HUNDRED),
+            1,
+        )
+    elif total_driver_surcharge_annual > ZERO:
+        surcharge_recovery_pct = 100.0
+    else:
+        surcharge_recovery_pct = 0.0
+    surcharge_recovery_bar_pct = min(100.0, max(0.0, surcharge_recovery_pct))
 
     # Apply UI filters
     filtered = rows
@@ -841,9 +1086,18 @@ def _compute_liability_summary_uncached(
         "avg_annual_net": avg_annual_net,
         "monthly_net_per_car": monthly_net_per_car,
         "surcharged_count": surcharged_count,
+        "carrier_surcharged_any_count": carrier_surcharged_any_count,
         "under_billed_count": under_billed_count,
         "no_reason_count": no_reason_count,
-        "total_carrier_surcharge_annual": _q2(total_carrier_surcharge_annual),
+        "total_carrier_surcharge_annual": total_carrier_surcharge_annual,
+        "total_carrier_surcharge_weekly": total_carrier_surcharge_weekly,
+        "total_driver_surcharge_weekly": total_driver_surcharge_weekly,
+        "total_driver_surcharge_annual": total_driver_surcharge_annual,
+        "driver_surcharged_count": driver_surcharged_count,
+        "net_surcharge_recovery_annual": net_surcharge_recovery_annual,
+        "net_surcharge_recovery_weekly": net_surcharge_recovery_weekly,
+        "surcharge_recovery_pct": surcharge_recovery_pct,
+        "surcharge_recovery_bar_pct": surcharge_recovery_bar_pct,
         "total_unrecovered_surcharge_annual": _q2(total_unrecovered_surcharge_annual),
         "total_no_reason_surcharge_annual": _q2(total_no_reason_surcharge_annual),
         "missing_liability_medallions": missing_liability_meds,
@@ -1607,6 +1861,7 @@ def _build_surcharge_medallion_board_base(
         drivers = drivers_by_med.get(med, [])
         current_hacks_on_med = {d["hack"] for d in drivers if d.get("hack")}
         lnk = link_by_med.get(med)
+        pm = active_pos_meds.get(med)
 
         pol_cands = maps.get("liab_policy_candidates_by_med", {}).get(med, [])
         liab_pol = None
@@ -1623,7 +1878,7 @@ def _build_surcharge_medallion_board_base(
                 if lease_type in canonical_lts
                 else (liab_pol.lease_type or lease_type)
             )
-            has_longevity, _, _ = resolve_medallion_longevity(
+            has_longevity, hire_date_et, longevity_anchor = resolve_medallion_longevity(
                 hire_date_by_med.get(med),
                 effective_date=liab_pol.effective_date,
                 fallback_as_of=today,
@@ -1633,21 +1888,45 @@ def _build_surcharge_medallion_board_base(
                 lease_type_override=eff_lt,
                 has_longevity=has_longevity,
             )
-            carrier_surcharge_annual = max(ZERO, _q2(Decimal(liab_pol.annual_premium) - regular_rate))
+            annual_premium = (
+                _q2(liab_pol.annual_premium) if liab_pol.annual_premium is not None else ZERO
+            )
+            carrier_surcharge_annual = max(ZERO, _q2(annual_premium - regular_rate))
+            effective_date = liab_pol.effective_date
+            is_rate_overridden = liab_pol.regular_rate_override is not None
+            insured_name = (liab_pol.insured_name or "").strip() or (
+                (pm.owner_name or "").strip() if pm else ""
+            )
         else:
             eff_lt = lease_type
+            has_longevity, hire_date_et, longevity_anchor = resolve_medallion_longevity(
+                hire_date_by_med.get(med),
+                effective_date=None,
+                fallback_as_of=today,
+            )
+            regular_rate = None
+            annual_premium = None
             carrier_surcharge_annual = ZERO
+            effective_date = None
+            is_rate_overridden = False
+            insured_name = (pm.owner_name or "").strip() if pm else ""
         carrier_surcharge_weekly = (
             _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
         )
 
-        # Bekman's Primary driver note is the source of truth for active QML surcharges
+        # Bekman's Primary driver `pos_note` is the source of truth for active QML surcharges
         raw_note = note_by_med.get(med, "")
         parsed_note = parse_bekmans_surcharge_note(
             raw_note, _compiled_keywords=compiled_keywords
         )
         bekmans_weekly = parsed_note["total_weekly"]
         bekmans_annual = _q2(bekmans_weekly * FIFTY_TWO)
+        bekmans_note_sources = maps.get("note_sources_by_med", {}).get(med, [])
+        gap_annual = (
+            _q2(carrier_surcharge_annual - bekmans_annual)
+            if carrier_surcharge_annual > ZERO
+            else ZERO
+        )
 
         staff_notes = (lnk.staff_notes or "").strip() if lnk else ""
         surcharge_exempt = bool(lnk and lnk.surcharge_exempt)
@@ -1723,6 +2002,14 @@ def _build_surcharge_medallion_board_base(
                 "medallion_no": med,
                 "is_active_med": is_active_med,
                 "lease_type": eff_lt,
+                "insured_name": insured_name,
+                "effective_date": effective_date,
+                "hire_date": hire_date_et,
+                "has_longevity": has_longevity,
+                "longevity_anchor": longevity_anchor,
+                "is_rate_overridden": is_rate_overridden,
+                "annual_premium": annual_premium,
+                "regular_rate": regular_rate,
                 "liability_policy_no": liab_policy_no,
                 "derived_liability_policy": derived_liab_pol,
                 "drivers": drivers,
@@ -1732,8 +2019,10 @@ def _build_surcharge_medallion_board_base(
                 "qml_annual": bekmans_annual,
                 "raw_bekmans_note": raw_note,
                 "parsed_bekmans_note": parsed_note,
+                "bekmans_note_sources": bekmans_note_sources,
                 "bekmans_weekly": bekmans_weekly,
                 "bekmans_annual": bekmans_annual,
+                "gap_annual": gap_annual,
                 "cross_check_status": cross_check_status,
                 "under_charged": under_charged,
                 "under_charged_gap": under_charged_gap,
@@ -1764,6 +2053,7 @@ def _build_surcharge_medallion_board_base(
 def build_surcharge_medallion_board(
     *,
     filter_mode: str = "all",
+    lease_type_filter: str = "",
     query: str = "",
     as_of: date | None = None,
     bekmans_maps: dict | None = None,
@@ -1771,8 +2061,8 @@ def build_surcharge_medallion_board(
     """
     Build the Medallion-First Surcharges board for /ops/insurance/.
     Unfiltered base dataset is version-cached for 600s under `insurance`;
-    `filter_mode` and `query` slice cleanly in memory.
-    NOTE: Strictly omits broker commission %, total fleet liability spend, and WC spend.
+    `filter_mode`, `lease_type_filter`, and `query` slice cleanly in memory.
+    NOTE: Strictly omits broker commission %, net per-car cost, total fleet liability spend, and WC spend.
     """
     today = as_of or eastern_today()
     if bekmans_maps is None:
@@ -1804,6 +2094,10 @@ def build_surcharge_medallion_board(
     else:
         filtered = all_rows
 
+    lt_f = normalize_lease_type(lease_type_filter) if lease_type_filter else ""
+    if lt_f:
+        filtered = [r for r in filtered if r["lease_type"] == lt_f]
+
     q_low = (query or "").strip().lower()
     if q_low:
         filtered = [
@@ -1811,6 +2105,7 @@ def build_surcharge_medallion_board(
             for r in filtered
             if q_low in r["medallion_no"].lower()
             or q_low in r["lease_type"].lower()
+            or q_low in (r.get("insured_name") or "").lower()
             or q_low in r.get("liability_policy_no", "").lower()
             or q_low in r.get("derived_liability_policy", "").lower()
             or q_low in r["raw_bekmans_note"].lower()
@@ -1827,6 +2122,7 @@ def build_surcharge_medallion_board(
         "rows": filtered,
         "kpis": kpis,
         "filter_mode": mode,
+        "lease_type_filter": lt_f,
         "today": today,
         "reason_options": reason_options,
     }
@@ -1839,49 +2135,56 @@ def get_medallion_drawer_context(medallion_no: str) -> dict:
     row = next((r for r in board["rows"] if r["medallion_no"] == med), None)
     if row is None:
         # Ad-hoc medallion not currently in active universe
-        active_scs = list(
-            MedallionSurcharge.objects.filter(
-                medallion_no=med, status=MedallionSurcharge.Status.ACTIVE
-            )
-        )
-        ended_scs = list(
-            MedallionSurcharge.objects.filter(
-                medallion_no=med, status=MedallionSurcharge.Status.ENDED
+        lnk = MedallionInsuranceLink.objects.filter(medallion_no=med).first()
+        active_reasons = list(
+            SurchargeReason.objects.filter(medallion_no=med, is_active=True).order_by(
+                "scope", "driver_name", "id"
             )
         )
         row = {
             "medallion_no": med,
             "is_active_med": False,
-            "lease_type": "",
+            "lease_type": lnk.lease_type if lnk else "",
+            "insured_name": "",
+            "effective_date": None,
+            "hire_date": None,
+            "has_longevity": True,
+            "longevity_anchor": eastern_today(),
+            "is_rate_overridden": False,
+            "annual_premium": None,
+            "regular_rate": None,
+            "liability_policy_no": lnk.liability_policy_no if lnk else "",
+            "derived_liability_policy": lnk.liability_policy_no if lnk else "",
             "drivers": [],
             "carrier_surcharge_annual": ZERO,
             "carrier_surcharge_weekly": ZERO,
-            "has_pending_quote": False,
-            "pending_quote_extra_annual": ZERO,
-            "pending_quote_extra_weekly": ZERO,
-            "active_surcharges": active_scs,
-            "ended_surcharges": ended_scs,
-            "qml_weekly": _q2(sum((Decimal(s.weekly_amount or ZERO) for s in active_scs), ZERO)),
-            "qml_annual": _q2(sum((Decimal(s.weekly_amount or ZERO) for s in active_scs), ZERO) * FIFTY_TWO),
-            "raw_bekmans_note": "",
-            "parsed_bekmans_note": parse_bekmans_surcharge_note(""),
+            "qml_weekly": ZERO,
+            "qml_annual": ZERO,
+            "raw_bekmans_note": (lnk.bekmans_lease_note if lnk else ""),
+            "parsed_bekmans_note": parse_bekmans_surcharge_note(lnk.bekmans_lease_note if lnk else ""),
+            "bekmans_note_sources": [],
             "bekmans_weekly": ZERO,
+            "bekmans_annual": ZERO,
+            "gap_annual": ZERO,
             "cross_check_status": "NONE",
             "under_charged": False,
             "under_charged_gap": ZERO,
             "should_not_be_surcharged": False,
-            "bekmans_mismatch": False,
-            "driver_switched_or_left": False,
-            "driver_switch_alerts": [],
-            "expiring_soon": False,
-            "earliest_expiration": None,
-            "reason_labels": [],
+            "active_reasons": active_reasons,
+            "has_reason": bool(active_reasons),
+            "surcharged_no_reason": False,
+            "staff_notes": (lnk.staff_notes or "").strip() if lnk else "",
+            "surcharge_exempt": bool(lnk and lnk.surcharge_exempt),
+            "surcharge_exempt_note": (lnk.surcharge_exempt_note or "").strip() if lnk else "",
+            "surcharge_exempt_at": lnk.surcharge_exempt_at if lnk else None,
             "has_open_ddc": False,
             "has_not_approved_driver": False,
             "has_watch_list_new_accidents": False,
         }
     return {
         "row": row,
+        "board": board,
+        "reason_options": board["reason_options"],
         "reason_choices": MedallionSurcharge.REASON_CHOICES,
         "today_iso": eastern_today().isoformat(),
     }

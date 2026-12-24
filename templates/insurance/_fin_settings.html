@@ -71,9 +71,9 @@
                 </div>
 
                 <div>
-                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Bekman's Lease-Note Surcharge Keywords</label>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">Bekman's Primary Driver Note Surcharge Keywords</label>
                     {{ settings_form.bekmans_surcharge_keywords }}
-                    <p class="mt-1 text-[11px] text-slate-500">Comma or newline-separated keywords matched alongside built-in surcharge patterns (e.g. <span class="font-mono">SURCHARGE, PROBATION, SAFETY FEE</span>).</p>
+                    <p class="mt-1 text-[11px] text-slate-500">Comma or newline-separated keywords scanned on Bekman's Primary driver <span class="font-mono">pos_note</span> (&le; $300/wk per item; leases, deposits, annual figures, and removed surcharges are automatically ignored).</p>
                 </div>
 
                 <div>

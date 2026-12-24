@@ -202,13 +202,22 @@ def test_split_rbac_finance_gate_isolation_and_zero_finance_leak_on_ops(client, 
         module_levels={"insurance_finance": ACCESS_EDIT},
     )
 
-    # Seed realistic liability + WC spend so we can verify ZERO leak on /ops/insurance/
+    # Seed realistic liability + WC spend so we can verify ZERO fleet-finance leak on /ops/insurance/
+    # (Option A: per-medallion Annual Premium & Regular Base are visible on Ops, while fleet totals,
+    # WC spend, Broker Commission %, and Net Per-Car Cost remain strictly Finance-gated.)
     LiabilityPolicy.objects.create(
         policy_number="CA00546001-01",
         medallion_no="1A32",
         insured_name="Harbor Cab Holdings",
         lease_type="DOV",
-        annual_premium=Decimal("5457168.08"),
+        annual_premium=Decimal("12500.00"),
+    )
+    LiabilityPolicy.objects.create(
+        policy_number="CA00546002-01",
+        medallion_no="2B14",
+        insured_name="Queens Cab LLC",
+        lease_type="DOV",
+        annual_premium=Decimal("11400.00"),
     )
     WorkersCompPolicy.objects.create(
         policy_number="203WC09583",
@@ -228,10 +237,12 @@ def test_split_rbac_finance_gate_isolation_and_zero_finance_leak_on_ops(client, 
     resp_ops = client.get(ops_url)
     assert resp_ops.status_code == 200
     ops_html = resp_ops.content.decode("utf-8")
-    assert "5,457,168" not in ops_html
-    assert "1,043,180" not in ops_html
+    assert "12,500.00" in ops_html  # Per-medallion Annual Premium visible (Flagged Analysis parity)
+    assert "23,900.00" not in ops_html  # Fleet-wide total liability spend never leaks on Ops
+    assert "1,043,180" not in ops_html  # WC spend never leaks on Ops
     assert "Broker Commission" not in ops_html
     assert "9.0%" not in ops_html
+    assert "Net Liability" not in ops_html
 
     assert client.get(reverse("insurance:surcharge_drawer", args=["1A32"])).status_code == 200
     assert client.get(export_sc_url).status_code == 200
@@ -436,7 +447,7 @@ def test_parse_bekmans_surcharge_note_patterns_and_stacked_amounts():
     res2 = parse_bekmans_surcharge_note("EXTRA INSURANCE FOR INEXP DRIVER $50")
     assert res2["total_weekly"] == Decimal("50.00")
 
-    # 2 OR 3 DRIVER & PKD phrasing
+    # 2 OR 3 DRIVER & PKD phrasing (real surcharges <= $300/wk)
     res3 = parse_bekmans_surcharge_note("2 OR 3 DRIVER $50 AND PKD $40 SURCHARGE")
     assert res3["total_weekly"] == Decimal("90.00")
 
@@ -444,6 +455,39 @@ def test_parse_bekmans_surcharge_note_patterns_and_stacked_amounts():
     res4 = parse_bekmans_surcharge_note("WEEKLY LEASE $765 DEPOSIT $1000")
     assert res4["detected"] is False
     assert res4["total_weekly"] == Decimal("0.00")
+
+    # Regression: full weekly lease rate labeled "2 OR 3 DRIVERS $906" must NEVER be counted as a surcharge!
+    res5 = parse_bekmans_surcharge_note("2 OR 3 DRIVERS $906")
+    assert res5["detected"] is False
+    assert res5["total_weekly"] == Decimal("0.00")
+    assert any("906" in ign for ign in res5["ignored_snippets"])
+
+    # Stacked real surcharge alongside lease total "2 OR 3 DRIVERS $906" -> only the $35 surcharge counts!
+    res6 = parse_bekmans_surcharge_note("2 OR 3 DRIVERS $906; $35 MANAGER SURCHARGE")
+    assert res6["amounts"] == [Decimal("35.00")]
+    assert res6["total_weekly"] == Decimal("35.00")
+
+    # Bidirectional lease/total grab guard & pipe boundary guard
+    res7 = parse_bekmans_surcharge_note("$50 SURCHARGE TOTAL LEASE $815")
+    assert res7["total_weekly"] == Decimal("50.00")
+    res8 = parse_bekmans_surcharge_note("$50 SURCHARGE | WEEKLY LEASE $765")
+    assert res8["total_weekly"] == Decimal("50.00")
+    res9 = parse_bekmans_surcharge_note("MANAGER LEASE $765")
+    assert res9["total_weekly"] == Decimal("0.00")
+
+    # Negation / removal / superseded amounts & non-weekly units
+    res10 = parse_bekmans_surcharge_note("REMOVED $50 SURCHARGE")
+    assert res10["total_weekly"] == Decimal("0.00")
+    res11 = parse_bekmans_surcharge_note("NO SURCHARGE - LEASE $250")
+    assert res11["total_weekly"] == Decimal("0.00")
+    res12 = parse_bekmans_surcharge_note("WAS $35 NOW $50 SURCHARGE")
+    assert res12["total_weekly"] == Decimal("50.00")
+    res13 = parse_bekmans_surcharge_note("$30/WK ($1560/YR) INSURANCE SURCHARGE")
+    assert res13["total_weekly"] == Decimal("30.00")
+    res14 = parse_bekmans_surcharge_note("$50 INS. SURCHARGE")
+    assert res14["total_weekly"] == Decimal("50.00")
+    res15 = parse_bekmans_surcharge_note("SURCHARGE $50 + $35")
+    assert res15["total_weekly"] == Decimal("85.00")
 
 
 @pytest.mark.django_db
@@ -458,12 +502,13 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
     assert "PROBATION" in codes2
     assert dt2 == date(2026, 12, 12)
 
-    # Seed Primary vs Secondary driver notes + medallion pos_note in pos_mirror:
-    # - 1A32: Primary driver (status_id=0) has NO surcharge note; Secondary driver (status_id=1) has $50 SURCHARGE,
-    #         and pos_medallions.pos_note has $40 SURCHARGE -> MUST BE IGNORED (primary only!).
+    # Seed Primary vs Secondary driver notes + preset note + medallion pos_note in pos_mirror:
+    # - 1A32: Primary driver (status_id=0) has NO pos_note; active preset has $60 SURCHARGE,
+    #         Secondary driver (status_id=1) has $50 SURCHARGE, and pos_medallions.pos_note has $40 SURCHARGE
+    #         -> ALL MUST BE IGNORED (strictly Primary driver `pos_note` only!).
     #         Carrier is $13,000 vs $9,671 DOV (+$3,329/yr) -> under_charged!
-    # - 2B14: Primary driver has "$50 INSURANCE SURCHARGE" on active preset, Carrier is $9,671 (base) -> should_not_be_surcharged!
-    # - 3C47: Primary driver has "$35 MANAGER INSURANCE SURCHARGE" -> non-carrier reason, NOT flagged should_not!
+    # - 2B14: Primary driver has "$50 INSURANCE SURCHARGE" on `pos_note`, Carrier is $9,671 (base) -> should_not_be_surcharged!
+    # - 3C47: Primary driver has "$35 MANAGER INSURANCE SURCHARGE" on `pos_note` -> non-carrier reason, NOT flagged should_not!
     with seeded_pos_mirror.cursor() as cur:
         cur.execute(
             "UPDATE pos_mirror.pos_medallions SET pos_note = 'INCLUDES $40 INSURANCE SURCHARGE' WHERE medallion_no = '1A32';"
@@ -473,7 +518,7 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
             "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = '' WHERE driver_id = 1001;"
         )
         cur.execute(
-            "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = '' WHERE driver_id = 1002;"
+            "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = 'INCLUDES $50 INSURANCE SURCHARGE' WHERE driver_id = 1002;"
         )
         cur.execute(
             "UPDATE pos_mirror.pos_drivers SET status_id = 0, pos_note = 'INCLUDES $35 MANAGER INSURANCE SURCHARGE' WHERE driver_id = 1003;"
@@ -511,7 +556,7 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
             INSERT INTO pos_mirror.pos_driver_presets (
                 driver_preset_id, driver_id, expense_type_id, expense_type, per_type, pause, deleted, note
             ) VALUES (
-                99201, 1002, 1, 'MEDALLION LEASE', 'WEEKLY', FALSE, FALSE, 'INCLUDES $50 INSURANCE SURCHARGE'
+                99201, 1001, 1, 'MEDALLION LEASE', 'WEEKLY', FALSE, FALSE, 'INCLUDES $60 INSURANCE SURCHARGE'
             ) ON CONFLICT (driver_preset_id) DO UPDATE SET note = EXCLUDED.note;
             """
         )
@@ -541,11 +586,11 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
         board_all = build_surcharge_medallion_board(filter_mode="all", as_of=today)
         by_med = {r["medallion_no"]: r for r in board_all["rows"]}
 
-        # 1A32 ignored Secondary driver ($50) & medallion note ($40) -> $0 from Primary -> under_charged
+        # 1A32 ignored Preset ($60), Secondary driver ($50), & medallion note ($40) -> $0 from Primary pos_note -> under_charged
         assert by_med["1A32"]["bekmans_weekly"] == Decimal("0.00")
         assert by_med["1A32"]["under_charged"] is True
 
-        # 2B14 picked up Primary active preset ($50) -> should_not_be_surcharged
+        # 2B14 picked up Primary pos_note ($50) -> should_not_be_surcharged
         assert by_med["2B14"]["bekmans_weekly"] == Decimal("50.00")
         assert by_med["2B14"]["should_not_be_surcharged"] is True
 
@@ -557,14 +602,37 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
         assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="under_charged", as_of=today)["rows"]] == ["1A32"]
         assert [r["medallion_no"] for r in build_surcharge_medallion_board(filter_mode="should_not", as_of=today)["rows"]] == ["2B14"]
 
-        # Finance Liability uses Primary Bekman's note surcharge too
+        # Finance Liability uses Primary Bekman's pos_note AND computes Fleet Surcharge Recovery
+        # Drivers collected: $50 (2B14) + $35 (3C47) = $85/wk = $4,420/yr
+        # Carrier surcharging us: $13,000 - $9,671 = $3,329/yr
+        # Net fleet recovery: $4,420 - $3,329 = +$1,091/yr (132.8% recovered)
         fin_liab = compute_liability_summary()
         fin_by_med = {r["medallion_no"]: r for r in fin_liab["rows"]}
         assert fin_by_med["1A32"]["billed_weekly"] == Decimal("0.00")
         assert fin_by_med["1A32"]["is_under_billed"] is True
         assert fin_by_med["2B14"]["billed_weekly"] == Decimal("50.00")
+        assert fin_liab["total_driver_surcharge_weekly"] == Decimal("85.00")
+        assert fin_liab["total_driver_surcharge_annual"] == Decimal("4420.00")
+        assert fin_liab["driver_surcharged_count"] == 2
+        assert fin_liab["total_carrier_surcharge_annual"] == Decimal("3329.00")
+        assert fin_liab["net_surcharge_recovery_annual"] == Decimal("1091.00")
+        assert fin_liab["surcharge_recovery_pct"] == 132.8
 
-        # UI check: Watch List renamed (no "Peter's Watch List"), no Manage/+ Surcharge column
+        # Finance Summary & Liability tabs render Fleet Surcharge Recovery cleanly
+        fin_user = _make_user(
+            "ins_fin_recovery",
+            "Admin",
+            has_finance_access=True,
+            module_levels={"insurance_finance": ACCESS_READ_ONLY},
+        )
+        client.force_login(fin_user)
+        fin_sum_html = client.get(reverse("insurance:finance_dashboard") + "?tab=summary").content.decode("utf-8")
+        assert "Fleet Surcharge Recovery" in fin_sum_html
+        assert "4,420.00" in fin_sum_html
+        assert "3,329.00" in fin_sum_html
+        assert "+$1,091.00" in fin_sum_html
+
+        # UI check: Watch List renamed, compact Flagged-Analysis table headers, slide-over drawer trigger
         staff_ro = _make_user("ins_ro_notes", "Read-Only", module_levels={"insurance_ops": ACCESS_READ_ONLY})
         staff_edit = _make_user("ins_edit_notes", "Operations", module_levels={"insurance_ops": ACCESS_EDIT})
         ops_admin = _make_user("ins_admin_exempt", "Admin", module_levels={"insurance_ops": ACCESS_EDIT})
@@ -574,18 +642,34 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
         assert "Watch List" in dash_html
         assert "Peter's Watch List" not in dash_html
         assert "+ Surcharge" not in dash_html
-        assert "Notes &amp; Exemption" in dash_html
+        assert "Annual Prem" in dash_html
+        assert "Regular Base" in dash_html
+        assert "Lease / Longevity" in dash_html
+        assert "Reasons, Notes &amp; Flags" in dash_html
+
+        # Slide-over drawer renders Bekman's breakdown, reasons form, staff notes, and hides Admin Exempt for non-Admin
+        drawer_html = client.get(reverse("insurance:surcharge_drawer", args=["2B14"])).content.decode("utf-8")
+        assert "INCLUDES $50 INSURANCE SURCHARGE" in drawer_html
+        assert "Add Surcharge Reason" in drawer_html
+        assert "Mark Exempt" not in drawer_html
 
         # Legacy tab=peters_list still routes cleanly to Watch List
         assert client.get(reverse("insurance:ops_dashboard") + "?tab=peters_list").status_code == 200
         assert client.get(reverse("insurance:ops_dashboard") + "?tab=watch_list").status_code == 200
 
-        # Staff (EDIT) can save notes, CANNOT toggle Admin Exemption (403)
+        # Staff (EDIT) can save notes (both inline and via drawer with OOB row update), CANNOT toggle Admin Exemption (403)
         notes_url = reverse("insurance:medallion_staff_notes_save", args=["1A32"])
         exempt_url = reverse("insurance:medallion_admin_exemption_toggle", args=["1A32"])
-        r_note = client.post(notes_url, {"staff_notes": "Spoke with primary driver"}, HTTP_HX_REQUEST="true")
+        r_note = client.post(
+            notes_url,
+            {"staff_notes": "Spoke with primary driver", "from_drawer": "1"},
+            HTTP_HX_REQUEST="true",
+        )
         assert r_note.status_code == 200
-        assert "Spoke with primary driver" in r_note.content.decode("utf-8")
+        r_note_html = r_note.content.decode("utf-8")
+        assert "Spoke with primary driver" in r_note_html
+        assert 'id="surcharge-row-1A32"' in r_note_html
+        assert 'hx-swap-oob="outerHTML"' in r_note_html
         assert MedallionInsuranceLink.objects.get(medallion_no="1A32").staff_notes == "Spoke with primary driver"
         assert client.post(exempt_url, {"action": "grant", "surcharge_exempt_note": "Nope"}).status_code == 403
 
@@ -597,7 +681,7 @@ def test_surcharge_board_exception_filters_and_embedded_date_extraction(client, 
         client.force_login(ops_admin)
         r_ex = client.post(
             exempt_url,
-            {"action": "grant", "surcharge_exempt_note": "Owner-approved waiver"},
+            {"action": "grant", "surcharge_exempt_note": "Owner-approved waiver", "from_drawer": "1"},
             HTTP_HX_REQUEST="true",
         )
         assert r_ex.status_code == 200

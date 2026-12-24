@@ -706,3 +706,328 @@ def test_balances_not_covered_kpi_and_oob_active_state(client, seeded_pos_mirror
         assert "ring-2 ring-slate-900" in body
     finally:
         _cleanup_balances_mirror(seeded_pos_mirror)
+
+
+def _seed_at_risk_mirror(pg_conn) -> None:
+    """
+    Seed isolated pos_mirror rows for At-Risk Next Week tests (driver_ids 9101..9105, taxi_ids 9101..9105):
+    - 9A01 (HACK9101, DOV, phone 9175551101): live balance -400, lease 900 + inst 100 (amt_left 250) + savings 50 = 1000 wkly (ex savings), open CC 200 -> HIGH RISK (carryover not covered)
+    - 9A02 (HACK9102, WKLY, phone 9175551102): live balance 0, lease 900, open CC 0 -> HIGH RISK ($0 CC midweek)
+    - 9A03 (HACK9103, DOV, phone 9175551103): live balance 0, lease 1100 - discount 100 = 1000 wkly, open CC 400 -> WATCH (70% pace on Thu, short 600)
+    - 9A04 (HACK9104, MOD, phone 9175551104): live balance 0, lease 900, open CC 1050 -> ON TRACK (+150)
+    - 9A05 (HACK9105, WKLY, NO phone): live balance 0, no active presets -> NO PRESET
+    """
+    with pg_conn.cursor() as cur:
+        ensure_pos_savings_transactions_table(cur)
+        ensure_pos_balance_tables(cur)
+        cur.execute("DELETE FROM pos_mirror.pos_driver_balances WHERE hack_license LIKE 'HACK910%';")
+        cur.execute("DELETE FROM pos_mirror.pos_driver_live_metrics WHERE hack_license LIKE 'HACK910%';")
+        cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id BETWEEN 91001 AND 91099;")
+        cur.execute("DELETE FROM pos_mirror.pos_savings_transactions WHERE driver_id BETWEEN 9101 AND 9109;")
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9101 AND 9109;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9101 AND 9109;")
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, status_id, status, owner_id, owner_name, synced_at
+            )
+            VALUES (%s, %s, 0, 'ACTIVE', 1, 'QML Test Owner', NOW());
+            """,
+            [
+                (9101, "9A01"),
+                (9102, "9A02"),
+                (9103, "9A03"),
+                (9104, "9A04"),
+                (9105, "9A05"),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, cell_phone, hack_license, date_hire,
+                status_id, balance, medallion_no, lease_type_txt, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s, %s, NOW());
+            """,
+            [
+                (9101, "=High", "Carryover", "9175551101", "HACK9101", datetime(2023, 1, 1), Decimal("-400.00"), "9A01", "DOV"),
+                (9102, "Zero", "Card", "9175551102", "HACK9102", datetime(2023, 2, 1), Decimal("0.00"), "9A02", "WKLY"),
+                (9103, "Watch", "Driver", "9175551103", "HACK9103", datetime(2023, 3, 1), Decimal("0.00"), "9A03", "DOV"),
+                (9104, "Covered", "Mod", "9175551104", "HACK9104", datetime(2023, 4, 1), Decimal("0.00"), "9A04", "MOD"),
+                (9105, "NoPreset", "NoPhone", "", "HACK9105", datetime(2023, 5, 1), Decimal("0.00"), "9A05", "WKLY"),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_balances (
+                balance_date, medallion_no, driver_name, hack_license, balance, lease_type, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (date(2026, 12, 14), "9A01", "=High Carryover", "HACK9101", Decimal("-400.00"), "DOV"),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_live_metrics (
+                hack_license, medallion_no, cc_unsettled_7d, installments_remaining, synced_at
+            )
+            VALUES (%s, %s, %s, %s, NOW());
+            """,
+            [
+                ("HACK9101", "9A01", Decimal("200.00"), Decimal("250.00")),
+                ("HACK9102", "9A02", Decimal("0.00"), Decimal("0.00")),
+                ("HACK9103", "9A03", Decimal("400.00"), Decimal("0.00")),
+                ("HACK9104", "9A04", Decimal("1050.00"), Decimal("0.00")),
+                ("HACK9105", "9A05", Decimal("0.00"), Decimal("0.00")),
+            ],
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_driver_presets (
+                driver_preset_id, driver_id, expense_type_id, expense_type,
+                amount, per_type, total_amount, amount_left, pause, deleted, synced_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                # 9101: Lease 900 + Installment 100 (left 250) + Savings 50 + Paused 200 (ignored)
+                (91001, 9101, 1, "MEDALLION LEASE", Decimal("900.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+                (91002, 9101, 1094, "INSTALLMENT", Decimal("100.00"), "WEEKLY", Decimal("500.00"), Decimal("250.00"), False, False),
+                (91003, 9101, 1101, "SAVINGS", Decimal("50.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+                (91004, 9101, 50, "PAUSED FEE", Decimal("200.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), True, False),
+                # 9102: Lease 900
+                (91005, 9102, 1, "MEDALLION LEASE", Decimal("900.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+                # 9103: Lease 1100 + negative discount -100 = 1000 weekly
+                (91006, 9103, 1, "MEDALLION LEASE", Decimal("1100.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+                (91007, 9103, 99, "DISCOUNT", Decimal("-100.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+                # 9104: Lease 900
+                (91008, 9104, 1, "MEDALLION LEASE", Decimal("900.00"), "WEEKLY", Decimal("0.00"), Decimal("0.00"), False, False),
+            ],
+        )
+    pg_conn.commit()
+
+
+def _cleanup_at_risk_mirror(pg_conn) -> None:
+    with pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM pos_mirror.pos_driver_balances WHERE hack_license LIKE 'HACK910%';")
+        cur.execute("DELETE FROM pos_mirror.pos_driver_live_metrics WHERE hack_license LIKE 'HACK910%';")
+        cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_preset_id BETWEEN 91001 AND 91099;")
+        cur.execute("DELETE FROM pos_mirror.pos_savings_transactions WHERE driver_id BETWEEN 9101 AND 9109;")
+        cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id BETWEEN 9101 AND 9109;")
+        cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id BETWEEN 9101 AND 9109;")
+    pg_conn.commit()
+
+
+@pytest.mark.django_db
+def test_at_risk_next_week_math_presets_pace_and_tiers(seeded_pos_mirror):
+    from apps.balances.models import BalanceRiskSettings
+    from apps.balances.services import get_at_risk_medallions_data
+
+    _seed_at_risk_mirror(seeded_pos_mirror)
+    try:
+        # Thursday Dec 17, 2026 -> Day 4 of 7 (57% elapsed)
+        thu = date(2026, 12, 17)
+        data = get_at_risk_medallions_data(as_of=thu)
+        assert data["days_elapsed"] == 4
+        assert data["weekday_label"] == "Thu"
+
+        by_med = {r["medallion_no"]: r for r in data["all_rows"]}
+
+        # 9A01: live_balance -400, weekly 1000 (900 lease + 100 inst, savings 50 excluded, paused 200 excluded), open CC 200
+        r1 = by_med["9A01"]
+        assert r1["expected_weekly"] == Decimal("1000.00")
+        assert r1["projected_net"] == Decimal("-1200.00")
+        assert r1["shortfall"] == Decimal("1200.00")
+        assert r1["risk_tier"] == "high"
+        assert r1["is_flagged"] is True
+
+        # 9A02: $0 Open CC on Thu (Day 4/7) -> high risk
+        r2 = by_med["9A02"]
+        assert r2["expected_weekly"] == Decimal("900.00")
+        assert r2["shortfall"] == Decimal("900.00")
+        assert r2["pace_pct"] == 0
+        assert r2["risk_tier"] == "high"
+
+        # 9A03: lease 1100 - discount 100 = 1000 weekly; Thu expected = 571.43; open CC 400 -> 70% pace -> watch
+        r3 = by_med["9A03"]
+        assert r3["expected_weekly"] == Decimal("1000.00")
+        assert r3["shortfall"] == Decimal("600.00")
+        assert r3["pace_pct"] == 70
+        assert r3["risk_tier"] == "watch"
+        assert r3["is_flagged"] is True
+
+        # 9A04: open CC 1050 > 900 -> on_track (+150)
+        r4 = by_med["9A04"]
+        assert r4["projected_net"] == Decimal("150.00")
+        assert r4["shortfall"] == Decimal("0.00")
+        assert r4["risk_tier"] == "on_track"
+        assert r4["is_flagged"] is False
+
+        # 9A05: no active presets -> no_preset
+        r5 = by_med["9A05"]
+        assert r5["has_active_lease_preset"] is False
+        assert r5["risk_tier"] == "no_preset"
+        assert r5["has_phone"] is False
+
+        # Enabling include_savings_presets adds $50 savings to 9A01 expected weekly
+        cfg = BalanceRiskSettings.get_solo()
+        cfg.include_savings_presets = True
+        cfg.save()
+        data_with_sav = get_at_risk_medallions_data(as_of=thu)
+        by_med_sav = {r["medallion_no"]: r for r in data_with_sav["all_rows"]}
+        assert by_med_sav["9A01"]["expected_weekly"] == Decimal("1050.00")
+        assert by_med_sav["9A01"]["shortfall"] == Decimal("1250.00")
+
+        # Excluding DOV lease type marks DOV rows as excluded / not flagged
+        cfg.excluded_lease_types = "DOV"
+        cfg.save()
+        data_excl = get_at_risk_medallions_data(as_of=thu)
+        by_med_excl = {r["medallion_no"]: r for r in data_excl["all_rows"]}
+        assert by_med_excl["9A01"]["is_excluded_lease"] is True
+        assert by_med_excl["9A01"]["is_flagged"] is False
+    finally:
+        _cleanup_at_risk_mirror(seeded_pos_mirror)
+
+
+@pytest.mark.django_db
+def test_at_risk_tab_dashboard_csv_settings_and_sms_dispatch_rbac(client, seeded_pos_mirror):
+    from apps.balances.models import BalanceRiskSettings
+    from apps.sms.models import JustCallSettings, SmsBatchJob, SmsMessageLog
+
+    _seed_at_risk_mirror(seeded_pos_mirror)
+
+    jc = JustCallSettings.get_solo()
+    jc.is_enabled = True
+    jc.from_number = "+17185550000"
+    jc.set_api_key("test_api_key")
+    jc.set_api_secret("test_api_secret")
+    jc.save()
+
+    no_access = _make_user("ops_no_ar", "Operations", modules=[])
+    ro_user = _make_user("ro_ar", "Read-Only", modules=["balances"])
+    ops_bal_only = _make_user("ops_bal_only_ar", "Operations", modules=["balances"])
+    ops_bal_sms = _make_user("ops_bal_sms_ar", "Operations", modules=["balances", "sms"])
+    admin = _make_user("admin_ar", "Admin")
+
+    try:
+        ar_url = reverse("balances:dashboard") + "?tab=at_risk"
+        export_url = reverse("balances:at_risk_export")
+        sms_url = reverse("balances:at_risk_send_sms")
+        settings_url = reverse("balances:at_risk_settings")
+
+        # 1. No access -> 403 everywhere
+        assert client.login(username=no_access.username, password="StrongPass#2026!")
+        assert client.get(ar_url).status_code == 403
+        assert client.get(export_url).status_code == 403
+        assert client.post(sms_url, {"medallions_csv": "9A01", "message_template": "Hi"}).status_code == 403
+        assert client.post(settings_url, {}).status_code == 403
+
+        # 2. Read-Only -> 200 on tab + CSV (sanitized), 403 on SMS & settings POST, no SMS button rendered
+        client.logout()
+        assert client.login(username=ro_user.username, password="StrongPass#2026!")
+        ro_resp = client.get(ar_url + "&tier=all")
+        assert ro_resp.status_code == 200
+        ro_html = ro_resp.content.decode()
+        assert "At-Risk Next Week" in ro_html
+        assert "9A01" in ro_html
+        assert "at-risk-sms-modal" not in ro_html
+        csv_resp = client.get(export_url + "?tier=all")
+        assert csv_resp.status_code == 200
+        assert "'=High Carryover" in csv_resp.content.decode()
+        assert client.post(sms_url, {"medallions_csv": "9A01", "message_template": "Hi"}).status_code == 403
+        assert client.post(settings_url, {}).status_code == 403
+
+        # 3. Operations with balances EDIT ONLY (no sms EDIT) -> 403 on SMS POST & settings POST
+        client.logout()
+        assert client.login(username=ops_bal_only.username, password="StrongPass#2026!")
+        bal_only_html = client.get(ar_url).content.decode()
+        assert "at-risk-sms-modal" not in bal_only_html
+        assert client.post(sms_url, {"medallions_csv": "9A01", "message_template": "Hi"}).status_code == 403
+        assert client.post(settings_url, {}).status_code == 403
+
+        # 4. Operations with balances EDIT + sms EDIT -> can view modal & queue SMS batch cleanly
+        client.logout()
+        assert client.login(username=ops_bal_sms.username, password="StrongPass#2026!")
+        bal_sms_html = client.get(ar_url + "&tier=all").content.decode()
+        assert "at-risk-sms-modal" in bal_sms_html
+        assert "Open in SMS Composer" in bal_sms_html
+
+        resp_sms = client.post(
+            sms_url,
+            {
+                "medallions_csv": "9A01,9A05",
+                "message_template": "Hi {NAME}, med {MEDALLION} open CC {OPEN_CC}, due {WEEKLY_CHARGES}, short {SHORTFALL}.",
+                "return_qs": "tab=at_risk&tier=all",
+            },
+        )
+        assert resp_sms.status_code == 302
+        job = SmsBatchJob.objects.filter(source=SmsBatchJob.Source.BATCH).order_by("-id").first()
+        assert job is not None
+        assert job.total_count == 1  # 9A05 skipped cleanly (missing phone)
+        rec = job.recipients.get()
+        assert rec.medallion_no == "9A01"
+        assert rec.phone == "+19175551101"
+        assert "$200.00" in rec.rendered_body
+        assert "$1,000.00" in rec.rendered_body
+        assert "$1,200.00" in rec.rendered_body
+        assert AuditLog.objects.filter(
+            module="balances",
+            action="AT_RISK_SMS_QUEUED",
+            actor=ops_bal_sms,
+        ).exists()
+
+        # Simulate SENT SmsMessageLog this week -> badge appears on At-Risk tab
+        SmsMessageLog.objects.create(
+            source=SmsMessageLog.Source.BATCH,
+            label=job.label,
+            batch_job=job,
+            medallion_no="9A01",
+            hack_license="HACK9101",
+            driver_name="=High Carryover",
+            phone="+19175551101",
+            status=SmsMessageLog.Status.SENT,
+            message_body=rec.rendered_body,
+            sent_by=ops_bal_sms,
+        )
+        after_sent_html = client.get(ar_url + "&tier=all").content.decode()
+        assert "Sent " in after_sent_html
+
+        # Operations still cannot update Admin risk settings
+        assert client.post(settings_url, {"min_shortfall_threshold": "200"}).status_code == 403
+
+        # 5. Admin can update risk settings with AuditLog
+        client.logout()
+        assert client.login(username=admin.username, password="StrongPass#2026!")
+        resp_cfg = client.post(
+            settings_url,
+            {
+                "min_shortfall_threshold": "225",
+                "high_risk_pace_pct": "55",
+                "watch_pace_pct": "80",
+                "include_savings_presets": "1",
+                "excluded_lease_types": ["MOD"],
+                "default_sms_template": "Med {MEDALLION} short {SHORTFALL}.",
+            },
+        )
+        assert resp_cfg.status_code == 302
+        cfg = BalanceRiskSettings.get_solo()
+        assert cfg.min_shortfall_threshold == Decimal("225.00")
+        assert cfg.high_risk_pace_pct == 55
+        assert cfg.watch_pace_pct == 80
+        assert cfg.include_savings_presets is True
+        assert cfg.excluded_lease_types == "MOD"
+        assert cfg.default_sms_template == "Med {MEDALLION} short {SHORTFALL}."
+        assert AuditLog.objects.filter(
+            module="balances",
+            action="BALANCE_RISK_SETTINGS_UPDATED",
+            actor=admin,
+        ).exists()
+    finally:
+        _cleanup_at_risk_mirror(seeded_pos_mirror)

@@ -5,7 +5,7 @@
         </div>
         {% if parsed.matched_snippets %}
             <div class="mt-1 text-[11px] text-emerald-800">
-                Matched: <span class="font-mono">{{ parsed.matched_snippets|join:" | " }}</span>
+                Counted: <span class="font-mono">{{ parsed.matched_snippets|join:" | " }}</span>
             </div>
         {% endif %}
         {% if parsed.matched_keywords %}
@@ -15,5 +15,10 @@
         {% endif %}
     {% else %}
         <div>No surcharge detected in this note.</div>
+    {% endif %}
+    {% if parsed.ignored_snippets %}
+        <div class="mt-1 text-[11px] text-amber-800">
+            Ignored: <span class="font-mono">{{ parsed.ignored_snippets|join:" | " }}</span>
+        </div>
     {% endif %}
 </div>

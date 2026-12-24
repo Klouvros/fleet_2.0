@@ -1408,19 +1408,31 @@ def ops_dashboard(request):
     sort_state = {"sort": "", "dir": "asc", "sort_param": "sort", "dir_param": "dir"}
     if tab == "surcharges":
         filter_mode = (request.GET.get("filter") or "all").strip().lower()
-        board = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+        lease_type_filter = (request.GET.get("lease_type") or "").strip()
+        board = build_surcharge_medallion_board(
+            filter_mode=filter_mode,
+            lease_type_filter=lease_type_filter,
+            query=query,
+        )
         board["rows"], sort_state = apply_table_sort(
             board["rows"],
             request,
             {
-                "medallion": "medallion_no",
-                "carrier": "carrier_surcharge_weekly",
+                "medallion": ("medallion_no", "derived_liability_policy"),
+                "insured": "insured_name",
+                "lease_type": "lease_type",
+                "hire_date": "hire_date",
+                "annual": "annual_premium",
+                "regular": "regular_rate",
+                "carrier": "carrier_surcharge_annual",
                 "qml": "qml_weekly",
                 "bekmans": "bekmans_weekly",
+                "gap": "gap_annual",
                 "cross_check": "cross_check_status",
             },
         )
         context["board"] = board
+        context["lease_type_filter"] = board.get("lease_type_filter", "")
         context["surcharges_pg"] = paginate_items(board["rows"], request, per_page=50)
     elif tab == "ddc":
         filter_mode = (request.GET.get("filter") or "open").strip().lower()
@@ -1586,26 +1598,66 @@ def _resolve_reason_target_from_post(request, medallion_no: str) -> tuple[str, s
     return SurchargeReason.Scope.DRIVER, hack, driver_name, None
 
 
-def _render_surcharge_row_htmx_or_redirect(request, medallion_no: str, *, saved_reason: bool = False):
+def _render_surcharge_row_htmx_or_redirect(
+    request,
+    medallion_no: str,
+    *,
+    saved_reason: bool = False,
+    saved_note: bool = False,
+    saved_exemption: bool = False,
+    error_message: str = "",
+):
     next_filter = (request.POST.get("next_filter") or "all").strip().lower()
+    next_lease_type = (request.POST.get("next_lease_type") or "").strip()
     next_q = (request.POST.get("next_q") or "").strip()
+    from_drawer = (request.POST.get("from_drawer") or "").strip().lower() in ("1", "true", "yes")
+
     if request.headers.get("HX-Request") == "true":
         row, board = _find_surcharge_board_row(medallion_no)
         board["filter_mode"] = next_filter
+        board["lease_type_filter"] = next_lease_type
+        if from_drawer:
+            ctx = get_medallion_drawer_context(medallion_no)
+            ctx["board"]["filter_mode"] = next_filter
+            ctx["board"]["lease_type_filter"] = next_lease_type
+            ctx.update(
+                {
+                    "query": next_q,
+                    "lease_type_filter": next_lease_type,
+                    "can_edit": True,
+                    "is_ops_admin": user_is_ops_admin(request.user),
+                    "saved_reason": saved_reason,
+                    "saved_note": saved_note,
+                    "saved_exemption": saved_exemption,
+                    "drawer_error": error_message,
+                    "has_table_row": row is not None,
+                }
+            )
+            return render(request, "insurance/_surcharge_drawer_with_oob.html", ctx)
         if row is not None:
+            tpl = (
+                "insurance/_surcharge_row.html"
+                if (saved_note and not saved_reason and not saved_exemption)
+                else "insurance/_surcharge_row_with_kpis.html"
+            )
             return render(
                 request,
-                "insurance/_surcharge_row_with_kpis.html",
+                tpl,
                 {
                     "row": row,
                     "board": board,
                     "query": next_q,
+                    "lease_type_filter": next_lease_type,
                     "can_edit": True,
                     "is_ops_admin": user_is_ops_admin(request.user),
                     "saved_reason": saved_reason,
+                    "saved_note": saved_note,
                 },
             )
+
     url = reverse("insurance:ops_dashboard") + f"?tab=surcharges&filter={next_filter}"
+    if next_lease_type:
+        url += f"&lease_type={next_lease_type}"
     if next_q:
         url += f"&q={next_q}"
     return redirect(url)
@@ -1624,11 +1676,14 @@ def surcharge_reason_create(request, medallion_no: str):
     reason_note = (request.POST.get("reason_note") or "").strip()[:255]
 
     if target_err:
-        messages.error(request, target_err)
-        return _render_surcharge_row_htmx_or_redirect(request, med)
+        if request.headers.get("HX-Request") != "true":
+            messages.error(request, target_err)
+        return _render_surcharge_row_htmx_or_redirect(request, med, error_message=target_err)
     if not reason_label:
-        messages.error(request, "Please select or enter a surcharge reason.")
-        return _render_surcharge_row_htmx_or_redirect(request, med)
+        err_msg = "Please select or enter a surcharge reason."
+        if request.headers.get("HX-Request") != "true":
+            messages.error(request, err_msg)
+        return _render_surcharge_row_htmx_or_redirect(request, med, error_message=err_msg)
 
     with transaction.atomic():
         obj = SurchargeReason.objects.create(
@@ -1676,11 +1731,14 @@ def surcharge_reason_update(request, pk: int):
     reason_note = (request.POST.get("reason_note") or "").strip()[:255]
 
     if target_err:
-        messages.error(request, target_err)
-        return _render_surcharge_row_htmx_or_redirect(request, med)
+        if request.headers.get("HX-Request") != "true":
+            messages.error(request, target_err)
+        return _render_surcharge_row_htmx_or_redirect(request, med, error_message=target_err)
     if not reason_label:
-        messages.error(request, "Please select or enter a surcharge reason.")
-        return _render_surcharge_row_htmx_or_redirect(request, med)
+        err_msg = "Please select or enter a surcharge reason."
+        if request.headers.get("HX-Request") != "true":
+            messages.error(request, err_msg)
+        return _render_surcharge_row_htmx_or_redirect(request, med, error_message=err_msg)
 
     old_snapshot = {
         "scope": obj.scope,
@@ -1775,29 +1833,9 @@ def medallion_staff_notes_save(request, medallion_no: str):
         )
     invalidate_insurance_cache()
 
-    if request.headers.get("HX-Request") == "true":
-        row, board = _find_surcharge_board_row(med)
-        if row is not None:
-            return render(
-                request,
-                "insurance/_surcharge_row.html",
-                {
-                    "row": row,
-                    "board": board,
-                    "query": (request.POST.get("next_q") or "").strip(),
-                    "can_edit": True,
-                    "is_ops_admin": user_is_ops_admin(request.user),
-                    "saved_note": True,
-                },
-            )
-
-    messages.success(request, f"Saved notes for medallion {med}.")
-    next_filter = (request.POST.get("next_filter") or "all").strip().lower()
-    next_q = (request.POST.get("next_q") or "").strip()
-    url = reverse("insurance:ops_dashboard") + f"?tab=surcharges&filter={next_filter}"
-    if next_q:
-        url += f"&q={next_q}"
-    return redirect(url)
+    if request.headers.get("HX-Request") != "true":
+        messages.success(request, f"Saved notes for medallion {med}.")
+    return _render_surcharge_row_htmx_or_redirect(request, med, saved_note=True)
 
 
 @insurance_ops_edit_required
@@ -1855,34 +1893,12 @@ def medallion_admin_exemption_toggle(request, medallion_no: str):
         )
     invalidate_insurance_cache()
 
-    if request.headers.get("HX-Request") == "true":
-        next_filter = (request.POST.get("next_filter") or "all").strip().lower()
-        next_q = (request.POST.get("next_q") or "").strip()
-        row, board = _find_surcharge_board_row(med)
-        board["filter_mode"] = next_filter
-        if row is not None:
-            return render(
-                request,
-                "insurance/_surcharge_row_with_kpis.html",
-                {
-                    "row": row,
-                    "board": board,
-                    "query": next_q,
-                    "can_edit": True,
-                    "is_ops_admin": True,
-                },
-            )
-
-    if new_exempt:
-        messages.success(request, f"Marked medallion {med} as Admin Exempt.")
-    else:
-        messages.success(request, f"Removed Admin Exemption from medallion {med}.")
-    next_filter = (request.POST.get("next_filter") or "all").strip().lower()
-    next_q = (request.POST.get("next_q") or "").strip()
-    url = reverse("insurance:ops_dashboard") + f"?tab=surcharges&filter={next_filter}"
-    if next_q:
-        url += f"&q={next_q}"
-    return redirect(url)
+    if request.headers.get("HX-Request") != "true":
+        if new_exempt:
+            messages.success(request, f"Marked medallion {med} as Admin Exempt.")
+        else:
+            messages.success(request, f"Removed Admin Exemption from medallion {med}.")
+    return _render_surcharge_row_htmx_or_redirect(request, med, saved_exemption=True)
 
 
 @insurance_ops_access
@@ -1890,7 +1906,15 @@ def medallion_admin_exemption_toggle(request, medallion_no: str):
 def surcharge_medallion_drawer(request, medallion_no: str):
     """HTMX fragment rendering the slide-over medallion surcharge management drawer."""
     ctx = get_medallion_drawer_context(medallion_no)
+    next_filter = (request.GET.get("filter") or "all").strip().lower()
+    next_lease_type = (request.GET.get("lease_type") or "").strip()
+    next_q = (request.GET.get("q") or "").strip()
+    ctx["board"]["filter_mode"] = next_filter
+    ctx["board"]["lease_type_filter"] = next_lease_type
+    ctx["query"] = next_q
+    ctx["lease_type_filter"] = next_lease_type
     ctx["can_edit"] = user_can_edit_insurance_ops(request.user)
+    ctx["is_ops_admin"] = user_is_ops_admin(request.user)
     return render(request, "insurance/_surcharge_drawer.html", ctx)
 
 
@@ -2005,8 +2029,13 @@ def surcharge_end(request, pk: int):
 @require_GET
 def export_surcharges_csv(request):
     filter_mode = (request.GET.get("filter") or "all").strip().lower()
+    lease_type_filter = (request.GET.get("lease_type") or "").strip()
     query = (request.GET.get("q") or "").strip()
-    board = build_surcharge_medallion_board(filter_mode=filter_mode, query=query)
+    board = build_surcharge_medallion_board(
+        filter_mode=filter_mode,
+        lease_type_filter=lease_type_filter,
+        query=query,
+    )
     today_str = eastern_today().isoformat()
     response = HttpResponse(content_type="text/csv")
     response["Content-Disposition"] = f'attachment; filename="insurance_surcharges_{today_str}.csv"'
@@ -2014,8 +2043,14 @@ def export_surcharges_csv(request):
     writer.writerow(
         [
             "Medallion",
+            "Liability Policy",
+            "Insured",
             "Lease Type",
+            "Hire Date",
+            "Longevity Tier",
             "Current Drivers",
+            "Annual Premium",
+            "Regular Base",
             "Carrier Surcharge / Wk",
             "Carrier Surcharge / Yr",
             "Bekman's Primary Note / Wk",
@@ -2040,11 +2075,22 @@ def export_surcharges_csv(request):
             flags.append("Under-Charged")
         if r["should_not_be_surcharged"]:
             flags.append("Should Not Be Surcharged")
+        longevity_lbl = (
+            "Override"
+            if r.get("is_rate_overridden")
+            else ("2+ Yr" if r.get("has_longevity") else "< 2 Yr")
+        )
         writer.writerow(
             [
                 _sanitize_csv(r["medallion_no"]),
+                _sanitize_csv(r.get("liability_policy_no", "")),
+                _sanitize_csv(r.get("insured_name", "")),
                 _sanitize_csv(r["lease_type"]),
+                r["hire_date"].isoformat() if r.get("hire_date") else "",
+                longevity_lbl,
                 _sanitize_csv(drv_str),
+                f"{r['annual_premium']:.2f}" if r.get("annual_premium") is not None else "",
+                f"{r['regular_rate']:.2f}" if r.get("regular_rate") is not None else "",
                 f"{r['carrier_surcharge_weekly']:.2f}",
                 f"{r['carrier_surcharge_annual']:.2f}",
                 f"{r['bekmans_weekly']:.2f}",
@@ -2788,6 +2834,7 @@ def test_bekmans_surcharge_note_view(request):
                 "amounts": [f"{a:.2f}" for a in parsed["amounts"]],
                 "matched_snippets": parsed["matched_snippets"],
                 "matched_keywords": parsed.get("matched_keywords", []),
+                "ignored_snippets": parsed.get("ignored_snippets", []),
             }
         )
 

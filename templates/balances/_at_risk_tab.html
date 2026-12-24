@@ -1,0 +1,774 @@
+{% load fleet_tables %}
+
+{% if at_risk.mirror_error %}
+    <div class="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+        <strong>Bekman's Mirror Notice:</strong> Live data encountered a read issue ({{ at_risk.mirror_error }}).
+    </div>
+{% endif %}
+
+{% if can_send_sms and not justcall_ready %}
+    <div class="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+        <span>
+            <strong>SMS Dispatch Not Ready:</strong>
+            {% if not justcall_enabled %}
+                JustCall SMS dispatch is currently disabled in Admin Settings.
+            {% else %}
+                JustCall API credentials or From Number are not configured.
+            {% endif %}
+        </span>
+        {% if is_admin %}
+            <a href="/ops/settings/justcall/" class="font-semibold underline hover:text-amber-700">
+                Open JustCall Settings
+            </a>
+        {% endif %}
+    </div>
+{% endif %}
+
+{% if is_admin %}
+    <!-- Admin Risk Threshold & Default SMS Template Panel -->
+    <section id="at-risk-settings-panel" class="hidden w-full bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3">
+        <div class="flex items-center justify-between">
+            <div>
+                <h2 class="text-sm font-bold text-slate-900">At-Risk Thresholds &amp; Default SMS Template</h2>
+                <p class="text-[11px] text-slate-500">
+                    Controls live flagging rules for Next Monday balance risk (Eastern Time weekday pace).
+                </p>
+            </div>
+            <button type="button"
+                    onclick="document.getElementById('at-risk-settings-panel').classList.add('hidden')"
+                    class="text-xs font-semibold text-slate-500 hover:text-slate-900">
+                Close
+            </button>
+        </div>
+
+        <form method="post" action="{% url 'balances:at_risk_settings' %}" class="space-y-3">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-700 mb-1" for="id_min_shortfall_threshold">
+                        Min Shortfall Threshold ($)
+                    </label>
+                    <input type="text"
+                           inputmode="decimal"
+                           id="id_min_shortfall_threshold"
+                           name="min_shortfall_threshold"
+                           value="{{ at_risk_settings.min_shortfall_threshold }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-700 mb-1" for="id_high_risk_pace_pct">
+                        High Risk Pace (&lt; %)
+                    </label>
+                    <input type="number"
+                           min="1"
+                           max="100"
+                           id="id_high_risk_pace_pct"
+                           name="high_risk_pace_pct"
+                           value="{{ at_risk_settings.high_risk_pace_pct }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                </div>
+                <div>
+                    <label class="block text-[11px] font-semibold text-slate-700 mb-1" for="id_watch_pace_pct">
+                        Behind Pace / Watch (&lt; %)
+                    </label>
+                    <input type="number"
+                           min="1"
+                           max="100"
+                           id="id_watch_pace_pct"
+                           name="watch_pace_pct"
+                           value="{{ at_risk_settings.watch_pace_pct }}"
+                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+                </div>
+                <div>
+                    <span class="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Excluded Lease Types
+                    </span>
+                    <div class="flex flex-wrap items-center gap-2 pt-1">
+                        {% for lt in lease_type_choices %}
+                            <label class="inline-flex items-center gap-1 text-xs text-slate-700">
+                                <input type="checkbox"
+                                       name="excluded_lease_types"
+                                       value="{{ lt }}"
+                                       {% if lt in at_risk_settings.excluded_lease_type_set %}checked{% endif %}
+                                       class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                                <span>{{ lt }}</span>
+                            </label>
+                        {% endfor %}
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+                <input type="checkbox"
+                       id="id_include_savings_presets"
+                       name="include_savings_presets"
+                       value="1"
+                       {% if at_risk_settings.include_savings_presets %}checked{% endif %}
+                       class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                <label for="id_include_savings_presets" class="text-xs text-slate-700">
+                    Include active Savings presets (expense #1101) in Expected Weekly Charges
+                </label>
+            </div>
+
+            <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1" for="id_default_sms_template">
+                    Default At-Risk SMS Template
+                </label>
+                <textarea id="id_default_sms_template"
+                          name="default_sms_template"
+                          rows="2"
+                          class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">{{ at_risk_settings.default_sms_template }}</textarea>
+                <p class="text-[11px] text-slate-500 mt-0.5">
+                    Tags: {% for tag in at_risk_merge_tags %}<code class="px-1 py-0.5 bg-slate-100 rounded text-[10px]">{{ tag }}</code> {% endfor %}
+                </p>
+            </div>
+
+            <div class="flex justify-end">
+                <button type="submit"
+                        class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Save Risk Settings
+                </button>
+            </div>
+        </form>
+    </section>
+{% endif %}
+
+<!-- Top 5 Clickable At-Risk Scorecards -->
+<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+    <!-- 1. Flagged At Risk -->
+    <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier=flagged{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.min_shortfall_str %}&min_shortfall={{ at_risk_filters.min_shortfall_str }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if at_risk_filters.tier == 'flagged' %}border-red-600 ring-2 ring-red-600 bg-red-50/70{% else %}border-red-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-red-700 truncate">
+            Flagged At Risk
+        </div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-red-700">{{ at_risk_kpis.flagged_count }}</span>
+            <span class="text-[11px] font-mono text-slate-600 truncate">Short {{ at_risk_kpis.flagged_shortfall_formatted }}</span>
+        </div>
+    </a>
+
+    <!-- 2. High Risk -->
+    <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier=high{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.min_shortfall_str %}&min_shortfall={{ at_risk_filters.min_shortfall_str }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if at_risk_filters.tier == 'high' %}border-red-700 ring-2 ring-red-700 bg-red-50/80{% else %}border-red-200 bg-white hover:border-red-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-red-800 truncate">
+            High Risk (&lt; {{ at_risk_settings.high_risk_pace_pct }}%)
+        </div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-red-800">{{ at_risk_kpis.high_risk_count }}</span>
+            <span class="text-[11px] text-slate-500 truncate">{{ at_risk_kpis.sms_sent_flagged_count }} texted</span>
+        </div>
+    </a>
+
+    <!-- 3. Behind Pace (Watch) -->
+    <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier=watch{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.min_shortfall_str %}&min_shortfall={{ at_risk_filters.min_shortfall_str }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if at_risk_filters.tier == 'watch' %}border-amber-600 ring-2 ring-amber-600 bg-amber-50/70{% else %}border-amber-200 bg-white hover:border-amber-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-amber-800 truncate">
+            Behind Pace (&lt; {{ at_risk_settings.watch_pace_pct }}%)
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-amber-800">
+            {{ at_risk_kpis.watch_count }}
+        </div>
+    </a>
+
+    <!-- 4. On Track / Covered -->
+    <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier=on_track{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.min_shortfall_str %}&min_shortfall={{ at_risk_filters.min_shortfall_str }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if at_risk_filters.tier == 'on_track' %}border-emerald-700 ring-2 ring-emerald-700 bg-emerald-50/60{% else %}border-emerald-200 bg-white hover:border-emerald-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 truncate">
+            On Track / Covered
+        </div>
+        <div class="mt-0.5 text-lg font-bold leading-tight text-emerald-700">
+            {{ at_risk_kpis.on_track_count }}
+        </div>
+    </a>
+
+    <!-- 5. All Active Fleet -->
+    <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier=all{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.min_shortfall_str %}&min_shortfall={{ at_risk_filters.min_shortfall_str }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+       class="block rounded-lg border px-3 py-2 shadow-sm transition {% if at_risk_filters.tier == 'all' %}border-slate-900 ring-2 ring-slate-900 bg-slate-900/[0.04]{% else %}border-slate-200 bg-white hover:border-slate-400 hover:shadow{% endif %}">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate">
+            All Active ({{ at_risk_kpis.total_active }})
+        </div>
+        <div class="mt-0.5 flex items-baseline gap-2">
+            <span class="text-lg font-bold leading-tight text-slate-900">{{ at_risk_kpis.total_active }}</span>
+            {% if at_risk_kpis.no_preset_count > 0 %}
+                <span class="text-[11px] text-slate-500 truncate">{{ at_risk_kpis.no_preset_count }} no preset</span>
+            {% endif %}
+        </div>
+    </a>
+</div>
+
+<!-- At-Risk Table Container -->
+<section class="w-full bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+    <!-- Filter & Bulk SMS Action Bar -->
+    <div class="px-3.5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Min Shortfall:</span>
+            <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier={{ at_risk_filters.tier }}{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+               class="px-2 py-0.5 rounded-full text-[11px] font-medium border transition {% if not at_risk_filters.min_shortfall %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                Default (${{ at_risk_settings.min_shortfall_threshold|floatformat:0 }}+)
+            </a>
+            {% for preset in min_shortfall_presets %}
+                <a href="{% url 'balances:dashboard' %}?tab=at_risk&tier={{ at_risk_filters.tier }}&min_shortfall={{ preset.value }}{% if at_risk_filters.lease_type %}&lease_type={{ at_risk_filters.lease_type }}{% endif %}{% if at_risk_filters.query %}&q={{ at_risk_filters.query|urlencode }}{% endif %}"
+                   class="px-2 py-0.5 rounded-full text-[11px] font-medium border transition {% if preset.active %}bg-slate-900 text-white border-slate-900{% else %}bg-white text-slate-700 border-slate-300 hover:bg-slate-100{% endif %}">
+                    {{ preset.label }}
+                </a>
+            {% endfor %}
+            <span class="text-[11px] text-slate-400 ml-1">
+                ({{ at_risk_filtered_count }}/{{ at_risk_kpis.total_active }})
+            </span>
+        </div>
+
+        <form method="get" action="{% url 'balances:dashboard' %}" class="flex flex-wrap items-center gap-1.5">
+            <input type="hidden" name="tab" value="at_risk">
+            <input type="hidden" name="tier" value="{{ at_risk_filters.tier }}">
+
+            <input type="search"
+                   name="q"
+                   value="{{ at_risk_filters.query }}"
+                   placeholder="Search med, driver, hack, reason..."
+                   class="w-full sm:w-52 rounded-lg border border-slate-300 px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900">
+
+            <input type="text"
+                   inputmode="decimal"
+                   name="min_shortfall"
+                   value="{{ at_risk_filters.min_shortfall_str }}"
+                   placeholder="Short $"
+                   aria-label="Minimum shortfall"
+                   class="w-20 rounded-lg border border-slate-300 px-2 py-1 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">
+
+            <select name="lease_type"
+                    onchange="this.form.submit()"
+                    class="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                <option value="">All Leases</option>
+                {% for lt in lease_type_choices %}
+                    <option value="{{ lt }}" {% if at_risk_filters.lease_type == lt %}selected{% endif %}>{{ lt }}</option>
+                {% endfor %}
+            </select>
+
+            <button type="submit"
+                    class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
+                Filter
+            </button>
+
+            {% if at_risk_filters.query or at_risk_filters.lease_type or at_risk_filters.tier != 'flagged' or at_risk_filters.min_shortfall %}
+                <a href="{% url 'balances:dashboard' %}?tab=at_risk"
+                   class="px-2 py-1 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-900">
+                    Clear
+                </a>
+            {% endif %}
+        </form>
+    </div>
+
+    <!-- Formula Context + Bulk SMS Action Strip -->
+    <div class="px-3.5 py-2 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+        <div class="flex flex-wrap items-center gap-2">
+            <span>
+                <strong>Projected Net</strong> = Open CC + Live Balance &minus; Expected Weekly Presets
+            </span>
+            <span class="text-slate-300">|</span>
+            <span>
+                Excludes unbilled tolls/tickets &middot; Next Monday: <strong>{{ at_risk.next_monday|date:"M j, Y" }}</strong>
+            </span>
+        </div>
+
+        {% if can_send_sms %}
+            <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button"
+                        id="btn-sms-selected"
+                        disabled
+                        onclick="openAtRiskSmsModalSelected()"
+                        class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition whitespace-nowrap">
+                    SMS Selected (<span id="sms-selected-count">0</span>)
+                </button>
+                {% if filtered_meds_with_phone_count > 0 %}
+                    <button type="button"
+                            id="btn-sms-all-filtered"
+                            data-meds="{{ filtered_meds_with_phone_csv }}"
+                            data-count="{{ filtered_meds_with_phone_count }}"
+                            onclick="openAtRiskSmsModalAllFiltered(this)"
+                            class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 transition whitespace-nowrap">
+                        SMS All Filtered ({{ filtered_meds_with_phone_count }})
+                    </button>
+                {% endif %}
+            </div>
+        {% endif %}
+    </div>
+
+    {% if at_risk_rows %}
+        <div class="w-full overflow-x-auto">
+            <table class="w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        {% if can_send_sms %}
+                            <th class="px-3 py-3 w-8">
+                                <input type="checkbox"
+                                       id="at-risk-select-all"
+                                       aria-label="Select all drivers on this page"
+                                       onchange="toggleAllAtRiskCheckboxes(this)"
+                                       class="rounded border-slate-300 text-slate-900 focus:ring-slate-900">
+                            </th>
+                        {% endif %}
+                        {% sort_th "Medallion" "medallion" th_class="px-3 py-3" %}
+                        {% sort_th "Driver & Hack" "driver" th_class="px-3 py-3" %}
+                        {% sort_th "Lease" "lease_type" th_class="px-2.5 py-3" %}
+                        {% sort_th "Live Balance" "live_balance" align="right" th_class="px-3 py-3 text-right" %}
+                        {% sort_th "Weekly Due" "weekly_charges" align="right" th_class="px-3 py-3 text-right" %}
+                        {% sort_th "Open CC" "open_cc" align="right" th_class="px-3 py-3 text-right" %}
+                        {% sort_th "Pace" "pace" align="right" th_class="px-3 py-3 text-right" %}
+                        {% sort_th "Proj. Shortfall" "shortfall" align="right" th_class="px-3 py-3 text-right" %}
+                        {% sort_th "Savings" "savings" align="right" th_class="px-3 py-3 text-right" %}
+                        <th class="px-3 py-3 text-right">SMS</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200/80">
+                    {% for row in at_risk_rows %}
+                        <tr class="{{ row.row_bg_class }} transition"
+                            data-medallion="{{ row.medallion_no }}"
+                            data-risk-tier="{{ row.risk_tier }}">
+                            {% if can_send_sms %}
+                                <td class="px-3 py-2.5 align-top">
+                                    <input type="checkbox"
+                                           class="at-risk-row-cb rounded border-slate-300 text-slate-900 focus:ring-slate-900 disabled:opacity-35"
+                                           value="{{ row.medallion_no }}"
+                                           data-name="{{ row.first_name }}"
+                                           data-driver-name="{{ row.driver_name }}"
+                                           data-hack="{{ row.hack_license }}"
+                                           data-open-cc="{{ row.open_cc_formatted }}"
+                                           data-weekly="{{ row.expected_weekly_formatted }}"
+                                           data-balance="{{ row.live_balance_formatted }}"
+                                           data-shortfall="{{ row.shortfall_formatted }}"
+                                           {% if not row.has_phone %}disabled title="No valid cell phone in Bekman's"{% endif %}
+                                           onchange="updateAtRiskSelectionCount()">
+                                </td>
+                            {% endif %}
+
+                            <!-- Medallion + Risk Badge -->
+                            <td class="px-3 py-2.5 whitespace-nowrap align-top">
+                                <div class="flex flex-col items-start gap-1">
+                                    <span class="inline-flex px-2 py-0.5 rounded bg-white/90 border border-slate-300 font-mono text-xs font-bold text-slate-900">
+                                        {{ row.medallion_no }}
+                                    </span>
+                                    <span class="inline-flex px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wide {{ row.badge_class }}">
+                                        {{ row.risk_label }}
+                                    </span>
+                                    {% if row.current_week_status %}
+                                        <span class="text-[10px] font-medium text-slate-600">
+                                            This wk: {{ row.current_week_status }}
+                                        </span>
+                                    {% endif %}
+                                </div>
+                            </td>
+
+                            <!-- Driver + Hack + Phone -->
+                            <td class="px-3 py-2.5 align-top min-w-[165px]">
+                                <div class="font-semibold text-slate-900 text-xs">{{ row.driver_name }}</div>
+                                <div class="font-mono text-[11px] text-slate-600 mt-0.5">{{ row.hack_license|default:"-" }}</div>
+                                {% if row.has_phone %}
+                                    <div class="font-mono text-[10px] text-slate-500 mt-0.5">{{ row.phone }}</div>
+                                {% else %}
+                                    <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-semibold">
+                                        No Phone
+                                    </span>
+                                {% endif %}
+                            </td>
+
+                            <!-- Lease Type -->
+                            <td class="px-2.5 py-2.5 text-xs font-medium text-slate-800 whitespace-nowrap align-top">
+                                {{ row.lease_type|default:"-" }}
+                            </td>
+
+                            <!-- Live Balance -->
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
+                                <div class="font-mono text-xs font-semibold {% if row.live_balance < 0 %}text-red-800 font-bold{% elif row.live_balance > 0 %}text-emerald-800{% else %}text-slate-700{% endif %}">
+                                    {{ row.live_balance_formatted }}
+                                </div>
+                                {% if row.installments_remaining > 0 %}
+                                    <div class="text-[10px] font-mono text-slate-500 mt-0.5">
+                                        Inst: {{ row.installments_remaining_formatted }}
+                                    </div>
+                                {% endif %}
+                            </td>
+
+                            <!-- Expected Weekly Charges (Tooltip Breakdown) -->
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap align-top"
+                                title="{{ row.preset_breakdown_title }}">
+                                <div class="font-mono text-xs font-semibold text-slate-900">
+                                    {{ row.expected_weekly_formatted }}
+                                </div>
+                                {% if not row.has_active_lease_preset %}
+                                    <span class="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-semibold">
+                                        No Lease Preset
+                                    </span>
+                                {% elif row.other_presets_weekly != 0 %}
+                                    <div class="text-[10px] font-mono text-slate-500 mt-0.5">
+                                        Lease ${{ row.lease_weekly|floatformat:0 }} + Other
+                                    </div>
+                                {% endif %}
+                            </td>
+
+                            <!-- Open CC -->
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
+                                <div class="font-mono text-xs font-bold {% if row.open_cc <= 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                                    {{ row.open_cc_formatted }}
+                                </div>
+                                <div class="text-[10px] font-mono text-slate-500 mt-0.5">
+                                    Target: {{ row.expected_cc_by_today_formatted }}
+                                </div>
+                            </td>
+
+                            <!-- Pace % -->
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap align-top min-w-[88px]">
+                                <div class="font-mono text-xs font-bold {% if row.pace_pct < at_risk_settings.high_risk_pace_pct %}text-red-700{% elif row.pace_pct < at_risk_settings.watch_pace_pct %}text-amber-800{% else %}text-emerald-800{% endif %}">
+                                    {{ row.pace_pct }}%
+                                </div>
+                                <div class="mt-1 h-1.5 w-16 ml-auto rounded-full bg-slate-200 overflow-hidden">
+                                    <div class="h-full rounded-full {% if row.pace_pct < at_risk_settings.high_risk_pace_pct %}bg-red-600{% elif row.pace_pct < at_risk_settings.watch_pace_pct %}bg-amber-500{% else %}bg-emerald-600{% endif %}"
+                                         style="width: {% if row.pace_pct > 100 %}100{% else %}{{ row.pace_pct }}{% endif %}%;"></div>
+                                </div>
+                            </td>
+
+                            <!-- Projected Shortfall & Risk Reasons -->
+                            <td class="px-3 py-2.5 text-right align-top min-w-[165px]">
+                                {% if row.shortfall > 0 %}
+                                    <div class="font-mono text-xs font-bold text-red-800">
+                                        -{{ row.shortfall_formatted }}
+                                    </div>
+                                {% else %}
+                                    <div class="font-mono text-xs font-semibold text-emerald-800">
+                                        +{{ row.projected_net_formatted }}
+                                    </div>
+                                {% endif %}
+                                <div class="text-[10px] text-slate-600 mt-0.5 leading-snug">
+                                    {{ row.risk_reason_summary }}
+                                </div>
+                            </td>
+
+                            <!-- Live Savings -->
+                            <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap align-top">
+                                {% if can_access_savings and row.hack_license %}
+                                    <a href="{% url 'savings:ledger' row.hack_license %}"
+                                       class="font-semibold hover:underline {% if row.savings_balance < 0 %}text-red-800{% elif row.savings_balance > 0 %}text-emerald-900{% else %}text-slate-700{% endif %}">
+                                        {{ row.savings_balance_formatted }}
+                                    </a>
+                                {% else %}
+                                    <span class="font-semibold {% if row.savings_balance < 0 %}text-red-800{% elif row.savings_balance > 0 %}text-emerald-900{% else %}text-slate-700{% endif %}">
+                                        {{ row.savings_balance_formatted }}
+                                    </span>
+                                {% endif %}
+                            </td>
+
+                            <!-- SMS Status & Per-Row Send Trigger -->
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap align-top">
+                                <div class="flex flex-col items-end gap-1">
+                                    {% if can_send_sms %}
+                                        <button type="button"
+                                                {% if not row.has_phone %}disabled title="No valid cell phone in Bekman's"{% endif %}
+                                                data-med="{{ row.medallion_no }}"
+                                                data-name="{{ row.first_name }}"
+                                                data-driver-name="{{ row.driver_name }}"
+                                                data-hack="{{ row.hack_license }}"
+                                                data-open-cc="{{ row.open_cc_formatted }}"
+                                                data-weekly="{{ row.expected_weekly_formatted }}"
+                                                data-balance="{{ row.live_balance_formatted }}"
+                                                data-shortfall="{{ row.shortfall_formatted }}"
+                                                onclick="openAtRiskSmsModalSingle(this)"
+                                                class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-800 text-[11px] font-semibold hover:bg-slate-900 hover:text-white hover:border-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition">
+                                            Send SMS
+                                        </button>
+                                    {% endif %}
+                                    {% if row.last_sms_display %}
+                                        <span class="inline-flex px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-semibold"
+                                              title="{{ row.sms_sent_this_week_count }} SMS sent this week">
+                                            Sent {{ row.last_sms_display }}
+                                        </span>
+                                    {% elif not can_send_sms %}
+                                        <span class="text-[11px] text-slate-400">&mdash;</span>
+                                    {% endif %}
+                                </div>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% include "includes/_pagination_bar.html" with pg=at_risk_pg label="medallions" %}
+    {% else %}
+        <div class="px-6 py-10 text-center text-slate-500 text-sm">
+            No medallions match your current At-Risk filter criteria.
+        </div>
+    {% endif %}
+</section>
+
+{% if can_send_sms %}
+<!-- Inline SMS Dispatch Modal -->
+<div id="at-risk-sms-modal"
+     class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="at-risk-sms-modal-title"
+     onclick="if (event.target === this) closeAtRiskSmsModal();">
+    <div class="w-full max-w-xl bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+            <div>
+                <h3 id="at-risk-sms-modal-title" class="text-sm font-bold text-slate-900">
+                    Send At-Risk Balance SMS
+                </h3>
+                <p id="at-risk-sms-recipient-summary" class="text-[11px] text-slate-600 mt-0.5"></p>
+            </div>
+            <button type="button"
+                    onclick="closeAtRiskSmsModal()"
+                    class="text-xs font-semibold text-slate-500 hover:text-slate-900">
+                Close
+            </button>
+        </div>
+
+        <form method="post" action="{% url 'balances:at_risk_send_sms' %}" class="p-4 space-y-3">
+            {% csrf_token %}
+            <input type="hidden" name="medallions_csv" id="at-risk-sms-meds-input" value="">
+            <input type="hidden" name="return_qs" value="{{ at_risk_return_qs }}">
+
+            {% if sms_templates %}
+                <div>
+                    <label for="at-risk-sms-template-picker" class="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Template
+                    </label>
+                    <select id="at-risk-sms-template-picker"
+                            onchange="applyAtRiskTemplatePicker(this)"
+                            class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-slate-900">
+                        <option value="__default__">Default At-Risk Warning Template</option>
+                        {% for tpl in sms_templates %}
+                            <option value="{{ tpl.body|escape }}">{{ tpl.title }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            {% endif %}
+
+            <div>
+                <div class="flex items-center justify-between mb-1">
+                    <label for="at-risk-sms-body" class="text-[11px] font-semibold text-slate-700">
+                        Message Body (GSM-7 Recommended)
+                    </label>
+                    <span id="at-risk-sms-stats" class="text-[11px] font-mono text-slate-500">0 chars · 1 seg</span>
+                </div>
+                <textarea id="at-risk-sms-body"
+                          name="message_template"
+                          rows="4"
+                          required
+                          data-default-template="{{ at_risk_settings.default_sms_template }}"
+                          oninput="refreshAtRiskSmsPreview()"
+                          class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-slate-900">{{ at_risk_settings.default_sms_template }}</textarea>
+
+                <div class="mt-1.5 flex flex-wrap items-center gap-1">
+                    <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider mr-1">Insert:</span>
+                    {% for tag in at_risk_merge_tags %}
+                        <button type="button"
+                                onclick="insertAtRiskMergeTag('{{ tag }}')"
+                                class="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 border border-slate-300 font-mono text-[10px] text-slate-800">
+                            {{ tag }}
+                        </button>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                    Live Sample Preview
+                </div>
+                <div id="at-risk-sms-preview" class="text-xs text-slate-800 whitespace-pre-wrap break-words font-sans"></div>
+            </div>
+
+            <div class="flex items-center justify-between pt-1">
+                <span class="text-[11px] text-slate-500">
+                    Queued via JustCall worker (24h duplicate guard &amp; segment caps enforced).
+                </span>
+                <div class="flex items-center gap-2">
+                    <button type="button"
+                            onclick="closeAtRiskSmsModal()"
+                            class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition">
+                        Cancel
+                    </button>
+                    <button type="submit"
+                            {% if not justcall_ready %}disabled{% endif %}
+                            class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition">
+                        Queue SMS
+                    </button>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+(function () {
+    var activeSample = {
+        name: "Driver",
+        driverName: "Driver",
+        medallion: "1B01",
+        hack: "5123456",
+        openCc: "$250.00",
+        weekly: "$1,000.00",
+        balance: "-$150.00",
+        shortfall: "$900.00"
+    };
+
+    function getCheckedBoxes() {
+        return Array.prototype.slice.call(
+            document.querySelectorAll(".at-risk-row-cb:checked:not(:disabled)")
+        );
+    }
+
+    window.toggleAllAtRiskCheckboxes = function (master) {
+        var boxes = document.querySelectorAll(".at-risk-row-cb:not(:disabled)");
+        for (var i = 0; i < boxes.length; i++) {
+            boxes[i].checked = !!master.checked;
+        }
+        window.updateAtRiskSelectionCount();
+    };
+
+    window.updateAtRiskSelectionCount = function () {
+        var checked = getCheckedBoxes();
+        var countEl = document.getElementById("sms-selected-count");
+        var btn = document.getElementById("btn-sms-selected");
+        if (countEl) countEl.textContent = String(checked.length);
+        if (btn) btn.disabled = checked.length === 0;
+    };
+
+    function openModalWith(meds, summaryText, sample) {
+        var modal = document.getElementById("at-risk-sms-modal");
+        var medsInput = document.getElementById("at-risk-sms-meds-input");
+        var summaryEl = document.getElementById("at-risk-sms-recipient-summary");
+        if (!modal || !medsInput) return;
+        medsInput.value = meds.join(",");
+        if (summaryEl) summaryEl.textContent = summaryText;
+        if (sample) activeSample = sample;
+        modal.classList.remove("hidden");
+        window.refreshAtRiskSmsPreview();
+    }
+
+    window.openAtRiskSmsModalSingle = function (btn) {
+        var med = btn.getAttribute("data-med") || "";
+        var driverName = btn.getAttribute("data-driver-name") || "Driver";
+        openModalWith(
+            [med],
+            "1 recipient: Medallion " + med + " (" + driverName + ")",
+            {
+                name: btn.getAttribute("data-name") || "Driver",
+                driverName: driverName,
+                medallion: med,
+                hack: btn.getAttribute("data-hack") || "",
+                openCc: btn.getAttribute("data-open-cc") || "$0.00",
+                weekly: btn.getAttribute("data-weekly") || "$0.00",
+                balance: btn.getAttribute("data-balance") || "$0.00",
+                shortfall: btn.getAttribute("data-shortfall") || "$0.00"
+            }
+        );
+    };
+
+    window.openAtRiskSmsModalSelected = function () {
+        var checked = getCheckedBoxes();
+        if (!checked.length) return;
+        var meds = checked.map(function (cb) { return cb.value; });
+        var first = checked[0];
+        var previewList = meds.slice(0, 8).join(", ") + (meds.length > 8 ? " +" + (meds.length - 8) + " more" : "");
+        openModalWith(
+            meds,
+            meds.length + " selected recipient" + (meds.length === 1 ? "" : "s") + ": " + previewList,
+            {
+                name: first.getAttribute("data-name") || "Driver",
+                driverName: first.getAttribute("data-driver-name") || "Driver",
+                medallion: first.value || "",
+                hack: first.getAttribute("data-hack") || "",
+                openCc: first.getAttribute("data-open-cc") || "$0.00",
+                weekly: first.getAttribute("data-weekly") || "$0.00",
+                balance: first.getAttribute("data-balance") || "$0.00",
+                shortfall: first.getAttribute("data-shortfall") || "$0.00"
+            }
+        );
+    };
+
+    window.openAtRiskSmsModalAllFiltered = function (btn) {
+        var raw = btn.getAttribute("data-meds") || "";
+        var meds = raw.split(",").filter(Boolean);
+        if (!meds.length) return;
+        var firstCb = document.querySelector(".at-risk-row-cb:not(:disabled)");
+        var sample = firstCb ? {
+            name: firstCb.getAttribute("data-name") || "Driver",
+            driverName: firstCb.getAttribute("data-driver-name") || "Driver",
+            medallion: firstCb.value || meds[0],
+            hack: firstCb.getAttribute("data-hack") || "",
+            openCc: firstCb.getAttribute("data-open-cc") || "$0.00",
+            weekly: firstCb.getAttribute("data-weekly") || "$0.00",
+            balance: firstCb.getAttribute("data-balance") || "$0.00",
+            shortfall: firstCb.getAttribute("data-shortfall") || "$0.00"
+        } : null;
+        openModalWith(
+            meds,
+            "All " + meds.length + " filtered driver" + (meds.length === 1 ? "" : "s") + " with valid cell phone",
+            sample
+        );
+    };
+
+    window.closeAtRiskSmsModal = function () {
+        var modal = document.getElementById("at-risk-sms-modal");
+        if (modal) modal.classList.add("hidden");
+    };
+
+    window.applyAtRiskTemplatePicker = function (sel) {
+        var ta = document.getElementById("at-risk-sms-body");
+        if (!ta) return;
+        if (sel.value === "__default__") {
+            ta.value = ta.getAttribute("data-default-template") || "";
+        } else {
+            ta.value = sel.value;
+        }
+        window.refreshAtRiskSmsPreview();
+    };
+
+    window.insertAtRiskMergeTag = function (tag) {
+        var ta = document.getElementById("at-risk-sms-body");
+        if (!ta) return;
+        var start = ta.selectionStart || 0;
+        var end = ta.selectionEnd || 0;
+        var val = ta.value || "";
+        ta.value = val.slice(0, start) + tag + val.slice(end);
+        ta.focus();
+        ta.setSelectionRange(start + tag.length, start + tag.length);
+        window.refreshAtRiskSmsPreview();
+    };
+
+    window.refreshAtRiskSmsPreview = function () {
+        var ta = document.getElementById("at-risk-sms-body");
+        var previewEl = document.getElementById("at-risk-sms-preview");
+        var statsEl = document.getElementById("at-risk-sms-stats");
+        if (!ta) return;
+        var rendered = (ta.value || "").replace(
+            /\{(NAME|DRIVER_NAME|FULL_NAME|MEDALLION|HACK|OPEN_CC|WEEKLY_CHARGES|CURRENT_BALANCE|SHORTFALL)\}/gi,
+            function (_, key) {
+                switch (key.toUpperCase()) {
+                    case "NAME": return activeSample.name;
+                    case "DRIVER_NAME":
+                    case "FULL_NAME": return activeSample.driverName;
+                    case "MEDALLION": return activeSample.medallion;
+                    case "HACK": return activeSample.hack;
+                    case "OPEN_CC": return activeSample.openCc;
+                    case "WEEKLY_CHARGES": return activeSample.weekly;
+                    case "CURRENT_BALANCE": return activeSample.balance;
+                    case "SHORTFALL": return activeSample.shortfall;
+                    default: return "";
+                }
+            }
+        ).trim();
+        if (previewEl) previewEl.textContent = rendered || "(Empty message)";
+        if (statsEl) {
+            var chars = rendered.length;
+            var segs = chars === 0 ? 0 : (chars <= 160 ? 1 : Math.ceil(chars / 153));
+            statsEl.textContent = chars + " chars · " + segs + " seg (est.)";
+        }
+    };
+
+    document.addEventListener("keydown", function (evt) {
+        if (evt.key === "Escape") window.closeAtRiskSmsModal();
+    });
+})();
+</script>
+{% endif %}
