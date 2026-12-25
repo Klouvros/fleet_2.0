@@ -33,6 +33,7 @@ from apps.crm.forms import (
 from apps.crm.importers import import_crm_workbook
 from apps.crm.lead_services import get_crm_subnav_counts
 from apps.crm.models import (
+    SEED_DROPDOWN_OPTIONS,
     CrmCase,
     CrmContact,
     CrmDropdownOption,
@@ -1415,19 +1416,22 @@ def crm_settings_view(request):
             }
         )
 
-    from apps.crm.lead_services import CHANNEL_LINK_DEFINITIONS
+    from apps.crm.lead_services import build_channel_links_for_active_sources
 
-    base_url = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
-    channel_links = [
-        {
-            "label": ch["label"],
-            "src": ch["src"],
-            "sample_campaign": ch["sample_campaign"],
-            "url": f"{base_url}/apply/?src={ch['src']}&campaign={ch['sample_campaign']}",
-            "base_src_url": f"{base_url}/apply/?src={ch['src']}",
-        }
-        for ch in CHANNEL_LINK_DEFINITIONS
-    ]
+    configured_base = (getattr(settings, "PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
+    public_apply_base_url = (
+        f"{configured_base}{reverse('public_lead_apply')}"
+        if configured_base
+        else request.build_absolute_uri(reverse("public_lead_apply"))
+    )
+    active_lead_source_labels = [
+        o.label
+        for o in opts_by_cat.get(CrmDropdownOption.Category.LEAD_SOURCE, [])
+        if o.is_active
+    ] or list(SEED_DROPDOWN_OPTIONS.get("LEAD_SOURCE", []))
+    channel_links = build_channel_links_for_active_sources(
+        public_apply_base_url, active_lead_source_labels
+    )
 
     return render(
         request,
@@ -1441,7 +1445,7 @@ def crm_settings_view(request):
             "smtp_master_enabled": smtp.master_enabled,
             "grouped_categories": grouped_categories,
             "channel_links": channel_links,
-            "public_apply_base_url": f"{base_url}/apply/",
+            "public_apply_base_url": public_apply_base_url,
         },
     )
 

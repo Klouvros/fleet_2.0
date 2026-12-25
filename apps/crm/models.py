@@ -90,6 +90,7 @@ SEED_DROPDOWN_OPTIONS: dict[str, list[str]] = {
         "Social Video",
         "Website Form",
         "Walk-In",
+        "CSV Import",
         "Other",
     ],
     "LOST_REASON": [

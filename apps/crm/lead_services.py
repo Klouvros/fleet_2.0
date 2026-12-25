@@ -16,8 +16,10 @@ import logging
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from urllib.parse import urlencode
 
 import requests
+import segno
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
@@ -270,15 +272,123 @@ CHANNEL_LINK_DEFINITIONS: tuple[dict[str, str], ...] = (
     {"label": "Direct Website / General", "src": "web_form", "sample_campaign": "qml_site"},
 )
 
+_CHANNEL_SAMPLE_CAMPAIGNS: dict[str, str] = {
+    "bumper_sticker_ad": "queens_fleet",
+    "referral": "fleet_bonus",
+    "facebook": "nyc_tlc_drivers",
+    "whatsapp": "driver_group",
+    "flyer_run": "astoria",
+    "taxi_school": "master_cabbie",
+    "airport": "jfk_lot",
+    "taxify_com": "taxify",
+    "nyc_taxi_cab": "nyctaxicab",
+    "social_video": "wav_sienna",
+    "website_form": "qml_site",
+    "walk_in": "lic_office",
+}
+
+_INTERNAL_ONLY_LEAD_SOURCES = frozenset(
+    {
+        "worked at qml (win-back)",
+        "after-hours ai",
+        "csv import",
+        "other",
+    }
+)
+
+
+def slugify_lead_source(label: str | None) -> str:
+    """Turn a LEAD_SOURCE label into a clean URL-safe slug for /apply/?src=..."""
+    return re.sub(r"[^a-z0-9]+", "_", str(label or "").strip().lower()).strip("_")[:60]
+
+
+def build_public_apply_url(apply_base_url: str, *, src: str = "", campaign: str = "") -> str:
+    """Strictly construct a trackable /apply/ URL from sanitized src and campaign parameters."""
+    base = (apply_base_url or "").split("?", 1)[0].strip()
+    if not base.endswith("/"):
+        base = f"{base}/"
+    params: dict[str, str] = {}
+    clean_src = str(src or "").strip()[:80]
+    clean_campaign = str(campaign or "").strip()[:80]
+    if clean_src:
+        params["src"] = clean_src
+    if clean_campaign:
+        params["campaign"] = clean_campaign
+    return f"{base}?{urlencode(params)}" if params else base
+
+
+def build_channel_links_for_active_sources(
+    apply_base_url: str, active_labels: list[str] | None = None
+) -> list[dict[str, str]]:
+    """Build trackable /apply/ link rows dynamically from all active LEAD_SOURCE options."""
+    labels = active_labels if active_labels is not None else get_active_lead_source_options()
+    rows: list[dict[str, str]] = []
+    seen_slugs: set[str] = set()
+    for lbl in labels:
+        clean_lbl = (lbl or "").strip()
+        if not clean_lbl or clean_lbl.lower() in _INTERNAL_ONLY_LEAD_SOURCES:
+            continue
+        slug = slugify_lead_source(clean_lbl)
+        if not slug or slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
+        sample_campaign = _CHANNEL_SAMPLE_CAMPAIGNS.get(slug, "")
+        rows.append(
+            {
+                "label": clean_lbl,
+                "src": slug,
+                "sample_campaign": sample_campaign,
+                "url": build_public_apply_url(apply_base_url, src=slug, campaign=sample_campaign),
+                "base_src_url": build_public_apply_url(apply_base_url, src=slug),
+            }
+        )
+    return rows
+
+
+def build_channel_qr_svg(target_url: str, *, scale: int = 6, border: int = 2) -> str:
+    """Generate a crisp pure-Python SVG QR code for a QML /apply/ tracking URL."""
+    qr = segno.make(target_url, error="m")
+    buf = io.BytesIO()
+    qr.save(
+        buf,
+        kind="svg",
+        scale=max(2, min(int(scale or 6), 12)),
+        border=max(1, min(int(border or 2), 6)),
+        xmldecl=False,
+        dark="#0f172a",
+        light="#ffffff",
+    )
+    return buf.getvalue().decode("utf-8")
+
 
 def resolve_public_source(raw_src: str | None) -> str:
-    """Map URL `?src=` parameter cleanly onto a CrmLead.Source value (default WEB_FORM)."""
-    key = re.sub(r"[^a-z0-9_]+", "_", str(raw_src or "").strip().lower()).strip("_")
+    """
+    Map URL `?src=` parameter cleanly onto a CrmLead.Source legacy code OR an active
+    Admin-configured LEAD_SOURCE label (default WEB_FORM).
+    """
+    raw_clean = str(raw_src or "").strip()
+    if not raw_clean:
+        return CrmLead.Source.WEB_FORM
+
+    key = slugify_lead_source(raw_clean)
+    # 1. Exact legacy code match (e.g. FLYER_QR, FB_GROUP, TAXI_SCHOOL)
+    upper = key.upper()
+    if upper in LEGACY_SOURCE_CODES:
+        return upper
+
+    # 2. Match active Admin-configured LEAD_SOURCE labels (verbatim or slugified)
+    #    before falling back to legacy alias map so new/specific channels like
+    #    Bumper Sticker Ad, Airport, Taxify.com, NYC Taxi Cab, or custom Admin sources
+    #    retain their exact channel attribution.
+    active_options = get_active_lead_source_options()
+    for opt in active_options:
+        if opt.lower() == raw_clean.lower() or slugify_lead_source(opt) == key:
+            return opt[:80]
+
+    # 3. Backwards-compatible short aliases (e.g. flyer_qr, fb, wa, taxify, nyctaxicab)
     if key in PUBLIC_SOURCE_ALIAS_MAP:
         return PUBLIC_SOURCE_ALIAS_MAP[key]
-    upper = key.upper()
-    if upper in {c[0] for c in CrmLead.Source.choices}:
-        return upper
+
     return CrmLead.Source.WEB_FORM
 
 
@@ -341,35 +451,33 @@ def _load_active_qml_driver_sets() -> tuple[set[str], set[str], set[int]]:
 
 def _is_active_qml_driver(*, phone: str = "", hack_license: str = "") -> bool:
     """
-    Check pos_mirror read-only tables to see if this hack_license or phone belongs
-    to a currently active QML driver (matching apps/sms & apps/insurance conventions:
-    active PosDriver status_id IN (0, 1), active PosDriverLeaseCard status_id IN (0, 1) / NULL,
-    active PosMedallion.current_driver_id, or leading-zero-normalized hack/phone match).
+    Targeted SQL `.exists()` check against read-only pos_mirror tables to see if this
+    hack_license or phone belongs to a currently active QML driver (status_id IN (0, 1),
+    active PosDriverLeaseCard, active PosMedallion.current_driver_id, or active phone).
+    Never performs a full-table fetch into Python memory.
     """
-    hk_keys = _hack_match_keys(hack_license)
+    hk_keys = list(_hack_match_keys(hack_license))
     norm_phone = normalize_lead_phone(phone)
     last10 = norm_phone[-10:] if len(norm_phone) >= 10 else ""
 
     def _check() -> bool:
         if hk_keys:
-            lc_hacks = (
-                PosDriverLeaseCard.objects.filter(Q(status_id__in=[0, 1]) | Q(status_id__isnull=True))
-                .exclude(hack_license__isnull=True)
-                .exclude(hack_license="")
-                .values_list("hack_license", flat=True)
-            )
-            for raw_h in lc_hacks:
-                if _hack_match_keys(raw_h) & hk_keys:
-                    return True
-            drv_hacks = (
-                PosDriver.objects.filter(status_id__in=[0, 1])
-                .exclude(hack_license__isnull=True)
-                .exclude(hack_license="")
-                .values_list("hack_license", flat=True)
-            )
-            for raw_h in drv_hacks:
-                if _hack_match_keys(raw_h) & hk_keys:
-                    return True
+            if PosDriverLeaseCard.objects.filter(
+                Q(status_id__in=[0, 1]) | Q(status_id__isnull=True),
+                hack_license__in=hk_keys,
+            ).exists():
+                return True
+            if PosDriver.objects.filter(
+                status_id__in=[0, 1],
+                hack_license__in=hk_keys,
+            ).exists():
+                return True
+            if PosMedallion.objects.active().filter(
+                current_driver_id__in=PosDriver.objects.filter(
+                    hack_license__in=hk_keys
+                ).values("driver_id")
+            ).exists():
+                return True
         if last10:
             with connection.cursor() as cur:
                 cur.execute(
@@ -856,6 +964,50 @@ def verify_lead_tlc_live(lead: CrmLead, *, actor=None, hack_override: str = "") 
 # ============================================================================
 
 
+UNREACHABLE_CADENCE_HOURS: dict[int, int] = {
+    1: 24,
+    2: 48,
+    3: 72,
+}
+UNREACHABLE_AUTO_RETIRE_ATTEMPT = 4
+
+
+def get_lead_unreachable_streak(lead: CrmLead) -> int:
+    """
+    Count consecutive NO_ANSWER / VOICEMAIL attempts since the latest BOOKING,
+    NO_SHOW bounce-back, CALLBACK_REQUESTED, or QUALIFIED milestone.
+    Falls back to lead.attempt_count if no activity rows exist yet.
+    """
+    if int(lead.attempt_count or 0) <= 0:
+        return 0
+    rows = list(
+        CrmLeadActivity.objects.filter(lead_id=lead.pk)
+        .order_by("-created_at", "-id")
+        .values_list("activity_type", "outcome", "notes")[:25]
+    )
+    if not rows:
+        return int(lead.attempt_count or 0)
+
+    streak = 0
+    for act_type, outcome, act_notes in rows:
+        if act_type == CrmLeadActivity.ActivityType.BOOKING:
+            break
+        if outcome in (
+            CrmLeadActivity.Outcome.BOOKED,
+            CrmLeadActivity.Outcome.CALLBACK_REQUESTED,
+            CrmLeadActivity.Outcome.QUALIFIED,
+        ):
+            break
+        if act_type == CrmLeadActivity.ActivityType.STATUS_CHANGE and "no-show" in (act_notes or "").lower():
+            break
+        if act_type == CrmLeadActivity.ActivityType.CALL and outcome in (
+            CrmLeadActivity.Outcome.NO_ANSWER,
+            CrmLeadActivity.Outcome.VOICEMAIL,
+        ):
+            streak += 1
+    return streak
+
+
 def record_lead_disposition(
     lead: CrmLead,
     *,
@@ -867,7 +1019,10 @@ def record_lead_disposition(
     preferred_lease_type: str | None = None,
     full_name: str | None = None,
 ) -> CrmLead:
-    """Apply a setter call disposition, update follow-up schedule & suppression, and log activity."""
+    """
+    Apply a setter call disposition, escalating unreachable cadence (24h -> 48h -> 72h -> LOST
+    on 4th unreachable attempt since last booking/no-show), update suppression, and log activity.
+    """
     clean_outcome = (outcome or "").strip().upper()
     valid_outcomes = {c[0] for c in CrmLeadActivity.Outcome.choices}
     if clean_outcome not in valid_outcomes:
@@ -885,18 +1040,40 @@ def record_lead_disposition(
         }:
             locked.preferred_lease_type = preferred_lease_type
 
+        prev_unreachable_streak = (
+            get_lead_unreachable_streak(locked)
+            if clean_outcome
+            in (CrmLeadActivity.Outcome.NO_ANSWER, CrmLeadActivity.Outcome.VOICEMAIL)
+            else 0
+        )
         locked.attempt_count = int(locked.attempt_count or 0) + 1
         locked.last_attempt_at = now
+        auto_retired = False
+        new_unreachable_streak = prev_unreachable_streak
 
-        if clean_outcome == CrmLeadActivity.Outcome.NO_ANSWER:
-            locked.status = CrmLead.Status.ATTEMPTING
-            locked.next_follow_up_at = now + timedelta(hours=24)
-        elif clean_outcome in (CrmLeadActivity.Outcome.VOICEMAIL, CrmLeadActivity.Outcome.BUSY):
+        if clean_outcome in (
+            CrmLeadActivity.Outcome.NO_ANSWER,
+            CrmLeadActivity.Outcome.VOICEMAIL,
+        ):
+            new_unreachable_streak = prev_unreachable_streak + 1
+            if new_unreachable_streak >= UNREACHABLE_AUTO_RETIRE_ATTEMPT:
+                locked.status = CrmLead.Status.LOST
+                locked.next_follow_up_at = None
+                auto_retired = True
+            else:
+                hours = UNREACHABLE_CADENCE_HOURS.get(new_unreachable_streak, 72)
+                locked.status = CrmLead.Status.ATTEMPTING
+                locked.next_follow_up_at = now + timedelta(hours=hours)
+        elif clean_outcome == CrmLeadActivity.Outcome.BUSY:
             locked.status = CrmLead.Status.ATTEMPTING
             locked.next_follow_up_at = callback_at or (now + timedelta(hours=24))
         elif clean_outcome == CrmLeadActivity.Outcome.CALLBACK_REQUESTED:
             locked.status = CrmLead.Status.CONTACTED
-            locked.priority = CrmLead.Priority.WARM if locked.priority == CrmLead.Priority.STANDARD else locked.priority
+            locked.priority = (
+                CrmLead.Priority.WARM
+                if locked.priority == CrmLead.Priority.STANDARD
+                else locked.priority
+            )
             locked.next_follow_up_at = callback_at or (now + timedelta(hours=4))
         elif clean_outcome == CrmLeadActivity.Outcome.QUALIFIED:
             locked.status = CrmLead.Status.QUALIFIED
@@ -930,6 +1107,13 @@ def record_lead_disposition(
             outcome=clean_outcome,
             notes=(notes or "").strip(),
         )
+        if auto_retired:
+            CrmLeadActivity.objects.create(
+                lead=locked,
+                actor=actor,
+                activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+                notes="Auto-retired after 4 unreachable attempts",
+            )
         AuditLog.objects.create(
             actor=actor,
             module="crm",
@@ -938,6 +1122,8 @@ def record_lead_disposition(
             diff_json={
                 "status": locked.status,
                 "attempt_count": locked.attempt_count,
+                "unreachable_streak": new_unreachable_streak,
+                "auto_retired": auto_retired,
                 "next_follow_up_at": locked.next_follow_up_at.isoformat() if locked.next_follow_up_at else None,
             },
         )
@@ -954,6 +1140,7 @@ def book_lead_appointment(
     scheduled_at: datetime,
     hack_license: str = "",
     preferred_lease_type: str = "",
+    source: str = "",
     full_name: str = "",
     duration_minutes: int = 30,
     location: str = DEFAULT_QML_OFFICE_LOCATION,
@@ -962,18 +1149,26 @@ def book_lead_appointment(
 ) -> tuple[CrmAppointment, dict]:
     """
     Gate and book an in-office QML leasing appointment:
-      - Requires valid hack_license and preferred_lease_type != UNDECIDED.
-      - Hard-blocks drivers on insurance.NotApprovedDriver (ACTIVE_BLOCK).
+      - Requires non-empty source, valid hack_license, and preferred_lease_type != UNDECIDED.
+      - Hard-blocks drivers on insurance.NotApprovedDriver (non-REINSTATED) or active pos_mirror fleet.
+      - Hard-blocks unless lead.tlc_status_verified=True, hack matches verified TLC digits, and
+        lead.tlc_expiration_date is present and not in the past.
       - Requires active sales_rep flagged as is_leasing_sales_rep=True (or auto_assign_first_available=True).
       - Enforces atomic server-side double-booking prevention for active BOOKED/CONFIRMED slots.
       - Commits appointment + lead status + BOOKING activity atomically, then triggers
         post-commit Gmail API .ics email + 1-segment GSM-7 confirmation SMS.
     """
-    eff_hack = normalize_crm_hack(hack_license or lead.hack_license)
+    fresh_lead = CrmLead.objects.get(pk=lead.pk)
+
+    eff_source = (source or fresh_lead.source or "").strip()
+    if not eff_source:
+        raise ValueError("A Lead Source is required before booking an appointment.")
+
+    eff_hack = normalize_crm_hack(hack_license or fresh_lead.hack_license)
     if not eff_hack:
         raise ValueError("A valid TLC Hack License is required before booking an appointment.")
 
-    eff_lease = (preferred_lease_type or lead.preferred_lease_type or "").strip().upper()
+    eff_lease = (preferred_lease_type or fresh_lead.preferred_lease_type or "").strip().upper()
     valid_lease_types = {
         c[0] for c in CrmLead.PreferredLeaseType.choices
         if c[0] != CrmLead.PreferredLeaseType.UNDECIDED
@@ -986,6 +1181,27 @@ def book_lead_appointment(
         reason = not_approved.get("reason") or "Carrier Declined"
         raise ValueError(
             f"Insurance Declined ({reason}) — escalate to Sales Manager before booking."
+        )
+
+    if _is_active_qml_driver(phone=fresh_lead.phone, hack_license=eff_hack):
+        raise ValueError(
+            "Driver is already an active QML driver in Bekman's — cannot book as a new leasing lead."
+        )
+
+    submitted_digits = sanitize_tlc_hack_digits(eff_hack)
+    verified_digits = sanitize_tlc_hack_digits(fresh_lead.hack_license)
+    same_verified_hack = bool(
+        submitted_digits
+        and verified_digits
+        and submitted_digits.lstrip("0") == verified_digits.lstrip("0")
+    )
+    if not fresh_lead.tlc_status_verified or not same_verified_hack:
+        raise ValueError(
+            "TLC license must be verified before booking — click 'Verify TLC' first."
+        )
+    if fresh_lead.tlc_expiration_date is None or fresh_lead.tlc_expiration_date < eastern_today():
+        raise ValueError(
+            "TLC license expiration date is missing or expired — click 'Verify TLC' to confirm an active license before booking."
         )
 
     if not auto_assign_first_available:
@@ -1487,11 +1703,12 @@ def update_appointment_outcome(
     clean_action = (action or "").strip().upper()
     with transaction.atomic():
         locked_appt = (
-            CrmAppointment.objects.select_for_update()
-            .select_related("lead")
+            CrmAppointment.objects.select_for_update(of=("self", "lead"))
+            .select_related("lead", "lead__assigned_to")
             .get(pk=appt.pk)
         )
         lead = locked_appt.lead
+        bounced_no_show = False
 
         if outcome_notes.strip():
             sep = "\n" if locked_appt.sales_outcome_notes else ""
@@ -1506,10 +1723,16 @@ def update_appointment_outcome(
                 lead.save(update_fields=["status", "updated_at"])
         elif clean_action == "NO_SHOW":
             locked_appt.status = CrmAppointment.Status.NO_SHOW
-            if lead.status == CrmLead.Status.APPOINTMENT_BOOKED:
+            if lead.status not in (CrmLead.Status.WON, CrmLead.Status.DO_NOT_CALL):
                 lead.status = CrmLead.Status.ATTEMPTING
-                lead.next_follow_up_at = timezone.now() + timedelta(hours=24)
-                lead.save(update_fields=["status", "next_follow_up_at", "updated_at"])
+                lead.priority = CrmLead.Priority.HOT
+                lead.next_follow_up_at = timezone.now() + timedelta(hours=2)
+                lead_fields = ["status", "priority", "next_follow_up_at", "updated_at"]
+                if lead.assigned_to_id and (not lead.assigned_to or not lead.assigned_to.is_active):
+                    lead.assigned_to = None
+                    lead_fields.append("assigned_to")
+                lead.save(update_fields=lead_fields)
+                bounced_no_show = True
         elif clean_action == "WON":
             locked_appt.status = CrmAppointment.Status.SHOWED
             lead.status = CrmLead.Status.WON
@@ -1521,11 +1744,18 @@ def update_appointment_outcome(
             raise ValueError(f"Unsupported appointment action: {action}")
 
         locked_appt.save()
+        if clean_action == "NO_SHOW" and bounced_no_show:
+            act_note = (
+                f"Appointment No-Show — bounced back to HOT queue for reschedule "
+                f"(Appt #{locked_appt.pk}). {outcome_notes.strip()}"
+            ).strip()
+        else:
+            act_note = f"Appointment #{locked_appt.pk} marked {clean_action}. {outcome_notes.strip()}".strip()
         CrmLeadActivity.objects.create(
             lead=lead,
             actor=actor,
             activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
-            notes=f"Appointment #{locked_appt.pk} marked {clean_action}. {outcome_notes.strip()}".strip(),
+            notes=act_note,
         )
         AuditLog.objects.create(
             actor=actor,
@@ -1535,6 +1765,8 @@ def update_appointment_outcome(
             diff_json={
                 "appointment_status": locked_appt.status,
                 "lead_status": lead.status,
+                "lead_priority": lead.priority,
+                "lead_assigned_to_id": lead.assigned_to_id,
                 "converted_contact_id": lead.converted_contact_id,
             },
         )

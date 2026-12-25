@@ -274,11 +274,11 @@
 
                             <button type="submit" name="outcome" value="NO_ANSWER"
                                     class="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs font-bold hover:bg-slate-100 transition">
-                                No Answer (+24h)
+                                No Answer ({{ next_unreachable_label }})
                             </button>
                             <button type="submit" name="outcome" value="VOICEMAIL"
                                     class="px-3.5 py-2.5 rounded-xl border border-blue-300 bg-blue-50 text-blue-900 text-xs font-bold hover:bg-blue-100 transition">
-                                Voicemail
+                                Voicemail ({{ next_unreachable_label }})
                             </button>
                             <button type="submit" name="outcome" value="NOT_INTERESTED"
                                     class="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition">
@@ -318,6 +318,11 @@
                         <button type="button" onclick="toggleBookingPanel()"
                                 class="text-xs text-slate-500 hover:text-slate-800 font-semibold">Close</button>
                     </div>
+                    {% if not active_lead_tlc_valid %}
+                    <div class="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 font-medium">
+                        <strong>TLC Verification Required:</strong> Click <strong>Verify TLC</strong> above to confirm an active, unexpired TLC license before booking an appointment.
+                    </div>
+                    {% endif %}
                     <form id="call-mode-book-form"
                           method="post"
                           action="{% url 'crm:lead_queue_book' active_lead.pk %}"

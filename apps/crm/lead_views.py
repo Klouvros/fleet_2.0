@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
@@ -34,11 +35,16 @@ from apps.crm.calendar_services import build_google_calendar_url
 from apps.crm.lead_services import (
     CSV_MAX_FILE_BYTES,
     LEGACY_SOURCE_CODES,
+    UNREACHABLE_AUTO_RETIRE_ATTEMPT,
+    UNREACHABLE_CADENCE_HOURS,
     book_lead_appointment,
+    build_channel_qr_svg,
+    build_public_apply_url,
     clear_all_leads,
     compute_lead_funnel_metrics,
     convert_lead_to_opportunity,
     get_crm_subnav_counts,
+    get_lead_unreachable_streak,
     get_ordered_setter_queue_queryset,
     get_sales_rep_day_availability,
     import_leads_csv,
@@ -57,6 +63,7 @@ from apps.crm.models import (
     CrmDropdownOption,
     CrmLead,
     CrmLeadActivity,
+    CrmLeadSuppression,
     CrmSettings,
     SalesRepCalendarProfile,
     normalize_lead_phone,
@@ -428,8 +435,20 @@ def lead_create_manual(request):
         actor=request.user,
     )
     if res["ok"]:
+        lead = res["lead"]
+        AuditLog.objects.create(
+            actor=request.user,
+            module="crm",
+            record_id=f"lead:{lead.pk}",
+            action="CRM_LEAD_CREATED_MANUAL" if res.get("created") else "CRM_LEAD_UPDATED_MANUAL",
+            diff_json={
+                "source": lead.source,
+                "campaign_tag": lead.campaign_tag,
+                "assigned_to_id": lead.assigned_to_id,
+            },
+        )
         verb = "Created" if res.get("created") else "Updated existing"
-        messages.success(request, f"{verb} lead for {res['lead'].full_name or res['lead'].phone_display}.")
+        messages.success(request, f"{verb} lead for {lead.full_name or lead.phone_display}.")
     else:
         messages.error(request, res.get("reason") or "Could not create lead.")
     return redirect("crm:lead_list")
@@ -551,7 +570,7 @@ def lead_import_csv_view(request):
         messages.error(request, "CSV file exceeds the 5 MB limit.")
         return redirect("crm:lead_list")
 
-    source = (request.POST.get("source") or CrmLead.Source.CSV_IMPORT).strip().upper()
+    source = (request.POST.get("source") or CrmLead.Source.CSV_IMPORT).strip()[:80]
     campaign_tag = (request.POST.get("campaign_tag") or "").strip()[:80]
     assign_id = (request.POST.get("assign_to") or "").strip()
     assign_user = (
@@ -841,6 +860,23 @@ def lead_queue(request):
         minute=0, second=0, microsecond=0
     )
 
+    # Compute NO_SHOW-safe unreachable streak ONLY for the single active_lead (never per queue row)
+    active_lead_unreachable_streak = (
+        get_lead_unreachable_streak(active_lead) if active_lead is not None else 0
+    )
+    next_unreachable_step = active_lead_unreachable_streak + 1
+    if next_unreachable_step >= UNREACHABLE_AUTO_RETIRE_ATTEMPT:
+        next_unreachable_label = "Retire -> Lost"
+    else:
+        next_unreachable_label = f"+{UNREACHABLE_CADENCE_HOURS.get(next_unreachable_step, 72)}h"
+
+    active_lead_tlc_valid = bool(
+        active_lead is not None
+        and active_lead.tlc_status_verified
+        and active_lead.tlc_expiration_date is not None
+        and active_lead.tlc_expiration_date >= today_ny
+    )
+
     return render(
         request,
         "crm/lead_queue.html",
@@ -848,6 +884,9 @@ def lead_queue(request):
             "pg": pg,
             "leads": leads,
             "active_lead": active_lead,
+            "active_lead_unreachable_streak": active_lead_unreachable_streak,
+            "next_unreachable_label": next_unreachable_label,
+            "active_lead_tlc_valid": active_lead_tlc_valid,
             "queue_filter": queue_filter,
             "queue_counts": queue_counts,
             "today_stats": today_stats,
@@ -904,6 +943,11 @@ def lead_queue_create(request):
         messages.error(request, "Select a Lead Source before saving.")
         return redirect("crm:lead_queue")
 
+    # Global DNC check first (never leaks another lead's internal status)
+    if CrmLeadSuppression.objects.filter(phone=norm_phone).exists():
+        messages.error(request, "Phone number is on the Do-Not-Call suppression list.")
+        return redirect("crm:lead_queue")
+
     # Cross-setter collision guard: never expose or reassign another setter's / unassigned lead
     if not is_manager:
         existing = (
@@ -912,36 +956,33 @@ def lead_queue_create(request):
             .first()
         )
         if existing is not None and existing.assigned_to_id != request.user.pk:
-            if existing.status == CrmLead.Status.DO_NOT_CALL:
-                messages.error(request, "This phone number is on the Do-Not-Call list.")
-            else:
-                with transaction.atomic():
-                    if existing.priority != CrmLead.Priority.HOT:
-                        CrmLead.objects.filter(pk=existing.pk).update(
-                            priority=CrmLead.Priority.HOT,
-                            updated_at=timezone.now(),
-                        )
-                    CrmLeadActivity.objects.create(
-                        lead_id=existing.pk,
-                        actor=request.user,
-                        activity_type=CrmLeadActivity.ActivityType.NOTE,
-                        notes=(
-                            f"Duplicate inbound inquiry logged by {request.user.username} "
-                            f"(source: {source}). {notes[:250]}"
-                        ).strip(),
+            with transaction.atomic():
+                if existing.status != CrmLead.Status.DO_NOT_CALL and existing.priority != CrmLead.Priority.HOT:
+                    CrmLead.objects.filter(pk=existing.pk).update(
+                        priority=CrmLead.Priority.HOT,
+                        updated_at=timezone.now(),
                     )
-                    AuditLog.objects.create(
-                        actor=request.user,
-                        module="crm",
-                        record_id=f"lead:{existing.pk}",
-                        action="CRM_LEAD_SETTER_COLLISION_LOGGED",
-                        diff_json={"source": source, "by_setter": request.user.username},
-                    )
-                invalidate_crm_cache()
-                messages.warning(
-                    request,
-                    "This phone number is already in the QML lead system under another queue. A manager has been notified.",
+                CrmLeadActivity.objects.create(
+                    lead_id=existing.pk,
+                    actor=request.user,
+                    activity_type=CrmLeadActivity.ActivityType.NOTE,
+                    notes=(
+                        f"Duplicate inbound inquiry logged by {request.user.username} "
+                        f"(source: {source}). {notes[:250]}"
+                    ).strip(),
                 )
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="crm",
+                    record_id=f"lead:{existing.pk}",
+                    action="CRM_LEAD_SETTER_COLLISION_LOGGED",
+                    diff_json={"source": source, "by_setter": request.user.username},
+                )
+            invalidate_crm_cache()
+            messages.warning(
+                request,
+                "This phone number is already in the CRM — notify a manager if the driver needs immediate follow-up",
+            )
             return redirect("crm:lead_queue")
 
     res = ingest_lead(
@@ -963,6 +1004,17 @@ def lead_queue_create(request):
         return redirect("crm:lead_queue")
 
     lead = res["lead"]
+    AuditLog.objects.create(
+        actor=request.user,
+        module="crm",
+        record_id=f"lead:{lead.pk}",
+        action="CRM_LEAD_QUEUE_CREATED" if res.get("created") else "CRM_LEAD_QUEUE_UPDATED",
+        diff_json={
+            "source": lead.source,
+            "priority": lead.priority,
+            "assigned_to_id": lead.assigned_to_id,
+        },
+    )
     verb = "Logged new HOT lead" if res.get("created") else "Updated your existing lead"
     messages.success(request, f"{verb}: {lead.full_name or lead.phone_display} ({lead.get_source_display()}).")
     params = {"filter": "hot", "lead": str(lead.pk)}
@@ -1044,10 +1096,19 @@ def lead_queue_disposition(request, pk: int):
             preferred_lease_type=preferred_lease_type,
             full_name=full_name,
         )
-        messages.success(
-            request,
-            f"Logged '{outcome.replace('_', ' ').title()}' for {updated.full_name or updated.phone_display}.",
-        )
+        if (
+            outcome in (CrmLeadActivity.Outcome.NO_ANSWER, CrmLeadActivity.Outcome.VOICEMAIL)
+            and updated.status == CrmLead.Status.LOST
+        ):
+            messages.warning(
+                request,
+                f"Auto-retired {updated.full_name or updated.phone_display} to Lost after 4 unreachable attempts.",
+            )
+        else:
+            messages.success(
+                request,
+                f"Logged '{outcome.replace('_', ' ').title()}' for {updated.full_name or updated.phone_display}.",
+            )
     except ValueError as exc:
         messages.error(request, str(exc))
         return _queue_redirect_after_action(request, stay_lead_id=lead.pk)
@@ -1309,6 +1370,77 @@ def calendar_settings_save(request, user_id: int):
 
     messages.success(request, f"Saved calendar profile for {target_user.username}.")
     return redirect("crm:calendar_settings")
+
+
+def _resolve_public_apply_base_url(request) -> str:
+    configured = (getattr(settings, "PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
+    if configured:
+        return f"{configured}{reverse('public_lead_apply')}"
+    return request.build_absolute_uri(reverse("public_lead_apply"))
+
+
+def _sanitize_qr_filename_part(raw: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")[:60]
+
+
+@crm_access_required
+@require_GET
+def lead_channel_qr_svg(request):
+    """
+    Generate a crisp vector SVG QR code strictly for a QML /apply/ tracking URL.
+    Never encodes arbitrary external URLs; gated to CRM staff (403 for setters).
+    """
+    src = (request.GET.get("src") or "").strip()[:80]
+    campaign = (request.GET.get("campaign") or "").strip()[:80]
+    download = (request.GET.get("download") or "").strip().lower() in ("1", "true", "yes")
+
+    apply_base = _resolve_public_apply_base_url(request)
+    target_url = build_public_apply_url(apply_base, src=src, campaign=campaign)
+    svg_xml = build_channel_qr_svg(target_url, scale=6, border=2)
+
+    resp = HttpResponse(svg_xml, content_type="image/svg+xml; charset=utf-8")
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["Cache-Control"] = "private, max-age=300"
+    if download:
+        parts = [p for p in (_sanitize_qr_filename_part(src), _sanitize_qr_filename_part(campaign)) if p]
+        safe_slug = "_".join(parts)[:60] or "qml_apply"
+        resp["Content-Disposition"] = f'attachment; filename="qml_qr_{safe_slug}.svg"'
+    return resp
+
+
+@crm_access_required
+@require_GET
+def lead_channel_qr_card(request):
+    """Printable flyer/poster QR card displaying inline vector SVG + readable /apply/ URL."""
+    src = (request.GET.get("src") or "").strip()[:80]
+    campaign = (request.GET.get("campaign") or "").strip()[:80]
+    label = (request.GET.get("label") or "").strip()[:80] or resolve_public_source(src)
+
+    apply_base = _resolve_public_apply_base_url(request)
+    target_url = build_public_apply_url(apply_base, src=src, campaign=campaign)
+    svg_xml = build_channel_qr_svg(target_url, scale=8, border=2)
+
+    cfg = CrmSettings.get_solo()
+    dl_params = {"download": "1"}
+    if src:
+        dl_params["src"] = src
+    if campaign:
+        dl_params["campaign"] = campaign
+
+    return render(
+        request,
+        "crm/channel_qr_card.html",
+        {
+            "channel_label": label,
+            "src": src,
+            "campaign": campaign,
+            "target_url": target_url,
+            "qr_svg_markup": svg_xml,
+            "download_svg_url": f"{reverse('crm:lead_channel_qr_svg')}?{urlencode(dl_params)}",
+            "office_address": DEFAULT_QML_OFFICE_LOCATION,
+            "office_phone": cfg.effective_leasing_callback_phone,
+        },
+    )
 
 
 # ============================================================================

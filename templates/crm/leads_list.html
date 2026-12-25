@@ -445,7 +445,7 @@
                 <a href="?campaign={{ c.campaign_tag|urlencode }}"
                    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800">
                     <span class="font-semibold">{{ c.campaign_tag }}</span>
-                    <span class="font-mono text-[11px] text-slate-500">{{ c.total }}L / {{ c.booked }}B / {{ c.won }}W</span>
+                    <span class="font-mono text-[11px] text-slate-500">{{ c.total }}L / {{ c.booked }}B / {{ c.showed }}S / {{ c.won }}W</span>
                 </a>
                 {% endfor %}
             </div>
@@ -639,8 +639,8 @@
                 <div>
                     <label class="block font-semibold text-slate-700 mb-1">Channel / Source</label>
                     <select name="source" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">
-                        {% for val, lbl in source_choices %}
-                            <option value="{{ val }}" {% if val == 'CSV_IMPORT' %}selected{% endif %}>{{ lbl }}</option>
+                        {% for src_label in lead_source_options %}
+                            <option value="{{ src_label }}" {% if src_label == 'CSV Import' %}selected{% endif %}>{{ src_label }}</option>
                         {% endfor %}
                     </select>
                 </div>

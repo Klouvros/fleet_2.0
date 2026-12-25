@@ -1,0 +1,74 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Print QR Card &middot; {{ channel_label }} &middot; QML Leasing</title>
+    <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
+    <style>
+        @media print {
+            .no-print { display: none !important; }
+            body { background: #ffffff !important; }
+            .qr-print-card { box-shadow: none !important; border-color: #cbd5e1 !important; }
+        }
+        .qr-svg-wrap svg {
+            width: 260px;
+            height: 260px;
+            margin: 0 auto;
+            display: block;
+        }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen py-8 px-4">
+    <div class="max-w-lg mx-auto space-y-4">
+        <div class="no-print flex flex-wrap items-center justify-between gap-2">
+            <a href="{% url 'crm_settings:crm_settings' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100">
+                &larr; Back to CRM Settings
+            </a>
+            <div class="flex items-center gap-2">
+                <a href="{{ download_svg_url }}"
+                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100">
+                    Download SVG
+                </a>
+                <button type="button" onclick="window.print()"
+                        class="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800">
+                    Print QR Card
+                </button>
+            </div>
+        </div>
+
+        <div class="qr-print-card bg-white rounded-2xl border-2 border-slate-900 shadow-lg p-8 text-center space-y-5">
+            <div class="space-y-1">
+                <div class="text-xs font-bold uppercase tracking-widest text-amber-600">Queens Medallion Leasing</div>
+                <h1 class="text-2xl font-extrabold text-slate-900">Drive a Clean NYC Yellow Cab</h1>
+                <p class="text-sm text-slate-600">
+                    Weekly, DOV / Shift, WAV &amp; Lease-to-Own Vehicles Available in LIC
+                </p>
+            </div>
+
+            <div class="inline-block rounded-2xl border border-slate-200 bg-white p-4">
+                <div class="qr-svg-wrap">{{ qr_svg_markup|safe }}</div>
+            </div>
+
+            <div class="space-y-1.5">
+                <div class="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Scan to Apply in 30 Seconds
+                </div>
+                <div class="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 font-mono text-xs text-slate-800 break-all">
+                    {{ target_url }}
+                </div>
+            </div>
+
+            <div class="pt-4 border-t border-slate-200 text-xs text-slate-700 space-y-1">
+                <div class="font-bold text-slate-900 text-sm">Call {{ office_phone }}</div>
+                <div>{{ office_address }}</div>
+                <div class="text-[11px] text-slate-500 pt-1">
+                    Channel: <strong>{{ channel_label }}</strong>{% if campaign %} &middot; Campaign: <strong>{{ campaign }}</strong>{% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

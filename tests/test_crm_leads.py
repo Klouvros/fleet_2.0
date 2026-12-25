@@ -1618,11 +1618,39 @@ def test_setter_log_new_lead_validation_dnc_active_driver_readonly_and_collision
     assert "Private Setter B Driver" not in coll_html
     assert "TOP SECRET NOTES FOR SETTER B" not in coll_html
     assert "log_setter_b" not in coll_html
-    assert "already in the QML lead system under another queue" in coll_html
+    assert "This phone number is already in the CRM" in coll_html
 
     other_lead.refresh_from_db()
     assert other_lead.assigned_to_id == setter_b.pk  # Still owned by setter_b
     assert other_lead.priority == CrmLead.Priority.HOT  # Manager/owner sees repeat HOT bump
+
+    # 6. Collision with an UNASSIGNED lead also never leaks details or reassigns it
+    unassigned_lead = CrmLead.objects.create(
+        full_name="Private Unassigned Prospect",
+        phone="917-555-7611",
+        hack_license="5761111",
+        notes="CONFIDENTIAL UNASSIGNED NOTES",
+        assigned_to=None,
+        priority=CrmLead.Priority.STANDARD,
+    )
+    r_unass = client.post(
+        reverse("crm:lead_queue_create"),
+        {
+            "full_name": "Caller Trying Unassigned Phone",
+            "phone": "917-555-7611",
+            "source": "WhatsApp",
+            "notes": "Messaged on WhatsApp",
+        },
+        follow=True,
+    )
+    assert r_unass.status_code == 200
+    unass_html = r_unass.content.decode("utf-8")
+    assert "Private Unassigned Prospect" not in unass_html
+    assert "CONFIDENTIAL UNASSIGNED NOTES" not in unass_html
+    assert "This phone number is already in the CRM" in unass_html
+    unassigned_lead.refresh_from_db()
+    assert unassigned_lead.assigned_to_id is None
+    assert unassigned_lead.priority == CrmLead.Priority.HOT
 
 
 @pytest.mark.django_db
@@ -1648,11 +1676,14 @@ def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_availabl
     target_dt_1030 = timezone.datetime(2026, 12, 29, 10, 30, tzinfo=EASTERN_TZ)
     target_dt_1400 = timezone.datetime(2026, 12, 29, 14, 0, tzinfo=EASTERN_TZ)
 
+    future_tlc_exp = date.today() + timedelta(days=365)
     lead_secret = CrmLead.objects.create(
         full_name="Confidential Driver XYZ",
         phone="917-555-7701",
         hack_license="5770101",
         preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        tlc_status_verified=True,
+        tlc_expiration_date=future_tlc_exp,
         assigned_to=setter,
     )
     lead_2 = CrmLead.objects.create(
@@ -1660,6 +1691,8 @@ def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_availabl
         phone="917-555-7702",
         hack_license="5770202",
         preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        tlc_status_verified=True,
+        tlc_expiration_date=future_tlc_exp,
         assigned_to=setter,
     )
     lead_3 = CrmLead.objects.create(
@@ -1667,6 +1700,8 @@ def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_availabl
         phone="917-555-7703",
         hack_license="5770303",
         preferred_lease_type=CrmLead.PreferredLeaseType.SHIFT,
+        tlc_status_verified=True,
+        tlc_expiration_date=future_tlc_exp,
         assigned_to=setter,
     )
     lead_4 = CrmLead.objects.create(
@@ -1674,6 +1709,8 @@ def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_availabl
         phone="917-555-7704",
         hack_license="5770404",
         preferred_lease_type=CrmLead.PreferredLeaseType.LTO,
+        tlc_status_verified=True,
+        tlc_expiration_date=future_tlc_exp,
         assigned_to=setter,
     )
 
@@ -1777,6 +1814,372 @@ def test_sales_rep_availability_zero_pii_double_booking_guard_and_first_availabl
             hack_license="5770404",
             preferred_lease_type="LTO",
         )
+
+
+# ============================================================================
+# 12. Phase 1 Hard Booking Gates, Auto-Cadence, NO_SHOW Bounce-Back & SVG QR
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_hard_booking_gates_tlc_expiration_hack_norm_active_driver_and_source(seeded_pos_mirror):
+    from apps.crm.lead_services import book_lead_appointment
+
+    setter = _make_user("gate_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("gate_rep", is_sales_rep=True)
+    slot = timezone.datetime(2026, 12, 30, 11, 0, tzinfo=EASTERN_TZ)
+    future_exp = date.today() + timedelta(days=365)
+    past_exp = date.today() - timedelta(days=2)
+
+    # 1. Unverified TLC blocks booking
+    lead = CrmLead.objects.create(
+        full_name="Gate Driver",
+        phone="917-555-8101",
+        hack_license="0581001",
+        source="Flyer Run",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        tlc_status_verified=False,
+        tlc_expiration_date=future_exp,
+        assigned_to=setter,
+    )
+    with pytest.raises(ValueError, match="Verify TLC"):
+        book_lead_appointment(lead, actor=setter, sales_rep=rep, scheduled_at=slot)
+
+    # 2. Verified TLC but missing expiration date blocks booking
+    lead.tlc_status_verified = True
+    lead.tlc_expiration_date = None
+    lead.save(update_fields=["tlc_status_verified", "tlc_expiration_date"])
+    with pytest.raises(ValueError, match="Verify TLC"):
+        book_lead_appointment(lead, actor=setter, sales_rep=rep, scheduled_at=slot)
+
+    # 3. Verified TLC with expired date blocks booking
+    lead.tlc_expiration_date = past_exp
+    lead.save(update_fields=["tlc_expiration_date"])
+    with pytest.raises(ValueError, match="expired"):
+        book_lead_appointment(lead, actor=setter, sales_rep=rep, scheduled_at=slot)
+
+    # 4. Valid TLC, but caller edits hack_license to a DIFFERENT unverified hack -> blocked
+    lead.tlc_expiration_date = future_exp
+    lead.save(update_fields=["tlc_expiration_date"])
+    with pytest.raises(ValueError, match="Verify TLC"):
+        book_lead_appointment(
+            lead,
+            actor=setter,
+            sales_rep=rep,
+            scheduled_at=slot,
+            hack_license="5999999",
+        )
+
+    # 5. Blank source blocks booking
+    CrmLead.objects.filter(pk=lead.pk).update(source="")
+    with pytest.raises(ValueError, match="Lead Source"):
+        book_lead_appointment(lead, actor=setter, sales_rep=rep, scheduled_at=slot)
+    CrmLead.objects.filter(pk=lead.pk).update(source="Flyer Run")
+
+    # 6. Active pos_mirror driver blocks booking server-side
+    active_drv_id = 998102
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s", [active_drv_id])
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers
+                    (driver_id, first_name, last_name, cell_phone, hack_license, status_id)
+                VALUES (%s, 'Active', 'BookedBlock', '917-555-8102', '5810002', 0)
+                """,
+                [active_drv_id],
+            )
+        seeded_pos_mirror.commit()
+
+        active_lead = CrmLead.objects.create(
+            full_name="Already Driving",
+            phone="917-555-8102",
+            hack_license="5810002",
+            source="Referral",
+            preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+            tlc_status_verified=True,
+            tlc_expiration_date=future_exp,
+            assigned_to=setter,
+        )
+        with pytest.raises(ValueError, match="active QML driver"):
+            book_lead_appointment(active_lead, actor=setter, sales_rep=rep, scheduled_at=slot)
+    finally:
+        seeded_pos_mirror.rollback()
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id = %s", [active_drv_id])
+        seeded_pos_mirror.commit()
+
+    # 7. Normalized leading-zero / whitespace hack (' 581001 ' vs '0581001') succeeds cleanly
+    with patch(
+        "apps.crm.lead_services.dispatch_booking_notifications",
+        return_value={"calendar": {}, "confirmation_sms_queued": False},
+    ):
+        appt, _ = book_lead_appointment(
+            lead,
+            actor=setter,
+            sales_rep=rep,
+            scheduled_at=slot,
+            hack_license=" 581001 ",
+            preferred_lease_type="WEEKLY",
+        )
+    assert appt.sales_rep_id == rep.pk
+
+
+@pytest.mark.django_db
+def test_self_cleaning_call_cadence_and_no_show_auto_bounce_back(
+    client, django_assert_max_num_queries
+):
+    from apps.crm.lead_services import (
+        book_lead_appointment,
+        record_lead_disposition,
+        update_appointment_outcome,
+    )
+
+    setter = _make_user("cadence_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    inactive_setter = _make_user("cadence_inactive", modules={"crm_leads_setter": ACCESS_EDIT})
+    mgr = _make_user("cadence_mgr", is_admin=True, modules={"crm": ACCESS_EDIT})
+    rep = _make_user("cadence_rep", is_sales_rep=True)
+
+    # 1. Escalating cadence: 1 (+24h) -> 2 (+48h) -> 3 (+72h) -> 4 (LOST + activity note)
+    lead = CrmLead.objects.create(
+        full_name="Unreachable Driver",
+        phone="917-555-8201",
+        hack_license="5820101",
+        source="Worked at QML (Win-Back)",
+        assigned_to=setter,
+    )
+    t0 = timezone.now()
+    l1 = record_lead_disposition(lead, actor=setter, outcome="NO_ANSWER")
+    assert l1.status == CrmLead.Status.ATTEMPTING
+    assert l1.attempt_count == 1
+    assert timedelta(hours=23, minutes=55) <= (l1.next_follow_up_at - t0) <= timedelta(hours=24, minutes=5)
+
+    t1 = timezone.now()
+    l2 = record_lead_disposition(l1, actor=setter, outcome="VOICEMAIL")
+    assert l2.status == CrmLead.Status.ATTEMPTING
+    assert l2.attempt_count == 2
+    assert timedelta(hours=47, minutes=55) <= (l2.next_follow_up_at - t1) <= timedelta(hours=48, minutes=5)
+
+    t2 = timezone.now()
+    l3 = record_lead_disposition(l2, actor=setter, outcome="NO_ANSWER")
+    assert l3.status == CrmLead.Status.ATTEMPTING
+    assert l3.attempt_count == 3
+    assert timedelta(hours=71, minutes=55) <= (l3.next_follow_up_at - t2) <= timedelta(hours=72, minutes=5)
+
+    # Cold-cache query check on lead_queue when active_lead has attempt_count > 0
+    client.force_login(setter)
+    with django_assert_max_num_queries(10):
+        q_resp = client.get(reverse("crm:lead_queue") + "?filter=all")
+    assert q_resp.status_code == 200
+    assert "Retire -&gt; Lost" in q_resp.content.decode("utf-8")
+
+    l4 = record_lead_disposition(l3, actor=setter, outcome="NO_ANSWER")
+    assert l4.status == CrmLead.Status.LOST
+    assert l4.next_follow_up_at is None
+    assert l4.attempt_count == 4
+    assert CrmLeadActivity.objects.filter(
+        lead=l4,
+        activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+        notes__icontains="Auto-retired after 4 unreachable attempts",
+    ).exists()
+
+    # 2. Manual CALLBACK_REQUESTED preserves exact user-chosen Eastern timestamp
+    cb_lead = CrmLead.objects.create(
+        full_name="Callback Driver",
+        phone="917-555-8202",
+        hack_license="5820202",
+        source="Referral",
+        assigned_to=setter,
+    )
+    chosen_et = timezone.datetime(2026, 12, 31, 15, 30, tzinfo=EASTERN_TZ)
+    cb_done = record_lead_disposition(
+        cb_lead, actor=setter, outcome="CALLBACK_REQUESTED", callback_at=chosen_et
+    )
+    assert cb_done.status == CrmLead.Status.CONTACTED
+    assert cb_done.next_follow_up_at == chosen_et
+
+    # 3. NO_SHOW auto-bounce-back: reopens as ATTEMPTING + HOT + +2h, keeps active setter,
+    #    logs bounce-back activity, AND resets unreachable streak so next NO_ANSWER is +24h (not LOST)
+    future_exp = date.today() + timedelta(days=365)
+    ns_lead = CrmLead.objects.create(
+        full_name="NoShow Reschedule",
+        phone="917-555-8203",
+        hack_license="5820303",
+        source="Flyer Run",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        tlc_status_verified=True,
+        tlc_expiration_date=future_exp,
+        priority=CrmLead.Priority.STANDARD,
+        assigned_to=setter,
+    )
+    # 3 unreachable calls BEFORE booking
+    for _ in range(3):
+        ns_lead = record_lead_disposition(ns_lead, actor=setter, outcome="NO_ANSWER")
+    assert ns_lead.attempt_count == 3
+
+    with patch(
+        "apps.crm.lead_services.dispatch_booking_notifications",
+        return_value={"calendar": {}, "confirmation_sms_queued": False},
+    ):
+        appt, _ = book_lead_appointment(
+            ns_lead,
+            actor=setter,
+            sales_rep=rep,
+            scheduled_at=timezone.datetime(2026, 12, 30, 14, 0, tzinfo=EASTERN_TZ),
+            preferred_lease_type="WEEKLY",
+        )
+    ns_lead.refresh_from_db()
+    assert ns_lead.attempt_count == 4
+
+    t_ns = timezone.now()
+    client.force_login(mgr)
+    r_ns = client.post(
+        reverse("crm:appointment_update_status", args=[appt.pk]),
+        {"action": "NO_SHOW", "tab": "today"},
+    )
+    assert r_ns.status_code == 302
+    ns_lead.refresh_from_db()
+    assert ns_lead.status == CrmLead.Status.ATTEMPTING
+    assert ns_lead.priority == CrmLead.Priority.HOT
+    assert ns_lead.assigned_to_id == setter.pk
+    assert timedelta(hours=1, minutes=55) <= (ns_lead.next_follow_up_at - t_ns) <= timedelta(hours=2, minutes=5)
+    assert CrmLeadActivity.objects.filter(
+        lead=ns_lead,
+        notes__icontains="Appointment No-Show — bounced back to HOT queue for reschedule",
+    ).exists()
+
+    # Next NO_ANSWER after NO_SHOW starts fresh at +24h (does NOT immediately retire to LOST)
+    t_after = timezone.now()
+    ns_after = record_lead_disposition(ns_lead, actor=setter, outcome="NO_ANSWER")
+    assert ns_after.status == CrmLead.Status.ATTEMPTING
+    assert ns_after.attempt_count == 5
+    assert timedelta(hours=23, minutes=55) <= (ns_after.next_follow_up_at - t_after) <= timedelta(hours=24, minutes=5)
+
+    # 4. NO_SHOW on a lead whose assigned setter was deactivated -> unassigned HOT
+    inactive_setter.is_active = False
+    inactive_setter.save(update_fields=["is_active"])
+    orphaned_lead = CrmLead.objects.create(
+        full_name="Inactive Setter Lead",
+        phone="917-555-8204",
+        hack_license="5820404",
+        source="Airport",
+        preferred_lease_type=CrmLead.PreferredLeaseType.WAV,
+        status=CrmLead.Status.APPOINTMENT_BOOKED,
+        priority=CrmLead.Priority.STANDARD,
+        assigned_to=inactive_setter,
+    )
+    orphaned_appt = CrmAppointment.objects.create(
+        lead=orphaned_lead,
+        sales_rep=rep,
+        booked_by=mgr,
+        scheduled_at=timezone.now() + timedelta(hours=1),
+        status=CrmAppointment.Status.BOOKED,
+    )
+    update_appointment_outcome(orphaned_appt, actor=mgr, action="NO_SHOW")
+    orphaned_lead.refresh_from_db()
+    assert orphaned_lead.status == CrmLead.Status.ATTEMPTING
+    assert orphaned_lead.priority == CrmLead.Priority.HOT
+    assert orphaned_lead.assigned_to_id is None
+
+
+@pytest.mark.django_db
+def test_dynamic_channel_links_svg_qr_print_card_and_public_apply_sources(client, settings):
+    from apps.crm.models import CrmDropdownOption
+
+    admin = _make_user("qr_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    crm_ro = _make_user("qr_crm_ro", modules={"crm": ACCESS_READ_ONLY})
+    setter = _make_user("qr_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+
+    # 1. Verify 'CSV Import' is seeded in LEAD_SOURCE
+    assert CrmDropdownOption.objects.filter(
+        category=CrmDropdownOption.Category.LEAD_SOURCE,
+        label="CSV Import",
+        is_active=True,
+    ).exists()
+
+    # 2. Admin adds custom LEAD_SOURCE -> appears in CRM Settings Channel Links & resolves on /apply/
+    client.force_login(admin)
+    client.post(
+        reverse("crm_settings:dropdown_create"),
+        {
+            "category": CrmDropdownOption.Category.LEAD_SOURCE,
+            "label": "JFK Airport Stand",
+            "sort_order": "15",
+        },
+    )
+    r_settings = client.get(reverse("crm_settings:crm_settings"))
+    assert r_settings.status_code == 200
+    settings_html = r_settings.content.decode("utf-8")
+    assert "JFK Airport Stand" in settings_html
+    assert "Bumper Sticker Ad" in settings_html
+    assert "Taxify.com" in settings_html
+    assert "NYC Taxi Cab" in settings_html
+
+    # 3. Public /apply/ resolves custom Admin LEAD_SOURCE slug AND seeded Bumper Sticker Ad
+    client.logout()
+    r_custom = client.post(
+        "/apply/?src=jfk_airport_stand&campaign=terminal4",
+        {
+            "src": "jfk_airport_stand",
+            "campaign": "terminal4",
+            "full_name": "JFK Driver",
+            "phone": "917-555-8301",
+            "preferred_lease_type": "WEEKLY",
+        },
+        REMOTE_ADDR="203.0.113.21",
+    )
+    assert r_custom.status_code == 200
+    lead_custom = CrmLead.objects.get(phone="+19175558301")
+    assert lead_custom.source == "JFK Airport Stand"
+    assert lead_custom.campaign_tag == "terminal4"
+    assert lead_custom.priority == CrmLead.Priority.HOT
+
+    r_bumper = client.post(
+        "/apply/?src=bumper_sticker_ad&campaign=lic_cab",
+        {
+            "src": "bumper_sticker_ad",
+            "campaign": "lic_cab",
+            "full_name": "Bumper Driver",
+            "phone": "917-555-8302",
+            "preferred_lease_type": "SHIFT",
+        },
+        REMOTE_ADDR="203.0.113.22",
+    )
+    assert r_bumper.status_code == 200
+    lead_bumper = CrmLead.objects.get(phone="+19175558302")
+    assert lead_bumper.source == "Bumper Sticker Ad"
+
+    # 4. SVG QR & Print Card RBAC: 403 for setter, 200 for CRM staff (including READ_ONLY)
+    client.force_login(setter)
+    assert client.get(reverse("crm:lead_channel_qr_svg") + "?src=flyer_run").status_code == 403
+    assert client.get(reverse("crm:lead_channel_qr_card") + "?src=flyer_run").status_code == 403
+
+    client.force_login(crm_ro)
+    r_svg = client.get(
+        reverse("crm:lead_channel_qr_svg")
+        + "?src=flyer_run&campaign=astoria/../evil%20tag!&download=1"
+    )
+    assert r_svg.status_code == 200
+    assert r_svg["Content-Type"].startswith("image/svg+xml")
+    assert r_svg["X-Content-Type-Options"] == "nosniff"
+    cd = r_svg["Content-Disposition"]
+    assert cd == 'attachment; filename="qml_qr_flyer_run_astoria_evil_tag.svg"'
+    assert "<svg" in r_svg.content.decode("utf-8")
+
+    # 5. Printable QR Card renders inline SVG + clean readable URL + PUBLIC_BASE_URL fallback
+    settings.PUBLIC_BASE_URL = ""
+    settings.ALLOWED_HOSTS = [*settings.ALLOWED_HOSTS, "ops.qmlfleet2.com"]
+    r_card = client.get(
+        reverse("crm:lead_channel_qr_card") + "?src=flyer_run&campaign=astoria",
+        HTTP_HOST="ops.qmlfleet2.com",
+    )
+    assert r_card.status_code == 200
+    card_html = r_card.content.decode("utf-8")
+    assert "<svg" in card_html
+    assert "http://ops.qmlfleet2.com/apply/?src=flyer_run&amp;campaign=astoria" in card_html
+    assert "21-03 44th Avenue" in card_html
+    assert "917-310-0331" in card_html
+
 
 
 
