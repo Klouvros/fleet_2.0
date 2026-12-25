@@ -264,6 +264,14 @@ class CrmContactForm(forms.ModelForm):
         )
 
 
+HOUR_HALF_EST_CHOICES = [
+    (h, f"{12 if h % 12 == 0 else h % 12}:30 {'AM' if h < 12 else 'PM'} ET ({h})")
+    for h in range(24)
+]
+
+CHECKBOX_CLS = "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+
+
 class CrmSettingsForm(forms.ModelForm):
     new_lead_intake_token = forms.CharField(
         required=False,
@@ -276,6 +284,18 @@ class CrmSettingsForm(forms.ModelForm):
             },
         ),
     )
+    daily_walkin_send_hour_et = forms.TypedChoiceField(
+        choices=HOUR_HALF_EST_CHOICES,
+        coerce=int,
+        required=False,
+        widget=forms.Select(attrs={"class": SELECT_CLS}),
+    )
+    scoreboard_send_hour_et = forms.TypedChoiceField(
+        choices=HOUR_HALF_EST_CHOICES,
+        coerce=int,
+        required=False,
+        widget=forms.Select(attrs={"class": SELECT_CLS}),
+    )
 
     class Meta:
         model = CrmSettings
@@ -286,6 +306,26 @@ class CrmSettingsForm(forms.ModelForm):
             "leasing_callback_phone",
             "winback_exclude_negative_balance",
             "winback_max_debt_threshold",
+            # Phase 2: Overnight Win-Back Replenisher
+            "auto_winback_enabled",
+            "auto_winback_floor",
+            "auto_winback_batch_size",
+            "auto_winback_days_inactive",
+            # Phase 2: Bounded Setter Self-Pull
+            "setter_self_pull_enabled",
+            "setter_pull_batch_size",
+            "setter_max_open_assigned",
+            "setter_max_daily_pull",
+            # Phase 2: Bonuses & Digests
+            "bonus_per_showed_usd",
+            "bonus_per_won_lease_usd",
+            "bonus_per_driver_referral_usd",
+            "daily_walkin_email_enabled",
+            "daily_walkin_send_hour_et",
+            "scoreboard_email_enabled",
+            "scoreboard_recipients",
+            "scoreboard_cadence",
+            "scoreboard_send_hour_et",
         ]
         widgets = {
             "tlc_api_app_token": forms.TextInput(
@@ -300,13 +340,52 @@ class CrmSettingsForm(forms.ModelForm):
             "leasing_callback_phone": forms.TextInput(
                 attrs={"class": INPUT_CLS, "placeholder": "917-310-0331"}
             ),
-            "winback_exclude_negative_balance": forms.CheckboxInput(
-                attrs={"class": "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"}
-            ),
+            "winback_exclude_negative_balance": forms.CheckboxInput(attrs={"class": CHECKBOX_CLS}),
             "winback_max_debt_threshold": forms.NumberInput(
                 attrs={"class": INPUT_CLS, "step": "0.01", "min": "0"}
             ),
+            "auto_winback_enabled": forms.CheckboxInput(attrs={"class": CHECKBOX_CLS}),
+            "auto_winback_floor": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 10, "max": 5000}),
+            "auto_winback_batch_size": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 20, "max": 200}),
+            "auto_winback_days_inactive": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 14, "max": 3650}),
+            "setter_self_pull_enabled": forms.CheckboxInput(attrs={"class": CHECKBOX_CLS}),
+            "setter_pull_batch_size": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 5, "max": 50}),
+            "setter_max_open_assigned": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 5, "max": 200}),
+            "setter_max_daily_pull": forms.NumberInput(attrs={"class": INPUT_CLS, "min": 5, "max": 500}),
+            "bonus_per_showed_usd": forms.NumberInput(attrs={"class": INPUT_CLS, "step": "0.01", "min": "0"}),
+            "bonus_per_won_lease_usd": forms.NumberInput(attrs={"class": INPUT_CLS, "step": "0.01", "min": "0"}),
+            "bonus_per_driver_referral_usd": forms.NumberInput(attrs={"class": INPUT_CLS, "step": "0.01", "min": "0"}),
+            "daily_walkin_email_enabled": forms.CheckboxInput(attrs={"class": CHECKBOX_CLS}),
+            "scoreboard_email_enabled": forms.CheckboxInput(attrs={"class": CHECKBOX_CLS}),
+            "scoreboard_recipients": forms.Textarea(
+                attrs={
+                    "rows": 2,
+                    "class": TEXTAREA_CLS,
+                    "placeholder": "kosta@qmltaxi.com, tony@qmltaxi.com",
+                }
+            ),
+            "scoreboard_cadence": forms.Select(attrs={"class": SELECT_CLS}),
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Allow partial submissions (e.g. legacy tests posting only core CRM settings fields)
+        # by keeping Phase 2 fields optional and falling back to instance values when omitted.
+        optional_phase2 = (
+            "auto_winback_floor",
+            "auto_winback_batch_size",
+            "auto_winback_days_inactive",
+            "setter_pull_batch_size",
+            "setter_max_open_assigned",
+            "setter_max_daily_pull",
+            "bonus_per_showed_usd",
+            "bonus_per_won_lease_usd",
+            "bonus_per_driver_referral_usd",
+            "scoreboard_cadence",
+        )
+        for fname in optional_phase2:
+            if fname in self.fields:
+                self.fields[fname].required = False
 
     def clean_inventory_alert_days(self):
         val = self.cleaned_data.get("inventory_alert_days") or 14
@@ -318,6 +397,84 @@ class CrmSettingsForm(forms.ModelForm):
         val = self.cleaned_data.get("winback_max_debt_threshold")
         if val is None or val < 0:
             raise forms.ValidationError("Max debt threshold must be 0 or greater.")
+        return val
+
+    def clean_auto_winback_floor(self):
+        val = self.cleaned_data.get("auto_winback_floor")
+        if val is None:
+            return getattr(self.instance, "auto_winback_floor", 150)
+        return max(10, min(int(val), 5000))
+
+    def clean_auto_winback_batch_size(self):
+        val = self.cleaned_data.get("auto_winback_batch_size")
+        if val is None:
+            return getattr(self.instance, "auto_winback_batch_size", 100)
+        return max(20, min(int(val), 200))
+
+    def clean_auto_winback_days_inactive(self):
+        val = self.cleaned_data.get("auto_winback_days_inactive")
+        if val is None:
+            return getattr(self.instance, "auto_winback_days_inactive", 60)
+        return max(14, min(int(val), 3650))
+
+    def clean_setter_pull_batch_size(self):
+        val = self.cleaned_data.get("setter_pull_batch_size")
+        if val is None:
+            return getattr(self.instance, "setter_pull_batch_size", 15)
+        return max(5, min(int(val), 50))
+
+    def clean_setter_max_open_assigned(self):
+        val = self.cleaned_data.get("setter_max_open_assigned")
+        if val is None:
+            return getattr(self.instance, "setter_max_open_assigned", 30)
+        return max(5, min(int(val), 200))
+
+    def clean_setter_max_daily_pull(self):
+        val = self.cleaned_data.get("setter_max_daily_pull")
+        if val is None:
+            return getattr(self.instance, "setter_max_daily_pull", 75)
+        return max(5, min(int(val), 500))
+
+    def clean_bonus_per_showed_usd(self):
+        val = self.cleaned_data.get("bonus_per_showed_usd")
+        if val is None:
+            return getattr(self.instance, "bonus_per_showed_usd", 20)
+        if val < 0:
+            raise forms.ValidationError("Bonus per showed must be 0 or greater.")
+        return val
+
+    def clean_bonus_per_won_lease_usd(self):
+        val = self.cleaned_data.get("bonus_per_won_lease_usd")
+        if val is None:
+            return getattr(self.instance, "bonus_per_won_lease_usd", 75)
+        if val < 0:
+            raise forms.ValidationError("Bonus per won lease must be 0 or greater.")
+        return val
+
+    def clean_bonus_per_driver_referral_usd(self):
+        val = self.cleaned_data.get("bonus_per_driver_referral_usd")
+        if val is None:
+            return getattr(self.instance, "bonus_per_driver_referral_usd", 0)
+        if val < 0:
+            raise forms.ValidationError("Referral bonus must be 0 or greater.")
+        return val
+
+    def clean_daily_walkin_send_hour_et(self):
+        val = self.cleaned_data.get("daily_walkin_send_hour_et")
+        if val in (None, ""):
+            return getattr(self.instance, "daily_walkin_send_hour_et", 8)
+        return max(0, min(int(val), 23))
+
+    def clean_scoreboard_send_hour_et(self):
+        val = self.cleaned_data.get("scoreboard_send_hour_et")
+        if val in (None, ""):
+            return getattr(self.instance, "scoreboard_send_hour_et", 17)
+        return max(0, min(int(val), 23))
+
+    def clean_scoreboard_cadence(self):
+        val = self.cleaned_data.get("scoreboard_cadence")
+        if not val:
+            return getattr(self.instance, "scoreboard_cadence", CrmSettings.ScoreboardCadence.WEEKLY_FRIDAY)
         return val
 
 

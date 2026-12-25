@@ -22,6 +22,7 @@ from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.crm.email_services import (
     render_crm_inventory_email,
     send_crm_inventory_report_email,
+    send_crm_scoreboard_email,
 )
 from apps.crm.forms import (
     CrmCaseForm,
@@ -36,6 +37,7 @@ from apps.crm.models import (
     SEED_DROPDOWN_OPTIONS,
     CrmCase,
     CrmContact,
+    CrmDigestEmailLog,
     CrmDropdownOption,
     CrmInventoryReportEmailConfig,
     CrmInventoryReportEmailLog,
@@ -1433,6 +1435,10 @@ def crm_settings_view(request):
         public_apply_base_url, active_lead_source_labels
     )
 
+    recent_digest_logs = list(
+        CrmDigestEmailLog.objects.select_related("triggered_by")[:10]
+    )
+
     return render(
         request,
         "crm/crm_settings.html",
@@ -1446,8 +1452,38 @@ def crm_settings_view(request):
             "grouped_categories": grouped_categories,
             "channel_links": channel_links,
             "public_apply_base_url": public_apply_base_url,
+            "recent_digest_logs": recent_digest_logs,
         },
     )
+
+
+@crm_settings_admin_required
+@require_POST
+def crm_scoreboard_send_test(request):
+    """Admin-only 'Send Test Scoreboard Now' POST endpoint (does NOT advance last_scoreboard_sent_date)."""
+    cfg = CrmSettings.get_solo()
+    recipients = cfg.get_scoreboard_recipient_list()
+    if not recipients and (request.user.email or "").strip():
+        recipients = [request.user.email.strip()]
+    period = (
+        "1d"
+        if cfg.scoreboard_cadence == CrmSettings.ScoreboardCadence.DAILY_WEEKDAYS
+        else "7d"
+    )
+    res = send_crm_scoreboard_email(
+        recipients=recipients,
+        period=period,
+        trigger_type=CrmDigestEmailLog.TriggerType.MANUAL,
+        actor=request.user,
+    )
+    if res.get("sent"):
+        messages.success(
+            request,
+            f"Sent test Scoreboard email ({res['summary_snapshot']}) to {', '.join(res['recipients'])}.",
+        )
+    else:
+        messages.error(request, f"Could not send test Scoreboard email: {res.get('error')}")
+    return redirect("crm_settings:crm_settings")
 
 
 @crm_settings_admin_required
@@ -1509,6 +1545,21 @@ def crm_settings_save(request):
                     "leasing_callback_phone": obj.leasing_callback_phone,
                     "winback_exclude_negative_balance": obj.winback_exclude_negative_balance,
                     "winback_max_debt_threshold": str(obj.winback_max_debt_threshold),
+                    "auto_winback_enabled": obj.auto_winback_enabled,
+                    "auto_winback_floor": obj.auto_winback_floor,
+                    "auto_winback_batch_size": obj.auto_winback_batch_size,
+                    "setter_self_pull_enabled": obj.setter_self_pull_enabled,
+                    "setter_pull_batch_size": obj.setter_pull_batch_size,
+                    "setter_max_open_assigned": obj.setter_max_open_assigned,
+                    "setter_max_daily_pull": obj.setter_max_daily_pull,
+                    "bonus_per_showed_usd": str(obj.bonus_per_showed_usd),
+                    "bonus_per_won_lease_usd": str(obj.bonus_per_won_lease_usd),
+                    "bonus_per_driver_referral_usd": str(obj.bonus_per_driver_referral_usd),
+                    "daily_walkin_email_enabled": obj.daily_walkin_email_enabled,
+                    "daily_walkin_send_hour_et": obj.daily_walkin_send_hour_et,
+                    "scoreboard_email_enabled": obj.scoreboard_email_enabled,
+                    "scoreboard_cadence": obj.scoreboard_cadence,
+                    "scoreboard_send_hour_et": obj.scoreboard_send_hour_et,
                     "has_db_lead_intake_token": obj.has_db_lead_intake_token,
                 },
             )

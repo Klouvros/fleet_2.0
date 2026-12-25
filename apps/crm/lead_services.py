@@ -14,6 +14,7 @@ import csv
 import io
 import logging
 import re
+import statistics
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -21,13 +22,15 @@ from urllib.parse import urlencode
 import requests
 import segno
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.db import DatabaseError, IntegrityError, connection, transaction
-from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.db.models import Case, Count, Exists, IntegerField, OuterRef, Q, Value, When
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.models import AuditLog
-from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
+from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime, to_eastern
 from apps.crm.calendar_services import dispatch_booking_notifications
 from apps.crm.models import (
     DEFAULT_QML_OFFICE_LOCATION,
@@ -42,7 +45,9 @@ from apps.crm.models import (
     CrmSettings,
     CrmTlcStatus,
     SalesRepCalendarProfile,
+    format_lead_phone_display,
     normalize_crm_hack,
+    normalize_crm_medallion,
     normalize_lead_phone,
 )
 from apps.crm.services import NYC_TLC_API_URL, _parse_iso_date_prefix, _persist_tlc_result, _safe_mirror_fetch
@@ -1736,7 +1741,9 @@ def update_appointment_outcome(
         elif clean_action == "WON":
             locked_appt.status = CrmAppointment.Status.SHOWED
             lead.status = CrmLead.Status.WON
-            lead.save(update_fields=["status", "updated_at"])
+            if lead.won_at is None:
+                lead.won_at = timezone.now()
+            lead.save(update_fields=["status", "won_at", "updated_at"])
             promote_lead_to_crm_contact(lead, actor=actor)
         elif clean_action == "CANCELLED":
             locked_appt.status = CrmAppointment.Status.CANCELLED
@@ -1789,6 +1796,7 @@ def seed_qml_winback_leads(
     dry_run: bool = False,
     exclude_negative_balance: bool | None = None,
     max_debt_threshold: Decimal | None = None,
+    max_socrata_calls: int | None = None,
 ) -> dict:
     """
     Identify dormant former Bekman's drivers (no active status, no active lease card,
@@ -2029,12 +2037,16 @@ def seed_qml_winback_leads(
     verified_candidates: list[tuple[dict, dict]] = []
     tlc_inactive_count = 0
     api_errors: list[str] = []
+    socrata_calls = 0
     now = timezone.now()
 
     for start in range(0, len(candidate_hacks), eff_batch_size):
         if len(verified_candidates) >= eff_limit:
             break
+        if max_socrata_calls is not None and socrata_calls >= max(1, int(max_socrata_calls)):
+            break
         chunk = candidate_hacks[start : start + eff_batch_size]
+        socrata_calls += 1
         found_map, api_err = query_socrata_tlc_batch(chunk, timeout=10, batch_size=eff_batch_size)
         if api_err:
             api_errors.append(api_err)
@@ -2077,6 +2089,7 @@ def seed_qml_winback_leads(
         "candidates_checked_tlc": min(len(candidate_hacks), len(verified_candidates) + tlc_inactive_count),
         "tlc_verified_eligible": len(verified_candidates),
         "tlc_inactive_skipped": tlc_inactive_count,
+        "socrata_calls": socrata_calls,
         "created": created_count if not dry_run else 0,
         "would_create": len(verified_candidates) if dry_run else created_count,
         "skipped": skipped_counts,
@@ -2416,3 +2429,1145 @@ def get_ordered_setter_queue_queryset(
             output_field=IntegerField(),
         )
     ).order_by("queue_rank", "next_follow_up_at", "-created_at", "id")
+
+
+# ============================================================================
+# CRM Phase 2: Closed-Loop pos_mirror Auto-Win Lease Attribution
+# ============================================================================
+
+SUBSTANTIVE_LEAD_ACTIVITY_TYPES = (
+    CrmLeadActivity.ActivityType.CALL,
+    CrmLeadActivity.ActivityType.SMS,
+    CrmLeadActivity.ActivityType.NOTE,
+    CrmLeadActivity.ActivityType.TLC_CHECK,
+    CrmLeadActivity.ActivityType.BOOKING,
+)
+
+SETTER_ELIGIBLE_CONTACT_OUTCOMES = (
+    CrmLeadActivity.Outcome.CALLBACK_REQUESTED,
+    CrmLeadActivity.Outcome.QUALIFIED,
+    CrmLeadActivity.Outcome.BOOKED,
+)
+
+CONNECTED_CALL_OUTCOMES = frozenset(
+    {
+        CrmLeadActivity.Outcome.CALLBACK_REQUESTED,
+        CrmLeadActivity.Outcome.QUALIFIED,
+        CrmLeadActivity.Outcome.NOT_INTERESTED,
+        CrmLeadActivity.Outcome.DNC,
+        CrmLeadActivity.Outcome.BOOKED,
+    }
+)
+
+
+def _is_lease_predating_lead(
+    lease_started_at: datetime | None,
+    lead_created_at: datetime | None,
+    *,
+    is_local_timestamp: bool = False,
+) -> bool:
+    """
+    Return True when an active Bekman's lease/card date strictly predates lead.created_at
+    in America/New_York, preventing an already-active QML driver who submits /apply/ from
+    being falsely auto-marked as a newly signed WON lease.
+    Handles Bekman's Postgres naive TIMESTAMP columns (e.g. pos_driver_lease_cards.card_dated,
+    which psycopg reads with UTC tzinfo even though the stored wall-clock date is local ET)
+    and tolerates same-day date-only midnight timestamps (00:00:00).
+    """
+    if lease_started_at is None or lead_created_at is None:
+        return False
+    lead_et = to_eastern(lead_created_at)
+    if lead_et is None:
+        return False
+    if is_local_timestamp or timezone.is_naive(lease_started_at):
+        # Naive TIMESTAMP in Postgres stores local Bekman's wall-clock time; do not shift by -5h/-4h
+        lease_et = lease_started_at.replace(tzinfo=EASTERN_TZ)
+    else:
+        lease_et = to_eastern(lease_started_at)
+    if lease_et is None:
+        return False
+    if lease_et.date() < lead_et.date():
+        return True
+    if (
+        lease_et.date() == lead_et.date()
+        and (lease_et.hour, lease_et.minute, lease_et.second) != (0, 0, 0)
+        and lease_et < lead_et
+    ):
+        return True
+    return False
+
+
+def _load_active_pos_lease_lookup() -> tuple[dict[str, dict], dict[str, dict]]:
+    """
+    Bulk-load active Bekman's driver lease mappings in <= 3 read-only pos_mirror queries.
+    Returns (active_hack_map, active_phone_map), each mapping key ->
+    {"medallion_no": str, "lease_started_at": datetime | None, "rank": int}.
+    """
+
+    def _fetch():
+        # 1. Active lease cards (prefer primary status_id=0, then newest card_dated)
+        card_by_hack: dict[str, dict] = {}
+        for raw_hk, raw_med, card_dated, status_id in (
+            PosDriverLeaseCard.objects.filter(
+                Q(status_id__in=[0, 1]) | Q(status_id__isnull=True)
+            )
+            .exclude(hack_license__isnull=True)
+            .exclude(hack_license="")
+            .values_list("hack_license", "medallion_no", "card_dated", "status_id")
+        ):
+            keys = _hack_match_keys(raw_hk)
+            if not keys:
+                continue
+            med_no = normalize_crm_medallion(raw_med)
+            rank = 0 if status_id == 0 else (1 if status_id == 1 else 2)
+            rec = {
+                "medallion_no": med_no,
+                "lease_started_at": card_dated,
+                "is_local_timestamp": True,
+                "rank": rank,
+            }
+            for k in keys:
+                prev = card_by_hack.get(k)
+                if prev is None or (
+                    (rank < prev["rank"])
+                    or (
+                        rank == prev["rank"]
+                        and card_dated is not None
+                        and (
+                            prev["lease_started_at"] is None
+                            or card_dated > prev["lease_started_at"]
+                        )
+                    )
+                ):
+                    card_by_hack[k] = rec
+
+        # 2. Active medallions by current_driver_id
+        med_by_driver_id: dict[int, str] = {}
+        for drv_id, raw_med in (
+            PosMedallion.objects.active()
+            .exclude(current_driver_id__isnull=True)
+            .exclude(current_driver_id=0)
+            .values_list("current_driver_id", "medallion_no")
+        ):
+            med_no = normalize_crm_medallion(raw_med)
+            if med_no and int(drv_id) not in med_by_driver_id:
+                med_by_driver_id[int(drv_id)] = med_no
+
+        # 3. Active PosDrivers (status_id IN (0, 1) or assigned to an active medallion)
+        active_hack_map: dict[str, dict] = dict(card_by_hack)
+        active_phone_map: dict[str, dict] = {}
+
+        driver_filter = Q(status_id__in=[0, 1])
+        if med_by_driver_id:
+            driver_filter |= Q(driver_id__in=list(med_by_driver_id.keys()))
+
+        for drv_id, raw_hk, cell, home, raw_med, date_hire, status_id in (
+            PosDriver.objects.filter(driver_filter).values_list(
+                "driver_id",
+                "hack_license",
+                "cell_phone",
+                "home_phone",
+                "medallion_no",
+                "date_hire",
+                "status_id",
+            )
+        ):
+            keys = _hack_match_keys(raw_hk)
+            card_rec = None
+            for k in keys:
+                if k in card_by_hack:
+                    card_rec = card_by_hack[k]
+                    break
+
+            med_no = (
+                (card_rec["medallion_no"] if card_rec else "")
+                or med_by_driver_id.get(int(drv_id), "")
+                or normalize_crm_medallion(raw_med)
+            )
+            use_card_ts = bool(card_rec and card_rec["lease_started_at"] is not None)
+            lease_started_at = (
+                card_rec["lease_started_at"]
+                if use_card_ts
+                else date_hire
+            )
+            rank = 0 if status_id == 0 else (1 if status_id == 1 else 2)
+            rec = {
+                "medallion_no": med_no,
+                "lease_started_at": lease_started_at,
+                "is_local_timestamp": use_card_ts,
+                "rank": rank,
+            }
+
+            for k in keys:
+                prev = active_hack_map.get(k)
+                if prev is None or (not prev["medallion_no"] and med_no) or (rank < prev["rank"]):
+                    active_hack_map[k] = rec
+
+            for raw_p in (cell, home):
+                norm_p = normalize_lead_phone(raw_p)
+                if not norm_p:
+                    continue
+                prev_p = active_phone_map.get(norm_p)
+                if prev_p is None or (not prev_p["medallion_no"] and med_no) or (rank < prev_p["rank"]):
+                    active_phone_map[norm_p] = rec
+
+        return active_hack_map, active_phone_map
+
+    return _safe_mirror_fetch(_fetch, ({}, {}))
+
+
+def reconcile_crm_leads_against_pos_mirror(
+    *,
+    lookback_days: int = 45,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Closed-loop Bekman's pos_mirror Auto-Win lease attribution (<= 4 bulk read queries, zero N+1).
+    Scans non-WON / non-DO_NOT_CALL leads updated/created within lookback_days that have engaged,
+    progressed, or originated from an inbound channel — never marking cold untouched NEW rows or
+    pre-existing active QML leases whose card_dated/date_hire predates lead.created_at.
+    """
+    ref_now = now or timezone.now()
+    cutoff_dt = ref_now - timedelta(days=max(1, int(lookback_days or 45)))
+    today_et = (to_eastern(ref_now) or ref_now).date()
+
+    has_appt_subq = Exists(CrmAppointment.objects.filter(lead_id=OuterRef("pk")))
+    has_substantive_act_subq = Exists(
+        CrmLeadActivity.objects.filter(
+            lead_id=OuterRef("pk"),
+            activity_type__in=SUBSTANTIVE_LEAD_ACTIVITY_TYPES,
+        )
+    )
+    is_cold_source_q = (
+        Q(source__in=[CrmLead.Source.WINBACK_POS, CrmLead.Source.CSV_IMPORT])
+        | Q(source__iexact="Worked at QML (Win-Back)")
+        | Q(source__iexact="CSV Import")
+    )
+
+    engaged_q = (
+        Q(
+            status__in=[
+                CrmLead.Status.CONTACTED,
+                CrmLead.Status.QUALIFIED,
+                CrmLead.Status.APPOINTMENT_BOOKED,
+                CrmLead.Status.SHOWED,
+            ]
+        )
+        | (
+            Q(status=CrmLead.Status.ATTEMPTING)
+            & (
+                Q(_has_appt=True)
+                | Q(converted_opportunity__isnull=False)
+                | Q(attempt_count__gt=0)
+            )
+        )
+        | (
+            Q(status=CrmLead.Status.NEW)
+            & (Q(_has_substantive_act=True) | ~is_cold_source_q)
+        )
+        | (
+            Q(status=CrmLead.Status.LOST)
+            & (
+                Q(_has_appt=True)
+                | Q(converted_opportunity__isnull=False)
+                | Q(_has_substantive_act=True)
+            )
+        )
+    )
+
+    candidates = list(
+        CrmLead.objects.annotate(
+            _has_appt=has_appt_subq,
+            _has_substantive_act=has_substantive_act_subq,
+        )
+        .exclude(status__in=[CrmLead.Status.WON, CrmLead.Status.DO_NOT_CALL])
+        .filter(Q(updated_at__gte=cutoff_dt) | Q(created_at__gte=cutoff_dt))
+        .filter(engaged_q)
+        .only(
+            "id",
+            "hack_license",
+            "phone",
+            "status",
+            "source",
+            "created_at",
+            "converted_opportunity_id",
+        )
+    )
+
+    if not candidates:
+        return {
+            "candidates": 0,
+            "auto_won": 0,
+            "opportunities_closed": 0,
+            "appointments_showed": 0,
+            "skipped_preexisting_lease": 0,
+        }
+
+    active_hack_map, active_phone_map = _load_active_pos_lease_lookup()
+    if not active_hack_map and not active_phone_map:
+        return {
+            "candidates": len(candidates),
+            "auto_won": 0,
+            "opportunities_closed": 0,
+            "appointments_showed": 0,
+            "skipped_preexisting_lease": 0,
+        }
+
+    auto_won = 0
+    opportunities_closed = 0
+    appointments_showed = 0
+    skipped_preexisting_lease = 0
+
+    for cand in candidates:
+        matched_rec = None
+        matched_by = ""
+        hk_digits = sanitize_tlc_hack_digits(cand.hack_license)
+        if hk_digits:
+            for key in _hack_match_keys(hk_digits):
+                if key in active_hack_map:
+                    matched_rec = active_hack_map[key]
+                    matched_by = "hack_license"
+                    break
+        if matched_rec is None:
+            norm_phone = normalize_lead_phone(cand.phone)
+            if norm_phone and norm_phone in active_phone_map:
+                matched_rec = active_phone_map[norm_phone]
+                matched_by = "phone"
+        if matched_rec is None:
+            continue
+
+        if _is_lease_predating_lead(
+            matched_rec.get("lease_started_at"),
+            cand.created_at,
+            is_local_timestamp=bool(matched_rec.get("is_local_timestamp")),
+        ):
+            skipped_preexisting_lease += 1
+            continue
+
+        med_no = normalize_crm_medallion(matched_rec.get("medallion_no"))
+        med_label = med_no or "Active"
+        est_stamp = format_est_datetime(ref_now) or ref_now.isoformat()
+
+        with transaction.atomic():
+            locked = CrmLead.objects.select_for_update().filter(pk=cand.pk).first()
+            if locked is None or locked.status in (
+                CrmLead.Status.WON,
+                CrmLead.Status.DO_NOT_CALL,
+            ):
+                continue
+
+            prev_status = locked.status
+            locked.status = CrmLead.Status.WON
+            locked.won_at = ref_now
+            locked.won_medallion_number = med_no
+            locked.won_verified_by_pos = True
+            locked.next_follow_up_at = None
+            locked.save(
+                update_fields=[
+                    "status",
+                    "won_at",
+                    "won_medallion_number",
+                    "won_verified_by_pos",
+                    "next_follow_up_at",
+                    "updated_at",
+                ]
+            )
+
+            opp_closed_here = False
+            if locked.converted_opportunity_id:
+                opp = (
+                    CrmOpportunity.objects.select_for_update()
+                    .filter(pk=locked.converted_opportunity_id)
+                    .first()
+                )
+                if opp is not None and opp.is_open_pipeline:
+                    opp.stage = "Closed Won"
+                    if opp.close_date is None:
+                        opp.close_date = today_et
+                    if med_no and not opp.medallion_no:
+                        opp.medallion_no = med_no
+                    verify_line = (
+                        f"[{est_stamp}] Auto-verified WON via Bekman's active lease "
+                        f"on Medallion {med_label}."
+                    )
+                    opp.note = f"{opp.note}\n{verify_line}".strip() if opp.note else verify_line
+                    opp.save(
+                        update_fields=[
+                            "stage",
+                            "close_date",
+                            "medallion_no",
+                            "note",
+                            "updated_at",
+                        ]
+                    )
+                    opp_closed_here = True
+                    opportunities_closed += 1
+
+            appts_updated = CrmAppointment.objects.filter(
+                lead_id=locked.pk,
+                status__in=[
+                    CrmAppointment.Status.BOOKED,
+                    CrmAppointment.Status.CONFIRMED,
+                ],
+            ).update(status=CrmAppointment.Status.SHOWED, updated_at=ref_now)
+            appointments_showed += int(appts_updated or 0)
+
+            CrmLeadActivity.objects.create(
+                lead=locked,
+                actor=None,
+                activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+                notes=f"Auto-verified WON via Bekman's active lease on Medallion {med_label}",
+            )
+            AuditLog.objects.create(
+                actor=None,
+                module="crm",
+                record_id=f"lead:{locked.pk}",
+                action="CRM_LEAD_AUTO_WON_POS",
+                diff_json={
+                    "previous_status": prev_status,
+                    "medallion_no": med_no,
+                    "matched_by": matched_by,
+                    "opportunity_closed": opp_closed_here,
+                    "appointments_showed": int(appts_updated or 0),
+                },
+            )
+            auto_won += 1
+
+    if auto_won > 0:
+        invalidate_crm_cache()
+
+    return {
+        "candidates": len(candidates),
+        "auto_won": auto_won,
+        "opportunities_closed": opportunities_closed,
+        "appointments_showed": appointments_showed,
+        "skipped_preexisting_lease": skipped_preexisting_lease,
+    }
+
+
+# ============================================================================
+# CRM Phase 2: Overnight Win-Back Replenisher & Bounded Setter Self-Pull
+# ============================================================================
+
+AUTO_WINBACK_LOCK_PREFIX = "crm:auto_winback_lock:"
+AUTO_WINBACK_BACKOFF_KEY = "crm:auto_winback_error_backoff"
+AUTO_WINBACK_BACKOFF_SECONDS = 20 * 60  # 20 minutes
+AUTO_WINBACK_MAX_SOCRATA_CALLS = 4
+
+
+def run_overnight_winback_replenisher(
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Idempotent overnight Win-Back pool replenisher piggybacking on fleet2-crm-reminders.timer.
+    Runs at most once per Eastern day during 03:00–03:59 ET when auto_winback_enabled=True
+    and unassigned NEW WINBACK_POS leads fall below auto_winback_floor (<= 4 Socrata calls).
+    On Socrata error, sets a 20-minute cache backoff WITHOUT stamping last_auto_winback_run_date
+    so a clean retry can succeed inside the 03:00 hour.
+    """
+    ref_now = now or timezone.now()
+    now_et = to_eastern(ref_now)
+    today_et = now_et.date()
+
+    cfg = CrmSettings.get_solo()
+    if not cfg.auto_winback_enabled:
+        return {"status": "SKIPPED", "reason": "disabled"}
+
+    if now_et.hour != 3:
+        return {"status": "SKIPPED", "reason": "outside_window"}
+
+    if cfg.last_auto_winback_run_date is not None and cfg.last_auto_winback_run_date >= today_et:
+        return {"status": "SKIPPED", "reason": "already_ran_today"}
+
+    if cache.get(AUTO_WINBACK_BACKOFF_KEY):
+        return {"status": "SKIPPED", "reason": "error_backoff"}
+
+    lock_key = f"{AUTO_WINBACK_LOCK_PREFIX}{today_et.isoformat()}"
+    if not cache.add(lock_key, "1", timeout=600):
+        return {"status": "SKIPPED", "reason": "locked"}
+
+    try:
+        with transaction.atomic():
+            locked_cfg = (
+                CrmSettings.objects.select_for_update(skip_locked=True)
+                .filter(pk=cfg.pk)
+                .first()
+            )
+            if locked_cfg is None:
+                return {"status": "SKIPPED", "reason": "db_locked"}
+            if (
+                locked_cfg.last_auto_winback_run_date is not None
+                and locked_cfg.last_auto_winback_run_date >= today_et
+            ):
+                return {"status": "SKIPPED", "reason": "already_ran_today"}
+
+            unassigned_new = CrmLead.objects.filter(
+                assigned_to__isnull=True,
+                status=CrmLead.Status.NEW,
+                source=CrmLead.Source.WINBACK_POS,
+            ).count()
+            floor = int(locked_cfg.auto_winback_floor or 150)
+            batch_size = max(20, min(int(locked_cfg.auto_winback_batch_size or 100), 200))
+            days_inactive = max(14, min(int(locked_cfg.auto_winback_days_inactive or 60), 3650))
+
+            if unassigned_new >= floor:
+                if not dry_run:
+                    locked_cfg.last_auto_winback_run_date = today_et
+                    locked_cfg.save(update_fields=["last_auto_winback_run_date", "updated_at"])
+                return {
+                    "status": "SKIPPED",
+                    "reason": "above_floor",
+                    "unassigned_new": unassigned_new,
+                    "floor": floor,
+                }
+
+        # Run Socrata lookup outside row lock so external HTTP never blocks DB transactions
+        res = seed_qml_winback_leads(
+            days_inactive=days_inactive,
+            limit=batch_size,
+            assign_to=None,
+            dry_run=dry_run,
+            max_socrata_calls=AUTO_WINBACK_MAX_SOCRATA_CALLS,
+        )
+        if res.get("errors"):
+            err_msg = str(res["errors"][0])[:250]
+            cache.set(AUTO_WINBACK_BACKOFF_KEY, err_msg, timeout=AUTO_WINBACK_BACKOFF_SECONDS)
+            if not dry_run:
+                AuditLog.objects.create(
+                    actor=None,
+                    module="crm",
+                    record_id=f"auto_winback:{today_et.isoformat()}",
+                    action="CRM_AUTO_WINBACK_ERROR",
+                    diff_json={
+                        "date_et": today_et.isoformat(),
+                        "unassigned_new_before": unassigned_new,
+                        "error": err_msg,
+                        "backoff_seconds": AUTO_WINBACK_BACKOFF_SECONDS,
+                    },
+                )
+            return {
+                "status": "ERROR",
+                "reason": err_msg,
+                "unassigned_new_before": unassigned_new,
+                "socrata_calls": res.get("socrata_calls", 0),
+                "errors": res["errors"],
+            }
+
+        if not dry_run:
+            CrmSettings.objects.filter(pk=cfg.pk).update(
+                last_auto_winback_run_date=today_et,
+                updated_at=timezone.now(),
+            )
+            AuditLog.objects.create(
+                actor=None,
+                module="crm",
+                record_id=f"auto_winback:{today_et.isoformat()}",
+                action="CRM_AUTO_WINBACK_REPLENISHED",
+                diff_json={
+                    "date_et": today_et.isoformat(),
+                    "unassigned_new_before": unassigned_new,
+                    "floor": floor,
+                    "batch_size": batch_size,
+                    "days_inactive": days_inactive,
+                    "created": res.get("created", 0),
+                    "checked_tlc": res.get("candidates_checked_tlc", 0),
+                    "socrata_calls": res.get("socrata_calls", 0),
+                },
+            )
+            invalidate_crm_cache()
+
+        return {
+            "status": "DRY_RUN" if dry_run else "REPLENISHED",
+            "unassigned_new_before": unassigned_new,
+            "floor": floor,
+            "created": res.get("created", 0),
+            "would_create": res.get("would_create", 0),
+            "socrata_calls": res.get("socrata_calls", 0),
+        }
+    finally:
+        cache.delete(lock_key)
+
+
+def pull_next_leads_for_setter(
+    user,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Bounded, concurrency-safe Setter Self-Pull (`POST /ops/crm/leads/queue/pull/`):
+      - Enforces setter_self_pull_enabled, setter_max_open_assigned, and Eastern-day
+        setter_max_daily_pull (queried via AuditLog indexed timestamp range).
+      - Locks calling user row + candidate leads with select_for_update(skip_locked=True)
+        to prevent concurrent double-assignment or cap bypass.
+      - Excludes unassigned leads with future next_follow_up_at > now (unless HOT)
+        so pulled leads appear immediately in Due Now.
+      - Prioritizes HOT (inbound & NO_SHOW reschedules) -> WARM -> NEW -> other due open leads.
+    """
+    cfg = CrmSettings.get_solo()
+    if not cfg.setter_self_pull_enabled:
+        return {
+            "ok": False,
+            "reason": "disabled",
+            "pulled_count": 0,
+            "message": "Self-pull is currently disabled by Admin.",
+        }
+
+    ref_now = now or timezone.now()
+    today_et = to_eastern(ref_now).date()
+    today_start_et = datetime(today_et.year, today_et.month, today_et.day, tzinfo=EASTERN_TZ)
+    tomorrow_start_et = today_start_et + timedelta(days=1)
+
+    batch_size = max(5, min(int(cfg.setter_pull_batch_size or 15), 50))
+    max_open = max(1, int(cfg.setter_max_open_assigned or 30))
+    max_daily = max(1, int(cfg.setter_max_daily_pull or 75))
+
+    open_excluded_statuses = [
+        CrmLead.Status.WON,
+        CrmLead.Status.LOST,
+        CrmLead.Status.DO_NOT_CALL,
+        CrmLead.Status.APPOINTMENT_BOOKED,
+        CrmLead.Status.SHOWED,
+    ]
+
+    with transaction.atomic():
+        # Serialize concurrent pull clicks by the same setter
+        User.objects.select_for_update().get(pk=user.pk)
+
+        current_open = (
+            CrmLead.objects.filter(assigned_to=user)
+            .exclude(status__in=open_excluded_statuses)
+            .count()
+        )
+        remaining_open = max(0, max_open - current_open)
+        if remaining_open <= 0:
+            return {
+                "ok": False,
+                "reason": "open_cap_reached",
+                "pulled_count": 0,
+                "current_open": current_open,
+                "max_open": max_open,
+                "message": (
+                    f"Open lead cap reached ({current_open}/{max_open} open leads assigned). "
+                    "Work your existing queue before pulling more leads."
+                ),
+            }
+
+        # Indexed timestamp range scan on AuditLog for Eastern-day pull count
+        daily_diffs = AuditLog.objects.filter(
+            actor=user,
+            module="crm",
+            action="CRM_SETTER_SELF_PULL",
+            timestamp__gte=today_start_et,
+            timestamp__lt=tomorrow_start_et,
+        ).values_list("diff_json", flat=True)
+        pulled_today = sum(int((d or {}).get("pulled_count") or 0) for d in daily_diffs)
+        remaining_daily = max(0, max_daily - pulled_today)
+        if remaining_daily <= 0:
+            return {
+                "ok": False,
+                "reason": "daily_cap_reached",
+                "pulled_count": 0,
+                "pulled_today": pulled_today,
+                "max_daily": max_daily,
+                "message": (
+                    f"Daily self-pull limit reached ({pulled_today}/{max_daily} leads pulled today). "
+                    "Ask a manager if you need additional leads."
+                ),
+            }
+
+        pull_limit = min(batch_size, remaining_open, remaining_daily)
+
+        # Exclude future scheduled callbacks (next_follow_up_at > now) unless HOT
+        due_unassigned_qs = (
+            CrmLead.objects.select_for_update(skip_locked=True)
+            .filter(
+                assigned_to__isnull=True,
+                status__in=[
+                    CrmLead.Status.NEW,
+                    CrmLead.Status.ATTEMPTING,
+                    CrmLead.Status.CONTACTED,
+                    CrmLead.Status.QUALIFIED,
+                ],
+            )
+            .filter(
+                Q(priority=CrmLead.Priority.HOT)
+                | Q(next_follow_up_at__isnull=True)
+                | Q(next_follow_up_at__lte=ref_now)
+            )
+            .annotate(
+                pull_rank=Case(
+                    When(priority=CrmLead.Priority.HOT, then=Value(0)),
+                    When(priority=CrmLead.Priority.WARM, then=Value(1)),
+                    When(status=CrmLead.Status.NEW, then=Value(2)),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                )
+            )
+            .order_by("pull_rank", "next_follow_up_at", "-created_at", "id")[:pull_limit]
+        )
+        locked_leads = list(due_unassigned_qs)
+        if not locked_leads:
+            return {
+                "ok": False,
+                "reason": "pool_empty",
+                "pulled_count": 0,
+                "message": "No unassigned due leads are available in the pool right now.",
+            }
+
+        lead_ids = [lead.pk for lead in locked_leads]
+        CrmLead.objects.filter(pk__in=lead_ids).update(
+            assigned_to=user,
+            updated_at=ref_now,
+        )
+        AuditLog.objects.create(
+            actor=user,
+            module="crm",
+            record_id=f"setter_pull:{user.pk}",
+            action="CRM_SETTER_SELF_PULL",
+            diff_json={
+                "pulled_count": len(lead_ids),
+                "lead_ids": lead_ids,
+                "date_et": today_et.isoformat(),
+                "open_after": current_open + len(lead_ids),
+                "pulled_today_after": pulled_today + len(lead_ids),
+            },
+        )
+
+    invalidate_crm_cache()
+    return {
+        "ok": True,
+        "reason": "pulled",
+        "pulled_count": len(lead_ids),
+        "lead_ids": lead_ids,
+        "first_lead_id": lead_ids[0],
+        "pulled_today_after": pulled_today + len(lead_ids),
+        "max_daily": max_daily,
+        "open_after": current_open + len(lead_ids),
+        "max_open": max_open,
+        "message": f"Pulled {len(lead_ids)} due lead(s) into your queue.",
+    }
+
+
+# ============================================================================
+# CRM Phase 2: Executive Scoreboard, Bonus Attribution & Anti-Gaming Analytics
+# ============================================================================
+
+SPEED_CLICK_MIN_DIALS = 5
+SPEED_CLICK_THRESHOLD_SECONDS = 25.0
+
+
+def _resolve_scoreboard_period(
+    period: str,
+    as_of: date | None = None,
+) -> tuple[str, str, date, date, datetime, datetime]:
+    today = as_of or eastern_today()
+    clean = (period or "7d").strip().lower()
+    if clean in ("1d", "today"):
+        clean = "1d"
+        start_date = today
+        label = f"Today ({today.strftime('%b %d, %Y')})"
+    elif clean == "30d":
+        start_date = today - timedelta(days=29)
+        label = f"Last 30 Days ({start_date.strftime('%b %d')} – {today.strftime('%b %d, %Y')})"
+    elif clean == "mtd":
+        start_date = today.replace(day=1)
+        label = f"Month-to-Date ({start_date.strftime('%b %d')} – {today.strftime('%b %d, %Y')})"
+    else:
+        clean = "7d"
+        start_date = today - timedelta(days=6)
+        label = f"Last 7 Days ({start_date.strftime('%b %d')} – {today.strftime('%b %d, %Y')})"
+
+    start_dt = datetime(start_date.year, start_date.month, start_date.day, tzinfo=EASTERN_TZ)
+    end_dt = datetime(today.year, today.month, today.day, tzinfo=EASTERN_TZ) + timedelta(days=1)
+    return clean, label, start_date, today, start_dt, end_dt
+
+
+def _user_display_label(username: str | None, first_name: str | None, last_name: str | None) -> str:
+    full = " ".join(p for p in ((first_name or "").strip(), (last_name or "").strip()) if p).strip()
+    if full and username:
+        return f"{full} ({username})"
+    return full or (username or "Unknown")
+
+
+def compute_crm_scoreboard_data(
+    *,
+    period: str = "7d",
+    as_of: date | None = None,
+) -> dict:
+    """
+    Compute Executive Scoreboard, Setter Bonus Payouts, Anti-Gaming Speed-Click flags,
+    Channel & Campaign ROI, and Verified Driver Referral Ledger in strictly 2 SQL queries
+    (keeping /ops/crm/leads/scoreboard/ <= 10 SQL queries even on a completely cold cache).
+
+    Strict Bonus Attribution Rules:
+      - Showed bonus credited strictly to appt.booked_by (who booked the appointment).
+      - Won lease bonus credited to a setter ONLY if that setter booked an appointment for
+        the lead OR logged a substantive live contact (CALLBACK_REQUESTED / QUALIFIED / BOOKED).
+      - Speed-Click anti-gaming measures median seconds between consecutive same-day CALL
+        activities on DISTINCT leads (ignoring BOOKING or secondary logs on the same lead),
+        flagging SPEED-CLICK FLAG when calls >= 5 and median < 25s.
+    """
+    period_key, period_label, start_date, end_date, start_dt, end_dt = _resolve_scoreboard_period(
+        period, as_of=as_of
+    )
+
+    setter_map: dict[int, dict] = {}
+
+    def _get_setter_row(uid: int, username: str | None, fn: str | None, ln: str | None) -> dict:
+        row = setter_map.get(uid)
+        if row is None:
+            row = {
+                "user_id": uid,
+                "username": username or f"user_{uid}",
+                "setter_label": _user_display_label(username, fn, ln),
+                "dials": 0,
+                "call_dials": 0,
+                "connected": 0,
+                "connect_rate_pct": 0.0,
+                "booked": 0,
+                "showed": 0,
+                "show_rate_pct": 0.0,
+                "won_total": 0,
+                "won_pos_verified": 0,
+                "won_manual": 0,
+                "median_inter_dial_sec": None,
+                "speed_click_flag": False,
+                "estimated_bonus_usd": Decimal("0.00"),
+                "_distinct_gaps": [],
+                "_prev_call_date": None,
+                "_prev_call_dt": None,
+                "_prev_call_lead_id": None,
+            }
+            setter_map[uid] = row
+        return row
+
+    act_tbl = CrmLeadActivity._meta.db_table
+    appt_tbl = CrmAppointment._meta.db_table
+    lead_tbl = CrmLead._meta.db_table
+    cfg_tbl = CrmSettings._meta.db_table
+    user_tbl = User._meta.db_table
+
+    # Query 1: Bonus rates (CrmSettings) + Period CALL/BOOKING activities + Period Appointments
+    bonus_showed_rate = Decimal("20.00")
+    bonus_won_rate = Decimal("75.00")
+    bonus_referral_rate = Decimal("0.00")
+
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT 'CFG' AS kind,
+                   NULL::bigint AS uid, '' AS uname, '' AS fn, '' AS ln,
+                   NULL::bigint AS lead_id,
+                   COALESCE((SELECT bonus_per_showed_usd FROM {cfg_tbl} WHERE id = 1), 20.00)::text AS col_a,
+                   COALESCE((SELECT bonus_per_won_lease_usd FROM {cfg_tbl} WHERE id = 1), 75.00)::text AS col_b,
+                   NULL::timestamptz AS ts_primary,
+                   NULL::timestamptz AS ts_secondary,
+                   COALESCE((SELECT bonus_per_driver_referral_usd FROM {cfg_tbl} WHERE id = 1), 0.00)::text AS col_c,
+                   0::bigint AS sort_id
+            UNION ALL
+            SELECT 'ACT' AS kind,
+                   act.actor_id AS uid, u.username AS uname, u.first_name AS fn, u.last_name AS ln,
+                   act.lead_id AS lead_id,
+                   act.activity_type AS col_a,
+                   act.outcome AS col_b,
+                   act.created_at AS ts_primary,
+                   NULL::timestamptz AS ts_secondary,
+                   '' AS col_c,
+                   act.id AS sort_id
+            FROM {act_tbl} act
+            JOIN {user_tbl} u ON u.id = act.actor_id
+            WHERE act.actor_id IS NOT NULL
+              AND act.activity_type IN ('CALL', 'BOOKING')
+              AND act.created_at >= %s
+              AND act.created_at < %s
+            UNION ALL
+            SELECT 'APPT' AS kind,
+                   a.booked_by_id AS uid, u.username AS uname, u.first_name AS fn, u.last_name AS ln,
+                   a.lead_id AS lead_id,
+                   a.status AS col_a,
+                   '' AS col_b,
+                   a.created_at AS ts_primary,
+                   a.scheduled_at AS ts_secondary,
+                   '' AS col_c,
+                   a.id AS sort_id
+            FROM {appt_tbl} a
+            JOIN {user_tbl} u ON u.id = a.booked_by_id
+            WHERE a.booked_by_id IS NOT NULL
+              AND (
+                  (a.created_at >= %s AND a.created_at < %s)
+                  OR (a.status = 'SHOWED' AND a.scheduled_at >= %s AND a.scheduled_at < %s)
+              )
+            ORDER BY kind ASC, uid ASC, ts_primary ASC, sort_id ASC
+            """,
+            [start_dt, end_dt, start_dt, end_dt, start_dt, end_dt],
+        )
+        for kind, uid, uname, fn, ln, lead_id, col_a, col_b, ts_primary, ts_secondary, col_c, _sid in cur.fetchall():
+            if kind == "CFG":
+                bonus_showed_rate = Decimal(str(col_a or "20.00"))
+                bonus_won_rate = Decimal(str(col_b or "75.00"))
+                bonus_referral_rate = Decimal(str(col_c or "0.00"))
+            elif kind == "ACT":
+                srow = _get_setter_row(int(uid), uname, fn, ln)
+                srow["dials"] += 1
+                if col_a == CrmLeadActivity.ActivityType.BOOKING or col_b in CONNECTED_CALL_OUTCOMES:
+                    srow["connected"] += 1
+                # Anti-gaming: consecutive same-day CALL activities on DISTINCT leads only
+                if col_a == CrmLeadActivity.ActivityType.CALL:
+                    srow["call_dials"] += 1
+                    et_dt = to_eastern(ts_primary)
+                    et_day = et_dt.date() if et_dt else None
+                    if (
+                        et_day is not None
+                        and srow["_prev_call_date"] == et_day
+                        and srow["_prev_call_dt"] is not None
+                        and srow["_prev_call_lead_id"] != lead_id
+                    ):
+                        gap = max(0.0, (ts_primary - srow["_prev_call_dt"]).total_seconds())
+                        srow["_distinct_gaps"].append(gap)
+                    srow["_prev_call_date"] = et_day
+                    srow["_prev_call_dt"] = ts_primary
+                    srow["_prev_call_lead_id"] = lead_id
+            elif kind == "APPT":
+                srow = _get_setter_row(int(uid), uname, fn, ln)
+                if ts_primary is not None and start_dt <= ts_primary < end_dt:
+                    srow["booked"] += 1
+                if (
+                    col_a == CrmAppointment.Status.SHOWED
+                    and ts_secondary is not None
+                    and start_dt <= ts_secondary < end_dt
+                ):
+                    srow["showed"] += 1
+
+    # Query 2: Period leads (Channel ROI + Referrals) + LATERAL strict Won bonus setter attribution
+    source_labels = dict(CrmLead.Source.choices)
+    channel_buckets: dict[tuple[str, str], dict] = {}
+    referral_rows: list[dict] = []
+    won_total_period = 0
+    won_pos_verified_period = 0
+    unattributed_won_count = 0
+
+    booked_statuses = {
+        CrmLead.Status.APPOINTMENT_BOOKED,
+        CrmLead.Status.SHOWED,
+        CrmLead.Status.WON,
+    }
+    showed_statuses = {CrmLead.Status.SHOWED, CrmLead.Status.WON}
+
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                l.id,
+                l.full_name,
+                l.phone,
+                l.hack_license,
+                l.source,
+                l.campaign_tag,
+                l.status,
+                COALESCE(l.won_at, l.updated_at) AS effective_won_at,
+                l.won_medallion_number,
+                l.won_verified_by_pos,
+                l.referred_by_driver_id,
+                l.created_at,
+                elig.uid AS elig_uid,
+                elig.username AS elig_uname,
+                elig.first_name AS elig_fn,
+                elig.last_name AS elig_ln
+            FROM {lead_tbl} l
+            LEFT JOIN LATERAL (
+                SELECT sub.uid, u.username, u.first_name, u.last_name
+                FROM (
+                    SELECT a.booked_by_id AS uid, 0 AS prio, a.created_at AS ts
+                    FROM {appt_tbl} a
+                    WHERE a.lead_id = l.id AND a.booked_by_id IS NOT NULL
+                    UNION ALL
+                    SELECT act.actor_id AS uid,
+                           CASE WHEN act.actor_id = l.assigned_to_id THEN 1 ELSE 2 END AS prio,
+                           act.created_at AS ts
+                    FROM {act_tbl} act
+                    WHERE act.lead_id = l.id
+                      AND act.actor_id IS NOT NULL
+                      AND (
+                          act.activity_type = %s
+                          OR (act.activity_type = %s AND act.outcome = ANY(%s))
+                      )
+                ) sub
+                JOIN {user_tbl} u ON u.id = sub.uid
+                ORDER BY sub.prio ASC, sub.ts DESC
+                LIMIT 1
+            ) elig ON l.status = 'WON'
+            WHERE (l.created_at >= %s AND l.created_at < %s)
+               OR (l.status = 'WON' AND COALESCE(l.won_at, l.updated_at) >= %s AND COALESCE(l.won_at, l.updated_at) < %s)
+            """,
+            [
+                CrmLeadActivity.ActivityType.BOOKING,
+                CrmLeadActivity.ActivityType.CALL,
+                list(SETTER_ELIGIBLE_CONTACT_OUTCOMES),
+                start_dt,
+                end_dt,
+                start_dt,
+                end_dt,
+            ],
+        )
+        for (
+            lid,
+            full_name,
+            phone,
+            hack_license,
+            src_raw,
+            camp_raw,
+            lead_status,
+            eff_won,
+            won_med,
+            won_pos,
+            ref_raw,
+            created_at,
+            elig_uid,
+            elig_uname,
+            elig_fn,
+            elig_ln,
+        ) in cur.fetchall():
+            src = src_raw or CrmLead.Source.WEB_FORM
+            camp = (camp_raw or "").strip()
+            ch_key = (src, camp)
+            cb = channel_buckets.setdefault(
+                ch_key,
+                {
+                    "source": src,
+                    "source_label": source_labels.get(src, src),
+                    "campaign_tag": camp,
+                    "leads": 0,
+                    "booked": 0,
+                    "showed": 0,
+                    "won": 0,
+                    "won_pos_verified": 0,
+                },
+            )
+            if created_at is not None and start_dt <= created_at < end_dt:
+                cb["leads"] += 1
+                if lead_status in booked_statuses:
+                    cb["booked"] += 1
+                if lead_status in showed_statuses:
+                    cb["showed"] += 1
+
+            if lead_status == CrmLead.Status.WON and eff_won is not None and start_dt <= eff_won < end_dt:
+                won_total_period += 1
+                cb["won"] += 1
+                if won_pos:
+                    won_pos_verified_period += 1
+                    cb["won_pos_verified"] += 1
+
+                ref_id = (ref_raw or "").strip()
+                if ref_id:
+                    referral_rows.append(
+                        {
+                            "lead_id": int(lid),
+                            "driver_name": full_name or format_lead_phone_display(phone),
+                            "hack_license": hack_license or "-",
+                            "referred_by_driver_id": ref_id,
+                            "medallion_no": won_med or "-",
+                            "won_verified_by_pos": bool(won_pos),
+                            "won_at_est": format_est_datetime(eff_won),
+                            "referral_bonus_usd": bonus_referral_rate,
+                        }
+                    )
+
+                if elig_uid is not None:
+                    srow = _get_setter_row(int(elig_uid), elig_uname, elig_fn, elig_ln)
+                    srow["won_total"] += 1
+                    if won_pos:
+                        srow["won_pos_verified"] += 1
+                    else:
+                        srow["won_manual"] += 1
+                else:
+                    unattributed_won_count += 1
+
+    # Finalize setter rates, anti-gaming flags, and bonus totals
+    setter_rows: list[dict] = []
+    totals = {
+        "dials": 0,
+        "connected": 0,
+        "booked": 0,
+        "showed": 0,
+        "won_total": won_total_period,
+        "won_pos_verified": won_pos_verified_period,
+        "won_manual": won_total_period - won_pos_verified_period,
+        "won_setter_attributed": 0,
+        "won_unattributed": unattributed_won_count,
+        "speed_click_flags": 0,
+        "estimated_bonus_usd": Decimal("0.00"),
+        "referral_count": len(referral_rows),
+        "referral_bonus_total_usd": Decimal(len(referral_rows)) * bonus_referral_rate,
+    }
+
+    for srow in setter_map.values():
+        dials = srow["dials"]
+        booked = srow["booked"]
+        showed = srow["showed"]
+        won_total = srow["won_total"]
+
+        srow["connect_rate_pct"] = round((srow["connected"] / dials) * 100.0, 1) if dials > 0 else 0.0
+        srow["show_rate_pct"] = round((showed / booked) * 100.0, 1) if booked > 0 else 0.0
+
+        gaps = srow.pop("_distinct_gaps")
+        srow.pop("_prev_call_date", None)
+        srow.pop("_prev_call_dt", None)
+        srow.pop("_prev_call_lead_id", None)
+
+        if gaps:
+            med_sec = round(float(statistics.median(gaps)), 1)
+            srow["median_inter_dial_sec"] = med_sec
+            srow["speed_click_flag"] = bool(
+                srow["call_dials"] >= SPEED_CLICK_MIN_DIALS
+                and med_sec < SPEED_CLICK_THRESHOLD_SECONDS
+            )
+        else:
+            srow["median_inter_dial_sec"] = None
+            srow["speed_click_flag"] = False
+
+        bonus = (Decimal(showed) * bonus_showed_rate) + (Decimal(won_total) * bonus_won_rate)
+        srow["estimated_bonus_usd"] = bonus.quantize(Decimal("0.01"))
+
+        totals["dials"] += dials
+        totals["connected"] += srow["connected"]
+        totals["booked"] += booked
+        totals["showed"] += showed
+        totals["won_setter_attributed"] += won_total
+        totals["estimated_bonus_usd"] += srow["estimated_bonus_usd"]
+        if srow["speed_click_flag"]:
+            totals["speed_click_flags"] += 1
+
+        setter_rows.append(srow)
+
+    setter_rows.sort(
+        key=lambda r: (
+            -r["estimated_bonus_usd"],
+            -r["won_total"],
+            -r["showed"],
+            -r["booked"],
+            -r["dials"],
+            r["username"].lower(),
+        )
+    )
+    channel_rows = sorted(
+        channel_buckets.values(),
+        key=lambda r: (-r["won"], -r["booked"], -r["leads"], r["source_label"].lower(), r["campaign_tag"].lower()),
+    )
+
+    return {
+        "period": period_key,
+        "period_label": period_label,
+        "start_date": start_date,
+        "end_date": end_date,
+        "rates": {
+            "bonus_per_showed_usd": bonus_showed_rate,
+            "bonus_per_won_lease_usd": bonus_won_rate,
+            "bonus_per_driver_referral_usd": bonus_referral_rate,
+        },
+        "setters": setter_rows,
+        "channels": channel_rows,
+        "referrals": referral_rows,
+        "totals": totals,
+    }

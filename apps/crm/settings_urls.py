@@ -8,6 +8,11 @@ urlpatterns = [
     path("", views.crm_settings_view, name="crm_settings"),
     path("save/", views.crm_settings_save, name="crm_settings_save"),
     path(
+        "scoreboard/send-test/",
+        views.crm_scoreboard_send_test,
+        name="scoreboard_send_test",
+    ),
+    path(
         "inventory-report/save/",
         views.crm_inventory_report_settings_save,
         name="inventory_report_save",

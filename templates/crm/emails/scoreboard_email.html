@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ subject }}</title>
+</head>
+<body style="font-family:Segoe UI,Arial,sans-serif;color:#0f172a;background:#f8fafc;margin:0;padding:16px;">
+  <div style="max-width:860px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+    <div style="background:#0f172a;color:#ffffff;padding:16px 20px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">
+        QML Driver Leasing &middot; Executive Scoreboard &amp; Bonus Payouts
+      </div>
+      <div style="font-size:18px;font-weight:700;margin-top:4px;">{{ data.period_label }}</div>
+    </div>
+
+    <div style="padding:18px 20px;">
+      <!-- Summary KPIs -->
+      <table style="width:100%;border-collapse:separate;border-spacing:8px 0;margin:0 -8px 16px -8px;">
+        <tr>
+          <td style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#64748b;">Dials</div>
+            <div style="font-size:20px;font-weight:700;color:#0f172a;">{{ t.dials }}</div>
+          </td>
+          <td style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#4f46e5;">Booked / Showed</div>
+            <div style="font-size:20px;font-weight:700;color:#3730a3;">{{ t.booked }} / {{ t.showed }}</div>
+          </td>
+          <td style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;padding:10px 12px;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#047857;">Signed (POS Verified)</div>
+            <div style="font-size:20px;font-weight:700;color:#065f46;">{{ t.won_total }} <span style="font-size:12px;font-weight:600;">({{ t.won_pos_verified }} POS)</span></div>
+          </td>
+          <td style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 12px;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#1d4ed8;">Est. Setter Bonus</div>
+            <div style="font-size:20px;font-weight:700;color:#1e40af;">${{ t.estimated_bonus_usd|floatformat:2 }}</div>
+          </td>
+        </tr>
+      </table>
+
+      <!-- Setter Performance & Payout Table -->
+      <div style="font-size:13px;font-weight:700;color:#0f172a;margin:14px 0 6px 0;">
+        1. Setter Performance, Anti-Gaming Pace &amp; Bonus Payouts
+        <span style="font-size:11px;font-weight:400;color:#64748b;">
+          (${{ data.rates.bonus_per_showed_usd|floatformat:2 }}/Showed &middot; ${{ data.rates.bonus_per_won_lease_usd|floatformat:2 }}/Won)
+        </span>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:16px;">
+        <thead>
+          <tr style="background:#f1f5f9;color:#475569;border-bottom:1px solid #cbd5e1;">
+            <th style="padding:7px 8px;text-align:left;">Setter</th>
+            <th style="padding:7px 6px;text-align:right;">Dials</th>
+            <th style="padding:7px 6px;text-align:right;">Conn %</th>
+            <th style="padding:7px 6px;text-align:right;">Booked</th>
+            <th style="padding:7px 6px;text-align:right;">Showed</th>
+            <th style="padding:7px 6px;text-align:right;">Show %</th>
+            <th style="padding:7px 6px;text-align:right;">Signed (POS / Man)</th>
+            <th style="padding:7px 8px;text-align:right;">Med Dial Gap</th>
+            <th style="padding:7px 8px;text-align:right;">Est. Bonus</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in data.setters %}
+          <tr style="border-bottom:1px solid #e2e8f0;">
+            <td style="padding:7px 8px;font-weight:700;">{{ s.setter_label }}</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;">{{ s.dials }}</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;">{{ s.connect_rate_pct|floatformat:1 }}%</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;">{{ s.booked }}</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;font-weight:700;">{{ s.showed }}</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;">{{ s.show_rate_pct|floatformat:1 }}%</td>
+            <td style="padding:7px 6px;text-align:right;font-family:monospace;">
+              <strong>{{ s.won_total }}</strong> ({{ s.won_pos_verified }} / {{ s.won_manual }})
+            </td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;white-space:nowrap;">
+              {% if s.median_inter_dial_sec is not None %}{{ s.median_inter_dial_sec|floatformat:1 }}s{% else %}&mdash;{% endif %}
+              {% if s.speed_click_flag %}
+                <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;font-family:Segoe UI,Arial,sans-serif;font-size:10px;font-weight:700;">SPEED-CLICK FLAG</span>
+              {% endif %}
+            </td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;font-weight:700;color:#065f46;">${{ s.estimated_bonus_usd|floatformat:2 }}</td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="9" style="padding:10px;text-align:center;color:#64748b;">No setter activity recorded in this period.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <!-- Channel & Campaign ROI Table -->
+      <div style="font-size:13px;font-weight:700;color:#0f172a;margin:14px 0 6px 0;">
+        2. Channel &amp; Campaign ROI
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:16px;">
+        <thead>
+          <tr style="background:#f1f5f9;color:#475569;border-bottom:1px solid #cbd5e1;">
+            <th style="padding:7px 8px;text-align:left;">Channel</th>
+            <th style="padding:7px 8px;text-align:left;">Campaign Tag</th>
+            <th style="padding:7px 8px;text-align:right;">Leads</th>
+            <th style="padding:7px 8px;text-align:right;">Booked</th>
+            <th style="padding:7px 8px;text-align:right;">Showed</th>
+            <th style="padding:7px 8px;text-align:right;">Signed (POS Verified)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ch in data.channels %}
+          <tr style="border-bottom:1px solid #e2e8f0;">
+            <td style="padding:7px 8px;font-weight:600;">{{ ch.source_label }}</td>
+            <td style="padding:7px 8px;color:#475569;">{{ ch.campaign_tag|default:"-" }}</td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;">{{ ch.leads }}</td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;">{{ ch.booked }}</td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;">{{ ch.showed }}</td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;font-weight:700;color:#065f46;">
+              {{ ch.won }} ({{ ch.won_pos_verified }} POS)
+            </td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="6" style="padding:10px;text-align:center;color:#64748b;">No channel leads recorded in this period.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <!-- Verified Driver Referral Ledger -->
+      <div style="font-size:13px;font-weight:700;color:#0f172a;margin:14px 0 6px 0;">
+        3. Verified Driver Referral Ledger
+        <span style="font-size:11px;font-weight:400;color:#64748b;">(${{ data.rates.bonus_per_driver_referral_usd|floatformat:2 }}/Referral)</span>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:16px;">
+        <thead>
+          <tr style="background:#f1f5f9;color:#475569;border-bottom:1px solid #cbd5e1;">
+            <th style="padding:7px 8px;text-align:left;">New Driver</th>
+            <th style="padding:7px 8px;text-align:left;">Referred By (Driver ID)</th>
+            <th style="padding:7px 8px;text-align:left;">Medallion</th>
+            <th style="padding:7px 8px;text-align:left;">Verification</th>
+            <th style="padding:7px 8px;text-align:right;">Referral Bonus</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ref in data.referrals %}
+          <tr style="border-bottom:1px solid #e2e8f0;">
+            <td style="padding:7px 8px;font-weight:600;">{{ ref.driver_name }} <span style="font-family:monospace;color:#64748b;">({{ ref.hack_license }})</span></td>
+            <td style="padding:7px 8px;font-family:monospace;font-weight:700;">{{ ref.referred_by_driver_id }}</td>
+            <td style="padding:7px 8px;font-family:monospace;">{{ ref.medallion_no }}</td>
+            <td style="padding:7px 8px;">
+              {% if ref.won_verified_by_pos %}
+                <span style="padding:1px 6px;border-radius:999px;background:#dcfce7;color:#166534;font-size:10px;font-weight:700;">POS Verified</span>
+              {% else %}
+                <span style="padding:1px 6px;border-radius:999px;background:#f1f5f9;color:#475569;font-size:10px;font-weight:700;">Manual WON</span>
+              {% endif %}
+            </td>
+            <td style="padding:7px 8px;text-align:right;font-family:monospace;font-weight:700;">${{ ref.referral_bonus_usd|floatformat:2 }}</td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="5" style="padding:10px;text-align:center;color:#64748b;">No driver-referred WON leases in this period.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div style="margin-top:16px;">
+        <a href="{{ scoreboard_url }}"
+           style="display:inline-block;padding:10px 16px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:700;">
+          Open Live Scoreboard &amp; CSV Export &rarr;
+        </a>
+      </div>
+
+      <div style="margin-top:16px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+        Generated {{ generated_at }} &middot; Sent from {{ sender_email }} via Fleet 2.0 CRM
+      </div>
+    </div>
+  </div>
+</body>
+</html>

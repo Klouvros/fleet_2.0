@@ -2181,6 +2181,735 @@ def test_dynamic_channel_links_svg_qr_print_card_and_public_apply_sources(client
     assert "917-310-0331" in card_html
 
 
+# ============================================================================
+# CRM Phase 2 Tests: Auto-Win, Replenisher, Self-Pull, Walk-In & Scoreboard
+# ============================================================================
+
+
+@pytest.mark.django_db
+def test_pos_mirror_auto_win_hack_phone_preexisting_guard_and_idempotency(
+    seeded_pos_mirror, client
+):
+    from datetime import datetime as dt_cls
+
+    from apps.core.models import AuditLog
+    from apps.crm.lead_services import reconcile_crm_leads_against_pos_mirror
+    from apps.crm.models import CrmOpportunity
+
+    admin = _make_user("p2_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    rep = _make_user("p2_rep", modules={"crm": ACCESS_EDIT}, is_sales_rep=True)
+    setter = _make_user("p2_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+
+    now = timezone.now()
+    test_driver_ids = [99601, 99602, 99603, 99604]
+    test_hacks = ["596001", "5960002", "5960003", "5960004"]
+
+    # 1. Engaged lead matched by normalized hack # with open opportunity & BOOKED appointment
+    opp_open = CrmOpportunity.objects.create(
+        driver_hack="596001",
+        driver_name="Hack Match Driver",
+        phone="917-555-6001",
+        stage="Open / Quoted",
+        owner=rep.username,
+    )
+    lead_hack = CrmLead.objects.create(
+        full_name="Hack Match Driver",
+        phone="+19175556001",
+        hack_license="0596001",  # 7-digit leading-zero variant of 6-digit TLC hack
+        source=CrmLead.Source.WINBACK_POS,
+        status=CrmLead.Status.APPOINTMENT_BOOKED,
+        assigned_to=setter,
+        converted_opportunity=opp_open,
+    )
+    appt_open = CrmAppointment.objects.create(
+        lead=lead_hack,
+        sales_rep=rep,
+        booked_by=setter,
+        scheduled_at=now - timedelta(hours=1),
+        status=CrmAppointment.Status.BOOKED,
+    )
+
+    # 2. Engaged lead matched by phone ONLY (no hack # on lead)
+    lead_phone = CrmLead.objects.create(
+        full_name="Phone Match Driver",
+        phone="+19175556002",
+        hack_license="",
+        source=CrmLead.Source.WEB_FORM,
+        status=CrmLead.Status.CONTACTED,
+        assigned_to=setter,
+    )
+
+    # 3. Untouched cold NEW WINBACK_POS lead (with standard ingest STATUS_CHANGE row) -> MUST NOT auto-win
+    lead_cold = CrmLead.objects.create(
+        full_name="Untouched Cold Driver",
+        phone="+19175556003",
+        hack_license="5960003",
+        source=CrmLead.Source.WINBACK_POS,
+        status=CrmLead.Status.NEW,
+    )
+    CrmLeadActivity.objects.create(
+        lead=lead_cold,
+        activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+        notes="Lead ingested via Win-Back (Bekman's).",
+    )
+
+    # 4. Already-active QML driver who submits /apply/ today on a PRE-EXISTING lease card (started 10 days ago)
+    #    -> MUST NOT be falsely auto-marked as newly signed WON
+    lead_preexisting = CrmLead.objects.create(
+        full_name="Already Active Driver",
+        phone="+19175556004",
+        hack_license="5960004",
+        source=CrmLead.Source.WEB_FORM,
+        status=CrmLead.Status.NEW,
+    )
+
+    card_today = dt_cls.now(EASTERN_TZ).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    card_10d_ago = card_today - timedelta(days=10)
+    hire_today_et = dt_cls.now(EASTERN_TZ)
+    hire_10d_ago_et = hire_today_et - timedelta(days=10)
+
+    try:
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s)",
+                [test_hacks],
+            )
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s) OR hack_license = ANY(%s)",
+                [test_driver_ids, test_hacks],
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_drivers
+                    (driver_id, first_name, last_name, cell_phone, hack_license, status_id, medallion_no, date_hire)
+                VALUES
+                    (99601, 'Hack', 'Match', '9175559901', '596001', 0, '7A01', %s),
+                    (99602, 'Phone', 'Match', '(917) 555-6002', '5960002', 0, '7B02', %s),
+                    (99603, 'Cold', 'Untouched', '9175556003', '5960003', 0, '7C03', %s),
+                    (99604, 'Pre', 'Existing', '9175556004', '5960004', 0, '7D04', %s)
+                """,
+                [hire_today_et, hire_today_et, hire_today_et, hire_10d_ago_et],
+            )
+            cur.execute(
+                """
+                INSERT INTO pos_mirror.pos_driver_lease_cards
+                    (medallion_no, hack_license, driver_name, card_dated, status_id)
+                VALUES
+                    ('7A01', '596001', 'Hack Match', %s, 0),
+                    ('7C03', '5960003', 'Cold Untouched', %s, 0),
+                    ('7D04', '5960004', 'Pre Existing', %s, 0)
+                """,
+                [card_today, card_today, card_10d_ago],
+            )
+        seeded_pos_mirror.commit()
+
+        res = reconcile_crm_leads_against_pos_mirror(lookback_days=45)
+        assert res["auto_won"] == 2
+        assert res["opportunities_closed"] == 1
+        assert res["appointments_showed"] == 1
+        assert res["skipped_preexisting_lease"] == 1
+
+        lead_hack.refresh_from_db()
+        opp_open.refresh_from_db()
+        appt_open.refresh_from_db()
+        assert lead_hack.status == CrmLead.Status.WON
+        assert lead_hack.won_verified_by_pos is True
+        assert lead_hack.won_medallion_number == "7A01"
+        assert lead_hack.won_at is not None
+        assert opp_open.stage == "Closed Won"
+        assert opp_open.medallion_no == "7A01"
+        assert "Auto-verified WON" in opp_open.note
+        assert appt_open.status == CrmAppointment.Status.SHOWED
+        assert CrmLeadActivity.objects.filter(
+            lead=lead_hack,
+            activity_type=CrmLeadActivity.ActivityType.STATUS_CHANGE,
+            notes__icontains="7A01",
+        ).exists()
+        assert AuditLog.objects.filter(
+            module="crm",
+            record_id=f"lead:{lead_hack.pk}",
+            action="CRM_LEAD_AUTO_WON_POS",
+        ).exists()
+
+        lead_phone.refresh_from_db()
+        assert lead_phone.status == CrmLead.Status.WON
+        assert lead_phone.won_verified_by_pos is True
+        assert lead_phone.won_medallion_number == "7B02"
+
+        # Untouched cold NEW lead & pre-existing active lease MUST remain NEW
+        lead_cold.refresh_from_db()
+        lead_preexisting.refresh_from_db()
+        assert lead_cold.status == CrmLead.Status.NEW
+        assert lead_cold.won_verified_by_pos is False
+        assert lead_preexisting.status == CrmLead.Status.NEW
+        assert lead_preexisting.won_verified_by_pos is False
+
+        # Idempotent on re-run
+        res2 = reconcile_crm_leads_against_pos_mirror(lookback_days=45)
+        assert res2["auto_won"] == 0
+        assert (
+            AuditLog.objects.filter(
+                module="crm",
+                record_id=f"lead:{lead_hack.pk}",
+                action="CRM_LEAD_AUTO_WON_POS",
+            ).count()
+            == 1
+        )
+
+        # Verify green POS Verified badge renders on /ops/crm/leads/ and Origin Lead card
+        client.force_login(admin)
+        r_list = client.get(reverse("crm:lead_list"))
+        assert r_list.status_code == 200
+        list_html = r_list.content.decode("utf-8")
+        assert "POS Verified" in list_html
+        assert "7A01" in list_html
+
+        r_opp = client.get(reverse("crm:opportunity_edit", args=[opp_open.pk]))
+        assert r_opp.status_code == 200
+        opp_html = r_opp.content.decode("utf-8")
+        assert "POS Verified" in opp_html
+        assert "7A01" in opp_html
+    finally:
+        seeded_pos_mirror.rollback()
+        with seeded_pos_mirror.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_driver_lease_cards WHERE hack_license = ANY(%s)",
+                [test_hacks],
+            )
+            cur.execute(
+                "DELETE FROM pos_mirror.pos_drivers WHERE driver_id = ANY(%s) OR hack_license = ANY(%s)",
+                [test_driver_ids, test_hacks],
+            )
+        seeded_pos_mirror.commit()
+
+
+@pytest.mark.django_db
+def test_overnight_winback_replenisher_window_floor_once_per_day_and_error_backoff():
+    from datetime import datetime as dt_cls
+
+    from django.core.cache import cache
+
+    from apps.core.models import AuditLog
+    from apps.crm.lead_services import (
+        AUTO_WINBACK_BACKOFF_KEY,
+        run_overnight_winback_replenisher,
+    )
+
+    cache.clear()
+    cfg = CrmSettings.get_solo()
+    cfg.auto_winback_enabled = False
+    cfg.auto_winback_floor = 5
+    cfg.auto_winback_batch_size = 50
+    cfg.auto_winback_days_inactive = 60
+    cfg.last_auto_winback_run_date = None
+    cfg.save()
+
+    t_0315_et = dt_cls(2026, 6, 15, 3, 15, tzinfo=EASTERN_TZ)
+    t_0250_et = dt_cls(2026, 6, 15, 2, 50, tzinfo=EASTERN_TZ)
+    t_0405_et = dt_cls(2026, 6, 15, 4, 5, tzinfo=EASTERN_TZ)
+
+    # 1. Disabled -> skipped
+    assert run_overnight_winback_replenisher(now=t_0315_et)["reason"] == "disabled"
+
+    # 2. Outside 03:00–03:59 ET window -> skipped
+    cfg.auto_winback_enabled = True
+    cfg.save(update_fields=["auto_winback_enabled"])
+    assert run_overnight_winback_replenisher(now=t_0250_et)["reason"] == "outside_window"
+    assert run_overnight_winback_replenisher(now=t_0405_et)["reason"] == "outside_window"
+
+    # 3. Error backoff: Socrata error MUST NOT stamp last_auto_winback_run_date, sets 20m backoff
+    with patch(
+        "apps.crm.lead_services.seed_qml_winback_leads",
+        return_value={"created": 0, "would_create": 0, "socrata_calls": 1, "errors": ["HTTP 503"]},
+    ) as mock_seed:
+        err_res = run_overnight_winback_replenisher(now=t_0315_et)
+        assert err_res["status"] == "ERROR"
+        cfg.refresh_from_db()
+        assert cfg.last_auto_winback_run_date is None
+        assert cache.get(AUTO_WINBACK_BACKOFF_KEY)
+
+        # Immediate retry within 20m backoff skips without hitting Socrata again
+        backoff_res = run_overnight_winback_replenisher(now=t_0315_et + timedelta(minutes=10))
+        assert backoff_res["reason"] == "error_backoff"
+        assert mock_seed.call_count == 1
+
+    # 4. Once backoff clears inside 03:00 hour, retry succeeds & stamps last_auto_winback_run_date
+    cache.delete(AUTO_WINBACK_BACKOFF_KEY)
+    with patch(
+        "apps.crm.lead_services.seed_qml_winback_leads",
+        return_value={
+            "created": 12,
+            "would_create": 12,
+            "candidates_checked_tlc": 30,
+            "socrata_calls": 1,
+            "errors": [],
+        },
+    ) as mock_seed_ok:
+        ok_res = run_overnight_winback_replenisher(now=t_0315_et + timedelta(minutes=25))
+        assert ok_res["status"] == "REPLENISHED"
+        assert ok_res["created"] == 12
+        # Verify max_socrata_calls=4 passed to guard timer duration
+        assert mock_seed_ok.call_args.kwargs["max_socrata_calls"] == 4
+        cfg.refresh_from_db()
+        assert cfg.last_auto_winback_run_date == date(2026, 6, 15)
+        assert AuditLog.objects.filter(action="CRM_AUTO_WINBACK_REPLENISHED").exists()
+
+        # Second run same day -> already_ran_today
+        dup_res = run_overnight_winback_replenisher(now=t_0315_et + timedelta(minutes=35))
+        assert dup_res["reason"] == "already_ran_today"
+
+    # 5. Next day above floor -> skipped & stamps date
+    for idx in range(5):
+        CrmLead.objects.create(
+            full_name=f"Pool {idx}",
+            phone=f"+1917555710{idx}",
+            source=CrmLead.Source.WINBACK_POS,
+            status=CrmLead.Status.NEW,
+            assigned_to=None,
+        )
+    t_next_day = dt_cls(2026, 6, 16, 3, 10, tzinfo=EASTERN_TZ)
+    with patch("apps.crm.lead_services.seed_qml_winback_leads") as mock_should_not_call:
+        abv_res = run_overnight_winback_replenisher(now=t_next_day)
+        assert abv_res["reason"] == "above_floor"
+        assert mock_should_not_call.call_count == 0
+        cfg.refresh_from_db()
+        assert cfg.last_auto_winback_run_date == date(2026, 6, 16)
+
+
+@pytest.mark.django_db
+def test_bounded_setter_self_pull_priority_due_filter_caps_and_rbac(client):
+    setter1 = _make_user("pull_setter1", modules={"crm_leads_setter": ACCESS_EDIT})
+    setter2 = _make_user("pull_setter2", modules={"crm_leads_setter": ACCESS_EDIT})
+    setter_ro = _make_user("pull_setter_ro", modules={"crm_leads_setter": ACCESS_READ_ONLY})
+
+    cfg = CrmSettings.get_solo()
+    cfg.setter_self_pull_enabled = True
+    cfg.setter_pull_batch_size = 5
+    cfg.setter_max_open_assigned = 6
+    cfg.setter_max_daily_pull = 7
+    cfg.save()
+
+    now = timezone.now()
+    # Pool: 1 HOT NO_SHOW reschedule, 1 HOT inbound, 1 WARM, 5 NEW win-backs, 1 future-scheduled non-HOT
+    lead_hot_noshow = CrmLead.objects.create(
+        full_name="Hot NoShow",
+        phone="+19175557201",
+        status=CrmLead.Status.ATTEMPTING,
+        priority=CrmLead.Priority.HOT,
+        next_follow_up_at=now + timedelta(hours=2),
+    )
+    lead_hot_inb = CrmLead.objects.create(
+        full_name="Hot Inbound",
+        phone="+19175557202",
+        source=CrmLead.Source.WEB_FORM,
+        status=CrmLead.Status.NEW,
+        priority=CrmLead.Priority.HOT,
+    )
+    lead_warm = CrmLead.objects.create(
+        full_name="Warm Lead",
+        phone="+19175557203",
+        status=CrmLead.Status.CONTACTED,
+        priority=CrmLead.Priority.WARM,
+        next_follow_up_at=now - timedelta(minutes=10),
+    )
+    lead_future_skip = CrmLead.objects.create(
+        full_name="Future Callback Skip",
+        phone="+19175557299",
+        status=CrmLead.Status.ATTEMPTING,
+        priority=CrmLead.Priority.STANDARD,
+        next_follow_up_at=now + timedelta(days=2),
+    )
+    winbacks = [
+        CrmLead.objects.create(
+            full_name=f"WinBack {i}",
+            phone=f"+1917555721{i}",
+            source=CrmLead.Source.WINBACK_POS,
+            status=CrmLead.Status.NEW,
+            priority=CrmLead.Priority.STANDARD,
+        )
+        for i in range(6)
+    ]
+
+    # READ_ONLY setter -> 403 on POST /ops/crm/leads/queue/pull/
+    client.force_login(setter_ro)
+    assert client.post(reverse("crm:lead_queue_pull")).status_code == 403
+
+    # EDIT setter sees Get Next Leads button when due_now <= 5
+    client.force_login(setter1)
+    r_q = client.get(reverse("crm:lead_queue"))
+    assert r_q.status_code == 200
+    assert "Get Next Leads" in r_q.content.decode("utf-8")
+
+    # Pull #1: batch=5 -> grabs both HOT, WARM, and 2 NEW win-backs; skips future non-HOT
+    r_pull1 = client.post(reverse("crm:lead_queue_pull"))
+    assert r_pull1.status_code == 302
+    s1_ids = set(CrmLead.objects.filter(assigned_to=setter1).values_list("pk", flat=True))
+    assert len(s1_ids) == 5
+    assert lead_hot_noshow.pk in s1_ids
+    assert lead_hot_inb.pk in s1_ids
+    assert lead_warm.pk in s1_ids
+    assert lead_future_skip.pk not in s1_ids
+
+    # Pull #2: max_open=6 -> only 1 more lead allowed (clamped by remaining_open_cap)
+    client.post(reverse("crm:lead_queue_pull"))
+    assert CrmLead.objects.filter(assigned_to=setter1).count() == 6
+
+    # Pull #3: open cap reached -> 0 pulled
+    client.post(reverse("crm:lead_queue_pull"))
+    assert CrmLead.objects.filter(assigned_to=setter1).count() == 6
+
+    # Close 4 of setter1's leads -> now 2 open, 6 pulled today, max_daily=7 -> only 1 more allowed!
+    CrmLead.objects.filter(pk__in=list(s1_ids)[:4]).update(status=CrmLead.Status.LOST)
+    client.post(reverse("crm:lead_queue_pull"))
+    assert CrmLead.objects.filter(assigned_to=setter1).exclude(status=CrmLead.Status.LOST).count() == 3
+
+    # Next pull blocked by daily cap (7/7 pulled today)
+    client.post(reverse("crm:lead_queue_pull"))
+    assert CrmLead.objects.filter(assigned_to=setter1).exclude(status=CrmLead.Status.LOST).count() == 3
+
+    # Setter2 pulls remaining unassigned due win-backs without overlapping setter1
+    client.force_login(setter2)
+    client.post(reverse("crm:lead_queue_pull"))
+    s2_ids = set(CrmLead.objects.filter(assigned_to=setter2).values_list("pk", flat=True))
+    assert len(s2_ids) == 2
+    assert not (s2_ids & set(CrmLead.objects.filter(assigned_to=setter1).values_list("pk", flat=True)))
+    # Future non-HOT lead remains unassigned
+    lead_future_skip.refresh_from_db()
+    assert lead_future_skip.assigned_to_id is None
+
+
+@pytest.mark.django_db
+def test_daily_walkin_email_830am_et_and_zero_noise_when_empty():
+    from datetime import datetime as dt_cls
+
+    from apps.crm.email_services import run_scheduled_daily_walkin_email
+    from apps.crm.models import CrmDigestEmailLog
+
+    _configure_fake_smtp()
+    rep_on = _make_user(
+        "walkin_rep1", email="renu@qmltaxi.com", modules={"crm": ACCESS_EDIT}, is_sales_rep=True
+    )
+    _make_user(
+        "walkin_nonrep", email="nonrep@qmltaxi.com", modules={"crm": ACCESS_EDIT}, is_sales_rep=False
+    )
+
+    cfg = CrmSettings.get_solo()
+    cfg.daily_walkin_email_enabled = True
+    cfg.daily_walkin_send_hour_et = 8
+    cfg.last_daily_walkin_sent_date = None
+    cfg.save()
+
+    t_0820 = dt_cls(2026, 7, 10, 8, 20, tzinfo=EASTERN_TZ)
+    t_0835 = dt_cls(2026, 7, 10, 8, 35, tzinfo=EASTERN_TZ)
+
+    # 1. Before 8:30 AM ET -> skipped
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api") as mock_send:
+        res_early = run_scheduled_daily_walkin_email(now=t_0820)
+        assert res_early["status"] == "SKIPPED"
+        assert mock_send.call_count == 0
+
+    # 2. At 8:35 AM ET with 0 appointments today -> sends ZERO emails and stamps date
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api") as mock_send:
+        res_zero = run_scheduled_daily_walkin_email(now=t_0835)
+        assert res_zero["status"] == "SKIPPED"
+        assert res_zero["appointments_count"] == 0
+        assert mock_send.call_count == 0
+        cfg.refresh_from_db()
+        assert cfg.last_daily_walkin_sent_date == date(2026, 7, 10)
+        assert CrmDigestEmailLog.objects.filter(
+            digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+            status=CrmDigestEmailLog.Status.SKIPPED,
+        ).exists()
+
+    # 3. Next day with 1 BOOKED appointment -> sends once strictly to enabled sales rep
+    lead = CrmLead.objects.create(
+        full_name="Walkin Driver",
+        phone="+19175557301",
+        hack_license="5973001",
+        tlc_status_verified=True,
+        tlc_expiration_date=date(2027, 12, 31),
+        preferred_lease_type=CrmLead.PreferredLeaseType.WEEKLY,
+        source=CrmLead.Source.WEB_FORM,
+        status=CrmLead.Status.APPOINTMENT_BOOKED,
+    )
+    t_day2_0835 = dt_cls(2026, 7, 11, 8, 35, tzinfo=EASTERN_TZ)
+    CrmAppointment.objects.create(
+        lead=lead,
+        sales_rep=rep_on,
+        scheduled_at=dt_cls(2026, 7, 11, 11, 0, tzinfo=EASTERN_TZ),
+        status=CrmAppointment.Status.BOOKED,
+    )
+
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api") as mock_send:
+        res_sent = run_scheduled_daily_walkin_email(now=t_day2_0835)
+        assert res_sent["status"] == "SENT"
+        assert res_sent["recipients"] == ["renu@qmltaxi.com"]
+        assert mock_send.call_count == 1
+        sent_msg = mock_send.call_args[0][0]
+        assert sent_msg.to == ["renu@qmltaxi.com"]
+        assert "Walkin Driver" in sent_msg.body
+        assert "5973001" in sent_msg.body
+
+        # Re-run same day -> skipped (idempotent)
+        res_again = run_scheduled_daily_walkin_email(now=t_day2_0835 + timedelta(minutes=10))
+        assert res_again["status"] == "SKIPPED"
+        assert mock_send.call_count == 1
+
+
+@pytest.mark.django_db
+def test_scoreboard_bonus_attribution_speed_click_distinct_leads_csv_and_rbac(client):
+    from datetime import datetime as dt_cls
+
+    from apps.crm.email_services import run_scheduled_crm_scoreboard_email
+    from apps.crm.lead_services import compute_crm_scoreboard_data
+
+    _configure_fake_smtp()
+    admin = _make_user("sb_admin", email="kosta@qmltaxi.com", is_admin=True, modules={"crm": ACCESS_EDIT})
+    rep = _make_user("sb_rep", modules={"crm": ACCESS_EDIT}, is_sales_rep=True)
+    setter_fast = _make_user("setter_fast", modules={"crm_leads_setter": ACCESS_EDIT})
+    setter_legit = _make_user("setter_legit", modules={"crm_leads_setter": ACCESS_EDIT})
+
+    cfg = CrmSettings.get_solo()
+    cfg.bonus_per_showed_usd = Decimal("20.00")
+    cfg.bonus_per_won_lease_usd = Decimal("75.00")
+    cfg.bonus_per_driver_referral_usd = Decimal("50.00")
+    cfg.scoreboard_email_enabled = True
+    cfg.scoreboard_recipients = "kosta@qmltaxi.com, tony@qmltaxi.com"
+    cfg.scoreboard_cadence = CrmSettings.ScoreboardCadence.WEEKLY_FRIDAY
+    cfg.scoreboard_send_hour_et = 17
+    cfg.last_scoreboard_sent_date = None
+    cfg.save()
+
+    now = timezone.now()
+    base_today = dt_cls.now(EASTERN_TZ).replace(hour=10, minute=0, second=0, microsecond=0)
+
+    # 1. Speed-click setter: 5 CALLs on 5 DISTINCT leads spaced 10s apart -> MUST trigger SPEED-CLICK FLAG
+    for idx in range(5):
+        ld = CrmLead.objects.create(
+            full_name=f"Fast Target {idx}",
+            phone=f"+1917555740{idx}",
+            assigned_to=setter_fast,
+        )
+        act = CrmLeadActivity.objects.create(
+            lead=ld,
+            actor=setter_fast,
+            activity_type=CrmLeadActivity.ActivityType.CALL,
+            outcome=CrmLeadActivity.Outcome.NO_ANSWER,
+        )
+        CrmLeadActivity.objects.filter(pk=act.pk).update(created_at=base_today + timedelta(seconds=idx * 10))
+
+    # 2. Legit setter: 5 CALLs on 5 distinct leads spaced 60s apart PLUS a BOOKING 3s after call
+    #    and a second CALL 4s later on the SAME lead -> MUST NOT falsely trip SPEED-CLICK FLAG
+    legit_leads = []
+    for idx in range(5):
+        ld = CrmLead.objects.create(
+            full_name=f"Legit Target {idx}",
+            phone=f"+1917555741{idx}",
+            assigned_to=setter_legit,
+            source=CrmLead.Source.FLYER_QR,
+            campaign_tag="astoria_flyer",
+        )
+        legit_leads.append(ld)
+        call_ts = base_today + timedelta(seconds=idx * 60)
+        act = CrmLeadActivity.objects.create(
+            lead=ld,
+            actor=setter_legit,
+            activity_type=CrmLeadActivity.ActivityType.CALL,
+            outcome=CrmLeadActivity.Outcome.QUALIFIED,
+        )
+        CrmLeadActivity.objects.filter(pk=act.pk).update(created_at=call_ts)
+        # Same-lead follow-up BOOKING 3s later + same-lead CALL 4s later (must be ignored by distinct-lead gap)
+        b_act = CrmLeadActivity.objects.create(
+            lead=ld,
+            actor=setter_legit,
+            activity_type=CrmLeadActivity.ActivityType.BOOKING,
+            outcome=CrmLeadActivity.Outcome.BOOKED,
+        )
+        CrmLeadActivity.objects.filter(pk=b_act.pk).update(created_at=call_ts + timedelta(seconds=3))
+        dup_call = CrmLeadActivity.objects.create(
+            lead=ld,
+            actor=setter_legit,
+            activity_type=CrmLeadActivity.ActivityType.CALL,
+            outcome=CrmLeadActivity.Outcome.CALLBACK_REQUESTED,
+        )
+        CrmLeadActivity.objects.filter(pk=dup_call.pk).update(created_at=call_ts + timedelta(seconds=4))
+
+    # 3. Strict Bonus Attribution tests:
+    # (a) Lead booked & showed by setter_legit, WON via POS with driver referral -> credits setter_legit ($20 + $75 = $95)
+    won_booked_lead = legit_leads[0]
+    won_booked_lead.status = CrmLead.Status.WON
+    won_booked_lead.won_at = now
+    won_booked_lead.won_medallion_number = "8A10"
+    won_booked_lead.won_verified_by_pos = True
+    won_booked_lead.referred_by_driver_id = "DRV-555"
+    won_booked_lead.full_name = "=CMD|'/C calc'!A0"  # also verify formula-safe CSV escaping!
+    won_booked_lead.save()
+    CrmAppointment.objects.create(
+        lead=won_booked_lead,
+        sales_rep=rep,
+        booked_by=setter_legit,
+        scheduled_at=now,
+        status=CrmAppointment.Status.SHOWED,
+    )
+
+    # (b) Untouched NEW inbound /apply/ lead auto-WON -> counts in Channel ROI, pays $0 setter bonus!
+    CrmLead.objects.create(
+        full_name="Direct Inbound AutoWon",
+        phone="+19175557450",
+        source=CrmLead.Source.WEB_FORM,
+        campaign_tag="google_direct",
+        status=CrmLead.Status.WON,
+        assigned_to=setter_fast,  # assigned, but zero booking / live contact!
+        won_at=now,
+        won_medallion_number="8B20",
+        won_verified_by_pos=True,
+    )
+
+    # (c) Lead where setter_fast ONLY logged NO_ANSWER -> auto-WON pays $0 to setter_fast!
+    no_ans_won = CrmLead.objects.create(
+        full_name="NoAnswer Only Won",
+        phone="+19175557451",
+        source=CrmLead.Source.WINBACK_POS,
+        status=CrmLead.Status.WON,
+        assigned_to=setter_fast,
+        won_at=now,
+        won_medallion_number="8C30",
+        won_verified_by_pos=True,
+    )
+    CrmLeadActivity.objects.create(
+        lead=no_ans_won,
+        actor=setter_fast,
+        activity_type=CrmLeadActivity.ActivityType.CALL,
+        outcome=CrmLeadActivity.Outcome.NO_ANSWER,
+    )
+
+    data = compute_crm_scoreboard_data(period="7d")
+    by_user = {row["username"]: row for row in data["setters"]}
+
+    assert by_user["setter_fast"]["speed_click_flag"] is True
+    assert by_user["setter_fast"]["median_inter_dial_sec"] == 10.0
+    assert by_user["setter_fast"]["won_total"] == 0
+    assert by_user["setter_fast"]["estimated_bonus_usd"] == Decimal("0.00")
+
+    assert by_user["setter_legit"]["speed_click_flag"] is False
+    assert by_user["setter_legit"]["median_inter_dial_sec"] == 56.0
+    assert by_user["setter_legit"]["showed"] == 1
+    assert by_user["setter_legit"]["won_total"] == 1
+    assert by_user["setter_legit"]["won_pos_verified"] == 1
+    assert by_user["setter_legit"]["estimated_bonus_usd"] == Decimal("95.00")
+
+    # Channel ROI still counts all 3 POS-verified WON leases!
+    assert data["totals"]["won_total"] == 3
+    assert data["totals"]["won_pos_verified"] == 3
+    assert data["totals"]["won_unattributed"] == 2
+    assert len(data["referrals"]) == 1
+    assert data["referrals"][0]["referred_by_driver_id"] == "DRV-555"
+    assert data["referrals"][0]["referral_bonus_usd"] == Decimal("50.00")
+
+    # RBAC: crm_leads_setter gets 403 on Scoreboard & CSV Export
+    client.force_login(setter_legit)
+    assert client.get(reverse("crm:lead_scoreboard")).status_code == 403
+    assert client.get(reverse("crm:lead_scoreboard_export")).status_code == 403
+
+    # CRM staff gets 200 on Scoreboard & formula-safe CSV Export
+    client.force_login(admin)
+    r_sb = client.get(reverse("crm:lead_scoreboard") + "?period=7d")
+    assert r_sb.status_code == 200
+    sb_html = r_sb.content.decode("utf-8")
+    assert "SPEED-CLICK FLAG" in sb_html
+    assert "$95.00" in sb_html
+    assert "DRV-555" in sb_html
+
+    r_csv = client.get(reverse("crm:lead_scoreboard_export") + "?period=7d")
+    assert r_csv.status_code == 200
+    csv_text = r_csv.content.decode("utf-8")
+    assert "'=CMD|'/C calc'!A0" in csv_text  # formula-escaped!
+    assert "SPEED-CLICK FLAG" in csv_text
+
+    # Admin 'Send Test Scoreboard Now' sends email WITHOUT stamping last_scoreboard_sent_date
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api") as mock_send:
+        r_test = client.post(reverse("crm_settings:scoreboard_send_test"))
+        assert r_test.status_code == 302
+        assert mock_send.call_count == 1
+        cfg.refresh_from_db()
+        assert cfg.last_scoreboard_sent_date is None
+
+    # Scheduled Friday 5:35 PM ET delivery sends once & stamps date
+    friday_1735 = dt_cls(2026, 7, 17, 17, 35, tzinfo=EASTERN_TZ)  # 2026-07-17 is Friday
+    with patch("apps.crm.email_services.send_mime_message_via_gmail_api") as mock_send:
+        sched_res = run_scheduled_crm_scoreboard_email(now=friday_1735)
+        assert sched_res["status"] == "SENT"
+        assert mock_send.call_count == 1
+        cfg.refresh_from_db()
+        assert cfg.last_scoreboard_sent_date == date(2026, 7, 17)
+
+
+@pytest.mark.django_db
+def test_phase2_cold_cache_sql_query_budget_under_10(client, django_assert_max_num_queries):
+    from django.core.cache import cache
+
+    from apps.core.cache_utils import invalidate_crm_cache
+
+    admin = _make_user("cold_admin", is_admin=True, modules={"crm": ACCESS_EDIT})
+    setter = _make_user("cold_setter", modules={"crm_leads_setter": ACCESS_EDIT})
+    rep = _make_user("cold_rep", modules={"crm": ACCESS_EDIT}, is_sales_rep=True)
+
+    now = timezone.now()
+    for i in range(6):
+        ld = CrmLead.objects.create(
+            full_name=f"Cold Lead {i}",
+            phone=f"+1917555760{i}",
+            hack_license=f"597600{i}",
+            assigned_to=setter,
+            status=CrmLead.Status.WON if i == 0 else CrmLead.Status.NEW,
+            won_at=now if i == 0 else None,
+            won_verified_by_pos=(i == 0),
+            won_medallion_number="9A01" if i == 0 else "",
+        )
+        CrmLeadActivity.objects.create(
+            lead=ld,
+            actor=setter,
+            activity_type=CrmLeadActivity.ActivityType.CALL,
+            outcome=CrmLeadActivity.Outcome.QUALIFIED,
+        )
+        if i == 0:
+            CrmAppointment.objects.create(
+                lead=ld,
+                sales_rep=rep,
+                booked_by=setter,
+                scheduled_at=now,
+                status=CrmAppointment.Status.SHOWED,
+            )
+
+    client.force_login(admin)
+
+    # 1. Cold-cache lead_list <= 10 SQL queries
+    cache.clear()
+    invalidate_crm_cache()
+    with django_assert_max_num_queries(10):
+        assert client.get(reverse("crm:lead_list")).status_code == 200
+
+    # 2. Cold-cache appointments_board <= 10 SQL queries
+    cache.clear()
+    invalidate_crm_cache()
+    with django_assert_max_num_queries(10):
+        assert client.get(reverse("crm:appointments_board")).status_code == 200
+
+    # 3. Cold-cache lead_scoreboard <= 10 SQL queries
+    cache.clear()
+    invalidate_crm_cache()
+    with django_assert_max_num_queries(10):
+        assert client.get(reverse("crm:lead_scoreboard")).status_code == 200
+
+    # 4. Cold-cache lead_queue <= 10 SQL queries (for sandboxed setter)
+    client.force_login(setter)
+    cache.clear()
+    invalidate_crm_cache()
+    with django_assert_max_num_queries(10):
+        assert client.get(reverse("crm:lead_queue")).status_code == 200
+
+
+
 
 
 

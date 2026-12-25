@@ -59,6 +59,17 @@
             </form>
             {% endif %}
 
+            {% if can_edit and setter_self_pull_enabled and queue_counts.due_now <= 5 %}
+            <form method="post" action="{% url 'crm:lead_queue_pull' %}" class="inline">
+                {% csrf_token %}
+                <button type="submit"
+                        id="btn-get-next-leads"
+                        class="ml-1 px-3 py-1.5 rounded-lg bg-indigo-700 text-white font-bold hover:bg-indigo-800 shadow-sm transition whitespace-nowrap">
+                    Get Next Leads (+{{ setter_pull_batch_size }})
+                </button>
+            </form>
+            {% endif %}
+
             {% if can_edit %}
             <button type="button"
                     id="btn-log-new-lead"
@@ -399,9 +410,18 @@
                 {% endif %}
             </div>
             {% else %}
-            <div class="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+            <div class="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-3">
                 <div class="text-base font-bold text-slate-900">All Caught Up!</div>
                 <p class="text-xs text-slate-500">No leads match this filter right now. Switch to <strong>Callbacks</strong> or <strong>All Assigned</strong> above to review remaining leads.</p>
+                {% if can_edit and setter_self_pull_enabled and queue_counts.due_now <= 5 %}
+                <form method="post" action="{% url 'crm:lead_queue_pull' %}" class="pt-1">
+                    {% csrf_token %}
+                    <button type="submit"
+                            class="px-4 py-2 rounded-xl bg-indigo-700 text-white text-xs font-bold hover:bg-indigo-800 shadow-sm transition">
+                        Get Next Leads (+{{ setter_pull_batch_size }})
+                    </button>
+                </form>
+                {% endif %}
             </div>
             {% endif %}
         </div>

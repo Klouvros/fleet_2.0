@@ -316,6 +316,13 @@
                             <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {% if lead.status == 'WON' %}bg-emerald-100 text-emerald-800{% elif lead.status == 'DO_NOT_CALL' %}bg-red-100 text-red-800{% elif lead.status == 'APPOINTMENT_BOOKED' %}bg-indigo-100 text-indigo-800{% elif lead.status == 'QUALIFIED' or lead.status == 'SHOWED' %}bg-blue-100 text-blue-800{% else %}bg-slate-100 text-slate-700{% endif %}">
                                 {{ lead.get_status_display }}
                             </span>
+                            {% if lead.won_verified_by_pos %}
+                                <div class="mt-1">
+                                    <span class="inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold tracking-tight">
+                                        POS Verified &middot; {{ lead.won_medallion_number|default:"Active" }}
+                                    </span>
+                                </div>
+                            {% endif %}
                         </td>
                         <td class="px-3 py-2 text-slate-700">{{ lead.assigned_to.username|default:"Unassigned" }}</td>
                         <td class="px-2 py-2 text-right font-mono text-slate-700">{{ lead.attempt_count }}</td>

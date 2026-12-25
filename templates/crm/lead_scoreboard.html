@@ -1,0 +1,237 @@
+{% extends "base.html" %}
+
+{% block title %}Leasing Scoreboard &amp; Payouts &middot; CRM &middot; Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full space-y-4">
+    {% include "crm/_crm_subnav.html" with crm_nav_active="scoreboard" %}
+
+    <!-- Header + Period Selector + Formula-Safe CSV Export -->
+    <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">Executive Leasing Scoreboard &amp; Setter Payouts</h1>
+            <p class="text-xs text-slate-500 mt-0.5">
+                {{ scoreboard.period_label }} &middot;
+                Rates: <strong>${{ scoreboard.rates.bonus_per_showed_usd|floatformat:2 }}</strong> / Showed,
+                <strong>${{ scoreboard.rates.bonus_per_won_lease_usd|floatformat:2 }}</strong> / Won Lease,
+                <strong>${{ scoreboard.rates.bonus_per_driver_referral_usd|floatformat:2 }}</strong> / Driver Referral
+            </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <div class="inline-flex rounded-lg border border-slate-300 overflow-hidden bg-white">
+                <a href="{% url 'crm:lead_scoreboard' %}?period=7d"
+                   class="px-3 py-1.5 font-semibold transition {% if period == '7d' %}bg-slate-900 text-white{% else %}text-slate-700 hover:bg-slate-100{% endif %}">
+                    Last 7 Days
+                </a>
+                <a href="{% url 'crm:lead_scoreboard' %}?period=30d"
+                   class="px-3 py-1.5 font-semibold border-l border-slate-300 transition {% if period == '30d' %}bg-slate-900 text-white{% else %}text-slate-700 hover:bg-slate-100{% endif %}">
+                    Last 30 Days
+                </a>
+                <a href="{% url 'crm:lead_scoreboard' %}?period=mtd"
+                   class="px-3 py-1.5 font-semibold border-l border-slate-300 transition {% if period == 'mtd' %}bg-slate-900 text-white{% else %}text-slate-700 hover:bg-slate-100{% endif %}">
+                    MTD
+                </a>
+            </div>
+            <a href="{% url 'crm:lead_scoreboard_export' %}?period={{ period }}"
+               class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800 whitespace-nowrap">
+                Export CSV
+            </a>
+        </div>
+    </div>
+
+    <!-- Top Summary KPIs -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        <div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase text-slate-500">Total Dials</div>
+            <div class="text-xl font-bold text-slate-900 font-mono">{{ scoreboard.totals.dials }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase text-indigo-600">Booked</div>
+            <div class="text-xl font-bold text-indigo-700 font-mono">{{ scoreboard.totals.booked }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase text-blue-600">Showed</div>
+            <div class="text-xl font-bold text-blue-700 font-mono">{{ scoreboard.totals.showed }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-emerald-200 bg-emerald-50/40 px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase text-emerald-700">Leases Signed</div>
+            <div class="text-xl font-bold text-emerald-800 font-mono">
+                {{ scoreboard.totals.won_total }}
+                <span class="text-xs font-semibold text-emerald-700">({{ scoreboard.totals.won_pos_verified }} POS)</span>
+            </div>
+        </div>
+        <div class="bg-white rounded-xl border border-blue-200 bg-blue-50/40 px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase text-blue-700">Est. Setter Bonus</div>
+            <div class="text-xl font-bold text-blue-900 font-mono">${{ scoreboard.totals.estimated_bonus_usd|floatformat:2 }}</div>
+        </div>
+        <div class="bg-white rounded-xl border {% if scoreboard.totals.speed_click_flags > 0 %}border-red-300 bg-red-50/50{% else %}border-slate-200{% endif %} px-3.5 py-2.5">
+            <div class="text-[10px] font-semibold uppercase {% if scoreboard.totals.speed_click_flags > 0 %}text-red-700{% else %}text-slate-500{% endif %}">Anti-Gaming Flags</div>
+            <div class="text-xl font-bold font-mono {% if scoreboard.totals.speed_click_flags > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ scoreboard.totals.speed_click_flags }}
+            </div>
+        </div>
+    </div>
+
+    <!-- 1. Setter Performance, Anti-Gaming Pace & Payout Table -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <h2 class="text-sm font-bold text-slate-900">1. Setter Performance, Anti-Gaming Pace &amp; Bonus Payouts</h2>
+                <p class="text-[11px] text-slate-500">
+                    Showed credits go strictly to the booking setter; Won credits require booking or live contact (never untouched NEW or NO_ANSWER-only leads).
+                    Speed-Click flags median gaps &lt; 25s across &ge; 5 same-day calls on distinct leads.
+                </p>
+            </div>
+            {% if scoreboard.totals.won_unattributed > 0 %}
+                <span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-semibold">
+                    {{ scoreboard.totals.won_unattributed }} inbound/direct WON lease{{ scoreboard.totals.won_unattributed|pluralize }} (no setter bonus)
+                </span>
+            {% endif %}
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+                <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                        <th class="px-3 py-2 text-left font-semibold">Setter</th>
+                        <th class="px-2 py-2 text-right font-semibold">Dials</th>
+                        <th class="px-2 py-2 text-right font-semibold">Connect %</th>
+                        <th class="px-2 py-2 text-right font-semibold">Booked</th>
+                        <th class="px-2 py-2 text-right font-semibold">Showed</th>
+                        <th class="px-2 py-2 text-right font-semibold">Show %</th>
+                        <th class="px-3 py-2 text-right font-semibold">Signed (POS / Manual)</th>
+                        <th class="px-3 py-2 text-right font-semibold">Median Dial Gap</th>
+                        <th class="px-3 py-2 text-right font-semibold">Est. Bonus Owed</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for s in scoreboard.setters %}
+                    <tr class="hover:bg-slate-50/70 {% if s.speed_click_flag %}bg-red-50/30{% endif %}">
+                        <td class="px-3 py-2.5 font-semibold text-slate-900">{{ s.setter_label }}</td>
+                        <td class="px-2 py-2.5 text-right font-mono">{{ s.dials }}</td>
+                        <td class="px-2 py-2.5 text-right font-mono">{{ s.connect_rate_pct|floatformat:1 }}%</td>
+                        <td class="px-2 py-2.5 text-right font-mono font-semibold text-indigo-700">{{ s.booked }}</td>
+                        <td class="px-2 py-2.5 text-right font-mono font-semibold text-blue-700">{{ s.showed }}</td>
+                        <td class="px-2 py-2.5 text-right font-mono">{{ s.show_rate_pct|floatformat:1 }}%</td>
+                        <td class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                            <strong class="text-slate-900">{{ s.won_total }}</strong>
+                            <span class="text-emerald-700 font-semibold">({{ s.won_pos_verified }} POS</span>
+                            <span class="text-slate-400">/</span>
+                            <span class="text-slate-600">{{ s.won_manual }} Man)</span>
+                        </td>
+                        <td class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                            {% if s.median_inter_dial_sec is not None %}
+                                <span>{{ s.median_inter_dial_sec|floatformat:1 }}s</span>
+                            {% else %}
+                                <span class="text-slate-400">&mdash;</span>
+                            {% endif %}
+                            {% if s.speed_click_flag %}
+                                <span class="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded bg-red-600 text-white font-sans text-[10px] font-bold tracking-tight">
+                                    SPEED-CLICK FLAG
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-2.5 text-right font-mono font-bold text-emerald-800">
+                            ${{ s.estimated_bonus_usd|floatformat:2 }}
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="9" class="px-4 py-8 text-center text-slate-500">No setter activity recorded in this period.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- 2. Channel & Campaign ROI Table -->
+        <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3 bg-slate-50 border-b border-slate-200">
+                <h2 class="text-sm font-bold text-slate-900">2. Channel &amp; Campaign ROI</h2>
+                <p class="text-[11px] text-slate-500">End-to-end attribution from lead intake to POS-verified signed leases.</p>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-xs">
+                    <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <tr>
+                            <th class="px-3 py-2 text-left font-semibold">Channel / Campaign</th>
+                            <th class="px-2 py-2 text-right font-semibold">Leads</th>
+                            <th class="px-2 py-2 text-right font-semibold">Booked</th>
+                            <th class="px-2 py-2 text-right font-semibold">Showed</th>
+                            <th class="px-3 py-2 text-right font-semibold">Signed (POS)</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for ch in scoreboard.channels %}
+                        <tr class="hover:bg-slate-50/70">
+                            <td class="px-3 py-2">
+                                <span class="font-semibold text-slate-900">{{ ch.source_label }}</span>
+                                {% if ch.campaign_tag %}
+                                    <span class="ml-1 inline-flex px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-medium">{{ ch.campaign_tag }}</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-2 py-2 text-right font-mono">{{ ch.leads }}</td>
+                            <td class="px-2 py-2 text-right font-mono">{{ ch.booked }}</td>
+                            <td class="px-2 py-2 text-right font-mono">{{ ch.showed }}</td>
+                            <td class="px-3 py-2 text-right font-mono font-bold text-emerald-800 whitespace-nowrap">
+                                {{ ch.won }} <span class="text-[11px] font-semibold text-emerald-700">({{ ch.won_pos_verified }} POS)</span>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">No channel leads recorded in this period.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- 3. Verified Driver Referral Ledger -->
+        <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                <div>
+                    <h2 class="text-sm font-bold text-slate-900">3. Verified Driver Referral Ledger</h2>
+                    <p class="text-[11px] text-slate-500">WON leases in period carrying a referring driver ID.</p>
+                </div>
+                <span class="font-mono text-xs font-bold text-emerald-800">
+                    Total: ${{ scoreboard.totals.referral_bonus_total_usd|floatformat:2 }}
+                </span>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-xs">
+                    <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <tr>
+                            <th class="px-3 py-2 text-left font-semibold">Driver / Hack</th>
+                            <th class="px-3 py-2 text-left font-semibold">Referred By</th>
+                            <th class="px-3 py-2 text-left font-semibold">Medallion</th>
+                            <th class="px-3 py-2 text-right font-semibold">Bonus</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for ref in scoreboard.referrals %}
+                        <tr class="hover:bg-slate-50/70">
+                            <td class="px-3 py-2">
+                                <div class="font-semibold text-slate-900">{{ ref.driver_name }}</div>
+                                <div class="font-mono text-[11px] text-slate-500">{{ ref.hack_license }}</div>
+                            </td>
+                            <td class="px-3 py-2 font-mono font-bold text-slate-800">{{ ref.referred_by_driver_id }}</td>
+                            <td class="px-3 py-2">
+                                <div class="font-mono font-semibold text-slate-900">{{ ref.medallion_no }}</div>
+                                {% if ref.won_verified_by_pos %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">POS Verified</span>
+                                {% else %}
+                                    <span class="inline-flex px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-semibold">Manual</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-2 text-right font-mono font-bold text-emerald-800">
+                                ${{ ref.referral_bonus_usd|floatformat:2 }}
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="4" class="px-4 py-6 text-center text-slate-500">No driver-referred WON leases in this period.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+</div>
+{% endblock %}

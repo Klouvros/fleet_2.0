@@ -189,6 +189,10 @@ def is_case_insurance_handoff(
 class CrmSettings(models.Model):
     """Singleton (pk=1) CRM operational, TLC API, and Leasing Leads settings."""
 
+    class ScoreboardCadence(models.TextChoices):
+        DAILY_WEEKDAYS = "DAILY_WEEKDAYS", "Daily (Mon–Fri)"
+        WEEKLY_FRIDAY = "WEEKLY_FRIDAY", "Weekly (Fridays)"
+
     tlc_api_enabled = models.BooleanField(default=True)
     tlc_api_app_token = models.CharField(max_length=120, blank=True, default="")
     inventory_alert_days = models.PositiveSmallIntegerField(default=14)
@@ -208,6 +212,83 @@ class CrmSettings(models.Model):
         default=Decimal("500.00"),
         help_text="Maximum negative balance allowed (e.g. 500.00 skips balance < -500.00; 0.00 skips any negative balance).",
     )
+    # Phase 2: Overnight Win-Back Auto-Replenisher
+    auto_winback_enabled = models.BooleanField(
+        default=False,
+        help_text="When enabled, tops up unassigned NEW win-back leads once nightly (03:00–03:59 ET) when below floor.",
+    )
+    auto_winback_floor = models.PositiveIntegerField(
+        default=150,
+        help_text="Top up when unassigned NEW WINBACK_POS leads fall below this floor.",
+    )
+    auto_winback_batch_size = models.PositiveIntegerField(
+        default=100,
+        help_text="Number of win-back leads to seed per overnight run (clamped 20–200).",
+    )
+    auto_winback_days_inactive = models.PositiveIntegerField(
+        default=60,
+        help_text="Minimum days inactive in Bekman's for overnight win-back seeding.",
+    )
+    last_auto_winback_run_date = models.DateField(null=True, blank=True)
+
+    # Phase 2: Bounded Setter Self-Pull
+    setter_self_pull_enabled = models.BooleanField(
+        default=True,
+        help_text="Allow setters to pull bounded batches of unassigned open leads from Call Mode.",
+    )
+    setter_pull_batch_size = models.PositiveIntegerField(
+        default=15,
+        help_text="Leads assigned per 'Get Next Leads' click (clamped 5–50).",
+    )
+    setter_max_open_assigned = models.PositiveIntegerField(
+        default=30,
+        help_text="Hard ceiling on open leads a setter can hold assigned at once.",
+    )
+    setter_max_daily_pull = models.PositiveIntegerField(
+        default=75,
+        help_text="Hard Eastern-day ceiling on self-pulled leads per setter.",
+    )
+
+    # Phase 2: Setter Bonuses & Automated Digests (Walk-In + Executive Scoreboard)
+    bonus_per_showed_usd = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        default=Decimal("20.00"),
+    )
+    bonus_per_won_lease_usd = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        default=Decimal("75.00"),
+    )
+    bonus_per_driver_referral_usd = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    daily_walkin_email_enabled = models.BooleanField(default=True)
+    daily_walkin_send_hour_et = models.PositiveSmallIntegerField(
+        default=8,
+        help_text="Eastern hour for :30 send window (e.g. 8 = 8:30 AM ET).",
+    )
+    last_daily_walkin_sent_date = models.DateField(null=True, blank=True)
+
+    scoreboard_email_enabled = models.BooleanField(default=False)
+    scoreboard_recipients = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline separated executive emails for Scoreboard & Bonus digest.",
+    )
+    scoreboard_cadence = models.CharField(
+        max_length=20,
+        choices=ScoreboardCadence.choices,
+        default=ScoreboardCadence.WEEKLY_FRIDAY,
+    )
+    scoreboard_send_hour_et = models.PositiveSmallIntegerField(
+        default=17,
+        help_text="Eastern hour for :30 send window (e.g. 17 = 5:30 PM ET).",
+    )
+    last_scoreboard_sent_date = models.DateField(null=True, blank=True)
+
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -254,6 +335,25 @@ class CrmSettings(models.Model):
     @property
     def effective_leasing_callback_phone(self) -> str:
         return (self.leasing_callback_phone or "").strip() or "917-310-0331"
+
+    def get_scoreboard_recipient_list(self) -> list[str]:
+        """Parse, validate, and case-insensitively deduplicate scoreboard recipient emails."""
+        raw_tokens = re.split(r"[,;\r\n]+", self.scoreboard_recipients or "")
+        seen: set[str] = set()
+        valid: list[str] = []
+        for token in raw_tokens:
+            addr = token.strip()
+            if not addr:
+                continue
+            try:
+                validate_email(addr)
+            except ValidationError:
+                continue
+            lowered = addr.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                valid.append(addr)
+        return valid
 
     def __str__(self) -> str:
         return f"CRM Settings (TLC API={'On' if self.tlc_api_enabled else 'Off'}, Alert>={self.inventory_alert_days}d)"
@@ -881,6 +981,9 @@ class CrmLead(models.Model):
         on_delete=models.SET_NULL,
         related_name="source_leads",
     )
+    won_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    won_medallion_number = models.CharField(max_length=20, blank=True, default="")
+    won_verified_by_pos = models.BooleanField(default=False, db_index=True)
     notes = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -913,6 +1016,7 @@ class CrmLead(models.Model):
         self.campaign_tag = (self.campaign_tag or "").strip()[:80]
         self.tlc_license_type = (self.tlc_license_type or "").strip()[:60]
         self.referred_by_driver_id = (self.referred_by_driver_id or "").strip()[:40]
+        self.won_medallion_number = normalize_crm_medallion(self.won_medallion_number)
         super().save(*args, **kwargs)
         if self.status == self.Status.DO_NOT_CALL and self.phone:
             CrmLeadSuppression.objects.get_or_create(
@@ -1142,3 +1246,55 @@ class SalesRepCalendarProfile(models.Model):
 
     def __str__(self) -> str:
         return f"{self.user.username} (SalesRep={self.is_leasing_sales_rep}, Mode={self.calendar_sync_mode})"
+
+
+class CrmDigestEmailLog(models.Model):
+    """Append-only delivery log for CRM Daily Walk-In and Executive Scoreboard digest emails."""
+
+    class DigestType(models.TextChoices):
+        DAILY_WALKIN = "DAILY_WALKIN", "Daily Walk-In Sheet"
+        SCOREBOARD = "SCOREBOARD", "Executive Scoreboard"
+
+    class TriggerType(models.TextChoices):
+        AUTO = "AUTO", "Scheduled Auto"
+        MANUAL = "MANUAL", "Manual / Test Send"
+
+    class Status(models.TextChoices):
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+        DRY_RUN = "DRY_RUN", "Dry Run"
+
+    digest_type = models.CharField(
+        max_length=24,
+        choices=DigestType.choices,
+        db_index=True,
+    )
+    report_date = models.DateField(null=True, blank=True, db_index=True)
+    trigger_type = models.CharField(
+        max_length=16,
+        choices=TriggerType.choices,
+        default=TriggerType.AUTO,
+    )
+    status = models.CharField(max_length=16, choices=Status.choices)
+    sender_email = models.CharField(max_length=255, blank=True, default="")
+    recipients = models.TextField(blank=True, default="")
+    subject = models.CharField(max_length=255, blank=True, default="")
+    summary_snapshot = models.CharField(max_length=255, blank=True, default="")
+    error_message = models.TextField(blank=True, default="")
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "CRM Digest Email Log"
+        verbose_name_plural = "CRM Digest Email Logs"
+
+    def __str__(self) -> str:
+        return f"{self.get_digest_type_display()} {self.report_date} [{self.status}]"

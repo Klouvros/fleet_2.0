@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ subject }}</title>
+</head>
+<body style="font-family:Segoe UI,Arial,sans-serif;color:#0f172a;background:#f8fafc;margin:0;padding:16px;">
+  <div style="max-width:760px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+    <div style="background:#0f172a;color:#ffffff;padding:16px 20px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">
+        QML Driver Leasing &middot; Sales Floor Daily Walk-In Sheet
+      </div>
+      <div style="font-size:18px;font-weight:700;margin-top:4px;">
+        Today's Scheduled Appointments ({{ rows|length }}) &mdash; {{ date_label }}
+      </div>
+    </div>
+
+    <div style="padding:18px 20px;">
+      <table style="width:100%;border-collapse:collapse;font-size:12px;">
+        <thead>
+          <tr style="background:#f1f5f9;color:#475569;text-align:left;border-bottom:1px solid #cbd5e1;">
+            <th style="padding:8px 10px;">Time (ET)</th>
+            <th style="padding:8px 10px;">Driver</th>
+            <th style="padding:8px 10px;">Hack # &amp; TLC Exp</th>
+            <th style="padding:8px 10px;">Lease Type</th>
+            <th style="padding:8px 10px;">Source</th>
+            <th style="padding:8px 10px;">Assigned Rep</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr style="border-bottom:1px solid #e2e8f0;">
+            <td style="padding:8px 10px;font-weight:700;white-space:nowrap;color:#0f172a;">{{ r.time_et }}</td>
+            <td style="padding:8px 10px;">
+              <div style="font-weight:700;color:#0f172a;">{{ r.driver_name }}</div>
+              <div style="font-family:monospace;font-size:11px;color:#475569;">{{ r.phone }}</div>
+            </td>
+            <td style="padding:8px 10px;font-family:monospace;font-size:11px;">
+              {{ r.hack_tlc }}
+              {% if r.tlc_verified %}
+                <span style="display:inline-block;padding:1px 6px;border-radius:999px;background:#dcfce7;color:#166534;font-family:Segoe UI,Arial,sans-serif;font-weight:700;font-size:10px;margin-left:4px;">ACTIVE</span>
+              {% endif %}
+            </td>
+            <td style="padding:8px 10px;font-weight:600;">{{ r.lease_type }}</td>
+            <td style="padding:8px 10px;">
+              {{ r.source }}
+              {% if r.campaign_tag %}<div style="font-size:10px;color:#6366f1;">{{ r.campaign_tag }}</div>{% endif %}
+            </td>
+            <td style="padding:8px 10px;font-weight:600;color:#1e293b;">{{ r.assigned_rep }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div style="margin-top:18px;">
+        <a href="{{ board_url }}"
+           style="display:inline-block;padding:10px 16px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:700;">
+          Open Appointments Board &rarr;
+        </a>
+      </div>
+
+      <div style="margin-top:16px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+        Generated {{ generated_at }} &middot; Sent from {{ sender_email }} via Fleet 2.0 CRM
+      </div>
+    </div>
+  </div>
+</body>
+</html>

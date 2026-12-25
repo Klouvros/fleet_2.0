@@ -89,13 +89,205 @@
                 </div>
                 {% endif %}
             </div>
-            <div>
+
+            <!-- Phase 2: Overnight Win-Back Auto-Replenisher & Bounded Setter Self-Pull -->
+            <div class="pt-5 border-t border-slate-200 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-sm font-bold text-slate-900">Overnight Win-Back Replenisher &amp; Bounded Setter Self-Pull</h3>
+                    {% if cfg.last_auto_winback_run_date %}
+                        <span class="text-[11px] text-slate-500">Last overnight replenisher run: <strong>{{ cfg.last_auto_winback_run_date|date:"M j, Y" }}</strong></span>
+                    {% endif %}
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                    <div class="space-y-1">
+                        <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                            {{ settings_form.auto_winback_enabled }}
+                            <span>Auto Win-Back (03:00–03:59 ET)</span>
+                        </label>
+                        <p class="text-[11px] text-slate-500">Runs at most once nightly via existing 10m CRM timer (&le; 4 Socrata calls).</p>
+                    </div>
+                    <div>
+                        <label for="id_auto_winback_floor" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Unassigned Pool Floor
+                        </label>
+                        {{ settings_form.auto_winback_floor }}
+                    </div>
+                    <div>
+                        <label for="id_auto_winback_batch_size" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Overnight Batch (20–200)
+                        </label>
+                        {{ settings_form.auto_winback_batch_size }}
+                    </div>
+                    <div>
+                        <label for="id_auto_winback_days_inactive" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Min Days Inactive
+                        </label>
+                        {{ settings_form.auto_winback_days_inactive }}
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                    <div class="space-y-1">
+                        <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                            {{ settings_form.setter_self_pull_enabled }}
+                            <span>Enable Setter Self-Pull</span>
+                        </label>
+                        <p class="text-[11px] text-slate-500">Shows "Get Next Leads" in Call Mode when Due Now &le; 5.</p>
+                    </div>
+                    <div>
+                        <label for="id_setter_pull_batch_size" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Pull Batch Size (5–50)
+                        </label>
+                        {{ settings_form.setter_pull_batch_size }}
+                    </div>
+                    <div>
+                        <label for="id_setter_max_open_assigned" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Max Open Assigned / Setter
+                        </label>
+                        {{ settings_form.setter_max_open_assigned }}
+                    </div>
+                    <div>
+                        <label for="id_setter_max_daily_pull" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Max Daily Pull / Setter (ET)
+                        </label>
+                        {{ settings_form.setter_max_daily_pull }}
+                    </div>
+                </div>
+            </div>
+
+            <!-- Phase 2: Setter Payout Rates, Daily Walk-In & Executive Scoreboard Digests -->
+            <div class="pt-5 border-t border-slate-200 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-sm font-bold text-slate-900">Bonus Payout Rates &amp; Automated Leasing Digests</h3>
+                    <a href="{% url 'crm:lead_scoreboard' %}"
+                       class="px-3 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100">
+                        Open Live Scoreboard &rarr;
+                    </a>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                        <label for="id_bonus_per_showed_usd" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Bonus / Showed Appt ($)
+                        </label>
+                        {{ settings_form.bonus_per_showed_usd }}
+                    </div>
+                    <div>
+                        <label for="id_bonus_per_won_lease_usd" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Bonus / Won Lease ($)
+                        </label>
+                        {{ settings_form.bonus_per_won_lease_usd }}
+                    </div>
+                    <div>
+                        <label for="id_bonus_per_driver_referral_usd" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Bonus / Driver Referral ($)
+                        </label>
+                        {{ settings_form.bonus_per_driver_referral_usd }}
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                    <div class="space-y-1">
+                        <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                            {{ settings_form.daily_walkin_email_enabled }}
+                            <span>Daily Sales Floor Walk-In Email</span>
+                        </label>
+                        <p class="text-[11px] text-slate-500">
+                            Silent when 0 appts today.
+                            {% if cfg.last_daily_walkin_sent_date %}Last: {{ cfg.last_daily_walkin_sent_date|date:"M j, Y" }}{% endif %}
+                        </p>
+                    </div>
+                    <div>
+                        <label for="id_daily_walkin_send_hour_et" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Walk-In Send Time (:30 ET)
+                        </label>
+                        {{ settings_form.daily_walkin_send_hour_et }}
+                        <p class="mt-1 text-[11px] text-slate-500">Hour runs at :30 ET (e.g. 8 = 8:30 AM ET).</p>
+                    </div>
+                    <div class="space-y-1">
+                        <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                            {{ settings_form.scoreboard_email_enabled }}
+                            <span>Executive Scoreboard Digest</span>
+                        </label>
+                        <p class="text-[11px] text-slate-500">
+                            Setter bonuses, ROI &amp; speed-click audit.
+                            {% if cfg.last_scoreboard_sent_date %}Last: {{ cfg.last_scoreboard_sent_date|date:"M j, Y" }}{% endif %}
+                        </p>
+                    </div>
+                    <div>
+                        <label for="id_scoreboard_send_hour_et" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Scoreboard Send Time (:30 ET)
+                        </label>
+                        {{ settings_form.scoreboard_send_hour_et }}
+                        <p class="mt-1 text-[11px] text-slate-500">Hour runs at :30 ET (e.g. 17 = 5:30 PM ET).</p>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+                    <div>
+                        <label for="id_scoreboard_cadence" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Scoreboard Cadence
+                        </label>
+                        {{ settings_form.scoreboard_cadence }}
+                    </div>
+                    <div class="md:col-span-2">
+                        <label for="id_scoreboard_recipients" class="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                            Scoreboard Recipients (Comma / Newline Emails)
+                        </label>
+                        {{ settings_form.scoreboard_recipients }}
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 pt-2">
                 <button type="submit"
                         class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800">
                     Save CRM Settings
                 </button>
             </div>
         </form>
+
+        <!-- Standalone Admin Test Scoreboard Email Button + Recent Digest Log -->
+        <div class="mt-5 pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div class="text-xs text-slate-600">
+                Test Executive Scoreboard delivery via Gmail API (<code>kosta@qmltaxi.com</code>) without affecting scheduled auto-send timestamps.
+            </div>
+            <form method="post" action="{% url 'crm_settings:scoreboard_send_test' %}">
+                {% csrf_token %}
+                <button type="submit"
+                        class="px-3.5 py-2 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold hover:bg-indigo-100 whitespace-nowrap">
+                    Send Test Scoreboard Now
+                </button>
+            </form>
+        </div>
+
+        {% if recent_digest_logs %}
+        <div class="mt-4 overflow-x-auto border border-slate-200 rounded-lg">
+            <table class="w-full text-[11px]">
+                <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                        <th class="px-3 py-1.5 text-left font-semibold">Digest</th>
+                        <th class="px-3 py-1.5 text-left font-semibold">Date</th>
+                        <th class="px-3 py-1.5 text-left font-semibold">Status</th>
+                        <th class="px-3 py-1.5 text-left font-semibold">Summary / Note</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for log in recent_digest_logs %}
+                    <tr>
+                        <td class="px-3 py-1.5 font-semibold text-slate-800 whitespace-nowrap">{{ log.get_digest_type_display }} ({{ log.get_trigger_type_display }})</td>
+                        <td class="px-3 py-1.5 font-mono text-slate-600 whitespace-nowrap">{{ log.report_date|date:"Y-m-d"|default:"-" }}</td>
+                        <td class="px-3 py-1.5 whitespace-nowrap">
+                            <span class="px-1.5 py-0.5 rounded font-semibold {% if log.status == 'SENT' %}bg-emerald-100 text-emerald-800{% elif log.status == 'FAILED' %}bg-red-100 text-red-800{% else %}bg-slate-100 text-slate-700{% endif %}">{{ log.status }}</span>
+                        </td>
+                        <td class="px-3 py-1.5 text-slate-600">{{ log.error_message|default:log.summary_snapshot }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
     </section>
 
     <!-- Testing & Lead Wipe Shortcut (Admin-only) -->

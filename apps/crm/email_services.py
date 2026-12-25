@@ -7,6 +7,8 @@ import re
 from datetime import date, datetime, timedelta
 from email.utils import formataddr
 
+from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_email
@@ -14,14 +16,21 @@ from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
 
-from apps.core.models import AuditLog
-from apps.core.time_utils import eastern_today, format_est_datetime, to_eastern
-from apps.crm.models import CrmInventoryReportEmailConfig, CrmInventoryReportEmailLog
+from apps.core.models import AuditLog, User as CoreUser
+from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime, to_eastern
+from apps.crm.models import (
+    CrmAppointment,
+    CrmDigestEmailLog,
+    CrmInventoryReportEmailConfig,
+    CrmInventoryReportEmailLog,
+    CrmSettings,
+)
 from apps.crm.services import _crm_return_group_info, build_cases_board
 from apps.notifications.models import SmtpSettings
 from apps.notifications.services import send_mime_message_via_gmail_api
 
 logger = logging.getLogger(__name__)
+User = get_user_model()
 
 CRM_INVENTORY_DASHBOARD_URL = "https://ops.qmlfleet2.com/ops/crm/?tab=cases&filter=inventory"
 DEFAULT_SUBJECT_TEMPLATE = "QML Inventory & Upcoming Returns — {date_label}"
@@ -599,6 +608,624 @@ def run_scheduled_crm_inventory_email(
         "status": "SENT",
         "report_date": today_est,
         "sender_email": res["sender_email"],
+        "recipients": res["recipients"],
+        "summary_snapshot": res["summary_snapshot"],
+    }
+
+
+# ============================================================================
+# CRM Phase 2: 8:30 AM Daily Walk-In Email (Sales Floor)
+# ============================================================================
+
+
+def _public_base_url() -> str:
+    return (getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com") or "https://ops.qmlfleet2.com").rstrip("/")
+
+
+def _format_et_time_12h(dt: datetime) -> str:
+    ny = to_eastern(dt)
+    if ny is None:
+        return "-"
+    hr = ny.hour % 12 or 12
+    ampm = "AM" if ny.hour < 12 else "PM"
+    return f"{hr}:{ny.strftime('%M')} {ampm} ET"
+
+
+def render_daily_walkin_email(
+    *,
+    appointments: list[CrmAppointment],
+    report_date: date,
+    sender_email: str = "kosta@qmltaxi.com",
+) -> dict:
+    """Render concise HTML + plain-text Daily Walk-In Appointment Sheet for Sales Floor."""
+    board_url = f"{_public_base_url()}/ops/crm/appointments/?tab=today"
+    date_label = report_date.strftime("%a, %b %d, %Y")
+    subject = f"QML Today's Leasing Walk-Ins ({len(appointments)}) — {date_label}"
+
+    rows: list[dict] = []
+    for appt in appointments:
+        lead = appt.lead
+        rep = appt.sales_rep
+        rep_name = (rep.get_full_name() or rep.username).strip()
+        tlc_exp = lead.tlc_expiration_date.strftime("%m/%d/%Y") if lead.tlc_expiration_date else "Unverified"
+        tlc_label = f"{lead.hack_license or '-'} (Exp: {tlc_exp})" if lead.hack_license else "No Hack #"
+        rows.append(
+            {
+                "time_et": _format_et_time_12h(appt.scheduled_at),
+                "driver_name": lead.full_name or lead.phone_display,
+                "phone": lead.phone_display,
+                "hack_tlc": tlc_label,
+                "tlc_verified": bool(lead.tlc_status_verified),
+                "lease_type": lead.get_preferred_lease_type_display(),
+                "source": lead.get_source_display(),
+                "campaign_tag": lead.campaign_tag,
+                "assigned_rep": rep_name,
+                "status": appt.get_status_display(),
+                "board_url": board_url,
+            }
+        )
+
+    generated_at = format_est_datetime(timezone.now())
+    html_body = render_to_string(
+        "crm/emails/daily_walkin_email.html",
+        {
+            "subject": subject,
+            "date_label": date_label,
+            "rows": rows,
+            "board_url": board_url,
+            "sender_email": sender_email,
+            "generated_at": generated_at,
+        },
+    )
+
+    text_lines = [
+        f"Queens Medallion Leasing — Today's Walk-In Appointments ({date_label})",
+        f"Total Scheduled Today: {len(rows)}",
+        "",
+    ]
+    for r in rows:
+        text_lines.append(
+            f"  - {r['time_et']} | {r['driver_name']} ({r['phone']}) | {r['hack_tlc']} | "
+            f"{r['lease_type']} | {r['source']} | Rep: {r['assigned_rep']}"
+        )
+    text_lines.extend(
+        [
+            "",
+            f"Open Appointments Board: {board_url}",
+            f"Sent from: {sender_email}",
+        ]
+    )
+    return {
+        "subject": subject,
+        "text_body": "\n".join(text_lines),
+        "html_body": html_body,
+        "summary_snapshot": f"{len(rows)} appointment(s) scheduled for {report_date.isoformat()}",
+    }
+
+
+def run_scheduled_daily_walkin_email(
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict:
+    """
+    Idempotent 8:30 AM ET (configurable hour:30) Daily Walk-In email for active Sales Reps.
+    Sends NO email when today has 0 BOOKED/CONFIRMED appointments (records date to stay silent).
+    """
+    ref_now = now or timezone.now()
+    now_et = to_eastern(ref_now)
+    today_et = now_et.date()
+
+    smtp = SmtpSettings.get_solo()
+    cfg = CrmSettings.get_solo()
+
+    if not force:
+        if not smtp.master_enabled:
+            return {"status": "SKIPPED", "reason": "Master email switch is OFF."}
+        if not cfg.daily_walkin_email_enabled:
+            return {"status": "SKIPPED", "reason": "Daily Walk-In email is disabled."}
+        send_hour = int(cfg.daily_walkin_send_hour_et or 8)
+        if (now_et.hour, now_et.minute) < (send_hour, 30):
+            return {
+                "status": "SKIPPED",
+                "reason": f"Before scheduled window ({send_hour:02d}:30 ET).",
+            }
+        if cfg.last_daily_walkin_sent_date is not None and cfg.last_daily_walkin_sent_date >= today_et:
+            return {
+                "status": "SKIPPED",
+                "reason": f"Daily Walk-In already processed for {today_et.isoformat()}.",
+            }
+
+    today_start = datetime(today_et.year, today_et.month, today_et.day, tzinfo=EASTERN_TZ)
+    tomorrow_start = today_start + timedelta(days=1)
+
+    appts = list(
+        CrmAppointment.objects.select_related("lead", "sales_rep")
+        .filter(
+            status__in=[CrmAppointment.Status.BOOKED, CrmAppointment.Status.CONFIRMED],
+            scheduled_at__gte=today_start,
+            scheduled_at__lt=tomorrow_start,
+        )
+        .order_by("scheduled_at", "id")
+    )
+
+    rep_emails = parse_email_recipients(
+        list(
+            User.objects.filter(
+                is_active=True,
+                user_type=CoreUser.UserType.STAFF,
+                sales_rep_calendar_profile__is_leasing_sales_rep=True,
+            )
+            .exclude(email="")
+            .values_list("email", flat=True)
+        )
+    )
+
+    if dry_run:
+        if not appts:
+            return {
+                "status": "DRY_RUN",
+                "report_date": today_et,
+                "appointments_count": 0,
+                "recipients": rep_emails,
+                "reason": "0 appointments today — would record date and send NO email.",
+            }
+        return {
+            "status": "DRY_RUN",
+            "report_date": today_et,
+            "appointments_count": len(appts),
+            "recipients": rep_emails,
+            "reason": f"Would send {len(appts)} walk-in appointment(s) to {len(rep_emails)} sales rep(s).",
+        }
+
+    with transaction.atomic():
+        locked_cfg = (
+            CrmSettings.objects.select_for_update(skip_locked=True)
+            .filter(pk=cfg.pk)
+            .first()
+        )
+        if locked_cfg is None:
+            return {"status": "SKIPPED", "reason": "CRM settings row locked by another worker."}
+        if (
+            not force
+            and locked_cfg.last_daily_walkin_sent_date is not None
+            and locked_cfg.last_daily_walkin_sent_date >= today_et
+        ):
+            return {
+                "status": "SKIPPED",
+                "reason": f"Daily Walk-In already processed for {today_et.isoformat()}.",
+            }
+
+        sender_email = (smtp.from_email or "").strip() or "kosta@qmltaxi.com"
+        sender_name = (smtp.from_name or "QML Leasing").strip()
+
+        # Zero-noise rule: 0 appointments -> record date, log SKIPPED, send NO email
+        if not appts:
+            locked_cfg.last_daily_walkin_sent_date = today_et
+            locked_cfg.save(update_fields=["last_daily_walkin_sent_date", "updated_at"])
+            CrmDigestEmailLog.objects.create(
+                digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+                report_date=today_et,
+                trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+                status=CrmDigestEmailLog.Status.SKIPPED,
+                sender_email=sender_email,
+                recipients=", ".join(rep_emails),
+                summary_snapshot="0 appointments scheduled today (no email sent)",
+            )
+            return {
+                "status": "SKIPPED",
+                "report_date": today_et,
+                "appointments_count": 0,
+                "reason": "0 appointments today — recorded date and suppressed empty email.",
+            }
+
+        if not rep_emails:
+            err = "No active Leasing Sales Reps have valid email addresses configured."
+            CrmDigestEmailLog.objects.create(
+                digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+                report_date=today_et,
+                trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+                status=CrmDigestEmailLog.Status.FAILED,
+                sender_email=sender_email,
+                summary_snapshot=f"{len(appts)} appointment(s) today",
+                error_message=err,
+            )
+            return {"status": "FAILED", "report_date": today_et, "reason": err}
+
+        sa_info = smtp.get_service_account_info()
+        if not sa_info or not isinstance(sa_info, dict):
+            err = "Google Service Account JSON is not configured in Settings -> Email Settings."
+            CrmDigestEmailLog.objects.create(
+                digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+                report_date=today_et,
+                trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+                status=CrmDigestEmailLog.Status.FAILED,
+                sender_email=sender_email,
+                recipients=", ".join(rep_emails),
+                summary_snapshot=f"{len(appts)} appointment(s) today",
+                error_message=err,
+            )
+            return {"status": "FAILED", "report_date": today_et, "reason": err}
+
+        rendered = render_daily_walkin_email(
+            appointments=appts,
+            report_date=today_et,
+            sender_email=sender_email,
+        )
+        formatted_from = formataddr((sender_name, sender_email)) if sender_name else sender_email
+        msg = EmailMultiAlternatives(
+            subject=rendered["subject"],
+            body=rendered["text_body"],
+            from_email=formatted_from,
+            to=rep_emails,
+        )
+        msg.attach_alternative(rendered["html_body"], "text/html")
+
+        try:
+            send_mime_message_via_gmail_api(
+                msg,
+                service_account_info=sa_info,
+                delegated_user=sender_email,
+                timeout=20,
+                max_retries=2,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_text = str(exc)[:1000]
+            if "BEGIN PRIVATE KEY" in err_text:
+                err_text = "Invalid Service Account private key."
+            logger.exception("Failed sending Daily Walk-In email")
+            CrmDigestEmailLog.objects.create(
+                digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+                report_date=today_et,
+                trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+                status=CrmDigestEmailLog.Status.FAILED,
+                sender_email=sender_email,
+                recipients=", ".join(rep_emails),
+                subject=rendered["subject"][:255],
+                summary_snapshot=rendered["summary_snapshot"][:255],
+                error_message=err_text,
+            )
+            return {"status": "FAILED", "report_date": today_et, "reason": err_text}
+
+        locked_cfg.last_daily_walkin_sent_date = today_et
+        locked_cfg.save(update_fields=["last_daily_walkin_sent_date", "updated_at"])
+        CrmDigestEmailLog.objects.create(
+            digest_type=CrmDigestEmailLog.DigestType.DAILY_WALKIN,
+            report_date=today_et,
+            trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+            status=CrmDigestEmailLog.Status.SENT,
+            sender_email=sender_email,
+            recipients=", ".join(rep_emails),
+            subject=rendered["subject"][:255],
+            summary_snapshot=rendered["summary_snapshot"][:255],
+        )
+        AuditLog.objects.create(
+            actor=None,
+            module="crm",
+            record_id=f"daily_walkin:{today_et.isoformat()}",
+            action="CRM_DAILY_WALKIN_EMAIL_SENT",
+            diff_json={
+                "report_date": today_et.isoformat(),
+                "appointments_count": len(appts),
+                "recipients": rep_emails,
+            },
+        )
+
+    return {
+        "status": "SENT",
+        "report_date": today_et,
+        "appointments_count": len(appts),
+        "recipients": rep_emails,
+        "subject": rendered["subject"],
+    }
+
+
+# ============================================================================
+# CRM Phase 2: Executive Scoreboard, Bonus Payouts & Anti-Gaming Digest Email
+# ============================================================================
+
+
+def render_crm_scoreboard_email(
+    *,
+    period: str = "7d",
+    as_of: date | None = None,
+    sender_email: str = "kosta@qmltaxi.com",
+) -> dict:
+    """Render HTML + plain-text Executive Scoreboard, Setter Bonus & Anti-Gaming digest."""
+    from apps.crm.lead_services import compute_crm_scoreboard_data
+
+    data = compute_crm_scoreboard_data(period=period, as_of=as_of)
+    t = data["totals"]
+    scoreboard_url = f"{_public_base_url()}/ops/crm/leads/scoreboard/?period={data['period']}"
+    subject = (
+        f"QML Leasing Scoreboard ({data['period_label']}) — "
+        f"{t['won_total']} Won ({t['won_pos_verified']} POS) · ${t['estimated_bonus_usd']:,.2f} Bonus"
+    )
+    generated_at = format_est_datetime(timezone.now())
+
+    html_body = render_to_string(
+        "crm/emails/scoreboard_email.html",
+        {
+            "subject": subject,
+            "data": data,
+            "t": t,
+            "scoreboard_url": scoreboard_url,
+            "sender_email": sender_email,
+            "generated_at": generated_at,
+        },
+    )
+
+    lines = [
+        f"Queens Medallion Leasing — Executive Scoreboard ({data['period_label']})",
+        f"Dials: {t['dials']} | Booked: {t['booked']} | Showed: {t['showed']} | "
+        f"Won: {t['won_total']} ({t['won_pos_verified']} POS Verified / {t['won_manual']} Manual) | "
+        f"Est. Bonus Owed: ${t['estimated_bonus_usd']:,.2f}",
+        "",
+        "=== SETTER PERFORMANCE & PAYOUTS ===",
+    ]
+    if data["setters"]:
+        for s in data["setters"]:
+            med_txt = f"{s['median_inter_dial_sec']:.1f}s" if s["median_inter_dial_sec"] is not None else "-"
+            flag_txt = " [SPEED-CLICK FLAG]" if s["speed_click_flag"] else ""
+            lines.append(
+                f"  - {s['setter_label']}: Dials {s['dials']} (Conn {s['connect_rate_pct']:.1f}%) | "
+                f"Booked {s['booked']} | Showed {s['showed']} ({s['show_rate_pct']:.1f}%) | "
+                f"Won {s['won_total']} (POS {s['won_pos_verified']} / Man {s['won_manual']}) | "
+                f"Med Gap {med_txt}{flag_txt} | Bonus ${s['estimated_bonus_usd']:,.2f}"
+            )
+    else:
+        lines.append("  No setter activity recorded in this period.")
+
+    lines.extend(["", "=== CHANNEL & CAMPAIGN ROI ==="])
+    if data["channels"]:
+        for ch in data["channels"]:
+            camp = f" [{ch['campaign_tag']}]" if ch["campaign_tag"] else ""
+            lines.append(
+                f"  - {ch['source_label']}{camp}: {ch['leads']} Leads -> {ch['booked']} Booked -> "
+                f"{ch['showed']} Showed -> {ch['won']} Signed ({ch['won_pos_verified']} POS Verified)"
+            )
+    else:
+        lines.append("  No lead channel activity in this period.")
+
+    lines.extend(["", "=== VERIFIED DRIVER REFERRAL LEDGER ==="])
+    if data["referrals"]:
+        for ref in data["referrals"]:
+            pos_txt = "POS Verified" if ref["won_verified_by_pos"] else "Manual"
+            lines.append(
+                f"  - {ref['driver_name']} (Hack {ref['hack_license']}) | Referred By: {ref['referred_by_driver_id']} | "
+                f"Medallion: {ref['medallion_no']} ({pos_txt}) | Bonus: ${ref['referral_bonus_usd']:,.2f}"
+            )
+    else:
+        lines.append("  No driver-referred WON leases in this period.")
+
+    lines.extend(
+        [
+            "",
+            f"Open Live Scoreboard: {scoreboard_url}",
+            f"Sent from: {sender_email}",
+        ]
+    )
+
+    summary_snapshot = (
+        f"{data['period'].upper()}: {t['dials']} dials, {t['showed']} showed, "
+        f"{t['won_total']} won ({t['won_pos_verified']} POS), ${t['estimated_bonus_usd']:,.2f} bonus"
+    )
+    return {
+        "subject": subject,
+        "text_body": "\n".join(lines),
+        "html_body": html_body,
+        "data": data,
+        "report_date": data["end_date"],
+        "summary_snapshot": summary_snapshot[:255],
+    }
+
+
+def send_crm_scoreboard_email(
+    *,
+    recipients: str | list[str] | None = None,
+    period: str = "7d",
+    trigger_type: str = CrmDigestEmailLog.TriggerType.MANUAL,
+    actor=None,
+    as_of: date | None = None,
+) -> dict:
+    """Render and send the Executive Scoreboard & Anti-Gaming email via Gmail REST API."""
+    cfg = CrmSettings.get_solo()
+    smtp = SmtpSettings.get_solo()
+
+    sender_email = (smtp.from_email or "").strip() or "kosta@qmltaxi.com"
+    sender_name = (smtp.from_name or "QML Leasing Scoreboard").strip()
+    effective_recipients = (
+        parse_email_recipients(recipients)
+        if recipients is not None and str(recipients).strip() != ""
+        else cfg.get_scoreboard_recipient_list()
+    )
+
+    rendered = render_crm_scoreboard_email(
+        period=period,
+        as_of=as_of,
+        sender_email=sender_email,
+    )
+    report_date = rendered["report_date"]
+    recipients_csv = ", ".join(effective_recipients)
+
+    def _log_fail(err_msg: str) -> dict:
+        CrmDigestEmailLog.objects.create(
+            digest_type=CrmDigestEmailLog.DigestType.SCOREBOARD,
+            report_date=report_date,
+            trigger_type=trigger_type,
+            status=CrmDigestEmailLog.Status.FAILED,
+            sender_email=sender_email,
+            recipients=recipients_csv,
+            subject=rendered["subject"][:255],
+            summary_snapshot=rendered["summary_snapshot"],
+            error_message=err_msg,
+            triggered_by=actor,
+        )
+        return {"sent": False, "error": err_msg, "report_date": report_date}
+
+    if not effective_recipients:
+        return _log_fail("No valid scoreboard recipient email addresses configured.")
+
+    sa_info = smtp.get_service_account_info()
+    if not sa_info or not isinstance(sa_info, dict):
+        return _log_fail(
+            "Google Service Account JSON is not configured in Settings -> Email Settings."
+        )
+
+    formatted_from = formataddr((sender_name, sender_email)) if sender_name else sender_email
+    msg = EmailMultiAlternatives(
+        subject=rendered["subject"],
+        body=rendered["text_body"],
+        from_email=formatted_from,
+        to=effective_recipients,
+    )
+    msg.attach_alternative(rendered["html_body"], "text/html")
+
+    try:
+        send_mime_message_via_gmail_api(
+            msg,
+            service_account_info=sa_info,
+            delegated_user=sender_email,
+            timeout=20,
+            max_retries=2,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_text = str(exc)[:1000]
+        if "BEGIN PRIVATE KEY" in err_text:
+            err_text = "Invalid Service Account private key."
+        logger.exception("Failed sending CRM Scoreboard email")
+        _log_fail(err_text)
+        return {"sent": False, "error": err_text, "report_date": report_date}
+
+    CrmDigestEmailLog.objects.create(
+        digest_type=CrmDigestEmailLog.DigestType.SCOREBOARD,
+        report_date=report_date,
+        trigger_type=trigger_type,
+        status=CrmDigestEmailLog.Status.SENT,
+        sender_email=sender_email,
+        recipients=recipients_csv,
+        subject=rendered["subject"][:255],
+        summary_snapshot=rendered["summary_snapshot"],
+        triggered_by=actor,
+    )
+    AuditLog.objects.create(
+        actor=actor,
+        module="crm",
+        record_id=f"scoreboard:{report_date.isoformat()}",
+        action="CRM_SCOREBOARD_EMAIL_SENT",
+        diff_json={
+            "report_date": report_date.isoformat(),
+            "period": period,
+            "trigger_type": trigger_type,
+            "recipients": effective_recipients,
+            "summary": rendered["summary_snapshot"],
+        },
+    )
+    return {
+        "sent": True,
+        "report_date": report_date,
+        "subject": rendered["subject"],
+        "sender_email": sender_email,
+        "recipients": effective_recipients,
+        "summary_snapshot": rendered["summary_snapshot"],
+    }
+
+
+def run_scheduled_crm_scoreboard_email(
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict:
+    """
+    Evaluate CrmSettings scoreboard schedule (America/New_York) and send at most once
+    per Eastern day at/after (scoreboard_send_hour_et, 30) ET on matching cadence day.
+    """
+    ref_now = now or timezone.now()
+    now_et = to_eastern(ref_now)
+    today_et = now_et.date()
+
+    smtp = SmtpSettings.get_solo()
+    cfg = CrmSettings.get_solo()
+
+    is_daily = cfg.scoreboard_cadence == CrmSettings.ScoreboardCadence.DAILY_WEEKDAYS
+    period = "1d" if is_daily else "7d"
+
+    if not force:
+        if not smtp.master_enabled:
+            return {"status": "SKIPPED", "reason": "Master email switch is OFF."}
+        if not cfg.scoreboard_email_enabled:
+            return {"status": "SKIPPED", "reason": "Automated Scoreboard email is disabled."}
+        weekday = today_et.weekday()
+        if is_daily:
+            if weekday >= 5:
+                return {"status": "SKIPPED", "reason": "Scoreboard cadence is Mon–Fri."}
+        else:
+            if weekday != 4:
+                return {"status": "SKIPPED", "reason": "Scoreboard cadence is Weekly (Fridays)."}
+        send_hour = int(cfg.scoreboard_send_hour_et or 17)
+        if (now_et.hour, now_et.minute) < (send_hour, 30):
+            return {
+                "status": "SKIPPED",
+                "reason": f"Before scheduled window ({send_hour:02d}:30 ET).",
+            }
+        if cfg.last_scoreboard_sent_date is not None and cfg.last_scoreboard_sent_date >= today_et:
+            return {
+                "status": "SKIPPED",
+                "reason": f"Scoreboard email already sent for {today_et.isoformat()}.",
+            }
+
+    if dry_run:
+        recips = cfg.get_scoreboard_recipient_list()
+        rendered = render_crm_scoreboard_email(period=period, as_of=today_et)
+        return {
+            "status": "DRY_RUN",
+            "report_date": today_et,
+            "period": period,
+            "recipients": recips,
+            "summary_snapshot": rendered["summary_snapshot"],
+            "reason": f"Would send {period} scoreboard ({rendered['summary_snapshot']}) to {len(recips)} recipient(s).",
+        }
+
+    with transaction.atomic():
+        locked_cfg = (
+            CrmSettings.objects.select_for_update(skip_locked=True)
+            .filter(pk=cfg.pk)
+            .first()
+        )
+        if locked_cfg is None:
+            return {"status": "SKIPPED", "reason": "CRM settings row locked by another worker."}
+        if (
+            not force
+            and locked_cfg.last_scoreboard_sent_date is not None
+            and locked_cfg.last_scoreboard_sent_date >= today_et
+        ):
+            return {
+                "status": "SKIPPED",
+                "reason": f"Scoreboard email already sent for {today_et.isoformat()}.",
+            }
+
+        res = send_crm_scoreboard_email(
+            period=period,
+            trigger_type=CrmDigestEmailLog.TriggerType.AUTO,
+            actor=None,
+            as_of=today_et,
+        )
+        if not res.get("sent"):
+            return {
+                "status": "FAILED",
+                "report_date": today_et,
+                "reason": res.get("error", "Send failed."),
+            }
+
+        locked_cfg.last_scoreboard_sent_date = today_et
+        locked_cfg.save(update_fields=["last_scoreboard_sent_date", "updated_at"])
+
+    return {
+        "status": "SENT",
+        "report_date": today_et,
+        "period": period,
         "recipients": res["recipients"],
         "summary_snapshot": res["summary_snapshot"],
     }

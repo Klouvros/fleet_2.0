@@ -363,6 +363,21 @@ class Command(BaseCommand):
                 errors.append(f"crm_tlc: {exc}")
                 parts.append("crm_tlc=ERROR")
 
+        # 3d. Closed-Loop CRM Auto-Win Reconciliation against Bekman's pos_mirror (<= 4 SQL reads)
+        try:
+            from apps.crm.lead_services import reconcile_crm_leads_against_pos_mirror
+
+            win_res = reconcile_crm_leads_against_pos_mirror(lookback_days=45)
+            auto_won_cnt = int(win_res.get("auto_won", 0))
+            if auto_won_cnt > 0:
+                parts.append(
+                    f"crm_auto_won=+{auto_won_cnt}(opps:{win_res.get('opportunities_closed', 0)})"
+                )
+                any_changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"crm_auto_won: {exc}")
+            parts.append("crm_auto_won=ERROR")
+
         # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
         current_hb_iso = _read_current_heartbeat_iso()
         prev_hb_iso = cache.get(LAST_HEARTBEAT_CACHE_KEY) or ""

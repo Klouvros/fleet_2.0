@@ -34,6 +34,9 @@
                     <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-medium">{{ origin_lead.campaign_tag }}</span>
                 {% endif %}
                 <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-semibold">{{ origin_lead.get_status_display }}</span>
+                {% if origin_lead.won_verified_by_pos %}
+                    <span class="px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold">POS Verified &middot; {{ origin_lead.won_medallion_number|default:"Active" }}</span>
+                {% endif %}
                 {% if origin_lead.tlc_status_verified %}
                     <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">TLC Active</span>
                 {% endif %}

@@ -5,6 +5,7 @@ Calendar Settings, and Bearer-Token Inbound Lead Intake Webhook.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import re
@@ -41,6 +42,7 @@ from apps.crm.lead_services import (
     build_channel_qr_svg,
     build_public_apply_url,
     clear_all_leads,
+    compute_crm_scoreboard_data,
     compute_lead_funnel_metrics,
     convert_lead_to_opportunity,
     get_crm_subnav_counts,
@@ -49,6 +51,7 @@ from apps.crm.lead_services import (
     get_sales_rep_day_availability,
     import_leads_csv,
     ingest_lead,
+    pull_next_leads_for_setter,
     record_lead_disposition,
     resolve_public_source,
     seed_qml_winback_leads,
@@ -751,10 +754,11 @@ def lead_queue(request):
     today_ny = eastern_today()
     today_start = datetime(today_ny.year, today_ny.month, today_ny.day, tzinfo=EASTERN_TZ)
 
-    # 1. Single combined query for Top Bar filter counts + Today's Dials & Bookings + active LEAD_SOURCE options
+    # 1. Single combined query for Top Bar filter counts + Today's Dials & Bookings + active LEAD_SOURCE options + Self-Pull config
     lead_tbl = CrmLead._meta.db_table
     act_tbl = CrmLeadActivity._meta.db_table
     opt_tbl = CrmDropdownOption._meta.db_table
+    cfg_tbl = CrmSettings._meta.db_table
     lead_where = "status NOT IN ('WON', 'LOST', 'DO_NOT_CALL', 'APPOINTMENT_BOOKED', 'SHOWED')"
     lead_params: list = []
     act_where = "created_at >= %s"
@@ -784,13 +788,17 @@ def lead_queue(request):
                     SELECT label FROM {opt_tbl}
                     WHERE category = 'LEAD_SOURCE' AND is_active = TRUE
                     ORDER BY sort_order, label
-                )
+                ),
+                COALESCE((SELECT setter_self_pull_enabled FROM {cfg_tbl} WHERE id = 1), TRUE),
+                COALESCE((SELECT setter_pull_batch_size FROM {cfg_tbl} WHERE id = 1), 15)
             """,
             [*lead_params, now, *lead_params, *lead_params, *lead_params, *act_params, *act_params],
         )
-        stat_row = cur.fetchone() or (0,) * 6 + ([],)
+        stat_row = cur.fetchone() or (0,) * 6 + ([], True, 15)
 
     lead_source_options = list(stat_row[6] or []) or list(SEED_DROPDOWN_OPTIONS.get("LEAD_SOURCE", []))
+    setter_self_pull_enabled = bool(stat_row[7])
+    setter_pull_batch_size = max(5, min(int(stat_row[8] or 15), 50))
 
     queue_counts = {
         "due_now": int(stat_row[0] or 0),
@@ -907,8 +915,177 @@ def lead_queue(request):
             "default_location": DEFAULT_QML_OFFICE_LOCATION,
             "default_appt_dt_local": default_appt_dt.strftime("%Y-%m-%dT%H:%M"),
             "default_appt_date": default_appt_dt.strftime("%Y-%m-%d"),
+            "setter_self_pull_enabled": setter_self_pull_enabled,
+            "setter_pull_batch_size": setter_pull_batch_size,
         },
     )
+
+
+@crm_lead_queue_edit_required
+@require_POST
+def lead_queue_pull(request):
+    """
+    Bounded Setter Self-Pull (`POST /ops/crm/leads/queue/pull/`).
+    Accessible to crm_leads_setter (EDIT) and CRM managers (EDIT); 403 for READ_ONLY.
+    """
+    res = pull_next_leads_for_setter(request.user)
+    if res.get("ok"):
+        messages.success(
+            request,
+            f"{res['message']} (Open: {res['open_after']}/{res['max_open']} · "
+            f"Today: {res['pulled_today_after']}/{res['max_daily']}).",
+        )
+        params = {"filter": "due"}
+        if res.get("first_lead_id"):
+            params["lead"] = str(res["first_lead_id"])
+        return redirect(f"{reverse('crm:lead_queue')}?{urlencode(params)}")
+
+    if res.get("reason") in ("open_cap_reached", "daily_cap_reached", "disabled"):
+        messages.warning(request, res.get("message") or "Cannot pull more leads right now.")
+    else:
+        messages.info(request, res.get("message") or "No unassigned due leads available.")
+    return redirect("crm:lead_queue")
+
+
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(val) -> str:
+    text = str("" if val is None else val)
+    if text and text[0] in CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+@crm_access_required
+@require_GET
+def lead_scoreboard(request):
+    """
+    Read-only Executive Scoreboard, Setter Bonus Payouts & Anti-Gaming Monitor.
+    Strictly @crm_access_required (403 for crm_leads_setter). <= 10 SQL queries cold-cache.
+    """
+    period = (request.GET.get("period") or "7d").strip().lower()
+    if period not in ("7d", "30d", "mtd"):
+        period = "7d"
+
+    scoreboard = compute_crm_scoreboard_data(period=period)
+    return render(
+        request,
+        "crm/lead_scoreboard.html",
+        {
+            "scoreboard": scoreboard,
+            "period": period,
+            "crm_subnav": get_crm_subnav_counts(),
+            "can_edit": user_can_edit_crm(request.user),
+            "is_admin": user_is_crm_admin(request.user),
+        },
+    )
+
+
+@crm_access_required
+@require_GET
+def lead_scoreboard_export(request):
+    """Formula-safe CSV export of Setter Payouts, Channel ROI & Verified Driver Referrals."""
+    period = (request.GET.get("period") or "7d").strip().lower()
+    if period not in ("7d", "30d", "mtd"):
+        period = "7d"
+
+    scoreboard = compute_crm_scoreboard_data(period=period)
+    today_str = eastern_today().isoformat()
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = (
+        f'attachment; filename="crm_scoreboard_{period}_{today_str}.csv"'
+    )
+    writer = csv.writer(response)
+
+    writer.writerow([f"QML Leasing Scoreboard & Bonus Payouts ({scoreboard['period_label']})"])
+    writer.writerow(
+        [
+            "Setter",
+            "Dials",
+            "Connect %",
+            "Booked",
+            "Showed",
+            "Show Rate %",
+            "Leases Signed (Total)",
+            "POS Verified",
+            "Manual WON",
+            "Median Inter-Dial (sec)",
+            "Speed-Click Flag",
+            "Estimated Bonus ($)",
+        ]
+    )
+    for s in scoreboard["setters"]:
+        writer.writerow(
+            [
+                _sanitize_csv_cell(s["setter_label"]),
+                s["dials"],
+                f"{s['connect_rate_pct']:.1f}%",
+                s["booked"],
+                s["showed"],
+                f"{s['show_rate_pct']:.1f}%",
+                s["won_total"],
+                s["won_pos_verified"],
+                s["won_manual"],
+                "" if s["median_inter_dial_sec"] is None else f"{s['median_inter_dial_sec']:.1f}",
+                "SPEED-CLICK FLAG" if s["speed_click_flag"] else "OK",
+                f"{s['estimated_bonus_usd']:.2f}",
+            ]
+        )
+
+    writer.writerow([])
+    writer.writerow(["Channel & Campaign ROI"])
+    writer.writerow(
+        [
+            "Channel",
+            "Campaign Tag",
+            "Leads",
+            "Booked",
+            "Showed",
+            "Signed (Total)",
+            "Signed (POS Verified)",
+        ]
+    )
+    for ch in scoreboard["channels"]:
+        writer.writerow(
+            [
+                _sanitize_csv_cell(ch["source_label"]),
+                _sanitize_csv_cell(ch["campaign_tag"]),
+                ch["leads"],
+                ch["booked"],
+                ch["showed"],
+                ch["won"],
+                ch["won_pos_verified"],
+            ]
+        )
+
+    writer.writerow([])
+    writer.writerow(["Verified Driver Referral Ledger"])
+    writer.writerow(
+        [
+            "Driver Name",
+            "Hack #",
+            "Referred By (Driver ID)",
+            "Medallion #",
+            "Verification",
+            "Won At (ET)",
+            "Referral Bonus ($)",
+        ]
+    )
+    for ref in scoreboard["referrals"]:
+        writer.writerow(
+            [
+                _sanitize_csv_cell(ref["driver_name"]),
+                _sanitize_csv_cell(ref["hack_license"]),
+                _sanitize_csv_cell(ref["referred_by_driver_id"]),
+                _sanitize_csv_cell(ref["medallion_no"]),
+                "POS Verified" if ref["won_verified_by_pos"] else "Manual WON",
+                _sanitize_csv_cell(ref["won_at_est"]),
+                f"{ref['referral_bonus_usd']:.2f}",
+            ]
+        )
+
+    return response
 
 
 @crm_lead_queue_edit_required
