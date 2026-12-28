@@ -379,9 +379,12 @@ class Command(BaseCommand):
             errors.append(f"crm_auto_won: {exc}")
             parts.append("crm_auto_won=ERROR")
 
-        # 3e. Parts Pricing, Fitment & Vendor Audit Reconciliation (<= 6 SQL queries)
+        # 3e. Parts Pricing, Fitment & Vendor Audit Reconciliation + SKU Auto-Suggester
         try:
-            from apps.parts_audit.services import reconcile_parts_audit_exceptions
+            from apps.parts_audit.services import (
+                reconcile_parts_audit_exceptions,
+                refresh_parts_sku_suggestions,
+            )
 
             pa_res = reconcile_parts_audit_exceptions(lookback_days=45)
             if pa_res.get("skipped"):
@@ -389,8 +392,13 @@ class Command(BaseCommand):
             else:
                 pa_created = int(pa_res.get("created_count", 0))
                 pa_updated = int(pa_res.get("updated_count", 0))
-                parts.append(f"parts_audit=+{pa_created}/~{pa_updated}")
-                if pa_created > 0 or pa_updated > 0:
+                pa_closed = int(pa_res.get("credit_memos_closed", 0))
+                sugg_res = refresh_parts_sku_suggestions()
+                sugg_new = int(sugg_res.get("created_count", 0))
+                parts.append(
+                    f"parts_audit=+{pa_created}/~{pa_updated}/cm={pa_closed}/sugg=+{sugg_new}"
+                )
+                if pa_created > 0 or pa_updated > 0 or pa_closed > 0 or sugg_new > 0:
                     any_changed = True
         except Exception as exc:  # noqa: BLE001
             errors.append(f"parts_audit: {exc}")

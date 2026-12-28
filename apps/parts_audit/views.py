@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import DatabaseError, IntegrityError, transaction
-from django.db.models import OuterRef, Prefetch, Q, Subquery, Value
+from django.db.models import OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -24,6 +24,7 @@ from apps.core.pagination import paginate_items
 from apps.core.permissions import admin_required, require_module_access, require_superuser
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime, format_est_datetime
+from apps.parts_audit.email_services import run_scheduled_parts_audit_digest
 from apps.parts_audit.forms import (
     CatalogItemCreateForm,
     PartsAuditSettingsForm,
@@ -36,22 +37,28 @@ from apps.parts_audit.models import (
     PartsAuditException,
     PartsAuditSettings,
     PartsCatalogItem,
+    PartsSkuBaseline,
     PartsSkuMapping,
+    PartsSkuSuggestion,
     PartsVendorQuote,
 )
 from apps.parts_audit.services import (
     PLATFORM_LABELS,
-    get_cached_catalog_options,
+    build_smart_buying_guide,
     get_parts_audit_subnav_and_vendors,
     get_parts_audit_subnav_counts,
     get_parts_audit_tab1_bundle,
-    lookup_vehicle_fitment,
+    get_unmapped_tab_suggestions_and_catalog,
+    parse_unified_buying_guide_query,
+    query_grouped_exceptions,
     query_unmapped_high_spend_skus,
     reconcile_parts_audit_exceptions,
+    refresh_parts_sku_suggestions,
 )
 from apps.pos_mirror.models import PosMedallion, PosPartsOrderLine
 
 PER_PAGE = 50
+ZERO = Decimal("0.00")
 
 EXCEPTIONS_SORT_MAP = {
     "date": "effective_date",
@@ -87,10 +94,10 @@ def _safe_csv_cell(value) -> str:
     return text
 
 
-def _build_page_prefix(request) -> str:
+def _build_page_prefix(request, *, exclude_keys: tuple[str, ...] = ("page", "show_all")) -> str:
     params: list[tuple[str, str]] = []
     for k, vals in request.GET.lists():
-        if k in ("page", "show_all"):
+        if k in exclude_keys:
             continue
         for v in vals:
             params.append((k, v))
@@ -117,14 +124,102 @@ def _paginate_queryset(qs, request, *, per_page: int = PER_PAGE) -> dict:
     }
 
 
+def _build_simple_pagination(items: list, *, total_count: int, cur_page: int, total_pages: int, request) -> dict:
+    start_idx = ((cur_page - 1) * PER_PAGE + 1) if total_count > 0 else 0
+    end_idx = min(cur_page * PER_PAGE, total_count)
+
+    class _SimplePage:
+        number = cur_page
+        has_previous = lambda self: cur_page > 1
+        has_next = lambda self: cur_page < total_pages
+        previous_page_number = lambda self: max(1, cur_page - 1)
+        next_page_number = lambda self: min(total_pages, cur_page + 1)
+
+        class paginator:
+            num_pages = total_pages
+
+    return {
+        "page_obj": _SimplePage(),
+        "items": items,
+        "total_count": total_count,
+        "start_index": start_idx,
+        "end_index": end_idx,
+        "per_page": PER_PAGE,
+        "show_all": False,
+        "allow_show_all": False,
+        "has_other_pages": total_pages > 1,
+        "page_prefix": _build_page_prefix(request, exclude_keys=("page", "show_all", "dispute_group")),
+    }
+
+
+def _build_dispute_modal_payload(dispute_group_param: str) -> dict | None:
+    """Build Vendor Credit Dispute Summary Modal context for `?dispute_group=vid:rule:inv_id`."""
+    raw = (dispute_group_param or "").strip()
+    if not raw or raw.count(":") != 2:
+        return None
+    p_vid, p_rule, p_inv = raw.split(":", 2)
+    if not (p_vid.isdigit() and p_inv.isdigit()):
+        return None
+    lines = list(
+        PartsAuditException.objects.filter(
+            vendor_id=int(p_vid),
+            rule_code=p_rule,
+            inventory_id=int(p_inv),
+            status=PartsAuditException.Status.CREDIT_REQUESTED,
+        ).order_by("-effective_date", "-id")[:100]
+    )
+    if not lines:
+        return None
+
+    first = lines[0]
+    total_credit = sum(
+        (ln.estimated_variance_usd if ln.estimated_variance_usd is not None else ln.total)
+        for ln in lines
+    ).quantize(Decimal("0.01"))
+    copy_lines = [
+        f"Subject: Credit Memo Request — {first.vendor_name} — {first.inventory_desc} (${total_credit:,.2f})",
+        "",
+        f"Hi {first.vendor_name} Billing Team,",
+        "",
+        f"Please issue a credit memo totaling ${total_credit:,.2f} for the following order(s) on {first.inventory_desc} (SKU #{first.inventory_id}):",
+        "",
+    ]
+    for ln in lines:
+        dt_str = ln.effective_date.isoformat() if ln.effective_date else "N/A"
+        med_str = ln.medallion_no or ln.platform_code
+        inv_str = ln.vendor_inv or f"Order #{ln.order_id}"
+        act_str = f"${ln.actual_unit_price:.2f}" if ln.actual_unit_price is not None else f"${ln.total:.2f}"
+        exp_str = f"${ln.expected_price:.2f}" if ln.expected_price is not None else "N/A"
+        var_val = ln.estimated_variance_usd if ln.estimated_variance_usd is not None else ln.total
+        copy_lines.append(
+            f"- {dt_str} | Inv: {inv_str} | Medallion: {med_str} | Qty: {ln.quantity.normalize()} | "
+            f"Paid: {act_str} vs Expected: {exp_str} | Credit Requested: ${var_val:.2f}"
+        )
+    copy_lines.extend(["", f"Total Credit Requested: ${total_credit:,.2f}", "Thank you,", "Queens Medallion Leasing Parts Desk"])
+    return {
+        "vendor_name": first.vendor_name,
+        "inventory_desc": first.inventory_desc,
+        "inventory_id": first.inventory_id,
+        "rule_label": first.get_rule_code_display(),
+        "line_count": len(lines),
+        "total_credit_usd": total_credit,
+        "lines": lines,
+        "copy_text": "\n".join(copy_lines),
+    }
+
+
 # ============================================================================
-# Tab 1: Exceptions (Default /ops/parts-audit/)
+# Tab 1: Grouped Issue Action Center & Raw Lines (/ops/parts-audit/)
 # ============================================================================
 
 
 @require_GET
 @require_module_access("parts_audit")
 def exceptions_view(request):
+    view_mode = (request.GET.get("view") or "grouped").strip().lower()
+    if view_mode not in ("grouped", "raw"):
+        view_mode = "grouped"
+
     cost_bearer = (request.GET.get("cost_bearer") or "shop").strip().lower()
     if cost_bearer not in ("shop", "all", "driver"):
         cost_bearer = "shop"
@@ -139,64 +234,322 @@ def exceptions_view(request):
         rule_filter = ""
 
     q = (request.GET.get("q") or "").strip()
+    raw_page = (request.GET.get("page") or "1").strip()
+    page_num = int(raw_page) if raw_page.isdigit() and int(raw_page) >= 1 else 1
 
     # 1 business SQL query (cached): subnav counts + KPI strip
     bundle = get_parts_audit_tab1_bundle(cost_bearer=cost_bearer)
 
-    qs = PartsAuditException.objects.all()
-    if cost_bearer == "shop":
-        qs = qs.filter(is_driver_charged=False)
-    elif cost_bearer == "driver":
-        qs = qs.filter(is_driver_charged=True)
+    dispute_modal = None
+    dispute_param = (request.GET.get("dispute_group") or "").strip()
+    if dispute_param:
+        dispute_modal = _build_dispute_modal_payload(dispute_param)
 
-    if status_filter != "ALL":
-        qs = qs.filter(status=status_filter)
+    ctx = {
+        "pa_nav_active": "exceptions",
+        "pa_subnav": bundle["subnav"],
+        "kpis": bundle["kpis"],
+        "view_mode": view_mode,
+        "cost_bearer": cost_bearer,
+        "status_filter": status_filter,
+        "rule_filter": rule_filter,
+        "q": q,
+        "rule_choices": PartsAuditException.RuleCode.choices,
+        "status_choices": PartsAuditException.Status.choices,
+        "dispute_modal": dispute_modal,
+        "can_edit": bool(getattr(request, "can_edit_module", False)),
+    }
 
-    if rule_filter:
-        qs = qs.filter(rule_code=rule_filter)
-
-    if q:
-        q_filter = (
-            Q(medallion_no__icontains=q)
-            | Q(vin__icontains=q)
-            | Q(vendor_name__icontains=q)
-            | Q(vendor_inv__icontains=q)
-            | Q(inventory_desc__icontains=q)
-            | Q(details_text__icontains=q)
+    if view_mode == "grouped":
+        # 2 business SQL queries: paginated group summary + child lines for displayed cards
+        grouped = query_grouped_exceptions(
+            cost_bearer=cost_bearer,
+            status_filter=status_filter,
+            rule_filter=rule_filter,
+            q=q,
+            page=page_num,
+            per_page=PER_PAGE,
         )
-        if q.isdigit():
-            q_filter |= Q(order_id=int(q)) | Q(order_detail_id=int(q)) | Q(inventory_id=int(q))
-        qs = qs.filter(q_filter)
+        pagination = _build_simple_pagination(
+            grouped["groups"],
+            total_count=grouped["total_count"],
+            cur_page=min(page_num, grouped["total_pages"]),
+            total_pages=grouped["total_pages"],
+            request=request,
+        )
+        ctx["groups"] = grouped["groups"]
+        ctx["pagination"] = pagination
+        ctx["sort_state"] = {"sort": "", "dir": "desc", "sort_param": "sort", "dir_param": "dir"}
+    else:
+        qs = PartsAuditException.objects.all()
+        if cost_bearer == "shop":
+            qs = qs.filter(is_driver_charged=False)
+        elif cost_bearer == "driver":
+            qs = qs.filter(is_driver_charged=True)
 
-    qs, sort_state = apply_table_sort(
-        qs,
-        request,
-        EXCEPTIONS_SORT_MAP,
-        default_sort="date",
-        default_dir="desc",
-    )
-    # 2 business SQL queries: COUNT + 50-row slice
-    pagination = _paginate_queryset(qs, request, per_page=PER_PAGE)
+        if status_filter != "ALL":
+            qs = qs.filter(status=status_filter)
 
-    return render(
-        request,
-        "parts_audit/exceptions.html",
-        {
-            "pa_nav_active": "exceptions",
-            "pa_subnav": bundle["subnav"],
-            "kpis": bundle["kpis"],
-            "pagination": pagination,
-            "exceptions": pagination["items"],
-            "sort_state": sort_state,
-            "cost_bearer": cost_bearer,
-            "status_filter": status_filter,
-            "rule_filter": rule_filter,
-            "q": q,
-            "rule_choices": PartsAuditException.RuleCode.choices,
-            "status_choices": PartsAuditException.Status.choices,
-            "can_edit": bool(getattr(request, "can_edit_module", False)),
-        },
-    )
+        if rule_filter:
+            qs = qs.filter(rule_code=rule_filter)
+
+        if q:
+            q_filter = (
+                Q(medallion_no__icontains=q)
+                | Q(vin__icontains=q)
+                | Q(vendor_name__icontains=q)
+                | Q(vendor_inv__icontains=q)
+                | Q(inventory_desc__icontains=q)
+                | Q(details_text__icontains=q)
+            )
+            if q.isdigit():
+                q_filter |= Q(order_id=int(q)) | Q(order_detail_id=int(q)) | Q(inventory_id=int(q))
+            qs = qs.filter(q_filter)
+
+        qs, sort_state = apply_table_sort(
+            qs,
+            request,
+            EXCEPTIONS_SORT_MAP,
+            default_sort="date",
+            default_dir="desc",
+        )
+        pagination = _paginate_queryset(qs, request, per_page=PER_PAGE)
+        ctx["exceptions"] = pagination["items"]
+        ctx["pagination"] = pagination
+        ctx["sort_state"] = sort_state
+
+    return render(request, "parts_audit/exceptions.html", ctx)
+
+
+@require_POST
+@require_module_access("parts_audit", require_edit=True)
+def group_triage_view(request):
+    """
+    1-click atomic batch triage for a Grouped Action Card `(vendor_id, rule_code, inventory_id)`:
+      - `request_credit`: marks open lines CREDIT_REQUESTED + opens Vendor Credit Dispute Summary modal.
+      - `accept_new_price`: sets PartsSkuBaseline.approved_unit_price (+ archives/updates quote if mapped)
+                            and marks open lines APPROVED_VARIANCE so they stop re-alerting.
+      - `resolve_all` / `ignore_all`: batch closes with optional note.
+      - `block_generic_sku`: marks PartsSkuMapping.is_generic_blocked=True and resolves group.
+    """
+    action = (request.POST.get("action") or "").strip().lower()
+    raw_vid = (request.POST.get("vendor_id") or "").strip()
+    rule_code = (request.POST.get("rule_code") or "").strip().upper()
+    raw_inv_id = (request.POST.get("inventory_id") or "").strip()
+    cost_bearer = (request.POST.get("cost_bearer") or "shop").strip().lower()
+    note = (request.POST.get("resolution_note") or "").strip()[:500]
+    next_url = request.POST.get("next") or reverse("parts_audit:dashboard")
+
+    if not (raw_vid.isdigit() and raw_inv_id.isdigit() and rule_code in dict(PartsAuditException.RuleCode.choices)):
+        messages.error(request, "Invalid exception group parameters.")
+        return redirect(next_url)
+
+    vid = int(raw_vid)
+    inv_id = int(raw_inv_id)
+    now = timezone.now()
+    today = eastern_today()
+
+    with transaction.atomic():
+        qs = PartsAuditException.objects.select_for_update().filter(
+            vendor_id=vid,
+            rule_code=rule_code,
+            inventory_id=inv_id,
+            status=PartsAuditException.Status.OPEN,
+        )
+        if cost_bearer == "shop":
+            qs = qs.filter(is_driver_charged=False)
+        elif cost_bearer == "driver":
+            qs = qs.filter(is_driver_charged=True)
+
+        open_lines = list(qs)
+        if not open_lines and action != "block_generic_sku":
+            messages.info(request, "No open exceptions remain in that group.")
+            return redirect(next_url)
+
+        sample_desc = open_lines[0].inventory_desc if open_lines else ""
+        sample_vendor = open_lines[0].vendor_name if open_lines else KNOWN_VENDOR_NAMES.get(vid, f"Vendor #{vid}")
+        sample_platform = open_lines[0].platform_code if open_lines else "OTHER"
+
+        if action == "request_credit":
+            final_note = note or "Credit requested from vendor via Parts Audit Action Center"
+            qs.update(
+                status=PartsAuditException.Status.CREDIT_REQUESTED,
+                resolved_by=request.user,
+                resolved_at=now,
+                resolution_note=final_note,
+                updated_at=now,
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=f"{vid}:{rule_code}:{inv_id}",
+                action="GROUP_REQUEST_CREDIT",
+                diff_json={
+                    "vendor_id": vid,
+                    "rule_code": rule_code,
+                    "inventory_id": inv_id,
+                    "count": len(open_lines),
+                    "note": final_note,
+                },
+            )
+            invalidate_parts_audit_cache()
+            messages.success(
+                request,
+                f"Marked {len(open_lines)} line(s) for {sample_vendor} as Credit Requested — dispute summary ready below.",
+            )
+            sep = "&" if "?" in next_url else "?"
+            return redirect(f"{next_url}{sep}dispute_group={vid}:{rule_code}:{inv_id}")
+
+        elif action == "accept_new_price":
+            # Guardrail #3: set approved_unit_price to max actual_unit_price of open lines in group
+            unit_prices = [
+                ln.actual_unit_price
+                for ln in open_lines
+                if ln.actual_unit_price is not None and ln.actual_unit_price > ZERO
+            ]
+            if not unit_prices:
+                for ln in open_lines:
+                    if ln.quantity > ZERO and ln.total > ZERO:
+                        unit_prices.append((ln.total / ln.quantity).quantize(Decimal("0.01")))
+            if not unit_prices:
+                messages.error(request, "Could not determine unit price for Accept New Price.")
+                return redirect(next_url)
+
+            accepted_price = max(unit_prices).quantize(Decimal("0.01"))
+            baseline, _ = PartsSkuBaseline.objects.get_or_create(
+                vendor_id=vid,
+                inventory_id=inv_id,
+                defaults={
+                    "vendor_name": sample_vendor[:120],
+                    "inventory_desc": sample_desc[:255],
+                    "primary_platform": sample_platform[:16],
+                    "clean_median_price": accepted_price,
+                    "is_stable": True,
+                    "buy_count": len(open_lines),
+                },
+            )
+            baseline.approved_unit_price = accepted_price
+            baseline.approved_as_of = today
+            baseline.approved_by = request.user
+            baseline.save(update_fields=["approved_unit_price", "approved_as_of", "approved_by", "refreshed_at"])
+
+            # If mapped to a catalog item, archive & update the vendor's active quote too
+            mapping = PartsSkuMapping.objects.select_related("catalog_item").filter(
+                inventory_id=inv_id, catalog_item__isnull=False, is_generic_blocked=False
+            ).first()
+            quote_updated = False
+            if mapping and mapping.catalog_item:
+                grade = (
+                    mapping.expected_grade
+                    if mapping.expected_grade in (PartsVendorQuote.PartGrade.OE, PartsVendorQuote.PartGrade.AF)
+                    else (
+                        PartsVendorQuote.PartGrade.OE
+                        if mapping.catalog_item.spec_rule in ("OE_REQUIRED", "CARB_REQUIRED")
+                        else PartsVendorQuote.PartGrade.AF
+                    )
+                )
+                PartsVendorQuote.record_quote(
+                    catalog_item=mapping.catalog_item,
+                    vendor_id=vid,
+                    vendor_name=sample_vendor,
+                    part_grade=grade,
+                    quoted_price=accepted_price,
+                    effective_date=today,
+                    updated_by=request.user,
+                )
+                quote_updated = True
+
+            final_note = note or f"Accepted new unit price ${accepted_price:.2f} (approved {today.isoformat()})"
+            qs.update(
+                status=PartsAuditException.Status.APPROVED_VARIANCE,
+                resolved_by=request.user,
+                resolved_at=now,
+                resolution_note=final_note,
+                updated_at=now,
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=f"{vid}:{rule_code}:{inv_id}",
+                action="ACCEPT_NEW_PRICE",
+                diff_json={
+                    "vendor_id": vid,
+                    "inventory_id": inv_id,
+                    "accepted_unit_price": str(accepted_price),
+                    "quote_updated": quote_updated,
+                    "count": len(open_lines),
+                },
+            )
+            invalidate_parts_audit_cache()
+            q_txt = " and updated contract quote" if quote_updated else ""
+            messages.success(
+                request,
+                f"Accepted new price ${accepted_price:.2f} for {sample_desc}{q_txt}; marked {len(open_lines)} line(s) Approved Variance.",
+            )
+            return redirect(next_url)
+
+        elif action in ("resolve_all", "ignore_all"):
+            target_status = (
+                PartsAuditException.Status.RESOLVED
+                if action == "resolve_all"
+                else PartsAuditException.Status.IGNORED
+            )
+            qs.update(
+                status=target_status,
+                resolved_by=request.user,
+                resolved_at=now,
+                resolution_note=note,
+                updated_at=now,
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=f"{vid}:{rule_code}:{inv_id}",
+                action=f"GROUP_{target_status}",
+                diff_json={"count": len(open_lines), "note": note},
+            )
+            invalidate_parts_audit_cache()
+            messages.success(
+                request,
+                f"Marked {len(open_lines)} line(s) as {PartsAuditException.Status(target_status).label}.",
+            )
+            return redirect(next_url)
+
+        elif action == "block_generic_sku":
+            mapping, _ = PartsSkuMapping.objects.update_or_create(
+                inventory_id=inv_id,
+                defaults={
+                    "catalog_item": None,
+                    "expected_grade": PartsSkuMapping.ExpectedGrade.UNKNOWN,
+                    "is_generic_blocked": True,
+                    "last_seen_desc": sample_desc[:255],
+                    "mapped_by": request.user,
+                },
+            )
+            if open_lines:
+                qs.update(
+                    status=PartsAuditException.Status.RESOLVED,
+                    resolved_by=request.user,
+                    resolved_at=now,
+                    resolution_note=note or "SKU marked Generic / Blocked from Action Center",
+                    updated_at=now,
+                )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(mapping.pk),
+                action="GROUP_BLOCK_GENERIC_SKU",
+                diff_json={"inventory_id": inv_id, "resolved_count": len(open_lines)},
+            )
+            invalidate_parts_audit_cache()
+            messages.success(
+                request,
+                f"SKU #{inv_id} marked Generic / Blocked and {len(open_lines)} open line(s) resolved.",
+            )
+            return redirect(next_url)
+
+    messages.error(request, "Unknown group action.")
+    return redirect(next_url)
 
 
 @require_POST
@@ -249,7 +602,7 @@ def triage_exception_view(request, pk: int):
 
 
 # ============================================================================
-# Tab 2: Buying Guide & Price Master (/ops/parts-audit/buying-guide/)
+# Tab 2: Unified Smart Buying Guide (/ops/parts-audit/buying-guide/)
 # ============================================================================
 
 
@@ -258,83 +611,27 @@ def triage_exception_view(request, pk: int):
 def buying_guide_view(request):
     subnav = get_parts_audit_subnav_counts()
 
-    fitment_q = (request.GET.get("vehicle") or "").strip()
+    raw_q = (request.GET.get("q") or "").strip()
+    explicit_vehicle = (request.GET.get("vehicle") or "").strip()
     platform_filter = (request.GET.get("platform") or "").strip().upper()
     category_filter = (request.GET.get("category") or "").strip().upper()
     inverted_only = (request.GET.get("inverted") or "").strip().lower() in ("1", "true", "yes")
-    q = (request.GET.get("q") or "").strip()
 
-    resolved_vehicle = lookup_vehicle_fitment(fitment_q) if fitment_q else None
-
-    qs = PartsCatalogItem.objects.filter(is_active=True).prefetch_related(
-        Prefetch(
-            "quotes",
-            queryset=PartsVendorQuote.objects.filter(is_current=True).order_by(
-                "part_grade", "quoted_price", "vendor_id"
-            ),
-            to_attr="current_quotes",
-        )
+    # 0 or 1 query: resolve Medallion / VIN (full or last 6) from unified bar or legacy `vehicle` param
+    resolved_vehicle, part_keyword, unmatched_vehicle = parse_unified_buying_guide_query(
+        raw_q, explicit_vehicle
     )
 
-    if resolved_vehicle is not None:
-        v_plat = resolved_vehicle["platform_code"]
-        v_year = resolved_vehicle["make_year"]
-        qs = qs.filter(
-            Q(platform_code=v_plat) | Q(platform_code=PartsCatalogItem.PlatformCode.UNIVERSAL)
-        )
-        if v_year is not None:
-            qs = qs.filter(
-                Q(year_min__isnull=True) | Q(year_min__lte=v_year),
-                Q(year_max__isnull=True) | Q(year_max__gte=v_year),
-            )
-    elif platform_filter and platform_filter in dict(PartsCatalogItem.PlatformCode.choices):
-        qs = qs.filter(platform_code=platform_filter)
+    # 1 single combined Postgres CTE query: Contract Quotes + 180d Actuals
+    guide = build_smart_buying_guide(
+        resolved_vehicle=resolved_vehicle,
+        platform_filter=platform_filter,
+        category_filter=category_filter,
+        keyword=part_keyword,
+        inverted_only=inverted_only,
+    )
 
-    if category_filter and category_filter in dict(PartsCatalogItem.Category.choices):
-        qs = qs.filter(category=category_filter)
-
-    if q:
-        qs = qs.filter(
-            Q(canonical_name__icontains=q)
-            | Q(oem_part_no__icontains=q)
-            | Q(approved_af_part_no__icontains=q)
-            | Q(notes__icontains=q)
-        )
-
-    rows: list[dict] = []
-    inverted_count = 0
-    for item in qs:
-        cur_quotes = getattr(item, "current_quotes", [])
-        oe_quotes = [qt for qt in cur_quotes if qt.part_grade == PartsVendorQuote.PartGrade.OE]
-        af_quotes = [qt for qt in cur_quotes if qt.part_grade == PartsVendorQuote.PartGrade.AF]
-        best_oe = min(oe_quotes, key=lambda qt: qt.quoted_price) if oe_quotes else None
-        best_af = min(af_quotes, key=lambda qt: qt.quoted_price) if af_quotes else None
-        oe_cheaper = bool(
-            best_oe is not None
-            and best_af is not None
-            and best_oe.quoted_price < best_af.quoted_price
-        )
-        if oe_cheaper:
-            inverted_count += 1
-        if inverted_only and not oe_cheaper:
-            continue
-        rows.append(
-            {
-                "item": item,
-                "oe_quotes": oe_quotes,
-                "af_quotes": af_quotes,
-                "best_oe": best_oe,
-                "best_af": best_af,
-                "oe_cheaper_than_af": oe_cheaper,
-                "oe_savings_vs_af": (
-                    (best_af.quoted_price - best_oe.quoted_price).quantize(Decimal("0.01"))
-                    if oe_cheaper
-                    else None
-                ),
-            }
-        )
-
-    pagination = paginate_items(rows, request, per_page=PER_PAGE, allow_show_all=False)
+    pagination = paginate_items(guide["rows"], request, per_page=PER_PAGE, allow_show_all=False)
     known_vendors = sorted(
         [(vid, name) for vid, name in KNOWN_VENDOR_NAMES.items() if vid != 3],
         key=lambda kv: kv[0],
@@ -348,14 +645,16 @@ def buying_guide_view(request):
             "pa_subnav": subnav,
             "pagination": pagination,
             "catalog_rows": pagination["items"],
-            "inverted_count": inverted_count,
-            "fitment_q": fitment_q,
+            "inverted_count": guide["inverted_count"],
+            "fitment_warning": guide["fitment_warning"],
+            "unified_q": raw_q or explicit_vehicle,
+            "part_keyword": part_keyword,
             "resolved_vehicle": resolved_vehicle,
-            "vehicle_not_found": bool(fitment_q and resolved_vehicle is None),
+            "vehicle_not_found": bool(unmatched_vehicle),
+            "unmatched_vehicle": unmatched_vehicle,
             "platform_filter": platform_filter,
             "category_filter": category_filter,
             "inverted_only": inverted_only,
-            "q": q,
             "platform_choices": PartsCatalogItem.PlatformCode.choices,
             "category_choices": PartsCatalogItem.Category.choices,
             "spec_rule_choices": PartsCatalogItem.SpecRule.choices,
@@ -472,57 +771,38 @@ def quote_update_view(request, pk: int):
 
 
 # ============================================================================
-# Tab 3: Unmapped High-Spend SKUs (/ops/parts-audit/unmapped/)
+# Tab 3: Auto-Suggested Matches + Unmapped High-Spend SKUs
 # ============================================================================
 
 
 @require_GET
 @require_module_access("parts_audit")
 def unmapped_skus_view(request):
+    # Query 1: subnav + vendors
     bundle = get_parts_audit_subnav_and_vendors()
+    # Query 2: combined pending suggestions + catalog dropdown options (<= 9 total cold-cache)
+    sugg_and_cat = get_unmapped_tab_suggestions_and_catalog()
+
     q = (request.GET.get("q") or "").strip()
     raw_vendor = (request.GET.get("vendor_id") or "").strip()
     vendor_id = int(raw_vendor) if raw_vendor.isdigit() else None
     raw_page = (request.GET.get("page") or "1").strip()
     page_num = int(raw_page) if raw_page.isdigit() and int(raw_page) >= 1 else 1
 
+    # Query 3: paginated unmapped 12m SKUs CTE
     unmapped = query_unmapped_high_spend_skus(
         q=q,
         vendor_id=vendor_id,
         page=page_num,
         per_page=PER_PAGE,
     )
-    catalog_options = get_cached_catalog_options()
-
-    # Build a lightweight page descriptor matching _pagination_bar.html
-    total_count = unmapped["total_count"]
-    total_pages = unmapped["total_pages"]
-    cur_page = min(page_num, total_pages)
-    start_idx = ((cur_page - 1) * PER_PAGE + 1) if total_count > 0 else 0
-    end_idx = min(cur_page * PER_PAGE, total_count)
-
-    class _SimplePage:
-        number = cur_page
-        has_previous = lambda self: cur_page > 1
-        has_next = lambda self: cur_page < total_pages
-        previous_page_number = lambda self: max(1, cur_page - 1)
-        next_page_number = lambda self: min(total_pages, cur_page + 1)
-
-        class paginator:
-            num_pages = total_pages
-
-    pagination = {
-        "page_obj": _SimplePage(),
-        "items": unmapped["rows"],
-        "total_count": total_count,
-        "start_index": start_idx,
-        "end_index": end_idx,
-        "per_page": PER_PAGE,
-        "show_all": False,
-        "allow_show_all": False,
-        "has_other_pages": total_pages > 1,
-        "page_prefix": _build_page_prefix(request),
-    }
+    pagination = _build_simple_pagination(
+        unmapped["rows"],
+        total_count=unmapped["total_count"],
+        cur_page=min(page_num, unmapped["total_pages"]),
+        total_pages=unmapped["total_pages"],
+        request=request,
+    )
 
     return render(
         request,
@@ -531,10 +811,12 @@ def unmapped_skus_view(request):
             "pa_nav_active": "unmapped",
             "pa_subnav": bundle["subnav"],
             "vendors": bundle["vendors"],
+            "suggestions": sugg_and_cat["suggestions"],
+            "high_conf_count": sugg_and_cat["high_conf_count"],
+            "catalog_options": sugg_and_cat["catalog_options"],
             "pagination": pagination,
             "skus": unmapped["rows"],
             "mirror_available": unmapped["mirror_available"],
-            "catalog_options": catalog_options,
             "platform_choices": PartsCatalogItem.PlatformCode.choices,
             "category_choices": PartsCatalogItem.Category.choices,
             "grade_choices": PartsSkuMapping.ExpectedGrade.choices,
@@ -543,6 +825,145 @@ def unmapped_skus_view(request):
             "can_edit": bool(getattr(request, "can_edit_module", False)),
         },
     )
+
+
+@require_POST
+@require_module_access("parts_audit", require_edit=True)
+def approve_high_confidence_suggestions_view(request):
+    """Atomic 1-click batch approval for all PENDING suggestions with confidence >= 0.85."""
+    next_url = request.POST.get("next") or reverse("parts_audit:unmapped_skus")
+    now = timezone.now()
+    approved_count = 0
+    skipped_existing = 0
+
+    with transaction.atomic():
+        pending = list(
+            PartsSkuSuggestion.objects.select_for_update()
+            .select_related("suggested_catalog_item")
+            .filter(
+                status=PartsSkuSuggestion.Status.PENDING,
+                confidence_score__gte=Decimal("0.850"),
+            )
+        )
+        if not pending:
+            messages.info(request, "No pending high-confidence (≥85%) SKU suggestions to approve.")
+            return redirect(next_url)
+
+        existing_mapped = set(
+            PartsSkuMapping.objects.filter(
+                inventory_id__in=[s.inventory_id for s in pending]
+            ).values_list("inventory_id", flat=True)
+        )
+
+        new_mappings: list[PartsSkuMapping] = []
+        for s in pending:
+            if s.inventory_id in existing_mapped:
+                skipped_existing += 1
+            else:
+                new_mappings.append(
+                    PartsSkuMapping(
+                        inventory_id=s.inventory_id,
+                        catalog_item=s.suggested_catalog_item,
+                        expected_grade=s.suggested_grade,
+                        is_generic_blocked=False,
+                        last_seen_desc=s.inventory_desc[:255],
+                        mapped_by=request.user,
+                    )
+                )
+                approved_count += 1
+            s.status = PartsSkuSuggestion.Status.APPROVED
+            s.reviewed_by = request.user
+            s.reviewed_at = now
+
+        if new_mappings:
+            PartsSkuMapping.objects.bulk_create(new_mappings, ignore_conflicts=True)
+        PartsSkuSuggestion.objects.bulk_update(
+            pending, ["status", "reviewed_by", "reviewed_at", "updated_at"]
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            module="parts_audit",
+            record_id="batch_suggestions",
+            action="BATCH_APPROVE_HIGH_CONF_SUGGESTIONS",
+            diff_json={
+                "approved_count": approved_count,
+                "skipped_existing": skipped_existing,
+                "inventory_ids": [m.inventory_id for m in new_mappings],
+            },
+        )
+
+    invalidate_parts_audit_cache()
+    messages.success(
+        request,
+        f"Approved {approved_count} high-confidence SKU mapping(s) in 1 click"
+        + (f" ({skipped_existing} already mapped)." if skipped_existing else "."),
+    )
+    return redirect(next_url)
+
+
+@require_POST
+@require_module_access("parts_audit", require_edit=True)
+def suggestion_action_view(request, pk: int):
+    """Per-row 1-click Approve or Dismiss for a PartsSkuSuggestion."""
+    action = (request.POST.get("action") or "").strip().lower()
+    next_url = request.POST.get("next") or reverse("parts_audit:unmapped_skus")
+    now = timezone.now()
+
+    with transaction.atomic():
+        sugg = get_object_or_404(
+            PartsSkuSuggestion.objects.select_for_update().select_related("suggested_catalog_item"),
+            pk=pk,
+        )
+        if action == "approve":
+            mapping, _ = PartsSkuMapping.objects.get_or_create(
+                inventory_id=sugg.inventory_id,
+                defaults={
+                    "catalog_item": sugg.suggested_catalog_item,
+                    "expected_grade": sugg.suggested_grade,
+                    "is_generic_blocked": False,
+                    "last_seen_desc": sugg.inventory_desc[:255],
+                    "mapped_by": request.user,
+                },
+            )
+            sugg.status = PartsSkuSuggestion.Status.APPROVED
+            sugg.reviewed_by = request.user
+            sugg.reviewed_at = now
+            sugg.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(mapping.pk),
+                action="APPROVE_SKU_SUGGESTION",
+                diff_json={
+                    "suggestion_id": sugg.pk,
+                    "inventory_id": sugg.inventory_id,
+                    "catalog_item_id": sugg.suggested_catalog_item_id,
+                    "confidence_score": str(sugg.confidence_score),
+                },
+            )
+            messages.success(
+                request,
+                f"Mapped SKU #{sugg.inventory_id} to '{sugg.suggested_catalog_item.canonical_name}'.",
+            )
+        elif action == "dismiss":
+            sugg.status = PartsSkuSuggestion.Status.DISMISSED
+            sugg.reviewed_by = request.user
+            sugg.reviewed_at = now
+            sugg.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(sugg.pk),
+                action="DISMISS_SKU_SUGGESTION",
+                diff_json={"inventory_id": sugg.inventory_id},
+            )
+            messages.info(request, f"Dismissed suggestion for SKU #{sugg.inventory_id}.")
+        else:
+            messages.error(request, "Invalid suggestion action.")
+            return redirect(next_url)
+
+    invalidate_parts_audit_cache()
+    return redirect(next_url)
 
 
 @require_POST
@@ -573,6 +994,9 @@ def sku_map_view(request):
                         "mapped_by": request.user,
                     },
                 )
+                PartsSkuSuggestion.objects.filter(
+                    inventory_id=inv_id, status=PartsSkuSuggestion.Status.PENDING
+                ).update(status=PartsSkuSuggestion.Status.DISMISSED, reviewed_by=request.user, reviewed_at=timezone.now())
                 AuditLog.objects.create(
                     actor=request.user,
                     module="parts_audit",
@@ -615,6 +1039,9 @@ def sku_map_view(request):
                         "mapped_by": request.user,
                     },
                 )
+                PartsSkuSuggestion.objects.filter(
+                    inventory_id=inv_id, status=PartsSkuSuggestion.Status.PENDING
+                ).update(status=PartsSkuSuggestion.Status.APPROVED, reviewed_by=request.user, reviewed_at=timezone.now())
                 AuditLog.objects.create(
                     actor=request.user,
                     module="parts_audit",
@@ -645,6 +1072,9 @@ def sku_map_view(request):
                         "mapped_by": request.user,
                     },
                 )
+                PartsSkuSuggestion.objects.filter(
+                    inventory_id=inv_id, status=PartsSkuSuggestion.Status.PENDING
+                ).update(status=PartsSkuSuggestion.Status.APPROVED, reviewed_by=request.user, reviewed_at=timezone.now())
                 AuditLog.objects.create(
                     actor=request.user,
                     module="parts_audit",
@@ -935,7 +1365,7 @@ def import_workbook_view(request):
 
 
 # ============================================================================
-# Admin Settings (/ops/settings/parts-audit/)
+# Admin Settings & Test Digest (/ops/settings/parts-audit/)
 # ============================================================================
 
 
@@ -950,11 +1380,16 @@ def parts_audit_settings_view(request):
             before = {
                 "price_breach_pct": str(cfg.price_breach_pct),
                 "wrong_vendor_pct": str(cfg.wrong_vendor_pct),
+                "auto_drift_pct": str(cfg.auto_drift_pct),
+                "auto_drift_min_variance_usd": str(cfg.auto_drift_min_variance_usd),
                 "stock_dump_threshold_usd": str(cfg.stock_dump_threshold_usd),
                 "repeat_order_days": cfg.repeat_order_days,
                 "warranty_repeat_days": cfg.warranty_repeat_days,
                 "excluded_stock_vendor_ids": list(cfg.excluded_stock_vendor_ids or []),
                 "sku_outlier_multiplier": str(cfg.sku_outlier_multiplier),
+                "weekly_digest_enabled": cfg.weekly_digest_enabled,
+                "weekly_digest_recipients": cfg.weekly_digest_recipients,
+                "weekly_digest_hour_et": cfg.weekly_digest_hour_et,
             }
             saved = form.save(commit=False)
             saved.updated_by = request.user
@@ -969,11 +1404,16 @@ def parts_audit_settings_view(request):
                     "after": {
                         "price_breach_pct": str(saved.price_breach_pct),
                         "wrong_vendor_pct": str(saved.wrong_vendor_pct),
+                        "auto_drift_pct": str(saved.auto_drift_pct),
+                        "auto_drift_min_variance_usd": str(saved.auto_drift_min_variance_usd),
                         "stock_dump_threshold_usd": str(saved.stock_dump_threshold_usd),
                         "repeat_order_days": saved.repeat_order_days,
                         "warranty_repeat_days": saved.warranty_repeat_days,
                         "excluded_stock_vendor_ids": list(saved.excluded_stock_vendor_ids or []),
                         "sku_outlier_multiplier": str(saved.sku_outlier_multiplier),
+                        "weekly_digest_enabled": saved.weekly_digest_enabled,
+                        "weekly_digest_recipients": saved.weekly_digest_recipients,
+                        "weekly_digest_hour_et": saved.weekly_digest_hour_et,
                     },
                 },
             )
@@ -1005,16 +1445,32 @@ def run_reconcile_now_view(request):
             f"Audit reconciliation skipped: {res.get('reason', 'pos_parts_order_lines unavailable')}",
         )
     else:
+        sugg_res = refresh_parts_sku_suggestions()
         AuditLog.objects.create(
             actor=request.user,
             module="parts_audit",
             record_id="reconcile",
             action="MANUAL_RECONCILE_PARTS_AUDIT",
-            diff_json=res,
+            diff_json={"reconcile": res, "suggestions": sugg_res},
         )
         messages.success(
             request,
             f"Scanned {res['lines_scanned']} external lines: +{res['created_count']} new exceptions, "
-            f"~{res['updated_count']} updated.",
+            f"~{res['updated_count']} updated, {res.get('credit_memos_closed', 0)} credit memos auto-closed, "
+            f"+{sugg_res.get('created_count', 0)} SKU suggestions.",
         )
+    return redirect("parts_audit_settings:settings")
+
+
+@require_POST
+@admin_required
+def send_test_digest_view(request):
+    try:
+        res = run_scheduled_parts_audit_digest(force_test=True, actor=request.user)
+        if res["status"] == "SENT":
+            messages.success(request, f"Test digest sent: {res['message']}")
+        else:
+            messages.warning(request, f"Test digest skipped: {res['message']}")
+    except Exception as exc:  # noqa: BLE001
+        messages.error(request, f"Failed to send test digest: {exc}")
     return redirect("parts_audit_settings:settings")

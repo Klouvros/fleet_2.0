@@ -5,6 +5,7 @@ from decimal import Decimal
 from django import forms
 
 from apps.core.time_utils import eastern_today
+from apps.parts_audit.email_services import parse_digest_recipients
 from apps.parts_audit.models import (
     KNOWN_VENDOR_NAMES,
     PartsAuditSettings,
@@ -32,18 +33,30 @@ class PartsAuditSettingsForm(forms.ModelForm):
         fields = [
             "price_breach_pct",
             "wrong_vendor_pct",
+            "auto_drift_pct",
+            "auto_drift_min_variance_usd",
             "stock_dump_threshold_usd",
             "repeat_order_days",
             "warranty_repeat_days",
             "sku_outlier_multiplier",
+            "weekly_digest_enabled",
+            "weekly_digest_recipients",
+            "weekly_digest_hour_et",
         ]
         widgets = {
             "price_breach_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
             "wrong_vendor_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
+            "auto_drift_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
+            "auto_drift_min_variance_usd": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "1", "min": "0"}),
             "stock_dump_threshold_usd": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "1", "min": "0"}),
             "repeat_order_days": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "1", "max": "365"}),
             "warranty_repeat_days": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "1", "max": "730"}),
             "sku_outlier_multiplier": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "1.1"}),
+            "weekly_digest_enabled": forms.CheckboxInput(attrs={"class": "rounded border-slate-400"}),
+            "weekly_digest_recipients": forms.Textarea(
+                attrs={"class": INPUT_CSS, "rows": 2, "placeholder": "kosta@qmltaxi.com, manager@qmltaxi.com"}
+            ),
+            "weekly_digest_hour_et": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "0", "max": "23"}),
         }
 
     def __init__(self, *args, **kwargs):
@@ -70,6 +83,21 @@ class PartsAuditSettingsForm(forms.ModelForm):
             if val not in result:
                 result.append(val)
         return result
+
+    def clean_weekly_digest_hour_et(self) -> int:
+        hr = int(self.cleaned_data.get("weekly_digest_hour_et") or 8)
+        if hr < 0 or hr > 23:
+            raise forms.ValidationError("Hour must be between 0 and 23 (Eastern Time).")
+        return hr
+
+    def clean_weekly_digest_recipients(self) -> str:
+        raw = (self.cleaned_data.get("weekly_digest_recipients") or "").strip()
+        if not raw:
+            return ""
+        valid = parse_digest_recipients(raw)
+        if not valid:
+            raise forms.ValidationError("Enter at least one valid email address.")
+        return ", ".join(valid)
 
     def save(self, commit: bool = True):
         instance = super().save(commit=False)

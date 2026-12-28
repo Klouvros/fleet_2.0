@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 
-{% block title %}Unmapped High-Spend SKUs · Parts Audit · Fleet 2.0{% endblock %}
+{% block title %}SKU Mapping & Auto-Suggestions · Parts Audit · Fleet 2.0{% endblock %}
 
 {% block content %}
 <div class="w-full max-w-none space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-baseline gap-2">
-            <h1 class="text-lg font-bold text-slate-900">Unmapped High-Spend SKUs</h1>
-            <span class="text-xs text-slate-500">External Bekman's SKUs not yet mapped to the Price Master, ranked by trailing 12-month spend</span>
+            <h1 class="text-lg font-bold text-slate-900">Unmapped High-Spend SKUs &amp; Auto-Suggestions</h1>
+            <span class="text-xs text-slate-500">1-click batch approval for high-confidence catalog matches, plus full 12-month unmapped spend</span>
         </div>
     </div>
 
@@ -16,6 +16,89 @@
     {% if not mirror_available %}
         <div class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
             <strong>Mirror Sync Pending:</strong> <code class="font-mono">pos_mirror.pos_parts_order_lines</code> has not been synced yet.
+        </div>
+    {% endif %}
+
+    <!-- Automated SKU Match Suggestions Section -->
+    {% if suggestions %}
+        <div class="bg-white rounded-xl border border-emerald-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3 bg-emerald-50/70 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                    <h2 class="text-sm font-bold text-emerald-950">
+                        Automated Catalog Match Suggestions ({{ suggestions|length }})
+                    </h2>
+                    <p class="text-[11px] text-emerald-800">
+                        Matched deterministically by normalized part tokens, platform alignment, price proximity, and directional safety (LH/RH &amp; Front/Rear vetoed).
+                    </p>
+                </div>
+                {% if can_edit and high_conf_count > 0 %}
+                    <form method="post" action="{% url 'parts_audit:approve_high_confidence_suggestions' %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                        <button type="submit"
+                                class="px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 shadow-sm transition">
+                            Approve All High-Confidence Suggestions ({{ high_conf_count }})
+                        </button>
+                    </form>
+                {% endif %}
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
+                        <tr>
+                            <th class="px-3 py-2 text-left">Confidence</th>
+                            <th class="px-3 py-2 text-left">Bekman's SKU</th>
+                            <th class="px-3 py-2 text-left">Suggested Price Master Part</th>
+                            <th class="px-3 py-2 text-right">12m Spend / Med $</th>
+                            {% if can_edit %}<th class="px-3 py-2 text-right">Action</th>{% endif %}
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100 bg-white">
+                        {% for s in suggestions %}
+                            <tr class="hover:bg-slate-50/70">
+                                <td class="px-3 py-2 whitespace-nowrap">
+                                    <span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-bold font-mono {% if s.is_high_confidence %}bg-emerald-100 text-emerald-900{% else %}bg-amber-100 text-amber-900{% endif %}">
+                                        {{ s.confidence_pct }}%
+                                    </span>
+                                </td>
+                                <td class="px-3 py-2">
+                                    <div class="font-semibold text-slate-900">{{ s.inventory_desc }}</div>
+                                    <div class="text-[10px] font-mono text-slate-500">SKU #{{ s.inventory_id }} &middot; {{ s.primary_platform }}</div>
+                                </td>
+                                <td class="px-3 py-2">
+                                    <div class="font-semibold text-indigo-900">
+                                        [{{ s.catalog_platform }}/{{ s.catalog_category }}] {{ s.catalog_name }}
+                                        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-mono">{{ s.suggested_grade }}</span>
+                                    </div>
+                                    <div class="text-[10px] text-slate-500">{{ s.match_reason }}</div>
+                                </td>
+                                <td class="px-3 py-2 whitespace-nowrap text-right font-mono">
+                                    <div class="font-bold text-slate-900">${{ s.spend_12m|floatformat:"2g" }}</div>
+                                    <div class="text-[10px] text-slate-500">
+                                        {% if s.median_unit_price %}Med ${{ s.median_unit_price|floatformat:2 }}{% else %}—{% endif %}
+                                    </div>
+                                </td>
+                                {% if can_edit %}
+                                    <td class="px-3 py-2 whitespace-nowrap text-right">
+                                        <form method="post" action="{% url 'parts_audit:suggestion_action' s.id %}" class="inline-flex gap-1">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit" name="action" value="approve"
+                                                    class="px-2.5 py-1 rounded bg-emerald-700 text-white text-[11px] font-semibold hover:bg-emerald-800">
+                                                Approve
+                                            </button>
+                                            <button type="submit" name="action" value="dismiss"
+                                                    class="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-600 text-[11px] font-semibold hover:bg-slate-100">
+                                                Dismiss
+                                            </button>
+                                        </form>
+                                    </td>
+                                {% endif %}
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
         </div>
     {% endif %}
 
@@ -60,7 +143,7 @@
                         <th class="px-3 py-2.5 text-left">Platforms Billed</th>
                         <th class="px-3 py-2.5 text-right">Lines / Med. Unit</th>
                         <th class="px-3 py-2.5 text-right">12m Spend</th>
-                        {% if can_edit %}<th class="px-3 py-2.5 text-left">2-Click Mapping</th>{% endif %}
+                        {% if can_edit %}<th class="px-3 py-2.5 text-left">Manual Mapping</th>{% endif %}
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 bg-white">
@@ -85,7 +168,6 @@
                             </td>
                             {% if can_edit %}
                                 <td class="px-3 py-2.5 min-w-[340px] space-y-1.5">
-                                    <!-- Action 1: Map to Existing Catalog Part -->
                                     <form method="post" action="{% url 'parts_audit:sku_map' %}" class="flex flex-wrap items-center gap-1">
                                         {% csrf_token %}
                                         <input type="hidden" name="action" value="map_existing">
@@ -112,7 +194,6 @@
                                     </form>
 
                                     <div class="flex flex-wrap items-center gap-2">
-                                        <!-- Action 2: Create & Map inline -->
                                         <details class="text-[11px]">
                                             <summary class="cursor-pointer font-semibold text-indigo-700 hover:underline">+ Create &amp; Map</summary>
                                             <form method="post" action="{% url 'parts_audit:sku_map' %}" class="mt-1.5 p-2 rounded border border-indigo-200 bg-indigo-50/40 space-y-1.5">
@@ -142,7 +223,6 @@
                                             </form>
                                         </details>
 
-                                        <!-- Action 3: Mark Generic / Blocked -->
                                         <form method="post" action="{% url 'parts_audit:sku_map' %}" class="inline">
                                             {% csrf_token %}
                                             <input type="hidden" name="action" value="mark_generic">

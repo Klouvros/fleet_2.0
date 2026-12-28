@@ -22,3 +22,17 @@ class Command(BaseCommand):
             self.stderr.write(f"[notifications:medallion_roster_change] {status}: {message}")
         else:
             self.stdout.write(f"[notifications:medallion_roster_change] {status}: {message}")
+
+        # Zero-Noise Monday Parts Audit Executive Digest (independent try/except)
+        try:
+            from apps.parts_audit.email_services import run_scheduled_parts_audit_digest
+
+            pa_res = run_scheduled_parts_audit_digest(dry_run=dry_run)
+            pa_status = pa_res.get("status", "UNKNOWN")
+            pa_msg = pa_res.get("message", "")
+            if pa_status == "FAILED":
+                self.stderr.write(f"[notifications:parts_audit_digest] {pa_status}: {pa_msg}")
+            else:
+                self.stdout.write(f"[notifications:parts_audit_digest] {pa_status}: {pa_msg}")
+        except Exception as exc:  # noqa: BLE001
+            self.stderr.write(f"[notifications:parts_audit_digest] ERROR: {exc}")

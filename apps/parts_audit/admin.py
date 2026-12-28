@@ -4,7 +4,9 @@ from apps.parts_audit.models import (
     PartsAuditException,
     PartsAuditSettings,
     PartsCatalogItem,
+    PartsSkuBaseline,
     PartsSkuMapping,
+    PartsSkuSuggestion,
     PartsVendorQuote,
 )
 
@@ -83,3 +85,35 @@ class PartsAuditExceptionAdmin(admin.ModelAdmin):
     )
     list_filter = ("rule_code", "severity", "status", "is_driver_charged", "platform_code")
     search_fields = ("order_detail_id", "medallion_no", "vendor_name", "vendor_inv", "inventory_desc")
+
+
+@admin.register(PartsSkuBaseline)
+class PartsSkuBaselineAdmin(admin.ModelAdmin):
+    list_display = (
+        "inventory_id",
+        "vendor_name",
+        "primary_platform",
+        "clean_median_price",
+        "iqr_ratio",
+        "is_stable",
+        "buy_count",
+        "spend_180d",
+        "approved_unit_price",
+    )
+    list_filter = ("primary_platform", "is_stable")
+    search_fields = ("inventory_id", "inventory_desc", "vendor_name")
+
+
+@admin.register(PartsSkuSuggestion)
+class PartsSkuSuggestionAdmin(admin.ModelAdmin):
+    list_display = (
+        "inventory_id",
+        "inventory_desc",
+        "suggested_catalog_item",
+        "suggested_grade",
+        "confidence_score",
+        "spend_12m",
+        "status",
+    )
+    list_filter = ("status", "suggested_grade", "primary_platform")
+    search_fields = ("inventory_id", "inventory_desc", "suggested_catalog_item__canonical_name")

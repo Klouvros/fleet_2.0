@@ -1,10 +1,14 @@
 """
-Bulk 6-Rule Parts Pricing, Vehicle Fitment & Vendor Audit Engine + Cached Query Builders.
+Zero-Setup Autopilot Parts Audit Engine + Cached Query Builders.
 
 Designed for 2 GB Droplet headroom:
-- `reconcile_parts_audit_exceptions()` runs inside `sync_mirror_downstream` in <= 6 SQL queries.
-- All UI summary/subnav builders cache in `CACHE_NS_PARTS_AUDIT` and degrade gracefully if
-  `pos_mirror.pos_parts_order_lines` has not yet been provisioned by `sync_pos.py`.
+- `reconcile_parts_audit_exceptions()` refreshes 365-day (excl. last 7d) auto-baselines,
+  evaluates all 7 rules (incl. zero-mapping `AUTO_PRICE_DRIFT`), and runs 1-to-1
+  Bekman's credit-memo auto-closing inside `sync_mirror_downstream`.
+- `refresh_parts_sku_suggestions()` scores unmapped >= $500 SKUs against `PartsCatalogItem`
+  with hard directional conflict vetoes (LH/RH, FR/RR, UPPER/LOWER).
+- All UI tabs use single-query Postgres CTE/JSON aggregations so cold-cache query
+  counts stay comfortably <= 9 (inside the <= 10 ceiling).
 """
 
 from __future__ import annotations
@@ -17,25 +21,30 @@ from typing import Any
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.core.cache_utils import (
     CACHE_NS_PARTS_AUDIT,
     cached_call,
     invalidate_parts_audit_cache,
 )
+from apps.core.models import AuditLog
 from apps.core.time_utils import eastern_today
 from apps.parts_audit.models import (
     KNOWN_VENDOR_NAMES,
     PartsAuditException,
     PartsAuditSettings,
     PartsCatalogItem,
+    PartsSkuBaseline,
     PartsSkuMapping,
+    PartsSkuSuggestion,
     PartsVendorQuote,
 )
 from apps.pos_mirror.models import PosMedallion, PosPartsOrderLine
 
 ZERO = Decimal("0.00")
 TWO_PLACES = Decimal("0.01")
+FOUR_PLACES = Decimal("0.0001")
 
 MAKEID_PLATFORM_MAP: dict[int, str] = {
     11: "TRANSIT",
@@ -132,6 +141,49 @@ _REPEAT_EXCLUSION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Non-part lines excluded from Smart Buying Guide 180d Actuals
+_NON_PART_ACTUALS_RE = re.compile(
+    r"\b(?:TAX|SALES\s*TAX|CORE|SHIPPING|FREIGHT|LABOR|DISCOUNT|CREDIT|SHOP\s*SUPPL|FEE|DELIVERY|MISC)\b",
+    re.IGNORECASE,
+)
+
+# Auto-Suggester stopwords, canonicalizations & hard directional conflict sets
+_SUGGEST_STOPWORDS = frozenset(
+    {
+        "FORD", "NISSAN", "TOYOTA", "TRANSIT", "CONNECT", "NV200", "NV", "RAV4", "RAV",
+        "ESCAPE", "ESC", "SIENNA", "SIEN", "PRIUS", "HYBRID", "WAV", "TAXI",
+        "ASSY", "ASY", "ASSEMBLY", "OEM", "OE", "AF", "AFTERMARKET", "NEW", "PART",
+        "PARTS", "KIT", "SET", "FOR", "WITH", "AND", "THE", "OF", "TO", "IN", "A", "W",
+        "EA", "EACH", "PR", "BX", "BOX", "PC", "PCS",
+    }
+)
+_TOKEN_SYNONYMS: dict[str, str] = {
+    "LEFT": "LH", "L": "LH", "LS": "LH", "DRIVER": "LH", "DRVR": "LH",
+    "RIGHT": "RH", "R": "RH", "RS": "RH", "PASS": "RH", "PASSENGER": "RH",
+    "FRONT": "FRT", "FR": "FRT", "F": "FRT",
+    "REAR": "RR", "BACK": "RR",
+    "UPPER": "UPR", "TOP": "UPR",
+    "LOWER": "LWR", "BOT": "LWR", "BOTTOM": "LWR",
+    "PADS": "PAD", "ROTORS": "ROTOR", "BEARINGS": "BEARING", "SENSORS": "SENSOR",
+    "SHOCKS": "SHOCK", "STRUTS": "STRUT", "FILTERS": "FILTER", "ALTERNATORS": "ALTERNATOR",
+    "STARTERS": "STARTER", "CALIPERS": "CALIPER", "BLADES": "BLADE", "MOUNTS": "MOUNT",
+    "MOUNTING": "MOUNT", "BUMPERS": "BUMPER", "LIGHTS": "LIGHT", "LAMPS": "LAMP",
+    "HEADLIGHTS": "HEADLIGHT", "HEADLAMP": "HEADLIGHT", "HEADLAMPS": "HEADLIGHT",
+    "TAILLIGHTS": "TAILLIGHT", "TAILLAMP": "TAILLIGHT", "MIRRORS": "MIRROR",
+    "HUBS": "HUB", "AXLES": "AXLE", "ARMS": "ARM", "LINKS": "LINK", "COILS": "COIL",
+    "PLUGS": "PLUG", "PUMPS": "PUMP", "BELTS": "BELT", "HOSES": "HOSE",
+    "TENSIONERS": "TENSIONER", "CYLINDERS": "CYLINDER", "SHOES": "SHOE",
+    "DRUMS": "DRUM", "DOORS": "DOOR", "FENDERS": "FENDER", "GRILLES": "GRILLE",
+}
+_SIDE_LEFT = frozenset({"LH", "LEFT", "LS", "DRIVER", "DRVR"})
+_SIDE_RIGHT = frozenset({"RH", "RIGHT", "RS", "PASS", "PASSENGER"})
+_END_FRONT = frozenset({"FRT", "FR", "FRONT"})
+_END_REAR = frozenset({"RR", "REAR", "BACK"})
+_VERT_UPPER = frozenset({"UPR", "UPPER", "TOP"})
+_VERT_LOWER = frozenset({"LWR", "LOWER", "BOT", "BOTTOM"})
+_YEAR_TOKEN_RE = re.compile(r"^(?:19|20)\d{2}$|^\d{2}[-/]\d{2}$|^\d{2}\+$")
+_PART_NO_TOKEN_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9-]{6,}$")
+
 
 def _q2(val: Decimal | float | int | None) -> Decimal:
     return Decimal(val or ZERO).quantize(TWO_PLACES)
@@ -221,7 +273,6 @@ def lookup_vehicle_fitment(query: str) -> dict[str, Any] | None:
             cur.execute(sql, [raw, raw if len(raw) >= 10 else "", raw, like_suffix, like_suffix])
             row = cur.fetchone()
     except DatabaseError:
-        # Fallback if pos_parts_order_lines does not exist yet
         try:
             med_qs = PosMedallion.objects.filter(
                 Q(medallion_no__iexact=raw)
@@ -282,56 +333,39 @@ def lookup_vehicle_fitment(query: str) -> dict[str, Any] | None:
     }
 
 
-def resolve_medallions_for_order_lines(lines: list[PosPartsOrderLine]) -> dict[int, str]:
+def parse_unified_buying_guide_query(
+    raw_query: str,
+    explicit_vehicle: str = "",
+) -> tuple[dict[str, Any] | None, str, str]:
     """
-    Resolve `order_detail_id -> medallion_no` for a page of PosPartsOrderLine rows
-    in 1 SQL query against `pos_mirror.pos_medallions` (by `taxi_id`, fallback `vin`).
+    Parse the Smart Buying Guide unified search bar.
+    Accepts Medallion #, VIN (full/last 6), Part Keyword, or "<Medallion/VIN> <Keyword>".
+    Returns (resolved_vehicle, part_keyword, unmatched_vehicle_token).
     """
-    if not lines:
-        return {}
-    taxi_ids = {ln.taxi_id for ln in lines if ln.taxi_id}
-    vins = {(ln.vin or "").strip().upper() for ln in lines if (ln.vin or "").strip()}
-    if not taxi_ids and not vins:
-        return {}
+    if explicit_vehicle.strip():
+        veh = lookup_vehicle_fitment(explicit_vehicle.strip())
+        return veh, (raw_query or "").strip(), (explicit_vehicle.strip() if veh is None else "")
 
-    q = Q()
-    if taxi_ids:
-        q |= Q(taxi_id__in=taxi_ids)
-    if vins:
-        q |= Q(vin__in=vins)
+    cleaned = (raw_query or "").strip()
+    if not cleaned:
+        return None, "", ""
 
-    by_taxi: dict[int, str] = {}
-    by_vin: dict[str, str] = {}
-    try:
-        rows = (
-            PosMedallion.objects.filter(q)
-            .order_by("status_id", "-taxi_id")
-            .values_list("taxi_id", "vin", "medallion_no")
-        )
-        for tid, vin_val, med_no in rows:
-            if not med_no:
-                continue
-            if tid and tid not in by_taxi:
-                by_taxi[tid] = med_no
-            vkey = (vin_val or "").strip().upper()
-            if vkey and vkey not in by_vin:
-                by_vin[vkey] = med_no
-    except DatabaseError:
-        return {}
+    tokens = cleaned.split()
+    first = tokens[0]
 
-    resolved: dict[int, str] = {}
-    for ln in lines:
-        med = ""
-        if ln.taxi_id and ln.taxi_id in by_taxi:
-            med = by_taxi[ln.taxi_id]
-        elif ln.vin:
-            med = by_vin.get(ln.vin.strip().upper(), "")
-        if med:
-            resolved[ln.order_detail_id] = med
-    return resolved
+    # Only probe DB for vehicle lookup if the token looks like a medallion (<=6 alnum w/ digit) or VIN (>=6 alnum w/ digit)
+    looks_like_vehicle = any(ch.isdigit() for ch in first) and len(first) <= 17
+    if looks_like_vehicle:
+        veh = lookup_vehicle_fitment(first)
+        if veh is not None:
+            remaining_kw = " ".join(tokens[1:]).strip()
+            return veh, remaining_kw, ""
+
+    # No vehicle match — treat full input as part keyword
+    return None, cleaned, ""
 
 
-def _detect_description_fitment_mismatch(
+def detect_description_fitment_mismatch(
     inventory_desc: str,
     platform_code: str,
     make_year: int | None,
@@ -366,6 +400,360 @@ def _detect_description_fitment_mismatch(
     return None
 
 
+# ============================================================================
+# 1. Zero-Mapping Auto-Baseline Refresh (`PartsSkuBaseline`)
+# ============================================================================
+
+
+def refresh_parts_sku_baselines() -> dict[str, Any]:
+    """
+    Refresh `PartsSkuBaseline` in <= 2 SQL queries:
+      - Clean baseline window: `[today - 365d, today - 7d)` (excluding last 7 days so new
+        hikes never pollute their own median, while capturing quarterly high-ticket SKUs).
+      - Stability: `buy_count >= 3` and `(p75 - p25) / median < 0.25`.
+      - Cross-vendor best clean median computed across stable vendor baselines per SKU.
+      - Preserves staff `approved_unit_price` / `approved_as_of` / `approved_by` overrides.
+    """
+    today = eastern_today()
+    cutoff_365 = today - timedelta(days=365)
+    cutoff_180 = today - timedelta(days=180)
+    cutoff_7 = today - timedelta(days=7)
+
+    sql = """
+        WITH clean_stats AS (
+            SELECT
+                vendor_id,
+                MAX(vendor_name) AS vendor_name,
+                inventory_id,
+                MAX(inventory_desc) AS inventory_desc,
+                COUNT(*) AS buy_count,
+                PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY effective_unit_price) AS p25_price,
+                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY effective_unit_price) AS clean_median,
+                PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY effective_unit_price) AS p75_price
+            FROM pos_mirror.pos_parts_order_lines
+            WHERE is_internal_qml = FALSE
+              AND effective_unit_price IS NOT NULL
+              AND effective_unit_price > 0
+              AND total > 0
+              AND effective_date >= %s
+              AND effective_date < %s
+            GROUP BY vendor_id, inventory_id
+        ),
+        recent_180 AS (
+            SELECT
+                vendor_id,
+                MAX(vendor_name) AS vendor_name,
+                inventory_id,
+                MAX(inventory_desc) AS inventory_desc,
+                COALESCE(SUM(total), 0) AS spend_180d,
+                MAX(effective_date) AS last_order_date,
+                COALESCE(
+                    MODE() WITHIN GROUP (ORDER BY platform_code) FILTER (WHERE platform_code <> 'STOCK'),
+                    'OTHER'
+                ) AS primary_platform,
+                (ARRAY_AGG(effective_unit_price ORDER BY effective_date DESC, order_detail_id DESC)
+                    FILTER (WHERE effective_unit_price IS NOT NULL))[1] AS last_paid_price,
+                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY effective_unit_price)
+                    FILTER (WHERE effective_unit_price IS NOT NULL) AS fallback_median
+            FROM pos_mirror.pos_parts_order_lines
+            WHERE is_internal_qml = FALSE
+              AND total > 0
+              AND effective_date >= %s
+            GROUP BY vendor_id, inventory_id
+        ),
+        combined AS (
+            SELECT
+                COALESCE(cs.vendor_id, r.vendor_id) AS vendor_id,
+                COALESCE(NULLIF(r.vendor_name, ''), NULLIF(cs.vendor_name, ''), '') AS vendor_name,
+                COALESCE(cs.inventory_id, r.inventory_id) AS inventory_id,
+                COALESCE(NULLIF(r.inventory_desc, ''), NULLIF(cs.inventory_desc, ''), '') AS inventory_desc,
+                COALESCE(r.primary_platform, 'OTHER') AS primary_platform,
+                COALESCE(cs.clean_median, r.fallback_median, 0) AS clean_median,
+                cs.p25_price,
+                cs.p75_price,
+                COALESCE(cs.buy_count, 0) AS buy_count,
+                COALESCE(r.spend_180d, 0) AS spend_180d,
+                r.last_paid_price,
+                r.last_order_date,
+                CASE
+                    WHEN COALESCE(cs.buy_count, 0) >= 3
+                     AND cs.clean_median IS NOT NULL
+                     AND cs.clean_median > 0
+                     AND ((COALESCE(cs.p75_price, cs.clean_median) - COALESCE(cs.p25_price, cs.clean_median)) / cs.clean_median) < 0.25
+                    THEN TRUE
+                    ELSE FALSE
+                END AS is_stable,
+                CASE
+                    WHEN cs.clean_median IS NOT NULL AND cs.clean_median > 0
+                    THEN ((COALESCE(cs.p75_price, cs.clean_median) - COALESCE(cs.p25_price, cs.clean_median)) / cs.clean_median)
+                    ELSE NULL
+                END AS iqr_ratio
+            FROM clean_stats cs
+            FULL OUTER JOIN recent_180 r
+              ON r.vendor_id = cs.vendor_id AND r.inventory_id = cs.inventory_id
+            WHERE COALESCE(cs.clean_median, r.fallback_median, 0) > 0
+        )
+        SELECT
+            vendor_id,
+            vendor_name,
+            inventory_id,
+            inventory_desc,
+            primary_platform,
+            clean_median,
+            p25_price,
+            p75_price,
+            iqr_ratio,
+            is_stable,
+            buy_count,
+            spend_180d,
+            last_paid_price,
+            last_order_date,
+            FIRST_VALUE(clean_median) OVER (
+                PARTITION BY inventory_id
+                ORDER BY CASE WHEN is_stable THEN 0 ELSE 1 END, clean_median ASC, vendor_id ASC
+            ) AS cross_vendor_best_price,
+            FIRST_VALUE(vendor_name) OVER (
+                PARTITION BY inventory_id
+                ORDER BY CASE WHEN is_stable THEN 0 ELSE 1 END, clean_median ASC, vendor_id ASC
+            ) AS cross_vendor_best_vendor
+        FROM combined;
+    """
+    try:
+        with connection.cursor() as cur:
+            cur.execute(sql, [cutoff_365, cutoff_7, cutoff_180])
+            raw_rows = cur.fetchall()
+    except DatabaseError as exc:
+        return {"skipped": True, "reason": str(exc)[:200]}
+
+    existing_map: dict[tuple[int, int], PartsSkuBaseline] = {
+        (b.vendor_id, b.inventory_id): b for b in PartsSkuBaseline.objects.all()
+    }
+
+    to_create: list[PartsSkuBaseline] = []
+    to_update: list[PartsSkuBaseline] = []
+    update_fields = [
+        "vendor_name",
+        "inventory_desc",
+        "primary_platform",
+        "clean_median_price",
+        "p25_price",
+        "p75_price",
+        "iqr_ratio",
+        "is_stable",
+        "buy_count",
+        "spend_180d",
+        "last_paid_price",
+        "last_order_date",
+        "cross_vendor_best_price",
+        "cross_vendor_best_vendor",
+    ]
+
+    for r in raw_rows:
+        vid = int(r[0])
+        vname = (r[1] or KNOWN_VENDOR_NAMES.get(vid, f"Vendor #{vid}"))[:120]
+        inv_id = int(r[2])
+        payload = {
+            "vendor_name": vname,
+            "inventory_desc": (r[3] or "")[:255],
+            "primary_platform": (r[4] or "OTHER")[:16],
+            "clean_median_price": _q2(Decimal(str(r[5]))),
+            "p25_price": _q2(Decimal(str(r[6]))) if r[6] is not None else None,
+            "p75_price": _q2(Decimal(str(r[7]))) if r[7] is not None else None,
+            "iqr_ratio": Decimal(str(r[8])).quantize(FOUR_PLACES) if r[8] is not None else None,
+            "is_stable": bool(r[9]),
+            "buy_count": int(r[10] or 0),
+            "spend_180d": _q2(Decimal(str(r[11] or 0))),
+            "last_paid_price": _q2(Decimal(str(r[12]))) if r[12] is not None else None,
+            "last_order_date": r[13],
+            "cross_vendor_best_price": _q2(Decimal(str(r[14]))) if r[14] is not None else None,
+            "cross_vendor_best_vendor": (r[15] or "")[:120],
+        }
+        existing = existing_map.get((vid, inv_id))
+        if existing is None:
+            to_create.append(PartsSkuBaseline(vendor_id=vid, inventory_id=inv_id, **payload))
+        else:
+            changed = False
+            for fld in update_fields:
+                if getattr(existing, fld) != payload[fld]:
+                    setattr(existing, fld, payload[fld])
+                    changed = True
+            if changed:
+                to_update.append(existing)
+
+    if to_create or to_update:
+        with transaction.atomic():
+            if to_create:
+                PartsSkuBaseline.objects.bulk_create(to_create, ignore_conflicts=True, batch_size=500)
+            if to_update:
+                PartsSkuBaseline.objects.bulk_update(to_update, update_fields, batch_size=500)
+
+    return {
+        "skipped": False,
+        "baselines_total": len(raw_rows),
+        "created_count": len(to_create),
+        "updated_count": len(to_update),
+    }
+
+
+# ============================================================================
+# 2. 1-to-1 Bekman's Credit-Memo Auto-Closer
+# ============================================================================
+
+
+def auto_close_credit_memo_exceptions() -> dict[str, Any]:
+    """
+    Auto-close `CREDIT_REQUESTED` exceptions when a matching negative external
+    `PosPartsOrderLine` (`total < 0`) appears in Bekman's within 60 days.
+    Guardrails:
+      1) Match exact `(vendor_id, UPPER(TRIM(vendor_inv)))` first.
+      2) Fallback `(vendor_id, inventory_id)` requires `ABS(credit.total) >= 80%` of
+         `exc.estimated_variance_usd` (or within 10% of `exc.total`).
+      3) Strict 1-to-1 consumption: each negative `order_detail_id` closes AT MOST ONE
+         (oldest) matching `CREDIT_REQUESTED` exception.
+    """
+    open_credits = list(
+        PartsAuditException.objects.filter(
+            status=PartsAuditException.Status.CREDIT_REQUESTED
+        ).order_by("effective_date", "id")
+    )
+    if not open_credits:
+        return {"skipped": False, "auto_closed_count": 0}
+
+    vendor_ids = sorted({exc.vendor_id for exc in open_credits if exc.vendor_id})
+    dates = [
+        exc.effective_date or (exc.created_at.date() if exc.created_at else eastern_today())
+        for exc in open_credits
+    ]
+    min_date = min(dates)
+    max_date = max(dates) + timedelta(days=60)
+
+    try:
+        credit_lines = list(
+            PosPartsOrderLine.objects.filter(
+                is_internal_qml=False,
+                total__lt=ZERO,
+                vendor_id__in=vendor_ids,
+                effective_date__gte=min_date,
+                effective_date__lte=max_date,
+            )
+            .order_by("effective_date", "order_detail_id")
+            .values(
+                "order_detail_id",
+                "order_id",
+                "vendor_id",
+                "vendor_inv",
+                "inventory_id",
+                "effective_date",
+                "total",
+            )
+        )
+    except DatabaseError as exc:
+        return {"skipped": True, "reason": str(exc)[:200], "auto_closed_count": 0}
+
+    if not credit_lines:
+        return {"skipped": False, "auto_closed_count": 0}
+
+    consumed_credit_ids: set[int] = set()
+    matched_updates: list[tuple[PartsAuditException, dict[str, Any], str]] = []
+
+    def _credit_in_window(exc_date: date, c_date: date | None) -> bool:
+        if c_date is None:
+            return False
+        delta = (c_date - exc_date).days
+        return 0 <= delta <= 60
+
+    for exc in open_credits:
+        exc_date = exc.effective_date or (exc.created_at.date() if exc.created_at else eastern_today())
+        exc_inv_norm = (exc.vendor_inv or "").strip().upper()
+        matched_credit: dict[str, Any] | None = None
+        match_type = ""
+
+        # Pass 1: Exact (vendor_id, UPPER(TRIM(vendor_inv))) match
+        if exc_inv_norm:
+            for cl in credit_lines:
+                if cl["order_detail_id"] in consumed_credit_ids:
+                    continue
+                if cl["vendor_id"] != exc.vendor_id:
+                    continue
+                if not _credit_in_window(exc_date, cl["effective_date"]):
+                    continue
+                if (cl["vendor_inv"] or "").strip().upper() == exc_inv_norm:
+                    matched_credit = cl
+                    match_type = "invoice"
+                    break
+
+        # Pass 2: Fallback (vendor_id, inventory_id) + dollar amount guardrail
+        if matched_credit is None and exc.inventory_id:
+            target_var = exc.estimated_variance_usd if (exc.estimated_variance_usd and exc.estimated_variance_usd > ZERO) else ZERO
+            target_tot = exc.total if (exc.total and exc.total > ZERO) else ZERO
+            for cl in credit_lines:
+                if cl["order_detail_id"] in consumed_credit_ids:
+                    continue
+                if cl["vendor_id"] != exc.vendor_id or cl["inventory_id"] != exc.inventory_id:
+                    continue
+                if not _credit_in_window(exc_date, cl["effective_date"]):
+                    continue
+                abs_credit = abs(Decimal(cl["total"] or ZERO))
+                matches_var = target_var > ZERO and abs_credit >= (target_var * Decimal("0.80"))
+                matches_tot = target_tot > ZERO and abs(abs_credit - target_tot) <= (target_tot * Decimal("0.10"))
+                if matches_var or matches_tot:
+                    matched_credit = cl
+                    match_type = "sku_amount"
+                    break
+
+        if matched_credit is not None:
+            consumed_credit_ids.add(matched_credit["order_detail_id"])
+            matched_updates.append((exc, matched_credit, match_type))
+
+    if not matched_updates:
+        return {"skipped": False, "auto_closed_count": 0}
+
+    now = timezone.now()
+    to_save: list[PartsAuditException] = []
+    audit_logs: list[AuditLog] = []
+    for exc, cl, match_type in matched_updates:
+        abs_amt = abs(Decimal(cl["total"] or ZERO)).quantize(TWO_PLACES)
+        inv_lbl = (cl["vendor_inv"] or "").strip() or f"Order #{cl['order_id']}"
+        exc.status = PartsAuditException.Status.RESOLVED
+        exc.resolved_at = now
+        exc.resolution_note = (
+            f"Auto-closed: matching vendor credit memo detected in Bekman's "
+            f"(Detail #{cl['order_detail_id']}, Inv {inv_lbl}, -${abs_amt})"
+        )
+        to_save.append(exc)
+        audit_logs.append(
+            AuditLog(
+                actor=None,
+                module="parts_audit",
+                record_id=str(exc.pk),
+                action="AUTO_CLOSE_CREDIT_MEMO",
+                diff_json={
+                    "order_detail_id": exc.order_detail_id,
+                    "rule_code": exc.rule_code,
+                    "credit_order_detail_id": cl["order_detail_id"],
+                    "credit_order_id": cl["order_id"],
+                    "credit_vendor_inv": cl["vendor_inv"],
+                    "credit_amount": str(abs_amt),
+                    "match_type": match_type,
+                },
+            )
+        )
+
+    with transaction.atomic():
+        PartsAuditException.objects.bulk_update(
+            to_save, ["status", "resolved_at", "resolution_note", "updated_at"]
+        )
+        AuditLog.objects.bulk_create(audit_logs)
+
+    invalidate_parts_audit_cache()
+    return {"skipped": False, "auto_closed_count": len(to_save)}
+
+
+# ============================================================================
+# 3. Core Audit Rule Evaluator & Reconciliation Orchestrator
+# ============================================================================
+
+
 def _evaluate_line_exceptions(
     line: dict[str, Any],
     *,
@@ -373,8 +761,9 @@ def _evaluate_line_exceptions(
     excluded_stock_vendors: set[int],
     mapping: PartsSkuMapping | None,
     item_quotes: list[PartsVendorQuote],
+    baseline: PartsSkuBaseline | None = None,
 ) -> list[dict[str, Any]]:
-    """Pure Python evaluation of all 6 audit rules for one external order line."""
+    """Pure Python evaluation of all audit rules (including zero-mapping AUTO_PRICE_DRIFT)."""
     findings: list[dict[str, Any]] = []
 
     qty: Decimal = line["quantity"]
@@ -386,9 +775,12 @@ def _evaluate_line_exceptions(
     platform_code: str = line["platform_code"]
     make_year: int | None = line["make_year"]
     inv_desc: str = line["inventory_desc"]
+    is_generic_blocked = bool(mapping is not None and mapping.is_generic_blocked)
     catalog_item: PartsCatalogItem | None = (
-        mapping.catalog_item if (mapping is not None and not mapping.is_generic_blocked) else None
+        mapping.catalog_item if (mapping is not None and not is_generic_blocked) else None
     )
+
+    triggered_price_breach = False
 
     # ------------------------------------------------------------------
     # Rule 1: PRICE_BREACH & Rule 2: WRONG_VENDOR (Mapped catalog items)
@@ -401,7 +793,6 @@ def _evaluate_line_exceptions(
             PartsCatalogItem.SpecRule.CARB_REQUIRED,
         )
 
-        # Rule 1: Determine expected quote for this vendor (fallback to best approved grade)
         if oe_only:
             allowed_grades = (PartsVendorQuote.PartGrade.OE,)
         elif expected_grade in (PartsSkuMapping.ExpectedGrade.OE, PartsSkuMapping.ExpectedGrade.AF):
@@ -429,6 +820,7 @@ def _evaluate_line_exceptions(
                 Decimal("1.00") + (cfg.price_breach_pct / Decimal("100"))
             )
             if eff_unit > breach_limit:
+                triggered_price_breach = True
                 pct_over = ((eff_unit - ref_quote.quoted_price) / ref_quote.quoted_price) * Decimal("100")
                 var_usd = _q2((eff_unit - ref_quote.quoted_price) * qty)
                 sev = (
@@ -450,10 +842,6 @@ def _evaluate_line_exceptions(
                     }
                 )
 
-        # Rule 2: WRONG_VENDOR
-        # Respect spec_rule: OE_REQUIRED/CARB_REQUIRED -> OE quotes only;
-        # expected_grade == OE -> OE quotes only;
-        # AF_APPROVED with AF or UNKNOWN -> compare against BOTH AF and OE (catches 20 inverted cases).
         if oe_only or expected_grade == PartsSkuMapping.ExpectedGrade.OE:
             other_candidates = [
                 q
@@ -491,6 +879,53 @@ def _evaluate_line_exceptions(
                 )
 
     # ------------------------------------------------------------------
+    # Rule 1b: AUTO_PRICE_DRIFT (Zero-mapping baseline drift; skips PRICE_BREACH & generic-blocked)
+    # ------------------------------------------------------------------
+    if (
+        not triggered_price_breach
+        and not is_generic_blocked
+        and eff_unit is not None
+        and baseline is not None
+        and baseline.is_stable
+        and baseline.clean_median_price > ZERO
+    ):
+        ref_base = baseline.effective_baseline_price
+        drift_threshold = ref_base * (Decimal("1.00") + (cfg.auto_drift_pct / Decimal("100")))
+        var_usd = _q2((eff_unit - ref_base) * qty)
+        if eff_unit >= drift_threshold and var_usd >= cfg.auto_drift_min_variance_usd:
+            pct_over = ((eff_unit - ref_base) / ref_base) * Decimal("100")
+            sev = (
+                PartsAuditException.Severity.HIGH
+                if (var_usd >= Decimal("50.00") or pct_over >= Decimal("25.00"))
+                else PartsAuditException.Severity.MEDIUM
+            )
+            cross_note = ""
+            if (
+                baseline.cross_vendor_best_price is not None
+                and baseline.cross_vendor_best_price < ref_base
+                and baseline.cross_vendor_best_vendor
+                and baseline.cross_vendor_best_vendor != line["vendor_name"]
+            ):
+                cross_note = (
+                    f" ({baseline.cross_vendor_best_vendor} avg "
+                    f"${_q2(baseline.cross_vendor_best_price)})"
+                )
+            findings.append(
+                {
+                    "rule_code": PartsAuditException.RuleCode.AUTO_PRICE_DRIFT,
+                    "severity": sev,
+                    "expected_price": _q2(ref_base),
+                    "actual_unit_price": _q2(eff_unit),
+                    "estimated_variance_usd": var_usd,
+                    "details_text": (
+                        f"Billed ${_q2(eff_unit)}/ea vs {line['vendor_name']} clean baseline "
+                        f"${_q2(ref_base)} (+{_q2(pct_over)}%, {baseline.buy_count} prior buys, "
+                        f"qty {qty.normalize()}){cross_note}."
+                    ),
+                }
+            )
+
+    # ------------------------------------------------------------------
     # Rule 3: VIN_FITMENT_MISMATCH (Assigned vehicles only)
     # ------------------------------------------------------------------
     if platform_code != "STOCK":
@@ -511,7 +946,7 @@ def _evaluate_line_exceptions(
                     f"billed to {make_year} {platform_code}."
                 )
         if fitment_reason is None:
-            fitment_reason = _detect_description_fitment_mismatch(
+            fitment_reason = detect_description_fitment_mismatch(
                 inv_desc, platform_code, make_year
             )
         if fitment_reason is not None:
@@ -558,7 +993,7 @@ def _evaluate_line_exceptions(
                 f"${_q2(median_price)} ({prior_cnt} prior lines)"
             )
 
-    if mapping is not None and mapping.is_generic_blocked and total >= Decimal("250.00"):
+    if is_generic_blocked and total >= Decimal("250.00"):
         pollution_reasons.append(
             f"Generic/blocked SKU #{line['inventory_id']} used on high-dollar line (${_q2(total)})"
         )
@@ -689,17 +1124,26 @@ def _evaluate_line_exceptions(
 
 def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, Any]:
     """
-    Bulk 6-rule audit reconciliation against `pos_mirror.pos_parts_order_lines`.
-    Designed for `sync_mirror_downstream`:
-      - Runs in <= 6 SQL queries.
-      - Scans ONLY external (`is_internal_qml = FALSE`), positive-total (`total > 0`) lines.
-      - Idempotent: never overwrites RESOLVED, IGNORED, CREDIT_REQUESTED, or APPROVED_VARIANCE rows.
-      - Invalidates `CACHE_NS_PARTS_AUDIT` only when exceptions are created or modified.
+    Bulk autopilot audit reconciliation against `pos_mirror.pos_parts_order_lines`:
+      1. Refreshes `PartsSkuBaseline` (365-day clean window excl. last 7d).
+      2. Scans ONLY external (`is_internal_qml = FALSE`), positive-total (`total > 0`) lines
+         across all 7 rules (including zero-mapping `AUTO_PRICE_DRIFT`).
+      3. Preserves RESOLVED, IGNORED, CREDIT_REQUESTED, and APPROVED_VARIANCE statuses.
+      4. Auto-closes `CREDIT_REQUESTED` exceptions matched 1-to-1 by negative credit memos.
     """
     cfg = PartsAuditSettings.get_solo()
     excluded_stock_vendors = cfg.get_excluded_stock_vendor_id_set()
 
-    # Query 2: SKU mappings + catalog items
+    # Step 1: Refresh auto-learned SKU baselines (<= 2 SQL queries)
+    base_res = refresh_parts_sku_baselines()
+    if base_res.get("skipped"):
+        return {"skipped": True, "reason": base_res.get("reason", "pos_parts_order_lines unavailable")}
+
+    baselines_by_key: dict[tuple[int, int], PartsSkuBaseline] = {
+        (b.vendor_id, b.inventory_id): b
+        for b in PartsSkuBaseline.objects.filter(is_stable=True)
+    }
+
     mappings = list(PartsSkuMapping.objects.select_related("catalog_item").all())
     mapping_by_inv: dict[int, PartsSkuMapping] = {m.inventory_id: m for m in mappings}
 
@@ -712,7 +1156,6 @@ def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, An
         ]
     )
 
-    # Query 3: Current vendor quotes
     quotes_by_item: dict[int, list[PartsVendorQuote]] = {}
     for q in PartsVendorQuote.objects.filter(is_current=True):
         quotes_by_item.setdefault(q.catalog_item_id, []).append(q)
@@ -721,8 +1164,6 @@ def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, An
     cutoff_date = today - timedelta(days=max(1, int(lookback_days)))
     cutoff_365 = today - timedelta(days=365)
 
-    # Query 4: Single Postgres CTE joining target external lines + medallion resolution +
-    #          trailing 12m SKU medians + duplicate invoice counts + prior VIN repeat dates.
     sql = """
         WITH med_by_vin AS (
             SELECT DISTINCT ON (UPPER(TRIM(vin)))
@@ -841,14 +1282,6 @@ def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, An
     except DatabaseError as exc:
         return {"skipped": True, "reason": str(exc)[:200]}
 
-    if not raw_rows:
-        return {
-            "skipped": False,
-            "lines_scanned": 0,
-            "created_count": 0,
-            "updated_count": 0,
-        }
-
     desired_by_key: dict[tuple[int, str], dict[str, Any]] = {}
     scanned_detail_ids: list[int] = []
 
@@ -888,12 +1321,14 @@ def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, An
             if (mapping is not None and mapping.catalog_item_id)
             else []
         )
+        baseline = baselines_by_key.get((line["vendor_id"], line["inventory_id"]))
         line_findings = _evaluate_line_exceptions(
             line,
             cfg=cfg,
             excluded_stock_vendors=excluded_stock_vendors,
             mapping=mapping,
             item_quotes=item_quotes,
+            baseline=baseline,
         )
         for finding in line_findings:
             key = (line["order_detail_id"], finding["rule_code"])
@@ -920,75 +1355,379 @@ def reconcile_parts_audit_exceptions(*, lookback_days: int = 45) -> dict[str, An
                 "details_text": finding["details_text"],
             }
 
-    if not desired_by_key:
-        return {
-            "skipped": False,
-            "lines_scanned": len(raw_rows),
-            "created_count": 0,
-            "updated_count": 0,
-        }
-
-    # Query 5: Existing exceptions for the scanned lines
-    existing_map: dict[tuple[int, str], PartsAuditException] = {
-        (exc.order_detail_id, exc.rule_code): exc
-        for exc in PartsAuditException.objects.filter(order_detail_id__in=scanned_detail_ids)
-    }
-
     to_create: list[PartsAuditException] = []
     to_update: list[PartsAuditException] = []
 
-    update_fields = [
-        "order_id",
-        "effective_date",
-        "medallion_no",
-        "vin",
-        "inventory_id",
-        "inventory_desc",
-        "vendor_inv",
-        "quantity",
-        "total",
-        "severity",
-        "vendor_id",
-        "vendor_name",
-        "platform_code",
-        "is_driver_charged",
-        "estimated_variance_usd",
-        "expected_price",
-        "actual_unit_price",
-        "details_text",
-    ]
+    if desired_by_key:
+        existing_map: dict[tuple[int, str], PartsAuditException] = {
+            (exc.order_detail_id, exc.rule_code): exc
+            for exc in PartsAuditException.objects.filter(order_detail_id__in=scanned_detail_ids)
+        }
+        update_fields = [
+            "order_id",
+            "effective_date",
+            "medallion_no",
+            "vin",
+            "inventory_id",
+            "inventory_desc",
+            "vendor_inv",
+            "quantity",
+            "total",
+            "severity",
+            "vendor_id",
+            "vendor_name",
+            "platform_code",
+            "is_driver_charged",
+            "estimated_variance_usd",
+            "expected_price",
+            "actual_unit_price",
+            "details_text",
+        ]
+        for key, payload in desired_by_key.items():
+            existing = existing_map.get(key)
+            if existing is None:
+                to_create.append(PartsAuditException(**payload))
+                continue
+            if existing.status in LOCKED_EXCEPTION_STATUSES:
+                continue
+            changed = False
+            for fld in update_fields:
+                if getattr(existing, fld) != payload[fld]:
+                    setattr(existing, fld, payload[fld])
+                    changed = True
+            if changed:
+                to_update.append(existing)
 
-    for key, payload in desired_by_key.items():
-        existing = existing_map.get(key)
-        if existing is None:
-            to_create.append(PartsAuditException(**payload))
-            continue
-        # Never overwrite triaged / closed statuses
-        if existing.status in LOCKED_EXCEPTION_STATUSES:
-            continue
-        changed = False
-        for fld in update_fields:
-            if getattr(existing, fld) != payload[fld]:
-                setattr(existing, fld, payload[fld])
-                changed = True
-        if changed:
-            to_update.append(existing)
+        if to_create or to_update:
+            with transaction.atomic():
+                if to_create:
+                    PartsAuditException.objects.bulk_create(to_create, ignore_conflicts=True)
+                if to_update:
+                    PartsAuditException.objects.bulk_update(to_update, update_fields)
+            invalidate_parts_audit_cache()
 
-    # Query 6: Bulk write inside atomic block
-    if to_create or to_update:
-        with transaction.atomic():
-            if to_create:
-                PartsAuditException.objects.bulk_create(to_create, ignore_conflicts=True)
-            if to_update:
-                PartsAuditException.objects.bulk_update(to_update, update_fields)
-        invalidate_parts_audit_cache()
+    # Step 4: Auto-close CREDIT_REQUESTED exceptions matched by negative credit memos
+    cm_res = auto_close_credit_memo_exceptions()
 
     return {
         "skipped": False,
         "lines_scanned": len(raw_rows),
         "created_count": len(to_create),
         "updated_count": len(to_update),
+        "baselines_refreshed": base_res.get("baselines_total", 0),
+        "credit_memos_closed": cm_res.get("auto_closed_count", 0),
     }
+
+
+# ============================================================================
+# 4. Automated Parts & Price -> Bekman's SKU Auto-Suggester
+# ============================================================================
+
+
+def _extract_directions(text: str) -> tuple[set[str], set[str], set[str]]:
+    raw_tokens = re.findall(r"[A-Z0-9]+", (text or "").upper())
+    sides: set[str] = set()
+    ends: set[str] = set()
+    verts: set[str] = set()
+    for t in raw_tokens:
+        if t in _SIDE_LEFT:
+            sides.add("LH")
+        elif t in _SIDE_RIGHT:
+            sides.add("RH")
+        if t in _END_FRONT:
+            ends.add("FRT")
+        elif t in _END_REAR:
+            ends.add("RR")
+        if t in _VERT_UPPER:
+            verts.add("UPR")
+        elif t in _VERT_LOWER:
+            verts.add("LWR")
+    return sides, ends, verts
+
+
+def _has_directional_conflict(sku_text: str, cat_text: str) -> bool:
+    """Hard veto if Bekman's SKU and candidate Catalog Item specify opposing positions."""
+    s1, e1, v1 = _extract_directions(sku_text)
+    s2, e2, v2 = _extract_directions(cat_text)
+    if s1 and s2 and s1.isdisjoint(s2):
+        return True
+    if e1 and e2 and e1.isdisjoint(e2):
+        return True
+    if v1 and v2 and v1.isdisjoint(v2):
+        return True
+    return False
+
+
+def _normalize_match_tokens(text: str) -> set[str]:
+    cleaned = re.sub(r"\(#\d+\)", " ", (text or "").upper())
+    raw_tokens = re.findall(r"[A-Z0-9]+", cleaned)
+    result: set[str] = set()
+    for t in raw_tokens:
+        if len(t) <= 1 and t not in ("L", "R", "F"):
+            continue
+        if _YEAR_TOKEN_RE.match(t):
+            continue
+        if _PART_NO_TOKEN_RE.match(t):
+            continue
+        if t in _SUGGEST_STOPWORDS:
+            continue
+        canon = _TOKEN_SYNONYMS.get(t, t)
+        if canon in _SUGGEST_STOPWORDS:
+            continue
+        result.add(canon)
+    return result
+
+
+def score_sku_to_catalog_match(
+    *,
+    sku_desc: str,
+    sku_platform: str,
+    sku_median_price: Decimal | None,
+    cat_item: PartsCatalogItem,
+    cat_quotes: list[PartsVendorQuote],
+) -> tuple[Decimal, str, str]:
+    """
+    Deterministic confidence scorer (0.000..1.000) returning `(score, suggested_grade, reason)`.
+    Enforces hard directional veto (LH/RH, FRT/RR, UPR/LWR) and platform alignment.
+    """
+    if _has_directional_conflict(sku_desc, cat_item.canonical_name):
+        return Decimal("0.000"), PartsSkuMapping.ExpectedGrade.UNKNOWN, "directional_conflict"
+
+    # Platform alignment
+    cat_plat = cat_item.platform_code
+    plat_bonus = Decimal("0.000")
+    if cat_plat == PartsCatalogItem.PlatformCode.UNIVERSAL:
+        plat_bonus = Decimal("0.080")
+    elif sku_platform == cat_plat:
+        plat_bonus = Decimal("0.150")
+    else:
+        # Allow description-explicit platform match if SKU billed primarily to STOCK/OTHER
+        desc_upper = (sku_desc or "").upper()
+        explicit_hit = False
+        for pcode, pat in _MODEL_TOKEN_PATTERNS:
+            if pcode == cat_plat and pat.search(desc_upper):
+                explicit_hit = True
+                break
+        if explicit_hit and sku_platform in ("STOCK", "OTHER"):
+            plat_bonus = Decimal("0.120")
+        else:
+            return Decimal("0.000"), PartsSkuMapping.ExpectedGrade.UNKNOWN, "platform_mismatch"
+
+    sku_tokens = _normalize_match_tokens(sku_desc)
+    cat_tokens = _normalize_match_tokens(cat_item.canonical_name)
+    if not sku_tokens or not cat_tokens:
+        return Decimal("0.000"), PartsSkuMapping.ExpectedGrade.UNKNOWN, "no_tokens"
+
+    overlap = sku_tokens & cat_tokens
+    if not overlap:
+        return Decimal("0.000"), PartsSkuMapping.ExpectedGrade.UNKNOWN, "no_overlap"
+
+    recall_cat = Decimal(len(overlap)) / Decimal(len(cat_tokens))
+    precision_sku = Decimal(len(overlap)) / Decimal(len(sku_tokens))
+    dice = (Decimal("2") * Decimal(len(overlap))) / Decimal(len(sku_tokens) + len(cat_tokens))
+    token_score = (Decimal("0.45") * dice) + (Decimal("0.25") * recall_cat) + (Decimal("0.10") * precision_sku)
+
+    # Price proximity & grade inference
+    price_adj = Decimal("0.000")
+    suggested_grade = PartsSkuMapping.ExpectedGrade.UNKNOWN
+    price_note = "no quote range"
+    if sku_median_price is not None and sku_median_price > ZERO and cat_quotes:
+        prices = [q.quoted_price for q in cat_quotes if q.quoted_price > ZERO]
+        if prices:
+            min_p = min(prices)
+            max_p = max(prices)
+            if (min_p * Decimal("0.50")) <= sku_median_price <= (max_p * Decimal("2.00")):
+                price_adj = Decimal("0.150")
+                price_note = f"price ${sku_median_price} in ${min_p}–${max_p}"
+            else:
+                price_adj = Decimal("-0.300")
+                price_note = f"price ${sku_median_price} outside ${min_p}–${max_p}"
+
+            oe_prices = [q.quoted_price for q in cat_quotes if q.part_grade == PartsVendorQuote.PartGrade.OE]
+            af_prices = [q.quoted_price for q in cat_quotes if q.part_grade == PartsVendorQuote.PartGrade.AF]
+            if oe_prices and af_prices:
+                oe_avg = sum(oe_prices, ZERO) / Decimal(len(oe_prices))
+                af_avg = sum(af_prices, ZERO) / Decimal(len(af_prices))
+                if abs(sku_median_price - oe_avg) < abs(sku_median_price - af_avg):
+                    suggested_grade = PartsSkuMapping.ExpectedGrade.OE
+                else:
+                    suggested_grade = PartsSkuMapping.ExpectedGrade.AF
+            elif oe_prices:
+                suggested_grade = PartsSkuMapping.ExpectedGrade.OE
+            elif af_prices:
+                suggested_grade = PartsSkuMapping.ExpectedGrade.AF
+
+    total = max(Decimal("0.000"), min(Decimal("1.000"), token_score + plat_bonus + price_adj)).quantize(
+        Decimal("0.001")
+    )
+    reason = f"Tokens: {', '.join(sorted(overlap))} · {cat_plat} · {price_note}"
+    return total, suggested_grade, reason[:255]
+
+
+def refresh_parts_sku_suggestions(
+    *,
+    min_spend_12m: Decimal = Decimal("500.00"),
+    min_confidence: Decimal = Decimal("0.600"),
+) -> dict[str, Any]:
+    """
+    Refresh `PartsSkuSuggestion` in bulk for unmapped external SKUs with trailing 12m
+    spend >= $500. Preserves `DISMISSED` and `APPROVED` rows; deletes stale `PENDING`
+    suggestions once a SKU has been mapped.
+    """
+    catalog_items = list(PartsCatalogItem.objects.filter(is_active=True))
+    if not catalog_items:
+        return {"skipped": False, "suggestions_pending": 0, "created_count": 0, "updated_count": 0}
+
+    quotes_by_item: dict[int, list[PartsVendorQuote]] = {}
+    for q in PartsVendorQuote.objects.filter(is_current=True):
+        quotes_by_item.setdefault(q.catalog_item_id, []).append(q)
+
+    cutoff_365 = eastern_today() - timedelta(days=365)
+    sql = """
+        SELECT
+            p.inventory_id,
+            MAX(p.inventory_desc) AS inventory_desc,
+            SUM(p.total) AS spend_12m,
+            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY p.effective_unit_price)
+                FILTER (WHERE p.effective_unit_price IS NOT NULL) AS median_unit_price,
+            COALESCE(
+                MODE() WITHIN GROUP (ORDER BY p.platform_code) FILTER (WHERE p.platform_code <> 'STOCK'),
+                'OTHER'
+            ) AS primary_platform
+        FROM pos_mirror.pos_parts_order_lines p
+        LEFT JOIN parts_audit_partsskumapping m ON m.inventory_id = p.inventory_id
+        WHERE p.is_internal_qml = FALSE
+          AND p.total > 0
+          AND p.effective_date >= %s
+          AND m.id IS NULL
+        GROUP BY p.inventory_id
+        HAVING SUM(p.total) >= %s
+        ORDER BY SUM(p.total) DESC;
+    """
+    try:
+        with connection.cursor() as cur:
+            cur.execute(sql, [cutoff_365, min_spend_12m])
+            unmapped_rows = cur.fetchall()
+    except DatabaseError as exc:
+        return {"skipped": True, "reason": str(exc)[:200]}
+
+    existing_by_inv: dict[int, PartsSkuSuggestion] = {
+        s.inventory_id: s for s in PartsSkuSuggestion.objects.all()
+    }
+    mapped_inv_ids = set(PartsSkuMapping.objects.values_list("inventory_id", flat=True))
+
+    stale_pending_ids = [
+        s.pk
+        for s in existing_by_inv.values()
+        if s.status == PartsSkuSuggestion.Status.PENDING and s.inventory_id in mapped_inv_ids
+    ]
+
+    to_create: list[PartsSkuSuggestion] = []
+    to_update: list[PartsSkuSuggestion] = []
+    update_fields = [
+        "inventory_desc",
+        "spend_12m",
+        "median_unit_price",
+        "primary_platform",
+        "suggested_catalog_item",
+        "suggested_grade",
+        "confidence_score",
+        "match_reason",
+    ]
+
+    for row in unmapped_rows:
+        inv_id = int(row[0])
+        desc = (row[1] or "").strip()
+        spend = _q2(Decimal(str(row[2] or 0)))
+        med_price = _q2(Decimal(str(row[3]))) if row[3] is not None else None
+        plat = (row[4] or "OTHER").strip()
+
+        if not desc or _NON_PART_ACTUALS_RE.search(desc):
+            continue
+
+        existing = existing_by_inv.get(inv_id)
+        if existing is not None and existing.status in (
+            PartsSkuSuggestion.Status.DISMISSED,
+            PartsSkuSuggestion.Status.APPROVED,
+        ):
+            continue
+
+        best_score = Decimal("0.000")
+        best_item: PartsCatalogItem | None = None
+        best_grade = PartsSkuMapping.ExpectedGrade.UNKNOWN
+        best_reason = ""
+
+        for cat in catalog_items:
+            score, grade, reason = score_sku_to_catalog_match(
+                sku_desc=desc,
+                sku_platform=plat,
+                sku_median_price=med_price,
+                cat_item=cat,
+                cat_quotes=quotes_by_item.get(cat.pk, []),
+            )
+            if score > best_score:
+                best_score = score
+                best_item = cat
+                best_grade = grade
+                best_reason = reason
+
+        if best_item is None or best_score < min_confidence:
+            continue
+
+        if existing is None:
+            to_create.append(
+                PartsSkuSuggestion(
+                    inventory_id=inv_id,
+                    inventory_desc=desc[:255],
+                    spend_12m=spend,
+                    median_unit_price=med_price,
+                    primary_platform=plat[:16],
+                    suggested_catalog_item=best_item,
+                    suggested_grade=best_grade,
+                    confidence_score=best_score,
+                    match_reason=best_reason,
+                    status=PartsSkuSuggestion.Status.PENDING,
+                )
+            )
+        else:
+            changed = (
+                existing.suggested_catalog_item_id != best_item.pk
+                or existing.confidence_score != best_score
+                or existing.spend_12m != spend
+                or existing.median_unit_price != med_price
+            )
+            if changed:
+                existing.inventory_desc = desc[:255]
+                existing.spend_12m = spend
+                existing.median_unit_price = med_price
+                existing.primary_platform = plat[:16]
+                existing.suggested_catalog_item = best_item
+                existing.suggested_grade = best_grade
+                existing.confidence_score = best_score
+                existing.match_reason = best_reason
+                to_update.append(existing)
+
+    if stale_pending_ids or to_create or to_update:
+        with transaction.atomic():
+            if stale_pending_ids:
+                PartsSkuSuggestion.objects.filter(pk__in=stale_pending_ids).delete()
+            if to_create:
+                PartsSkuSuggestion.objects.bulk_create(to_create, ignore_conflicts=True)
+            if to_update:
+                PartsSkuSuggestion.objects.bulk_update(to_update, update_fields)
+        invalidate_parts_audit_cache()
+
+    return {
+        "skipped": False,
+        "created_count": len(to_create),
+        "updated_count": len(to_update),
+        "cleaned_count": len(stale_pending_ids),
+    }
+
+
+# ============================================================================
+# 5. Cached UI Query Builders (<= 9 Total Queries Cold-Cache Per Tab)
+# ============================================================================
 
 
 def get_parts_audit_subnav_counts() -> dict[str, int]:
@@ -1012,7 +1751,8 @@ def get_parts_audit_subnav_counts() -> dict[str, int]:
                               AND p.total > 0
                               AND p.effective_date >= %s
                               AND m.id IS NULL
-                        ) AS unmapped_cnt
+                        ) AS unmapped_cnt,
+                        (SELECT COUNT(*) FROM parts_audit_partsskusuggestion WHERE status = 'PENDING' AND confidence_score >= 0.85) AS high_conf_sugg
                     """,
                     [cutoff_365],
                 )
@@ -1022,9 +1762,9 @@ def get_parts_audit_subnav_counts() -> dict[str, int]:
                     "shop_open_exceptions": int(row[1] or 0),
                     "catalog_count": int(row[2] or 0),
                     "unmapped_skus": int(row[3] or 0),
+                    "high_conf_suggestions": int(row[4] or 0),
                 }
         except DatabaseError:
-            # Mirror table may not exist yet before Office sync runs
             open_exc = PartsAuditException.objects.filter(
                 status=PartsAuditException.Status.OPEN
             ).count()
@@ -1038,93 +1778,14 @@ def get_parts_audit_subnav_counts() -> dict[str, int]:
                 "shop_open_exceptions": shop_open,
                 "catalog_count": cat_cnt,
                 "unmapped_skus": 0,
+                "high_conf_suggestions": 0,
             }
 
     return cached_call(CACHE_NS_PARTS_AUDIT, "subnav_counts", _build, timeout=300)
 
 
-def get_parts_audit_kpis(cost_bearer: str = "shop") -> dict[str, Any]:
-    """1-query cached KPI strip for Tab 1 (Exceptions)."""
-    norm_bearer = cost_bearer if cost_bearer in ("shop", "all", "driver") else "shop"
-
-    def _build() -> dict[str, Any]:
-        cutoff_30 = eastern_today() - timedelta(days=30)
-        exc_where = "status = 'OPEN'"
-        if norm_bearer == "shop":
-            exc_where += " AND is_driver_charged = FALSE"
-        elif norm_bearer == "driver":
-            exc_where += " AND is_driver_charged = TRUE"
-
-        try:
-            with connection.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT
-                        (SELECT COUNT(*) FROM parts_audit_partsauditexception WHERE {exc_where}) AS open_cnt,
-                        (SELECT COALESCE(SUM(estimated_variance_usd), 0) FROM parts_audit_partsauditexception WHERE {exc_where}) AS variance_sum,
-                        (SELECT COUNT(*) FROM parts_audit_partsauditexception WHERE {exc_where} AND rule_code = 'VIN_FITMENT_MISMATCH') AS fitment_cnt,
-                        (
-                            SELECT COALESCE(SUM(total), 0)
-                            FROM pos_mirror.pos_parts_order_lines
-                            WHERE is_internal_qml = FALSE
-                              AND is_driver_charged = FALSE
-                              AND total > 0
-                              AND effective_date >= %s
-                        ) AS shop_spend_30d,
-                        (
-                            SELECT COALESCE(SUM(p.total), 0)
-                            FROM pos_mirror.pos_parts_order_lines p
-                            WHERE p.is_internal_qml = FALSE
-                              AND p.total > 0
-                              AND p.effective_date >= %s
-                        ) AS ext_spend_30d,
-                        (
-                            SELECT COALESCE(SUM(p.total), 0)
-                            FROM pos_mirror.pos_parts_order_lines p
-                            JOIN parts_audit_partsskumapping m ON m.inventory_id = p.inventory_id
-                            WHERE p.is_internal_qml = FALSE
-                              AND p.total > 0
-                              AND p.effective_date >= %s
-                              AND m.catalog_item_id IS NOT NULL
-                              AND m.is_generic_blocked = FALSE
-                        ) AS mapped_spend_30d
-                    """,
-                    [cutoff_30, cutoff_30, cutoff_30],
-                )
-                row = cur.fetchone()
-            ext_30 = Decimal(str(row[4] or 0))
-            mapped_30 = Decimal(str(row[5] or 0))
-            mapped_pct = (
-                ((mapped_30 / ext_30) * Decimal("100")).quantize(Decimal("0.1"))
-                if ext_30 > ZERO
-                else Decimal("0.0")
-            )
-            return {
-                "open_exceptions": int(row[0] or 0),
-                "est_variance_usd": _q2(Decimal(str(row[1] or 0))),
-                "fitment_mismatches": int(row[2] or 0),
-                "shop_spend_30d": _q2(Decimal(str(row[3] or 0))),
-                "mapped_spend_pct": mapped_pct,
-                "mirror_available": True,
-            }
-        except DatabaseError:
-            return {
-                "open_exceptions": 0,
-                "est_variance_usd": ZERO,
-                "fitment_mismatches": 0,
-                "shop_spend_30d": ZERO,
-                "mapped_spend_pct": Decimal("0.0"),
-                "mirror_available": False,
-            }
-
-    return cached_call(CACHE_NS_PARTS_AUDIT, f"kpis:{norm_bearer}", _build, timeout=300)
-
-
 def get_parts_audit_tab1_bundle(cost_bearer: str = "shop") -> dict[str, Any]:
-    """
-    1-query cached bundle returning BOTH subnav counts AND Tab 1 KPI strip so Tab 1
-    stays strictly <= 3 business SQL queries even on a completely cold cache.
-    """
+    """1-query cached bundle returning subnav counts AND Tab 1 KPI strip."""
     norm_bearer = cost_bearer if cost_bearer in ("shop", "all", "driver") else "shop"
 
     def _build() -> dict[str, Any]:
@@ -1181,7 +1842,8 @@ def get_parts_audit_tab1_bundle(cost_bearer: str = "shop") -> dict[str, Any]:
                               AND p.effective_date >= %s
                               AND m.catalog_item_id IS NOT NULL
                               AND m.is_generic_blocked = FALSE
-                        ) AS mapped_spend_30d
+                        ) AS mapped_spend_30d,
+                        (SELECT COUNT(*) FROM parts_audit_partsskusuggestion WHERE status = 'PENDING' AND confidence_score >= 0.85) AS high_conf_sugg
                     """,
                     [cutoff_365, cutoff_30, cutoff_30, cutoff_30],
                 )
@@ -1199,6 +1861,7 @@ def get_parts_audit_tab1_bundle(cost_bearer: str = "shop") -> dict[str, Any]:
                     "shop_open_exceptions": int(row[1] or 0),
                     "catalog_count": int(row[2] or 0),
                     "unmapped_skus": int(row[3] or 0),
+                    "high_conf_suggestions": int(row[10] or 0),
                 },
                 "kpis": {
                     "open_exceptions": int(row[4] or 0),
@@ -1223,6 +1886,596 @@ def get_parts_audit_tab1_bundle(cost_bearer: str = "shop") -> dict[str, Any]:
             }
 
     return cached_call(CACHE_NS_PARTS_AUDIT, f"tab1_bundle:{norm_bearer}", _build, timeout=300)
+
+
+def query_grouped_exceptions(
+    *,
+    cost_bearer: str = "shop",
+    status_filter: str = "OPEN",
+    rule_filter: str = "",
+    q: str = "",
+    page: int = 1,
+    per_page: int = 50,
+) -> dict[str, Any]:
+    """
+    2-query Grouped Action Center builder:
+      Query 1: Paginated Postgres GROUP BY (vendor_id, rule_code, inventory_id) ordered by
+               highest total variance descending with COUNT(*) OVER().
+      Query 2: Fetch child PartsAuditException lines for ONLY the <= 50 displayed cards.
+    """
+    safe_page = max(1, int(page or 1))
+    safe_per_page = max(1, int(per_page or 50))
+    offset = (safe_page - 1) * safe_per_page
+
+    where_clauses = ["1=1"]
+    params: list[Any] = []
+
+    if cost_bearer == "shop":
+        where_clauses.append("is_driver_charged = FALSE")
+    elif cost_bearer == "driver":
+        where_clauses.append("is_driver_charged = TRUE")
+
+    if status_filter and status_filter != "ALL":
+        where_clauses.append("status = %s")
+        params.append(status_filter)
+
+    if rule_filter:
+        where_clauses.append("rule_code = %s")
+        params.append(rule_filter)
+
+    clean_q = (q or "").strip()
+    if clean_q:
+        like_pat = f"%{clean_q.replace('%', '\\%').replace('_', '\\_')}%"
+        if clean_q.isdigit():
+            where_clauses.append(
+                "(order_id = %s OR order_detail_id = %s OR inventory_id = %s OR "
+                "medallion_no ILIKE %s ESCAPE '\\' OR vendor_name ILIKE %s ESCAPE '\\' OR "
+                "vendor_inv ILIKE %s ESCAPE '\\' OR inventory_desc ILIKE %s ESCAPE '\\' OR "
+                "details_text ILIKE %s ESCAPE '\\')"
+            )
+            num = int(clean_q)
+            params.extend([num, num, num, like_pat, like_pat, like_pat, like_pat, like_pat])
+        else:
+            where_clauses.append(
+                "(medallion_no ILIKE %s ESCAPE '\\' OR vin ILIKE %s ESCAPE '\\' OR "
+                "vendor_name ILIKE %s ESCAPE '\\' OR vendor_inv ILIKE %s ESCAPE '\\' OR "
+                "inventory_desc ILIKE %s ESCAPE '\\' OR details_text ILIKE %s ESCAPE '\\')"
+            )
+            params.extend([like_pat, like_pat, like_pat, like_pat, like_pat, like_pat])
+
+    where_sql = " AND ".join(where_clauses)
+    group_sql = f"""
+        WITH grouped AS (
+            SELECT
+                vendor_id,
+                MAX(vendor_name) AS vendor_name,
+                rule_code,
+                inventory_id,
+                MAX(inventory_desc) AS inventory_desc,
+                COUNT(*) AS line_count,
+                COALESCE(SUM(COALESCE(estimated_variance_usd, total)), 0) AS total_variance_usd,
+                COALESCE(SUM(total), 0) AS total_spend_usd,
+                MAX(actual_unit_price) AS max_actual_unit_price,
+                MIN(expected_price) AS expected_price,
+                MAX(effective_date) AS latest_date,
+                MIN(effective_date) AS earliest_date,
+                BOOL_OR(severity = 'HIGH') AS has_high,
+                BOOL_OR(is_driver_charged = TRUE) AS has_driver,
+                BOOL_OR(is_driver_charged = FALSE) AS has_shop,
+                STRING_AGG(DISTINCT platform_code, ', ' ORDER BY platform_code) AS platforms_str
+            FROM parts_audit_partsauditexception
+            WHERE {where_sql}
+            GROUP BY vendor_id, rule_code, inventory_id
+        )
+        SELECT
+            vendor_id,
+            vendor_name,
+            rule_code,
+            inventory_id,
+            inventory_desc,
+            line_count,
+            total_variance_usd,
+            total_spend_usd,
+            max_actual_unit_price,
+            expected_price,
+            latest_date,
+            earliest_date,
+            has_high,
+            has_driver,
+            has_shop,
+            platforms_str,
+            COUNT(*) OVER() AS total_groups
+        FROM grouped
+        ORDER BY total_variance_usd DESC, line_count DESC, latest_date DESC NULLS LAST
+        LIMIT %s OFFSET %s;
+    """
+    with connection.cursor() as cur:
+        cur.execute(group_sql, params + [safe_per_page, offset])
+        group_rows = cur.fetchall()
+
+    if not group_rows:
+        return {
+            "groups": [],
+            "total_count": 0,
+            "page": safe_page,
+            "per_page": safe_per_page,
+            "total_pages": 1,
+        }
+
+    total_count = int(group_rows[0][16])
+    total_pages = max(1, (total_count + safe_per_page - 1) // safe_per_page)
+    rule_labels = dict(PartsAuditException.RuleCode.choices)
+
+    # Query 2: Fetch child exceptions for only the displayed group keys
+    key_q = Q()
+    for gr in group_rows:
+        key_q |= Q(vendor_id=int(gr[0]), rule_code=str(gr[2]), inventory_id=int(gr[3]))
+
+    child_qs = PartsAuditException.objects.filter(key_q)
+    if cost_bearer == "shop":
+        child_qs = child_qs.filter(is_driver_charged=False)
+    elif cost_bearer == "driver":
+        child_qs = child_qs.filter(is_driver_charged=True)
+    if status_filter and status_filter != "ALL":
+        child_qs = child_qs.filter(status=status_filter)
+
+    children_by_key: dict[tuple[int, str, int], list[PartsAuditException]] = {}
+    for exc in child_qs.order_by("-effective_date", "-id"):
+        children_by_key.setdefault((exc.vendor_id, exc.rule_code, exc.inventory_id), []).append(exc)
+
+    groups: list[dict[str, Any]] = []
+    for gr in group_rows:
+        vid = int(gr[0])
+        vname = gr[1] or KNOWN_VENDOR_NAMES.get(vid, f"Vendor #{vid}")
+        rcode = str(gr[2])
+        inv_id = int(gr[3])
+        desc = gr[4] or f"SKU #{inv_id}"
+        line_cnt = int(gr[5] or 0)
+        tot_var = _q2(Decimal(str(gr[6] or 0)))
+        tot_spend = _q2(Decimal(str(gr[7] or 0)))
+        max_actual = _q2(Decimal(str(gr[8]))) if gr[8] is not None else None
+        exp_price = _q2(Decimal(str(gr[9]))) if gr[9] is not None else None
+        has_high = bool(gr[12])
+        has_driver = bool(gr[13])
+        has_shop = bool(gr[14])
+
+        if has_shop and has_driver:
+            bearer_label = "Mixed"
+        elif has_driver:
+            bearer_label = "Driver-Charged"
+        else:
+            bearer_label = "Shop-Absorbed"
+
+        order_word = "order" if line_cnt == 1 else "orders"
+        if rcode == PartsAuditException.RuleCode.PRICE_BREACH:
+            headline_tail = f"+${tot_var:,.2f} over quote"
+        elif rcode == PartsAuditException.RuleCode.AUTO_PRICE_DRIFT:
+            headline_tail = f"+${tot_var:,.2f} above clean baseline"
+        elif rcode == PartsAuditException.RuleCode.WRONG_VENDOR:
+            headline_tail = f"${tot_var:,.2f} cheaper at another vendor"
+        elif rcode == PartsAuditException.RuleCode.VIN_FITMENT_MISMATCH:
+            headline_tail = f"${tot_spend:,.2f} vehicle fitment mismatch"
+        elif rcode == PartsAuditException.RuleCode.STOCK_DUMP:
+            headline_tail = f"${tot_spend:,.2f} billed to STOCK"
+        elif rcode == PartsAuditException.RuleCode.DUPLICATE_INVOICE:
+            headline_tail = f"${tot_var:,.2f} duplicate vendor invoice"
+        elif rcode == PartsAuditException.RuleCode.WARRANTY_REPEAT:
+            headline_tail = f"${tot_var:,.2f} repeat/warranty reorder"
+        else:
+            headline_tail = f"${tot_spend:,.2f} SKU/typo anomaly"
+
+        groups.append(
+            {
+                "group_key": f"{vid}:{rcode}:{inv_id}",
+                "vendor_id": vid,
+                "vendor_name": vname,
+                "rule_code": rcode,
+                "rule_label": rule_labels.get(rcode, rcode),
+                "inventory_id": inv_id,
+                "inventory_desc": desc,
+                "line_count": line_cnt,
+                "total_variance_usd": tot_var,
+                "total_spend_usd": tot_spend,
+                "max_actual_unit_price": max_actual,
+                "expected_price": exp_price,
+                "latest_date": gr[10],
+                "earliest_date": gr[11],
+                "severity": "HIGH" if has_high else "MEDIUM",
+                "bearer_label": bearer_label,
+                "platforms_str": gr[15] or "",
+                "headline": f"{vname} · {desc} · {line_cnt} {order_word} · {headline_tail}",
+                "can_accept_new_price": rcode in (
+                    PartsAuditException.RuleCode.AUTO_PRICE_DRIFT,
+                    PartsAuditException.RuleCode.PRICE_BREACH,
+                ),
+                "can_block_generic": rcode in (
+                    PartsAuditException.RuleCode.VIN_FITMENT_MISMATCH,
+                    PartsAuditException.RuleCode.SKU_POLLUTION_TYPO,
+                ),
+                "lines": children_by_key.get((vid, rcode, inv_id), []),
+            }
+        )
+
+    return {
+        "groups": groups,
+        "total_count": total_count,
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total_pages": total_pages,
+    }
+
+
+def build_smart_buying_guide(
+    *,
+    resolved_vehicle: dict[str, Any] | None = None,
+    platform_filter: str = "",
+    category_filter: str = "",
+    keyword: str = "",
+    inverted_only: bool = False,
+) -> dict[str, Any]:
+    """
+    1-query Postgres CTE blending Contract Quotes (`PartsCatalogItem` + current quotes)
+    AND Auto-Learned 180d Actuals (`PartsSkuBaseline`, excluding generic-blocked SKUs,
+    already-mapped catalog SKUs, and non-part tax/core/shipping/labor lines).
+    Works immediately for ALL 6 fleet platforms (incl. RAV4 & Escape Hybrid with 0 catalog quotes).
+    """
+    active_platform = (
+        resolved_vehicle["platform_code"]
+        if resolved_vehicle is not None
+        else (platform_filter if platform_filter in PLATFORM_LABELS else "")
+    )
+    active_year = resolved_vehicle["make_year"] if resolved_vehicle is not None else None
+    clean_kw = (keyword or "").strip()
+    like_kw = f"%{clean_kw.replace('%', '\\%').replace('_', '\\_')}%" if clean_kw else ""
+
+    sql = """
+        WITH cat_rows AS (
+            SELECT
+                c.id,
+                c.platform_code,
+                c.year_min,
+                c.year_max,
+                c.category,
+                c.canonical_name,
+                c.oem_part_no,
+                c.approved_af_part_no,
+                c.spec_rule,
+                c.warranty_days,
+                COALESCE(
+                    (
+                        SELECT JSON_AGG(
+                            JSON_BUILD_OBJECT(
+                                'vendor_id', q.vendor_id,
+                                'vendor_name', q.vendor_name,
+                                'part_grade', q.part_grade,
+                                'quoted_price', q.quoted_price::text
+                            )
+                            ORDER BY q.part_grade ASC, q.quoted_price ASC, q.vendor_id ASC
+                        )
+                        FROM parts_audit_partsvendorquote q
+                        WHERE q.catalog_item_id = c.id AND q.is_current = TRUE
+                    ),
+                    '[]'::json
+                ) AS quotes_json
+            FROM parts_audit_partscatalogitem c
+            WHERE c.is_active = TRUE
+              AND (
+                  %s = ''
+                  OR c.platform_code = %s
+                  OR (%s = TRUE AND c.platform_code = 'UNIVERSAL')
+              )
+              AND (%s::int IS NULL OR c.year_min IS NULL OR c.year_min <= %s::int)
+              AND (%s::int IS NULL OR c.year_max IS NULL OR c.year_max >= %s::int)
+              AND (%s = '' OR c.category = %s)
+              AND (
+                  %s = ''
+                  OR c.canonical_name ILIKE %s ESCAPE '\\'
+                  OR c.oem_part_no ILIKE %s ESCAPE '\\'
+                  OR c.approved_af_part_no ILIKE %s ESCAPE '\\'
+              )
+            ORDER BY c.platform_code ASC, c.category ASC, c.canonical_name ASC
+        ),
+        actual_rows AS (
+            SELECT
+                b.inventory_id,
+                MAX(b.inventory_desc) AS inventory_desc,
+                MAX(b.primary_platform) AS primary_platform,
+                SUM(b.buy_count) AS total_buys,
+                SUM(b.spend_180d) AS total_spend_180d,
+                MAX(b.last_order_date) AS last_order_date,
+                JSON_AGG(
+                    JSON_BUILD_OBJECT(
+                        'vendor_id', b.vendor_id,
+                        'vendor_name', b.vendor_name,
+                        'median_price', b.clean_median_price::text,
+                        'last_paid', COALESCE(b.last_paid_price, b.clean_median_price)::text,
+                        'buy_count', b.buy_count,
+                        'is_stable', b.is_stable
+                    )
+                    ORDER BY b.clean_median_price ASC, b.vendor_id ASC
+                ) AS vendor_actuals_json
+            FROM parts_audit_partsskubaseline b
+            LEFT JOIN parts_audit_partsskumapping m ON m.inventory_id = b.inventory_id
+            WHERE (m.id IS NULL OR (m.catalog_item_id IS NULL AND m.is_generic_blocked = FALSE))
+              AND b.clean_median_price > 0
+              AND b.inventory_desc <> ''
+              AND (%s = '' OR b.primary_platform = %s)
+              AND (%s = '' OR b.inventory_desc ILIKE %s ESCAPE '\\')
+              AND (%s = '' OR %s = 'MECH')
+            GROUP BY b.inventory_id
+            ORDER BY SUM(b.spend_180d) DESC, b.inventory_id ASC
+            LIMIT 150
+        )
+        SELECT
+            COALESCE((SELECT JSON_AGG(cat_rows) FROM cat_rows), '[]'::json) AS catalog_json,
+            COALESCE((SELECT JSON_AGG(actual_rows) FROM actual_rows), '[]'::json) AS actuals_json;
+    """
+    include_univ = resolved_vehicle is not None
+    params = [
+        active_platform, active_platform, include_univ,
+        active_year, active_year,
+        active_year, active_year,
+        category_filter, category_filter,
+        like_kw, like_kw, like_kw, like_kw,
+        # actual_rows params
+        active_platform if active_platform != "UNIVERSAL" else "",
+        active_platform if active_platform != "UNIVERSAL" else "",
+        like_kw, like_kw,
+        category_filter, category_filter,
+    ]
+    with connection.cursor() as cur:
+        cur.execute(sql, params)
+        cat_json, act_json = cur.fetchone()
+
+    cat_labels = dict(PartsCatalogItem.Category.choices)
+    spec_labels = dict(PartsCatalogItem.SpecRule.choices)
+
+    blended_rows: list[dict[str, Any]] = []
+    inverted_count = 0
+
+    for c in (cat_json or []):
+        quotes = c.get("quotes_json") or []
+        oe_quotes = [
+            {
+                "vendor_id": int(q["vendor_id"]),
+                "vendor_name": q["vendor_name"],
+                "part_grade": "OE",
+                "quoted_price": _q2(Decimal(q["quoted_price"])),
+            }
+            for q in quotes
+            if q.get("part_grade") == "OE"
+        ]
+        af_quotes = [
+            {
+                "vendor_id": int(q["vendor_id"]),
+                "vendor_name": q["vendor_name"],
+                "part_grade": "AF",
+                "quoted_price": _q2(Decimal(q["quoted_price"])),
+            }
+            for q in quotes
+            if q.get("part_grade") == "AF"
+        ]
+        best_oe = min(oe_quotes, key=lambda q: q["quoted_price"]) if oe_quotes else None
+        best_af = min(af_quotes, key=lambda q: q["quoted_price"]) if af_quotes else None
+        oe_cheaper = bool(
+            best_oe is not None
+            and best_af is not None
+            and best_oe["quoted_price"] < best_af["quoted_price"]
+        )
+        if oe_cheaper:
+            inverted_count += 1
+        if inverted_only and not oe_cheaper:
+            continue
+
+        spec_rule = c["spec_rule"]
+        if spec_rule in ("OE_REQUIRED", "CARB_REQUIRED"):
+            rec = best_oe
+        elif best_oe and best_af:
+            rec = best_oe if best_oe["quoted_price"] <= best_af["quoted_price"] else best_af
+        else:
+            rec = best_af or best_oe
+
+        y_min = c.get("year_min")
+        y_max = c.get("year_max")
+        if y_min and y_max:
+            yr_label = str(y_min) if y_min == y_max else f"{y_min}–{y_max}"
+        elif y_min:
+            yr_label = f"{y_min}+"
+        elif y_max:
+            yr_label = f"≤{y_max}"
+        else:
+            yr_label = "All Years"
+
+        blended_rows.append(
+            {
+                "source_type": "CONTRACT",
+                "source_label": "Contract Quote",
+                "catalog_id": int(c["id"]),
+                "inventory_id": None,
+                "platform_code": c["platform_code"],
+                "year_range_label": yr_label,
+                "category_label": cat_labels.get(c["category"], c["category"]),
+                "canonical_name": c["canonical_name"],
+                "oem_part_no": c.get("oem_part_no") or "",
+                "approved_af_part_no": c.get("approved_af_part_no") or "",
+                "spec_rule": spec_rule,
+                "spec_rule_label": spec_labels.get(spec_rule, spec_rule),
+                "warranty_days": int(c.get("warranty_days") or 0),
+                "oe_quotes": oe_quotes,
+                "af_quotes": af_quotes,
+                "best_oe": best_oe,
+                "best_af": best_af,
+                "oe_cheaper_than_af": oe_cheaper,
+                "oe_savings_vs_af": (
+                    (best_af["quoted_price"] - best_oe["quoted_price"]).quantize(TWO_PLACES)
+                    if oe_cheaper
+                    else None
+                ),
+                "rec_vendor": rec["vendor_name"] if rec else "",
+                "rec_price": rec["quoted_price"] if rec else None,
+                "rec_grade": rec["part_grade"] if rec else "",
+                "vendor_actuals": [],
+                "buy_count": None,
+                "last_order_date": None,
+            }
+        )
+
+    # Blend 180d Actuals (skip non-part tax/core/shipping/labor lines and skip when inverted_only)
+    if not inverted_only:
+        for a in (act_json or []):
+            desc = (a.get("inventory_desc") or "").strip()
+            if not desc or _NON_PART_ACTUALS_RE.search(desc):
+                continue
+            v_actuals = [
+                {
+                    "vendor_id": int(v["vendor_id"]),
+                    "vendor_name": v["vendor_name"],
+                    "median_price": _q2(Decimal(v["median_price"])),
+                    "last_paid": _q2(Decimal(v["last_paid"])),
+                    "buy_count": int(v["buy_count"] or 0),
+                    "is_stable": bool(v["is_stable"]),
+                }
+                for v in (a.get("vendor_actuals_json") or [])
+            ]
+            if not v_actuals:
+                continue
+            best_act = min(v_actuals, key=lambda v: v["median_price"])
+            blended_rows.append(
+                {
+                    "source_type": "ACTUALS",
+                    "source_label": "180d Actuals",
+                    "catalog_id": None,
+                    "inventory_id": int(a["inventory_id"]),
+                    "platform_code": a["primary_platform"],
+                    "year_range_label": "Recent History",
+                    "category_label": "Observed SKU",
+                    "canonical_name": desc,
+                    "oem_part_no": "",
+                    "approved_af_part_no": "",
+                    "spec_rule": "",
+                    "spec_rule_label": "Auto-Learned",
+                    "warranty_days": 0,
+                    "oe_quotes": [],
+                    "af_quotes": [],
+                    "best_oe": None,
+                    "best_af": None,
+                    "oe_cheaper_than_af": False,
+                    "oe_savings_vs_af": None,
+                    "rec_vendor": best_act["vendor_name"],
+                    "rec_price": best_act["median_price"],
+                    "rec_grade": "ACTUAL",
+                    "vendor_actuals": v_actuals,
+                    "buy_count": int(a.get("total_buys") or 0),
+                    "last_order_date": a.get("last_order_date"),
+                }
+            )
+
+    fitment_warning = None
+    if resolved_vehicle is not None and clean_kw:
+        fitment_warning = detect_description_fitment_mismatch(
+            clean_kw,
+            resolved_vehicle["platform_code"],
+            resolved_vehicle["make_year"],
+        )
+
+    return {
+        "rows": blended_rows,
+        "inverted_count": inverted_count,
+        "fitment_warning": fitment_warning,
+    }
+
+
+def get_unmapped_tab_suggestions_and_catalog() -> dict[str, Any]:
+    """
+    1-query Postgres bundle for Tab 3 returning BOTH pending `PartsSkuSuggestion` rows
+    AND active `PartsCatalogItem` dropdown options (keeps Tab 3 <= 9 queries cold-cache).
+    """
+
+    def _build() -> dict[str, Any]:
+        sql = """
+            SELECT
+                COALESCE(
+                    (
+                        SELECT JSON_AGG(
+                            JSON_BUILD_OBJECT(
+                                'id', s.id,
+                                'inventory_id', s.inventory_id,
+                                'inventory_desc', s.inventory_desc,
+                                'spend_12m', s.spend_12m::text,
+                                'median_unit_price', COALESCE(s.median_unit_price::text, ''),
+                                'primary_platform', s.primary_platform,
+                                'suggested_catalog_item_id', s.suggested_catalog_item_id,
+                                'catalog_name', c.canonical_name,
+                                'catalog_platform', c.platform_code,
+                                'catalog_category', c.category,
+                                'suggested_grade', s.suggested_grade,
+                                'confidence_score', s.confidence_score::text,
+                                'match_reason', s.match_reason
+                            )
+                            ORDER BY s.confidence_score DESC, s.spend_12m DESC, s.inventory_id ASC
+                        )
+                        FROM parts_audit_partsskusuggestion s
+                        JOIN parts_audit_partscatalogitem c ON c.id = s.suggested_catalog_item_id
+                        WHERE s.status = 'PENDING'
+                    ),
+                    '[]'::json
+                ) AS suggestions_json,
+                COALESCE(
+                    (
+                        SELECT JSON_AGG(
+                            JSON_BUILD_OBJECT(
+                                'id', c.id,
+                                'platform_code', c.platform_code,
+                                'year_min', c.year_min,
+                                'year_max', c.year_max,
+                                'category', c.category,
+                                'canonical_name', c.canonical_name
+                            )
+                            ORDER BY c.platform_code ASC, c.category ASC, c.canonical_name ASC
+                        )
+                        FROM parts_audit_partscatalogitem c
+                        WHERE c.is_active = TRUE
+                    ),
+                    '[]'::json
+                ) AS catalog_json;
+        """
+        with connection.cursor() as cur:
+            cur.execute(sql)
+            sugg_json, cat_json = cur.fetchone()
+
+        suggestions: list[dict[str, Any]] = []
+        high_conf_count = 0
+        for s in (sugg_json or []):
+            conf = Decimal(s["confidence_score"])
+            is_high = conf >= Decimal("0.850")
+            if is_high:
+                high_conf_count += 1
+            suggestions.append(
+                {
+                    "id": int(s["id"]),
+                    "inventory_id": int(s["inventory_id"]),
+                    "inventory_desc": s["inventory_desc"],
+                    "spend_12m": _q2(Decimal(s["spend_12m"])),
+                    "median_unit_price": _q2(Decimal(s["median_unit_price"])) if s.get("median_unit_price") else None,
+                    "primary_platform": s["primary_platform"],
+                    "suggested_catalog_item_id": int(s["suggested_catalog_item_id"]),
+                    "catalog_name": s["catalog_name"],
+                    "catalog_platform": s["catalog_platform"],
+                    "catalog_category": s["catalog_category"],
+                    "suggested_grade": s["suggested_grade"],
+                    "confidence_score": conf,
+                    "confidence_pct": int((conf * Decimal("100")).quantize(Decimal("1"))),
+                    "is_high_confidence": is_high,
+                    "match_reason": s["match_reason"],
+                }
+            )
+        return {
+            "suggestions": suggestions,
+            "high_conf_count": high_conf_count,
+            "catalog_options": list(cat_json or []),
+        }
+
+    return cached_call(CACHE_NS_PARTS_AUDIT, "unmapped_sugg_and_cat", _build, timeout=300)
 
 
 def get_parts_audit_subnav_and_vendors() -> dict[str, Any]:
@@ -1257,7 +2510,8 @@ def get_parts_audit_subnav_and_vendors() -> dict[str, Any]:
                                 FROM pos_mirror.pos_parts_order_lines
                                 WHERE vendor_id IS NOT NULL AND vendor_name <> ''
                             ) v
-                        ) AS vendors_json
+                        ) AS vendors_json,
+                        (SELECT COUNT(*) FROM parts_audit_partsskusuggestion WHERE status = 'PENDING' AND confidence_score >= 0.85) AS high_conf_sugg
                     """,
                     [cutoff_365],
                 )
@@ -1272,6 +2526,7 @@ def get_parts_audit_subnav_and_vendors() -> dict[str, Any]:
                     "shop_open_exceptions": int(row[1] or 0),
                     "catalog_count": int(row[2] or 0),
                     "unmapped_skus": int(row[3] or 0),
+                    "high_conf_suggestions": int(row[5] or 0),
                 },
                 "vendors": vendors,
             }
@@ -1282,24 +2537,6 @@ def get_parts_audit_subnav_and_vendors() -> dict[str, Any]:
             }
 
     return cached_call(CACHE_NS_PARTS_AUDIT, "subnav_and_vendors", _build, timeout=300)
-
-
-def get_cached_catalog_options() -> list[dict[str, Any]]:
-    """Cached compact catalog list for Tab 3 inline SKU mapping dropdowns."""
-
-    def _build() -> list[dict[str, Any]]:
-        return list(
-            PartsCatalogItem.objects.filter(is_active=True)
-            .order_by("platform_code", "category", "canonical_name")
-            .values("id", "platform_code", "year_min", "year_max", "category", "canonical_name")
-        )
-
-    return cached_call(CACHE_NS_PARTS_AUDIT, "catalog_options", _build, timeout=300)
-
-
-def get_distinct_parts_vendors() -> list[tuple[int, str]]:
-    """Cached vendor dropdown options from `pos_mirror.pos_parts_order_lines`."""
-    return get_parts_audit_subnav_and_vendors()["vendors"]
 
 
 def query_unmapped_high_spend_skus(

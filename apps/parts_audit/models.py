@@ -65,6 +65,36 @@ class PartsAuditSettings(models.Model):
         default=Decimal("3.00"),
         help_text="Flag SKU unit prices above Xx or below (1/X)x of trailing 12-month median.",
     )
+    auto_drift_pct = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("10.00"),
+        help_text="Flag unmapped/unquoted SKUs spiking >= this percentage above their clean trailing median.",
+    )
+    auto_drift_min_variance_usd = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("15.00"),
+        help_text="Minimum dollar variance required to flag an AUTO_PRICE_DRIFT exception.",
+    )
+    weekly_digest_enabled = models.BooleanField(
+        default=False,
+        help_text="Send zero-noise Monday morning executive digest via Gmail API (kosta@qmltaxi.com).",
+    )
+    weekly_digest_recipients = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma- or newline-separated recipient emails for the Monday executive digest.",
+    )
+    weekly_digest_hour_et = models.PositiveSmallIntegerField(
+        default=8,
+        help_text="Eastern Time hour (0–23) on Mondays to send the weekly digest (default 8 AM ET).",
+    )
+    last_weekly_digest_sent_date = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Eastern calendar date when the scheduled Monday digest last ran (or skipped zero-noise).",
+    )
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -345,6 +375,7 @@ class PartsSkuMapping(models.Model):
 class PartsAuditException(models.Model):
     class RuleCode(models.TextChoices):
         PRICE_BREACH = "PRICE_BREACH", "Price Breach"
+        AUTO_PRICE_DRIFT = "AUTO_PRICE_DRIFT", "Auto Price Drift"
         WRONG_VENDOR = "WRONG_VENDOR", "Wrong Vendor"
         VIN_FITMENT_MISMATCH = "VIN_FITMENT_MISMATCH", "VIN Fitment Mismatch"
         SKU_POLLUTION_TYPO = "SKU_POLLUTION_TYPO", "SKU Pollution / Typo"
@@ -427,3 +458,137 @@ class PartsAuditException(models.Model):
 
     def __str__(self) -> str:
         return f"[{self.rule_code}] Detail #{self.order_detail_id} ({self.status})"
+
+
+class PartsSkuBaseline(models.Model):
+    """
+    Auto-learned per-(vendor_id, inventory_id) clean trailing-365d (excluding last 7d)
+    unit price baseline, IQR stability ratio, cross-vendor best median, and staff
+    `Accept New Price` override. Lives strictly in `ops`.
+    """
+
+    vendor_id = models.IntegerField(db_index=True)
+    vendor_name = models.CharField(max_length=120, blank=True, default="")
+    inventory_id = models.BigIntegerField(db_index=True)
+    inventory_desc = models.CharField(max_length=255, blank=True, default="")
+    primary_platform = models.CharField(max_length=16, default="OTHER", db_index=True)
+
+    clean_median_price = models.DecimalField(max_digits=10, decimal_places=2)
+    p25_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    p75_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    iqr_ratio = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
+    is_stable = models.BooleanField(default=False, db_index=True)
+    buy_count = models.PositiveIntegerField(default=0)
+    spend_180d = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    last_paid_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    last_order_date = models.DateField(null=True, blank=True)
+
+    cross_vendor_best_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    cross_vendor_best_vendor = models.CharField(max_length=120, blank=True, default="")
+
+    approved_unit_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    approved_as_of = models.DateField(null=True, blank=True)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    refreshed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-spend_180d", "inventory_id", "vendor_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["vendor_id", "inventory_id"],
+                name="uq_parts_baseline_vendor_inv",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["primary_platform", "is_stable", "-spend_180d"],
+                name="idx_parts_base_plat_stab_spend",
+            ),
+            models.Index(
+                fields=["inventory_id", "clean_median_price"],
+                name="idx_parts_base_inv_median",
+            ),
+        ]
+
+    @property
+    def effective_baseline_price(self) -> Decimal:
+        """Honor staff-accepted new price floor when higher than historical clean median."""
+        if self.approved_unit_price is not None and self.approved_unit_price > self.clean_median_price:
+            return self.approved_unit_price
+        return self.clean_median_price
+
+    def __str__(self) -> str:
+        return f"SKU #{self.inventory_id} @ {self.vendor_name}: med ${self.clean_median_price} (n={self.buy_count})"
+
+
+class PartsSkuSuggestion(models.Model):
+    """Automated high-confidence candidate mapping from Bekman's SKU to PartsCatalogItem."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        APPROVED = "APPROVED", "Approved"
+        DISMISSED = "DISMISSED", "Dismissed"
+
+    inventory_id = models.BigIntegerField(unique=True)
+    inventory_desc = models.CharField(max_length=255, blank=True, default="")
+    spend_12m = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    median_unit_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    primary_platform = models.CharField(max_length=16, default="OTHER")
+    suggested_catalog_item = models.ForeignKey(
+        PartsCatalogItem,
+        on_delete=models.CASCADE,
+        related_name="sku_suggestions",
+    )
+    suggested_grade = models.CharField(
+        max_length=10,
+        choices=PartsSkuMapping.ExpectedGrade.choices,
+        default=PartsSkuMapping.ExpectedGrade.UNKNOWN,
+    )
+    confidence_score = models.DecimalField(max_digits=4, decimal_places=3, db_index=True)
+    match_reason = models.CharField(max_length=255, blank=True, default="")
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-confidence_score", "-spend_12m", "inventory_id"]
+        indexes = [
+            models.Index(
+                fields=["status", "-confidence_score", "-spend_12m"],
+                name="idx_parts_sugg_stat_conf_spend",
+            ),
+        ]
+
+    @property
+    def confidence_pct(self) -> int:
+        return int((Decimal(self.confidence_score or 0) * Decimal("100")).quantize(Decimal("1")))
+
+    def __str__(self) -> str:
+        return (
+            f"SKU #{self.inventory_id} -> {self.suggested_catalog_item.canonical_name} "
+            f"({self.confidence_pct}%, {self.status})"
+        )
