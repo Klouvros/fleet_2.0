@@ -75,9 +75,9 @@
             </div>
         </div>
         <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
-            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Mapped Spend % (30d)</div>
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Auto-Baselined Spend % (30d)</div>
             <div class="mt-0.5 font-mono text-lg font-bold leading-tight text-emerald-700">
-                {{ kpis.mapped_spend_pct }}%
+                {{ kpis.auto_baselined_spend_pct }}%
             </div>
         </div>
     </div>
@@ -193,7 +193,7 @@
                                     {% if grp.can_block_generic %}
                                         <button type="submit" name="action" value="block_generic_sku"
                                                 class="px-2.5 py-1 rounded-lg bg-red-600 text-white hover:bg-red-700 text-[11px] font-semibold shadow-sm transition">
-                                            Block Generic SKU
+                                            Hide / Block Polluted SKU
                                         </button>
                                     {% endif %}
                                     <button type="submit" name="action" value="resolve_all"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 from django.contrib import messages
@@ -36,6 +36,7 @@ from apps.parts_audit.models import (
     KNOWN_VENDOR_NAMES,
     PartsAuditException,
     PartsAuditSettings,
+    PartsAutoGuideItem,
     PartsCatalogItem,
     PartsSkuBaseline,
     PartsSkuMapping,
@@ -44,16 +45,14 @@ from apps.parts_audit.models import (
 )
 from apps.parts_audit.services import (
     PLATFORM_LABELS,
-    build_smart_buying_guide,
     get_parts_audit_subnav_and_vendors,
     get_parts_audit_subnav_counts,
     get_parts_audit_tab1_bundle,
-    get_unmapped_tab_suggestions_and_catalog,
     parse_unified_buying_guide_query,
+    query_auto_order_guide,
     query_grouped_exceptions,
-    query_unmapped_high_spend_skus,
     reconcile_parts_audit_exceptions,
-    refresh_parts_sku_suggestions,
+    resolve_effective_platform,
 )
 from apps.pos_mirror.models import PosMedallion, PosPartsOrderLine
 
@@ -416,22 +415,31 @@ def group_triage_view(request):
                 return redirect(next_url)
 
             accepted_price = max(unit_prices).quantize(Decimal("0.01"))
-            baseline, _ = PartsSkuBaseline.objects.get_or_create(
+            # Guardrail #2: apply approved_price_cap across ALL PartsAutoGuideItem rows for (vendor_id, inventory_id)
+            updated_guide_rows = PartsAutoGuideItem.objects.filter(
                 vendor_id=vid,
                 inventory_id=inv_id,
-                defaults={
-                    "vendor_name": sample_vendor[:120],
-                    "inventory_desc": sample_desc[:255],
-                    "primary_platform": sample_platform[:16],
-                    "clean_median_price": accepted_price,
-                    "is_stable": True,
-                    "buy_count": len(open_lines),
-                },
+            ).update(
+                approved_price_cap=accepted_price,
+                approved_as_of=today,
+                approved_by=request.user,
             )
-            baseline.approved_unit_price = accepted_price
-            baseline.approved_as_of = today
-            baseline.approved_by = request.user
-            baseline.save(update_fields=["approved_unit_price", "approved_as_of", "approved_by", "refreshed_at"])
+            if updated_guide_rows == 0:
+                eff_plat = resolve_effective_platform(sample_platform, sample_desc)
+                PartsAutoGuideItem.objects.create(
+                    effective_platform=eff_plat,
+                    vendor_id=vid,
+                    vendor_name=sample_vendor[:120],
+                    inventory_id=inv_id,
+                    inventory_desc=sample_desc[:255],
+                    baseline_median_price=accepted_price,
+                    last_paid_price=accepted_price,
+                    buy_count_365d=len(open_lines),
+                    is_stable=True,
+                    approved_price_cap=accepted_price,
+                    approved_as_of=today,
+                    approved_by=request.user,
+                )
 
             # If mapped to a catalog item, archive & update the vendor's active quote too
             mapping = PartsSkuMapping.objects.select_related("catalog_item").filter(
@@ -476,6 +484,7 @@ def group_triage_view(request):
                     "vendor_id": vid,
                     "inventory_id": inv_id,
                     "accepted_unit_price": str(accepted_price),
+                    "guide_rows_updated": max(1, updated_guide_rows),
                     "quote_updated": quote_updated,
                     "count": len(open_lines),
                 },
@@ -516,6 +525,11 @@ def group_triage_view(request):
             return redirect(next_url)
 
         elif action == "block_generic_sku":
+            # Guardrail #2: hide ALL PartsAutoGuideItem rows for (vendor_id, inventory_id) + block generic SKU
+            hidden_count = PartsAutoGuideItem.objects.filter(
+                vendor_id=vid,
+                inventory_id=inv_id,
+            ).update(is_hidden=True)
             mapping, _ = PartsSkuMapping.objects.update_or_create(
                 inventory_id=inv_id,
                 defaults={
@@ -531,7 +545,7 @@ def group_triage_view(request):
                     status=PartsAuditException.Status.RESOLVED,
                     resolved_by=request.user,
                     resolved_at=now,
-                    resolution_note=note or "SKU marked Generic / Blocked from Action Center",
+                    resolution_note=note or "Polluted / generic SKU hidden & blocked from Action Center",
                     updated_at=now,
                 )
             AuditLog.objects.create(
@@ -539,12 +553,17 @@ def group_triage_view(request):
                 module="parts_audit",
                 record_id=str(mapping.pk),
                 action="GROUP_BLOCK_GENERIC_SKU",
-                diff_json={"inventory_id": inv_id, "resolved_count": len(open_lines)},
+                diff_json={
+                    "vendor_id": vid,
+                    "inventory_id": inv_id,
+                    "guide_rows_hidden": hidden_count,
+                    "resolved_count": len(open_lines),
+                },
             )
             invalidate_parts_audit_cache()
             messages.success(
                 request,
-                f"SKU #{inv_id} marked Generic / Blocked and {len(open_lines)} open line(s) resolved.",
+                f"SKU #{inv_id} hidden from Order Guide & blocked; {len(open_lines)} open line(s) resolved.",
             )
             return redirect(next_url)
 
@@ -602,39 +621,67 @@ def triage_exception_view(request, pk: int):
 
 
 # ============================================================================
-# Tab 2: Unified Smart Buying Guide (/ops/parts-audit/buying-guide/)
+# Tab 2: 100% Auto-Generated Order Guide (/ops/parts-audit/buying-guide/)
 # ============================================================================
+
+
+ORDER_GUIDE_PLATFORM_PILLS: tuple[tuple[str, str], ...] = (
+    ("", "All"),
+    ("TRANSIT", "Transit"),
+    ("NV200", "NV200"),
+    ("RAV4", "RAV4"),
+    ("ESCAPE", "Escape"),
+    ("SIENNA", "Sienna"),
+    ("PRIUS_V", "Prius V"),
+    ("STOCK", "Bulk Stock"),
+)
 
 
 @require_GET
 @require_module_access("parts_audit")
 def buying_guide_view(request):
+    # Query 1: cached subnav counts
     subnav = get_parts_audit_subnav_counts()
 
     raw_q = (request.GET.get("q") or "").strip()
     explicit_vehicle = (request.GET.get("vehicle") or "").strip()
     platform_filter = (request.GET.get("platform") or "").strip().upper()
-    category_filter = (request.GET.get("category") or "").strip().upper()
-    inverted_only = (request.GET.get("inverted") or "").strip().lower() in ("1", "true", "yes")
+    if platform_filter not in dict(ORDER_GUIDE_PLATFORM_PILLS):
+        platform_filter = ""
 
-    # 0 or 1 query: resolve Medallion / VIN (full or last 6) from unified bar or legacy `vehicle` param
+    raw_repeat = request.GET.get("repeat")
+    if raw_repeat is None:
+        repeat_only = True
+    else:
+        repeat_only = raw_repeat.strip().lower() not in ("0", "false", "no", "all")
+
+    hide_polluted = (request.GET.get("hide_polluted") or "").strip().lower() in ("1", "true", "yes")
+    show_hidden = (request.GET.get("show_hidden") or "").strip().lower() in ("1", "true", "yes")
+    raw_page = (request.GET.get("page") or "1").strip()
+    page_num = int(raw_page) if raw_page.isdigit() and int(raw_page) >= 1 else 1
+
+    # Query 2 (0 or 1 query): Medallion / VIN lookup from unified search bar
     resolved_vehicle, part_keyword, unmatched_vehicle = parse_unified_buying_guide_query(
         raw_q, explicit_vehicle
     )
 
-    # 1 single combined Postgres CTE query: Contract Quotes + 180d Actuals
-    guide = build_smart_buying_guide(
+    # Query 3: 1 single paginated Postgres query over PartsAutoGuideItem
+    guide = query_auto_order_guide(
         resolved_vehicle=resolved_vehicle,
         platform_filter=platform_filter,
-        category_filter=category_filter,
         keyword=part_keyword,
-        inverted_only=inverted_only,
+        repeat_only=repeat_only,
+        hide_polluted=hide_polluted,
+        show_hidden=show_hidden,
+        page=page_num,
+        per_page=PER_PAGE,
     )
-
-    pagination = paginate_items(guide["rows"], request, per_page=PER_PAGE, allow_show_all=False)
-    known_vendors = sorted(
-        [(vid, name) for vid, name in KNOWN_VENDOR_NAMES.items() if vid != 3],
-        key=lambda kv: kv[0],
+    pagination = _build_simple_pagination(
+        guide["rows"],
+        total_count=guide["total_count"],
+        cur_page=min(page_num, guide["total_pages"]),
+        total_pages=guide["total_pages"],
+        request=request,
     )
 
     return render(
@@ -644,8 +691,7 @@ def buying_guide_view(request):
             "pa_nav_active": "buying_guide",
             "pa_subnav": subnav,
             "pagination": pagination,
-            "catalog_rows": pagination["items"],
-            "inverted_count": guide["inverted_count"],
+            "guide_rows": guide["rows"],
             "fitment_warning": guide["fitment_warning"],
             "unified_q": raw_q or explicit_vehicle,
             "part_keyword": part_keyword,
@@ -653,17 +699,103 @@ def buying_guide_view(request):
             "vehicle_not_found": bool(unmatched_vehicle),
             "unmatched_vehicle": unmatched_vehicle,
             "platform_filter": platform_filter,
-            "category_filter": category_filter,
-            "inverted_only": inverted_only,
-            "platform_choices": PartsCatalogItem.PlatformCode.choices,
-            "category_choices": PartsCatalogItem.Category.choices,
-            "spec_rule_choices": PartsCatalogItem.SpecRule.choices,
-            "grade_choices": PartsVendorQuote.PartGrade.choices,
-            "known_vendors": known_vendors,
-            "today_iso": eastern_today().isoformat(),
+            "platform_pills": ORDER_GUIDE_PLATFORM_PILLS,
+            "repeat_only": repeat_only,
+            "hide_polluted": hide_polluted,
+            "show_hidden": show_hidden,
             "can_edit": bool(getattr(request, "can_edit_module", False)),
         },
     )
+
+
+@require_POST
+@require_module_access("parts_audit", require_edit=True)
+def order_guide_override_view(request, pk: int):
+    """Lightweight 1-click Order Guide overrides: Set/Clear Price Cap, Hide/Unhide SKU."""
+    item = get_object_or_404(PartsAutoGuideItem, pk=pk)
+    action = (request.POST.get("action") or "").strip().lower()
+    next_url = request.POST.get("next") or reverse("parts_audit:buying_guide")
+    today = eastern_today()
+
+    with transaction.atomic():
+        scope_qs = PartsAutoGuideItem.objects.filter(
+            vendor_id=item.vendor_id,
+            inventory_id=item.inventory_id,
+        )
+        if action == "set_price_cap":
+            raw_cap = (request.POST.get("price_cap") or "").strip().replace("$", "").replace(",", "")
+            try:
+                cap_val = Decimal(raw_cap).quantize(Decimal("0.01"))
+            except (InvalidOperation, ValueError):
+                cap_val = ZERO
+            if cap_val <= ZERO:
+                messages.error(request, "Enter a positive dollar price cap (e.g. 85.00).")
+                return redirect(next_url)
+            scope_qs.update(
+                approved_price_cap=cap_val,
+                approved_as_of=today,
+                approved_by=request.user,
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(item.pk),
+                action="SET_ORDER_GUIDE_PRICE_CAP",
+                diff_json={
+                    "vendor_id": item.vendor_id,
+                    "inventory_id": item.inventory_id,
+                    "inventory_desc": item.inventory_desc,
+                    "approved_price_cap": str(cap_val),
+                },
+            )
+            messages.success(
+                request,
+                f"Set price cap ${cap_val:.2f} for {item.vendor_name} · {item.inventory_desc}.",
+            )
+        elif action == "clear_price_cap":
+            scope_qs.update(
+                approved_price_cap=None,
+                approved_as_of=None,
+                approved_by=None,
+            )
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(item.pk),
+                action="CLEAR_ORDER_GUIDE_PRICE_CAP",
+                diff_json={"vendor_id": item.vendor_id, "inventory_id": item.inventory_id},
+            )
+            messages.info(request, f"Cleared custom price cap for {item.inventory_desc}.")
+        elif action == "hide":
+            scope_qs.update(is_hidden=True)
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(item.pk),
+                action="HIDE_ORDER_GUIDE_SKU",
+                diff_json={
+                    "vendor_id": item.vendor_id,
+                    "inventory_id": item.inventory_id,
+                    "inventory_desc": item.inventory_desc,
+                },
+            )
+            messages.success(request, f"Hid SKU #{item.inventory_id} ({item.inventory_desc}) from Order Guide & drift alerts.")
+        elif action == "unhide":
+            scope_qs.update(is_hidden=False)
+            AuditLog.objects.create(
+                actor=request.user,
+                module="parts_audit",
+                record_id=str(item.pk),
+                action="UNHIDE_ORDER_GUIDE_SKU",
+                diff_json={"vendor_id": item.vendor_id, "inventory_id": item.inventory_id},
+            )
+            messages.success(request, f"Restored SKU #{item.inventory_id} ({item.inventory_desc}) to Order Guide.")
+        else:
+            messages.error(request, "Unknown Order Guide action.")
+            return redirect(next_url)
+
+    invalidate_parts_audit_cache()
+    return redirect(next_url)
 
 
 @require_POST
@@ -771,60 +903,14 @@ def quote_update_view(request, pk: int):
 
 
 # ============================================================================
-# Tab 3: Auto-Suggested Matches + Unmapped High-Spend SKUs
+# Legacy /unmapped/ Redirect (Guardrail #4: RBAC-protected 302 -> Order Guide)
 # ============================================================================
 
 
 @require_GET
 @require_module_access("parts_audit")
 def unmapped_skus_view(request):
-    # Query 1: subnav + vendors
-    bundle = get_parts_audit_subnav_and_vendors()
-    # Query 2: combined pending suggestions + catalog dropdown options (<= 9 total cold-cache)
-    sugg_and_cat = get_unmapped_tab_suggestions_and_catalog()
-
-    q = (request.GET.get("q") or "").strip()
-    raw_vendor = (request.GET.get("vendor_id") or "").strip()
-    vendor_id = int(raw_vendor) if raw_vendor.isdigit() else None
-    raw_page = (request.GET.get("page") or "1").strip()
-    page_num = int(raw_page) if raw_page.isdigit() and int(raw_page) >= 1 else 1
-
-    # Query 3: paginated unmapped 12m SKUs CTE
-    unmapped = query_unmapped_high_spend_skus(
-        q=q,
-        vendor_id=vendor_id,
-        page=page_num,
-        per_page=PER_PAGE,
-    )
-    pagination = _build_simple_pagination(
-        unmapped["rows"],
-        total_count=unmapped["total_count"],
-        cur_page=min(page_num, unmapped["total_pages"]),
-        total_pages=unmapped["total_pages"],
-        request=request,
-    )
-
-    return render(
-        request,
-        "parts_audit/unmapped_skus.html",
-        {
-            "pa_nav_active": "unmapped",
-            "pa_subnav": bundle["subnav"],
-            "vendors": bundle["vendors"],
-            "suggestions": sugg_and_cat["suggestions"],
-            "high_conf_count": sugg_and_cat["high_conf_count"],
-            "catalog_options": sugg_and_cat["catalog_options"],
-            "pagination": pagination,
-            "skus": unmapped["rows"],
-            "mirror_available": unmapped["mirror_available"],
-            "platform_choices": PartsCatalogItem.PlatformCode.choices,
-            "category_choices": PartsCatalogItem.Category.choices,
-            "grade_choices": PartsSkuMapping.ExpectedGrade.choices,
-            "q": q,
-            "vendor_id": vendor_id,
-            "can_edit": bool(getattr(request, "can_edit_module", False)),
-        },
-    )
+    return redirect("parts_audit:buying_guide")
 
 
 @require_POST
@@ -1445,19 +1531,18 @@ def run_reconcile_now_view(request):
             f"Audit reconciliation skipped: {res.get('reason', 'pos_parts_order_lines unavailable')}",
         )
     else:
-        sugg_res = refresh_parts_sku_suggestions()
         AuditLog.objects.create(
             actor=request.user,
             module="parts_audit",
             record_id="reconcile",
             action="MANUAL_RECONCILE_PARTS_AUDIT",
-            diff_json={"reconcile": res, "suggestions": sugg_res},
+            diff_json=res,
         )
         messages.success(
             request,
-            f"Scanned {res['lines_scanned']} external lines: +{res['created_count']} new exceptions, "
-            f"~{res['updated_count']} updated, {res.get('credit_memos_closed', 0)} credit memos auto-closed, "
-            f"+{sugg_res.get('created_count', 0)} SKU suggestions.",
+            f"Refreshed {res.get('guide_items_refreshed', 0)} Order Guide item(s) and scanned "
+            f"{res['lines_scanned']} external lines: +{res['created_count']} new exceptions, "
+            f"~{res['updated_count']} updated, {res.get('credit_memos_closed', 0)} credit memos auto-closed.",
         )
     return redirect("parts_audit_settings:settings")
 

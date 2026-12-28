@@ -592,3 +592,104 @@ class PartsSkuSuggestion(models.Model):
             f"SKU #{self.inventory_id} -> {self.suggested_catalog_item.canonical_name} "
             f"({self.confidence_pct}%, {self.status})"
         )
+
+
+class PartsAutoGuideItem(models.Model):
+    """
+    100% purchase-driven auto-generated Order Guide & clean price baseline table in `ops`.
+    Rebuilt in bulk from trailing 365 days of positive external `pos_parts_order_lines`,
+    while preserving lightweight optional staff overrides (`approved_price_cap`, `is_hidden`).
+    """
+
+    effective_platform = models.CharField(max_length=16, default="OTHER", db_index=True)
+    vendor_id = models.IntegerField(db_index=True)
+    vendor_name = models.CharField(max_length=120, blank=True, default="")
+    inventory_id = models.BigIntegerField(db_index=True)
+    inventory_desc = models.CharField(max_length=255, blank=True, default="")
+
+    observed_year_min = models.PositiveSmallIntegerField(null=True, blank=True)
+    observed_year_max = models.PositiveSmallIntegerField(null=True, blank=True)
+
+    buy_count_365d = models.PositiveIntegerField(default=0)
+    buy_count_baseline = models.PositiveIntegerField(default=0)
+    total_qty_365d = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    spend_365d = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+
+    baseline_median_price = models.DecimalField(max_digits=10, decimal_places=2)
+    p25_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    p75_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    iqr_ratio = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
+    min_price_365d = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    max_price_365d = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    last_paid_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    last_order_date = models.DateField(null=True, blank=True)
+
+    is_stable = models.BooleanField(default=False, db_index=True)
+    is_polluted = models.BooleanField(default=False, db_index=True)
+    price_trend_pct = models.DecimalField(
+        max_digits=7, decimal_places=2, null=True, blank=True
+    )
+
+    # Lightweight optional staff overrides (preserved across sync refreshes)
+    approved_price_cap = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    approved_as_of = models.DateField(null=True, blank=True)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    is_hidden = models.BooleanField(default=False, db_index=True)
+    refreshed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-spend_365d", "inventory_id", "vendor_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["effective_platform", "vendor_id", "inventory_id"],
+                name="uq_parts_autoguide_plat_vendor_inv",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["effective_platform", "is_hidden", "-spend_365d"],
+                name="idx_parts_ag_plat_hid_spend",
+            ),
+            models.Index(
+                fields=["vendor_id", "inventory_id"],
+                name="idx_parts_ag_vendor_inv",
+            ),
+        ]
+
+    @property
+    def observed_year_label(self) -> str:
+        if self.observed_year_min and self.observed_year_max:
+            if self.observed_year_min == self.observed_year_max:
+                return str(self.observed_year_min)
+            return f"{self.observed_year_min}–{self.observed_year_max}"
+        if self.observed_year_min:
+            return f"{self.observed_year_min}+"
+        if self.observed_year_max:
+            return f"≤{self.observed_year_max}"
+        return "All Years"
+
+    @property
+    def drift_reference_price(self) -> Decimal | None:
+        """
+        If staff explicitly set `approved_price_cap`, enforce it immediately;
+        otherwise enforce `baseline_median_price` when `is_stable` is True.
+        """
+        if self.approved_price_cap is not None and self.approved_price_cap > Decimal("0.00"):
+            return self.approved_price_cap
+        if self.is_stable and self.baseline_median_price > Decimal("0.00"):
+            return self.baseline_median_price
+        return None
+
+    def __str__(self) -> str:
+        return (
+            f"[{self.effective_platform}] {self.inventory_desc} @ {self.vendor_name} "
+            f"(med ${self.baseline_median_price}, n={self.buy_count_365d})"
+        )

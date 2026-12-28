@@ -23,6 +23,7 @@ from apps.parts_audit.importers import preload_parts_price_workbook
 from apps.parts_audit.models import (
     PartsAuditException,
     PartsAuditSettings,
+    PartsAutoGuideItem,
     PartsCatalogItem,
     PartsSkuBaseline,
     PartsSkuMapping,
@@ -32,9 +33,8 @@ from apps.parts_audit.models import (
 from apps.parts_audit.services import (
     auto_close_credit_memo_exceptions,
     reconcile_parts_audit_exceptions,
-    refresh_parts_sku_baselines,
-    refresh_parts_sku_suggestions,
-    score_sku_to_catalog_match,
+    refresh_parts_auto_guide,
+    resolve_effective_platform,
 )
 from sync_worker.sync_pos import (
     ensure_pos_parts_order_lines_table,
@@ -574,41 +574,57 @@ def test_buying_guide_medallion_and_vin_fitment_filter(client, sync_writer_conn)
     sync_writer_conn.commit()
 
     try:
-        cat_rav_gen4 = PartsCatalogItem.objects.create(
-            platform_code="RAV4", year_min=2016, year_max=2018, category="BODY", canonical_name="RAV4 Gen4 Bumper"
+        # Zero PartsCatalogItem rows — 100% Auto-Generated Order Guide rows!
+        PartsAutoGuideItem.objects.create(
+            effective_platform="RAV4", vendor_id=1, vendor_name="ARM",
+            inventory_id=94901, inventory_desc="RAV4 Gen4 Front Bumper",
+            observed_year_min=2016, observed_year_max=2018,
+            buy_count_365d=4, spend_365d=Decimal("720.00"),
+            baseline_median_price=Decimal("180.00"), last_paid_price=Decimal("180.00"),
+            is_stable=True,
         )
-        cat_rav_gen5 = PartsCatalogItem.objects.create(
-            platform_code="RAV4", year_min=2019, year_max=2024, category="BODY", canonical_name="RAV4 Gen5 Bumper"
+        # Stock-routed RAV4 part with NULL observed years MUST stay visible (Guardrail #3)
+        PartsAutoGuideItem.objects.create(
+            effective_platform="RAV4", vendor_id=2, vendor_name="E&Y",
+            inventory_id=94902, inventory_desc="RAV4 Stock-Routed Oil Filter",
+            observed_year_min=None, observed_year_max=None,
+            buy_count_365d=5, spend_365d=Decimal("100.00"),
+            baseline_median_price=Decimal("20.00"), last_paid_price=Decimal("20.00"),
+            is_stable=True,
         )
-        cat_univ = PartsCatalogItem.objects.create(
-            platform_code="UNIVERSAL", category="CONSUMABLE", canonical_name="Universal Wiper Blade"
+        PartsAutoGuideItem.objects.create(
+            effective_platform="RAV4", vendor_id=1, vendor_name="ARM",
+            inventory_id=94903, inventory_desc="RAV4 Gen5 Front Bumper",
+            observed_year_min=2019, observed_year_max=2024,
+            buy_count_365d=4, spend_365d=Decimal("880.00"),
+            baseline_median_price=Decimal("220.00"), last_paid_price=Decimal("220.00"),
+            is_stable=True,
         )
-        cat_transit = PartsCatalogItem.objects.create(
-            platform_code="TRANSIT", category="MECH", canonical_name="Transit Brake Rotor"
-        )
-        PartsVendorQuote.record_quote(
-            catalog_item=cat_rav_gen4, vendor_id=1, vendor_name="ARM", part_grade="OE", quoted_price=Decimal("180.00")
-        )
-        PartsVendorQuote.record_quote(
-            catalog_item=cat_rav_gen4, vendor_id=2, vendor_name="E&Y", part_grade="AF", quoted_price=Decimal("210.00")
+        PartsAutoGuideItem.objects.create(
+            effective_platform="TRANSIT", vendor_id=1, vendor_name="ARM",
+            inventory_id=94904, inventory_desc="Transit Brake Rotor",
+            observed_year_min=2020, observed_year_max=2023,
+            buy_count_365d=6, spend_365d=Decimal("480.00"),
+            baseline_median_price=Decimal("80.00"), last_paid_price=Decimal("80.00"),
+            is_stable=True,
         )
 
         # Lookup by Medallion #
-        resp = client.get(reverse("parts_audit:buying_guide"), {"vehicle": "7R17"})
+        resp = client.get(reverse("parts_audit:buying_guide"), {"q": "7R17"})
         assert resp.status_code == 200
         body = resp.content.decode("utf-8")
-        assert "RAV4 Gen4 Bumper" in body
-        assert "Universal Wiper Blade" in body
-        assert "RAV4 Gen5 Bumper" not in body
+        assert "RAV4 Gen4 Front Bumper" in body
+        assert "RAV4 Stock-Routed Oil Filter" in body
+        assert "RAV4 Gen5 Front Bumper" not in body
         assert "Transit Brake Rotor" not in body
-        assert "OE Cheaper than AF" in body
 
         # Lookup by VIN last 6
-        resp_vin = client.get(reverse("parts_audit:buying_guide"), {"vehicle": "987654"})
+        resp_vin = client.get(reverse("parts_audit:buying_guide"), {"q": "987654"})
         assert resp_vin.status_code == 200
         body_vin = resp_vin.content.decode("utf-8")
-        assert "RAV4 Gen4 Bumper" in body_vin
-        assert "RAV4 Gen5 Bumper" not in body_vin
+        assert "RAV4 Gen4 Front Bumper" in body_vin
+        assert "RAV4 Stock-Routed Oil Filter" in body_vin
+        assert "RAV4 Gen5 Front Bumper" not in body_vin
     finally:
         with sync_writer_conn.cursor() as cur:
             cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 99881;")
@@ -631,7 +647,14 @@ def test_rbac_lockdown_and_readonly_write_guard(client):
         total=Decimal("300.00"),
     )
 
-    # 1. Sandboxed crm_leads_setter -> 403 on ALL parts-audit routes
+    guide_item = PartsAutoGuideItem.objects.create(
+        effective_platform="TRANSIT", vendor_id=1, vendor_name="ARM",
+        inventory_id=777002, inventory_desc="Test Rotor",
+        buy_count_365d=3, spend_365d=Decimal("300.00"),
+        baseline_median_price=Decimal("100.00"), last_paid_price=Decimal("100.00"),
+    )
+
+    # 1. Sandboxed crm_leads_setter -> 403 on ALL parts-audit routes (incl. legacy /unmapped/)
     setter = _make_staff(
         "pa_setter", modules={"crm_leads_setter": StaffModuleAccess.AccessLevel.EDIT}
     )
@@ -646,7 +669,7 @@ def test_rbac_lockdown_and_readonly_write_guard(client):
     ):
         assert client.get(url).status_code == 403
 
-    # 2. Sandboxed garage_check_in kiosk -> 403 on ALL parts-audit routes
+    # 2. Sandboxed garage_check_in kiosk -> 403 on ALL parts-audit routes (incl. legacy /unmapped/)
     kiosk = _make_staff(
         "pa_kiosk", modules={"garage_check_in": StaffModuleAccess.AccessLevel.EDIT}
     )
@@ -660,19 +683,25 @@ def test_rbac_lockdown_and_readonly_write_guard(client):
     ):
         assert client.get(url).status_code == 403
 
-    # 3. READ_ONLY parts_audit staff -> 200 on GET, 403 on ALL POST mutations
+    # 3. READ_ONLY parts_audit staff -> 200 on GET (302 on /unmapped/), 403 on ALL POST mutations
     ro_staff = _make_staff(
         "pa_readonly", modules={"parts_audit": StaffModuleAccess.AccessLevel.READ_ONLY}
     )
     client.force_login(ro_staff)
     assert client.get(reverse("parts_audit:dashboard")).status_code == 200
     assert client.get(reverse("parts_audit:buying_guide")).status_code == 200
-    assert client.get(reverse("parts_audit:unmapped_skus")).status_code == 200
+    unmapped_resp = client.get(reverse("parts_audit:unmapped_skus"))
+    assert unmapped_resp.status_code == 302
+    assert unmapped_resp["Location"] == reverse("parts_audit:buying_guide")
     assert client.get(reverse("parts_audit:orders_ledger")).status_code == 200
 
     assert client.post(
         reverse("parts_audit:triage_exception", args=[exc.pk]),
         {"status": "RESOLVED"},
+    ).status_code == 403
+    assert client.post(
+        reverse("parts_audit:order_guide_override", args=[guide_item.pk]),
+        {"action": "set_price_cap", "price_cap": "90.00"},
     ).status_code == 403
     assert client.post(
         reverse("parts_audit:catalog_create"),
@@ -815,29 +844,23 @@ def test_cold_cache_query_budget_all_four_tabs(client, django_assert_max_num_que
             resp1_raw = client.get(reverse("parts_audit:dashboard"), {"view": "raw"})
             assert resp1_raw.status_code == 200
 
-        # Tab 2: Smart Buying Guide (cold cache <= 9 queries)
+        # Tab 2: Auto-Generated Order Guide (cold cache <= 9 queries)
         cache.clear()
         with django_assert_max_num_queries(9):
             resp2 = client.get(reverse("parts_audit:buying_guide"))
             assert resp2.status_code == 200
 
-        # Tab 2 with vehicle lookup (cold cache <= 9 queries)
+        # Tab 2 with vehicle + keyword lookup (cold cache <= 9 queries)
         cache.clear()
         with django_assert_max_num_queries(9):
             resp2b = client.get(reverse("parts_audit:buying_guide"), {"q": "7R99 brake"})
             assert resp2b.status_code == 200
 
-        # Tab 3: Auto-Suggestions + Unmapped High-Spend SKUs (cold cache <= 9 queries)
+        # Tab 3: Orders Ledger (cold cache <= 9 queries)
         cache.clear()
         with django_assert_max_num_queries(9):
-            resp3 = client.get(reverse("parts_audit:unmapped_skus"))
+            resp3 = client.get(reverse("parts_audit:orders_ledger"))
             assert resp3.status_code == 200
-
-        # Tab 4: Orders Ledger (cold cache <= 9 queries)
-        cache.clear()
-        with django_assert_max_num_queries(9):
-            resp4 = client.get(reverse("parts_audit:orders_ledger"))
-            assert resp4.status_code == 200
     finally:
         _clear_parts_lines(sync_writer_conn, detail_ids)
 
@@ -923,8 +946,10 @@ def test_auto_price_drift_skips_price_breach_generic_and_honors_accept_new_price
         assert resp.status_code == 302
         exc_drift.refresh_from_db()
         assert exc_drift.status == PartsAuditException.Status.APPROVED_VARIANCE
-        baseline = PartsSkuBaseline.objects.get(vendor_id=1, inventory_id=94101)
-        assert baseline.approved_unit_price == Decimal("125.00")
+        guide_row = PartsAutoGuideItem.objects.get(
+            effective_platform="RAV4", vendor_id=1, inventory_id=94101
+        )
+        assert guide_row.approved_price_cap == Decimal("125.00")
 
         # New order at accepted $125 price must NOT re-alert on next reconciliation
         new_line = _make_raw_line(
@@ -1048,79 +1073,101 @@ def test_credit_memo_auto_closer_exact_fallback_and_one_to_one(sync_writer_conn)
 
 
 @pytest.mark.django_db
-def test_auto_suggester_directional_veto_and_batch_approval(client, sync_writer_conn):
+def test_refresh_parts_auto_guide_stock_routing_polluted_and_price_cap(client, sync_writer_conn):
+    """
+    100% purchase-driven Order Guide with ZERO PartsCatalogItem rows:
+      - Routes STOCK 'NV200 CATALYTIC CONVERTER' -> effective_platform='NV200' via shared resolver,
+        and catches AUTO_PRICE_DRIFT on a subsequent STOCK spike (Guardrail #1).
+      - Excludes non-part junk (SALES TAX, CORE CHARGE, LABOR).
+      - Flags polluted SKUs (max > 2.5x median) and NEVER awards them Lowest Paid (Guardrail #3).
+      - Set Price Cap enforces custom cap immediately even when is_stable=False and survives refreshes.
+    """
     editor = _make_staff(
-        "pa_sugg_editor", modules={"parts_audit": StaffModuleAccess.AccessLevel.EDIT}
+        "pa_guide_editor", modules={"parts_audit": StaffModuleAccess.AccessLevel.EDIT}
     )
     client.force_login(editor)
+    assert PartsCatalogItem.objects.count() == 0
+    assert resolve_effective_platform("STOCK", "NV200 CATALYTIC CONVERTER") == "NV200"
+    assert resolve_effective_platform("STOCK", "BULK TIRE 215/55R17") == "STOCK"
+    assert resolve_effective_platform("STOCK", "WIPER BLADE RAV4 / SIENNA") == "STOCK"
 
-    cat_hl_lh = PartsCatalogItem.objects.create(
-        platform_code="TRANSIT", category="BODY", canonical_name="HEADLIGHT LH"
-    )
-    PartsVendorQuote.record_quote(
-        catalog_item=cat_hl_lh, vendor_id=1, vendor_name="ARM", part_grade="AF", quoted_price=Decimal("200.00")
-    )
-    cat_pads_fr = PartsCatalogItem.objects.create(
-        platform_code="TRANSIT", category="MECH", canonical_name="FRONT BRAKE PADS"
-    )
-    PartsVendorQuote.record_quote(
-        catalog_item=cat_pads_fr, vendor_id=2, vendor_name="E&Y", part_grade="AF", quoted_price=Decimal("50.00")
-    )
-
-    # Hard directional conflict vetoes -> score strictly 0.000
-    s_side, _, r_side = score_sku_to_catalog_match(
-        sku_desc="TRANSIT HEADLIGHT RH",
-        sku_platform="TRANSIT",
-        sku_median_price=Decimal("200.00"),
-        cat_item=cat_hl_lh,
-        cat_quotes=list(cat_hl_lh.quotes.all()),
-    )
-    assert s_side == Decimal("0.000") and r_side == "directional_conflict"
-
-    s_end, _, r_end = score_sku_to_catalog_match(
-        sku_desc="TRANSIT REAR BRAKE PADS",
-        sku_platform="TRANSIT",
-        sku_median_price=Decimal("50.00"),
-        cat_item=cat_pads_fr,
-        cat_quotes=list(cat_pads_fr.quotes.all()),
-    )
-    assert s_end == Decimal("0.000") and r_end == "directional_conflict"
-
-    # Insert unmapped high-spend (>= $500) matching SKU + opposing RH SKU
-    detail_ids = [982001, 982002]
+    detail_ids = list(range(982001, 982016))
     rows = [
-        _make_raw_line(
-            982001, order_id=9201, inventory_id=94301, desc="FORD TRANSIT HEADLIGHT LEFT ASSY",
-            raw_price="195.00", qty="3", amount="585.00", total="585.00",
-            vendor_id=1, vendor_name="ARM", vendor_inv="S1", days_ago=10, make_id=11,
-        ),
-        _make_raw_line(
-            982002, order_id=9202, inventory_id=94302, desc="FORD TRANSIT HEADLIGHT RIGHT ASSY",
-            raw_price="195.00", qty="3", amount="585.00", total="585.00",
-            vendor_id=1, vendor_name="ARM", vendor_inv="S2", days_ago=10, make_id=11,
-        ),
+        # 3 clean historical STOCK buys for NV200 Catalytic Converter @ $400 -> routed to NV200!
+        _make_raw_line(982001, order_id=9201, inventory_id=94301, desc="NV200 CATALYTIC CONVERTER", raw_price="400.00", qty="1", amount="400.00", total="400.00", vendor_id=1, vendor_name="ARM", vendor_inv="NC1", days_ago=120, vin_id=2671710, make_id=20, vin=""),
+        _make_raw_line(982002, order_id=9202, inventory_id=94301, desc="NV200 CATALYTIC CONVERTER", raw_price="405.00", qty="1", amount="405.00", total="405.00", vendor_id=1, vendor_name="ARM", vendor_inv="NC2", days_ago=80, vin_id=2671710, make_id=20, vin=""),
+        _make_raw_line(982003, order_id=9203, inventory_id=94301, desc="NV200 CATALYTIC CONVERTER", raw_price="395.00", qty="1", amount="395.00", total="395.00", vendor_id=1, vendor_name="ARM", vendor_inv="NC3", days_ago=40, vin_id=2671710, make_id=20, vin=""),
+        # Recent STOCK spike on same NV200 Catalytic Converter @ $480 (+20%, +$80) -> MUST trigger AUTO_PRICE_DRIFT!
+        _make_raw_line(982004, order_id=9204, inventory_id=94301, desc="NV200 CATALYTIC CONVERTER", raw_price="480.00", qty="1", amount="480.00", total="480.00", vendor_id=1, vendor_name="ARM", vendor_inv="NC4", days_ago=2, vin_id=2671710, make_id=20, vin=""),
+
+        # Non-part junk lines -> MUST be excluded from PartsAutoGuideItem
+        _make_raw_line(982005, order_id=9205, inventory_id=94302, desc="SALES TAX", raw_price="15.00", qty="1", amount="15.00", total="15.00", vendor_id=1, vendor_name="ARM", vendor_inv="J1", days_ago=20, make_id=19),
+        _make_raw_line(982006, order_id=9206, inventory_id=94303, desc="CORE CHARGE", raw_price="50.00", qty="1", amount="50.00", total="50.00", vendor_id=1, vendor_name="ARM", vendor_inv="J2", days_ago=20, make_id=19),
+
+        # Polluted SKU on RAV4 (3 buys: $10, $10, $50 -> max $50 > 2.5 * $10) vs clean competitor @ $20
+        _make_raw_line(982007, order_id=9207, inventory_id=94304, desc="RAV4 WIPER BLADE", raw_price="10.00", qty="1", amount="10.00", total="10.00", vendor_id=1, vendor_name="ARM", vendor_inv="P1", days_ago=60, make_id=19, make_year=2021),
+        _make_raw_line(982008, order_id=9208, inventory_id=94304, desc="RAV4 WIPER BLADE", raw_price="50.00", qty="1", amount="50.00", total="50.00", vendor_id=1, vendor_name="ARM", vendor_inv="P2", days_ago=40, make_id=19, make_year=2021),
+        _make_raw_line(982009, order_id=9209, inventory_id=94304, desc="RAV4 WIPER BLADE", raw_price="10.00", qty="1", amount="10.00", total="10.00", vendor_id=1, vendor_name="ARM", vendor_inv="P3", days_ago=10, make_id=19, make_year=2021),
+        _make_raw_line(982010, order_id=9210, inventory_id=94304, desc="RAV4 WIPER BLADE", raw_price="20.00", qty="1", amount="20.00", total="20.00", vendor_id=2, vendor_name="E&Y", vendor_inv="P4", days_ago=30, make_id=19, make_year=2021),
+        _make_raw_line(982011, order_id=9211, inventory_id=94304, desc="RAV4 WIPER BLADE", raw_price="20.00", qty="1", amount="20.00", total="20.00", vendor_id=2, vendor_name="E&Y", vendor_inv="P5", days_ago=15, make_id=19, make_year=2021),
+
+        # Unstable 1-buy SKU (not is_stable) -> custom Set Price Cap enforces drift immediately!
+        _make_raw_line(982012, order_id=9212, inventory_id=94305, desc="ESCAPE HYBRID STRUT", raw_price="90.00", qty="1", amount="90.00", total="90.00", vendor_id=4, vendor_name="Cronos", vendor_inv="E1", days_ago=20, make_id=10, make_year=2022),
     ]
 
     try:
         _insert_parts_lines(sync_writer_conn, rows)
-        refresh_parts_sku_suggestions(min_spend_12m=Decimal("500.00"))
+        reconcile_parts_audit_exceptions(lookback_days=45)
 
-        sugg_lh = PartsSkuSuggestion.objects.get(inventory_id=94301)
-        assert sugg_lh.suggested_catalog_item_id == cat_hl_lh.pk
-        assert sugg_lh.confidence_score >= Decimal("0.850")
-        # Opposing RH must NOT be suggested for LH catalog item
-        assert not PartsSkuSuggestion.objects.filter(inventory_id=94302).exists()
-
-        # 1-click Batch Approve High-Confidence Suggestions
-        resp = client.post(reverse("parts_audit:approve_high_confidence_suggestions"))
-        assert resp.status_code == 302
-        sugg_lh.refresh_from_db()
-        assert sugg_lh.status == PartsSkuSuggestion.Status.APPROVED
-        assert PartsSkuMapping.objects.filter(
-            inventory_id=94301, catalog_item=cat_hl_lh
+        # Stock-routed NV200 Catalytic Converter landed in NV200 & fired AUTO_PRICE_DRIFT!
+        nv_cat = PartsAutoGuideItem.objects.get(
+            effective_platform="NV200", vendor_id=1, inventory_id=94301
+        )
+        assert nv_cat.is_stable is True
+        assert nv_cat.baseline_median_price == Decimal("400.00")
+        assert PartsAuditException.objects.filter(
+            order_detail_id=982004, rule_code="AUTO_PRICE_DRIFT"
         ).exists()
-        assert AuditLog.objects.filter(
-            module="parts_audit", action="BATCH_APPROVE_HIGH_CONF_SUGGESTIONS"
+
+        # Non-part junk excluded
+        assert not PartsAutoGuideItem.objects.filter(inventory_id__in=[94302, 94303]).exists()
+
+        # Polluted SKU flagged & never awarded Lowest Paid
+        polluted_row = PartsAutoGuideItem.objects.get(
+            effective_platform="RAV4", vendor_id=1, inventory_id=94304
+        )
+        assert polluted_row.is_polluted is True
+
+        # Check Order Guide HTML for polluted warning badge
+        resp = client.get(reverse("parts_audit:buying_guide"), {"platform": "RAV4", "q": "WIPER"})
+        assert resp.status_code == 200
+        body = resp.content.decode("utf-8")
+        assert "Inconsistent Pricing — Verify" in body
+
+        # Set custom Price Cap ($80) on 1-buy ESCAPE strut -> survives refresh & fires drift on $110 order!
+        esc_item = PartsAutoGuideItem.objects.get(
+            effective_platform="ESCAPE", vendor_id=4, inventory_id=94305
+        )
+        assert esc_item.is_stable is False
+        resp_cap = client.post(
+            reverse("parts_audit:order_guide_override", args=[esc_item.pk]),
+            {"action": "set_price_cap", "price_cap": "80.00"},
+        )
+        assert resp_cap.status_code == 302
+        esc_item.refresh_from_db()
+        assert esc_item.approved_price_cap == Decimal("80.00")
+
+        spike_esc = _make_raw_line(
+            982013, order_id=9213, inventory_id=94305, desc="ESCAPE HYBRID STRUT",
+            raw_price="110.00", qty="1", amount="110.00", total="110.00",
+            vendor_id=4, vendor_name="Cronos", vendor_inv="E2", days_ago=1, make_id=10, make_year=2022,
+        )
+        _insert_parts_lines(sync_writer_conn, [spike_esc])
+        reconcile_parts_audit_exceptions(lookback_days=45)
+        esc_item.refresh_from_db()
+        assert esc_item.approved_price_cap == Decimal("80.00")  # preserved across refresh!
+        assert PartsAuditException.objects.filter(
+            order_detail_id=982013, rule_code="AUTO_PRICE_DRIFT"
         ).exists()
     finally:
         _clear_parts_lines(sync_writer_conn, detail_ids)
@@ -1203,7 +1250,21 @@ def test_grouped_action_center_dispute_modal_block_generic_and_rbac(client):
     assert e1.status == PartsAuditException.Status.CREDIT_REQUESTED
     assert e2.status == PartsAuditException.Status.CREDIT_REQUESTED
 
-    # EDIT user: Block Generic SKU resolves card and marks PartsSkuMapping generic_blocked
+    # Seed two platform rows for the same (vendor_id=1, inventory_id=94402) to verify Guardrail #2
+    ag_p1 = PartsAutoGuideItem.objects.create(
+        effective_platform="TRANSIT", vendor_id=1, vendor_name="ARM",
+        inventory_id=94402, inventory_desc="GENERIC SENSOR",
+        buy_count_365d=3, spend_365d=Decimal("540.00"),
+        baseline_median_price=Decimal("180.00"), last_paid_price=Decimal("180.00"),
+    )
+    ag_p2 = PartsAutoGuideItem.objects.create(
+        effective_platform="RAV4", vendor_id=1, vendor_name="ARM",
+        inventory_id=94402, inventory_desc="GENERIC SENSOR",
+        buy_count_365d=2, spend_365d=Decimal("360.00"),
+        baseline_median_price=Decimal("180.00"), last_paid_price=Decimal("180.00"),
+    )
+
+    # EDIT user: Hide / Block Polluted SKU hides ALL platform rows for (vendor_id, inventory_id)
     resp_blk = client.post(
         reverse("parts_audit:group_triage"),
         {
@@ -1215,13 +1276,17 @@ def test_grouped_action_center_dispute_modal_block_generic_and_rbac(client):
         },
     )
     assert resp_blk.status_code == 302
+    ag_p1.refresh_from_db()
+    ag_p2.refresh_from_db()
+    assert ag_p1.is_hidden is True
+    assert ag_p2.is_hidden is True
     assert PartsSkuMapping.objects.filter(inventory_id=94402, is_generic_blocked=True).exists()
     e_fit.refresh_from_db()
     assert e_fit.status == PartsAuditException.Status.RESOLVED
 
 
 @pytest.mark.django_db
-def test_smart_buying_guide_blends_180d_actuals_and_fitment_warning(client, sync_writer_conn):
+def test_order_guide_lowest_paid_highlight_and_fitment_warning(client, sync_writer_conn):
     staff = _make_staff(
         "pa_smart_buyer", modules={"parts_audit": StaffModuleAccess.AccessLevel.EDIT}
     )
@@ -1241,31 +1306,36 @@ def test_smart_buying_guide_blends_180d_actuals_and_fitment_warning(client, sync
         )
     sync_writer_conn.commit()
 
-    # Seed 180d actual baselines for RAV4: real part, non-part SALES TAX, and generic-blocked SKU
-    PartsSkuBaseline.objects.create(
-        vendor_id=1, vendor_name="ARM", inventory_id=94501,
-        inventory_desc="RAV4 HYBRID CABIN FILTER", primary_platform="RAV4",
-        clean_median_price=Decimal("24.50"), last_paid_price=Decimal("25.00"),
-        is_stable=True, buy_count=8, spend_180d=Decimal("200.00"),
+    # Seed PartsAutoGuideItem rows: 2 clean vendors ($25 ARM vs $19 E&Y) + 1 hidden SKU + 1 polluted cheap SKU ($5)
+    PartsAutoGuideItem.objects.create(
+        effective_platform="RAV4", vendor_id=1, vendor_name="ARM",
+        inventory_id=94501, inventory_desc="RAV4 HYBRID CABIN FILTER",
+        observed_year_min=2019, observed_year_max=2024,
+        baseline_median_price=Decimal("24.50"), last_paid_price=Decimal("25.00"),
+        is_stable=True, buy_count_365d=8, spend_365d=Decimal("200.00"),
     )
-    PartsSkuBaseline.objects.create(
-        vendor_id=2, vendor_name="E&Y", inventory_id=94501,
-        inventory_desc="RAV4 HYBRID CABIN FILTER", primary_platform="RAV4",
-        clean_median_price=Decimal("19.00"), last_paid_price=Decimal("19.00"),
-        is_stable=True, buy_count=6, spend_180d=Decimal("114.00"),
+    PartsAutoGuideItem.objects.create(
+        effective_platform="RAV4", vendor_id=2, vendor_name="E&Y",
+        inventory_id=94501, inventory_desc="RAV4 HYBRID CABIN FILTER",
+        observed_year_min=2019, observed_year_max=2024,
+        baseline_median_price=Decimal("19.00"), last_paid_price=Decimal("19.00"),
+        is_stable=True, buy_count_365d=6, spend_365d=Decimal("114.00"),
     )
-    PartsSkuBaseline.objects.create(
-        vendor_id=1, vendor_name="ARM", inventory_id=94502,
-        inventory_desc="SALES TAX", primary_platform="RAV4",
-        clean_median_price=Decimal("12.00"), is_stable=True, buy_count=10, spend_180d=Decimal("120.00"),
+    # Polluted $5 row must NOT steal Lowest Paid pill from clean $19 E&Y row (Guardrail #3)
+    PartsAutoGuideItem.objects.create(
+        effective_platform="RAV4", vendor_id=4, vendor_name="Cronos",
+        inventory_id=94501, inventory_desc="RAV4 HYBRID CABIN FILTER",
+        observed_year_min=2019, observed_year_max=2024,
+        baseline_median_price=Decimal("15.00"), last_paid_price=Decimal("5.00"),
+        min_price_365d=Decimal("5.00"), max_price_365d=Decimal("60.00"),
+        is_stable=False, is_polluted=True, buy_count_365d=4, spend_365d=Decimal("90.00"),
     )
-    PartsSkuMapping.objects.create(
-        inventory_id=94503, catalog_item=None, is_generic_blocked=True, last_seen_desc="GENERIC BATTERY"
-    )
-    PartsSkuBaseline.objects.create(
-        vendor_id=1, vendor_name="ARM", inventory_id=94503,
-        inventory_desc="GENERIC BATTERY", primary_platform="RAV4",
-        clean_median_price=Decimal("140.00"), is_stable=True, buy_count=5, spend_180d=Decimal("700.00"),
+    # Hidden SKU excluded by default
+    PartsAutoGuideItem.objects.create(
+        effective_platform="RAV4", vendor_id=1, vendor_name="ARM",
+        inventory_id=94503, inventory_desc="HIDDEN JUNK BATTERY",
+        baseline_median_price=Decimal("140.00"), last_paid_price=Decimal("140.00"),
+        is_hidden=True, buy_count_365d=5, spend_365d=Decimal("700.00"),
     )
 
     try:
@@ -1273,11 +1343,14 @@ def test_smart_buying_guide_blends_180d_actuals_and_fitment_warning(client, sync
         assert resp.status_code == 200
         body = resp.content.decode("utf-8")
         assert "RAV4 HYBRID CABIN FILTER" in body
-        assert "BUY FROM: E&amp;Y @ $19.00" in body
-        assert "180d Actuals" in body
-        # Non-part SALES TAX and generic-blocked SKU excluded from 180d Actuals!
-        assert "SALES TAX" not in body
-        assert "GENERIC BATTERY" not in body
+        assert "Lowest Paid" in body
+        assert "Inconsistent Pricing — Verify" in body
+        assert "HIDDEN JUNK BATTERY" not in body
+
+        # Confirm Lowest Paid was awarded ONLY to clean $19 E&Y row (never to polluted Cronos row!)
+        rows = resp.context["guide_rows"]
+        lowest_vendors = [r["vendor_name"] for r in rows if r["is_lowest_paid"]]
+        assert lowest_vendors == ["E&Y"]
 
         # Cross-platform keyword warning ("8R21 NV200 bumper" -> RAV4 vehicle + NV200 keyword)
         resp_warn = client.get(reverse("parts_audit:buying_guide"), {"q": "8R21 NV200 bumper"})

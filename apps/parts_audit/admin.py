@@ -3,6 +3,7 @@ from django.contrib import admin
 from apps.parts_audit.models import (
     PartsAuditException,
     PartsAuditSettings,
+    PartsAutoGuideItem,
     PartsCatalogItem,
     PartsSkuBaseline,
     PartsSkuMapping,
@@ -117,3 +118,23 @@ class PartsSkuSuggestionAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "suggested_grade", "primary_platform")
     search_fields = ("inventory_id", "inventory_desc", "suggested_catalog_item__canonical_name")
+
+
+@admin.register(PartsAutoGuideItem)
+class PartsAutoGuideItemAdmin(admin.ModelAdmin):
+    list_display = (
+        "effective_platform",
+        "inventory_id",
+        "inventory_desc",
+        "vendor_name",
+        "baseline_median_price",
+        "last_paid_price",
+        "buy_count_365d",
+        "spend_365d",
+        "is_stable",
+        "is_polluted",
+        "approved_price_cap",
+        "is_hidden",
+    )
+    list_filter = ("effective_platform", "is_stable", "is_polluted", "is_hidden")
+    search_fields = ("inventory_id", "inventory_desc", "vendor_name")
