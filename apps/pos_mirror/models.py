@@ -438,6 +438,54 @@ class PosUnassignedToll(models.Model):
         return f"{self.tag} ({self.tag_note}) ${self.toll_amount} on {self.post_date}"
 
 
+class PosPartsOrderLine(models.Model):
+    order_detail_id = models.BigIntegerField(primary_key=True)
+    order_id = models.BigIntegerField(db_index=True)
+    inventory_id = models.BigIntegerField(db_index=True)
+    inventory_desc = models.CharField(max_length=255, default="", blank=True)
+    raw_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    net_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    quantity = models.DecimalField(max_digits=14, decimal_places=4, default=0)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    memo = models.CharField(max_length=500, default="", blank=True)
+    vendor_id = models.IntegerField(default=0, db_index=True)
+    vendor_name = models.CharField(max_length=120, default="", blank=True)
+    vendor_inv = models.CharField(max_length=80, default="", blank=True)
+    order_date = models.DateTimeField(null=True, blank=True)
+    close_date = models.DateTimeField(null=True, blank=True)
+    effective_date = models.DateField(null=True, blank=True, db_index=True)
+    order_status_id = models.SmallIntegerField(null=True, blank=True)
+    vin_id = models.IntegerField(null=True, blank=True)
+    taxi_id = models.IntegerField(null=True, blank=True)
+    driver_id = models.IntegerField(null=True, blank=True)
+    dr_payment_id = models.BigIntegerField(null=True, blank=True)
+    vin = models.CharField(max_length=50, default="", blank=True)
+    make_id = models.IntegerField(null=True, blank=True)
+    make_year = models.SmallIntegerField(null=True, blank=True)
+    cab_number = models.CharField(max_length=30, default="", blank=True)
+    wav_accessible = models.BooleanField(default=False)
+    platform_code = models.CharField(max_length=16, default="OTHER", db_index=True)
+    is_internal_qml = models.BooleanField(default=False, db_index=True)
+    is_driver_charged = models.BooleanField(default=False, db_index=True)
+    effective_subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    effective_unit_price = models.DecimalField(
+        max_digits=12, decimal_places=4, null=True, blank=True
+    )
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_parts_order_lines"
+        ordering = ["-effective_date", "-order_detail_id"]
+        verbose_name = "POS Parts Order Line"
+        verbose_name_plural = "POS Parts Order Lines"
+
+    def __str__(self) -> str:
+        return f"Detail #{self.order_detail_id} ({self.vendor_name} - {self.inventory_desc})"
+
+
 class PosSyncHeartbeat(models.Model):
     PRIMARY_JOB_NAME = "pos_full_sync"
 

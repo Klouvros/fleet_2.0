@@ -1526,6 +1526,7 @@ def settings_hub(request):
     from apps.hack_ups.models import HackUpSettings, VehicleModel
     from apps.insurance.models import InsuranceSettings
     from apps.notifications.models import SmtpSettings
+    from apps.parts_audit.models import PartsAuditSettings
     from apps.sms.models import DriverEmailSettings, JustCallSettings
     from apps.tif.models import TifSettings
     from apps.tolls.models import TollSettings
@@ -1534,6 +1535,7 @@ def settings_hub(request):
     ops_cfg = OpsModuleSettings.get_solo()
     hu_cfg = HackUpSettings.get_solo()
     garage_cfg = GarageCheckInSettings.get_solo()
+    parts_cfg = PartsAuditSettings.get_solo()
     ins_cfg = InsuranceSettings.get_solo()
     curb_cfg = CurbApiSettings.get_solo()
     ah_cfg = AfterHoursSettings.get_solo()
@@ -1625,6 +1627,13 @@ def settings_hub(request):
             "url": reverse("garage_check_in_settings:settings"),
             "badge": f"${int(garage_cfg.high_installments_threshold):,} inst / ${int(garage_cfg.high_balance_threshold):,} bal",
             "badge_tone": "amber",
+        },
+        {
+            "title": "Parts & Vendor Audit",
+            "description": "Configure price-breach, wrong-vendor, stock-dump, repeat-order, and SKU outlier audit thresholds.",
+            "url": reverse("parts_audit_settings:settings"),
+            "badge": f"+{parts_cfg.price_breach_pct}% breach / {parts_cfg.wrong_vendor_pct}% vendor",
+            "badge_tone": "emerald",
         },
     ]
     if can_tif and tif_cfg is not None:

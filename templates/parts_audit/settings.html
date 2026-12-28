@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block title %}Parts Audit Settings · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-3xl space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">Parts Audit Settings</h1>
+            <p class="text-xs text-slate-500">
+                Automated exception thresholds used by <code class="font-mono">sync_mirror_downstream</code>
+                {% if updated_at_est %} &middot; Last updated {{ updated_at_est }}{% endif %}
+            </p>
+        </div>
+        <form method="post" action="{% url 'parts_audit_settings:reconcile_now' %}">
+            {% csrf_token %}
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Run Audit Reconciliation Now
+            </button>
+        </form>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+        <form method="post" class="space-y-4 text-xs">
+            {% csrf_token %}
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Price Breach Threshold (%)</label>
+                    {{ form.price_breach_pct }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.price_breach_pct.help_text }}</p>
+                    {% if form.price_breach_pct.errors %}<p class="text-red-700 font-semibold">{{ form.price_breach_pct.errors|join:", " }}</p>{% endif %}
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Wrong Vendor Savings Threshold (%)</label>
+                    {{ form.wrong_vendor_pct }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.wrong_vendor_pct.help_text }}</p>
+                    {% if form.wrong_vendor_pct.errors %}<p class="text-red-700 font-semibold">{{ form.wrong_vendor_pct.errors|join:", " }}</p>{% endif %}
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Stock Dump Threshold ($)</label>
+                    {{ form.stock_dump_threshold_usd }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.stock_dump_threshold_usd.help_text }}</p>
+                    {% if form.stock_dump_threshold_usd.errors %}<p class="text-red-700 font-semibold">{{ form.stock_dump_threshold_usd.errors|join:", " }}</p>{% endif %}
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">SKU Outlier Multiplier (×)</label>
+                    {{ form.sku_outlier_multiplier }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.sku_outlier_multiplier.help_text }}</p>
+                    {% if form.sku_outlier_multiplier.errors %}<p class="text-red-700 font-semibold">{{ form.sku_outlier_multiplier.errors|join:", " }}</p>{% endif %}
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Repeat Order Window (Days)</label>
+                    {{ form.repeat_order_days }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.repeat_order_days.help_text }}</p>
+                    {% if form.repeat_order_days.errors %}<p class="text-red-700 font-semibold">{{ form.repeat_order_days.errors|join:", " }}</p>{% endif %}
+                </div>
+                <div>
+                    <label class="block font-semibold text-slate-700 mb-1">Warranty Repeat Window (Days)</label>
+                    {{ form.warranty_repeat_days }}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.warranty_repeat_days.help_text }}</p>
+                    {% if form.warranty_repeat_days.errors %}<p class="text-red-700 font-semibold">{{ form.warranty_repeat_days.errors|join:", " }}</p>{% endif %}
+                </div>
+            </div>
+
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">{{ form.excluded_stock_vendor_ids_csv.label }}</label>
+                {{ form.excluded_stock_vendor_ids_csv }}
+                <p class="mt-1 text-[11px] text-slate-500">{{ form.excluded_stock_vendor_ids_csv.help_text }}</p>
+                {% if form.excluded_stock_vendor_ids_csv.errors %}<p class="text-red-700 font-semibold">{{ form.excluded_stock_vendor_ids_csv.errors|join:", " }}</p>{% endif %}
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <a href="{% url 'settings_hub' %}"
+                   class="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Settings Hub
+                </a>
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Save Settings
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

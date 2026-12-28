@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+
+{% block title %}Import Parts & Price Workbook · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-3xl space-y-4">
+    <div>
+        <h1 class="text-lg font-bold text-slate-900">Import Parts &amp; Price Workbook</h1>
+        <p class="text-xs text-slate-500">Superuser preloader for <code class="font-mono">Parts &amp; Price.xlsx</code> (<code class="font-mono">MECHANICAL</code> &amp; <code class="font-mono">BODY PARTS</code> sheets).</p>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <form method="post" enctype="multipart/form-data" class="space-y-4 text-xs">
+            {% csrf_token %}
+            <div>
+                <label class="block font-semibold text-slate-700 mb-1">{{ form.workbook_file.label }}</label>
+                {{ form.workbook_file }}
+                {% if form.workbook_file.help_text %}
+                    <p class="mt-1 text-[11px] text-slate-500">{{ form.workbook_file.help_text }}</p>
+                {% endif %}
+                {% if form.workbook_file.errors %}
+                    <p class="mt-1 text-[11px] text-red-700 font-semibold">{{ form.workbook_file.errors|join:", " }}</p>
+                {% endif %}
+            </div>
+
+            <label class="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                {{ form.dry_run }}
+                <span>{{ form.dry_run.label }}</span>
+            </label>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-600 space-y-1">
+                <p><strong>Parser Guarantees:</strong></p>
+                <ul class="list-disc pl-4 space-y-0.5">
+                    <li>Streams via <code class="font-mono">openpyxl(read_only=True, data_only=True)</code> for 2 GB Droplet headroom.</li>
+                    <li>Ignores blank/zero cells so Excel's <code class="font-mono">=MIN(...) == 0</code> bug never pollutes quotes.</li>
+                    <li>Maps OE &amp; AF vendor columns <code class="font-mono">ARM (1)</code>, <code class="font-mono">EY (2)</code>, <code class="font-mono">CHR (4)</code> and preserves quote history on price changes.</li>
+                    <li>Deterministically disambiguates duplicate part rows as <code class="font-mono">(#2)</code>, <code class="font-mono">(#3)</code> for 100% idempotent re-imports.</li>
+                </ul>
+            </div>
+
+            <div class="flex items-center gap-2">
+                <button type="submit"
+                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    Run Workbook Import
+                </button>
+                <a href="{% url 'parts_audit:buying_guide' %}"
+                   class="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    Back to Buying Guide
+                </a>
+            </div>
+        </form>
+
+        {% if result %}
+            <div class="border-t border-slate-200 pt-4 space-y-2 text-xs">
+                <h2 class="font-bold text-slate-900">
+                    {% if result.dry_run %}Dry-Run Preview Summary{% else %}Import Summary{% endif %}
+                </h2>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                        <div class="text-[10px] uppercase text-slate-500 font-semibold">Rows Scanned</div>
+                        <div class="text-base font-bold text-slate-900">{{ result.counts.rows_scanned }}</div>
+                    </div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                        <div class="text-[10px] uppercase text-slate-500 font-semibold">Catalog Parts</div>
+                        <div class="text-base font-bold text-emerald-700">+{{ result.counts.catalog_created }} / {{ result.counts.catalog_existing }} exist</div>
+                    </div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                        <div class="text-[10px] uppercase text-slate-500 font-semibold">Vendor Quotes</div>
+                        <div class="text-base font-bold text-indigo-700">+{{ result.counts.quotes_created }} ({{ result.counts.quotes_archived }} arch)</div>
+                    </div>
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                        <div class="text-[10px] uppercase text-slate-500 font-semibold">Dup Renamed / Blank Skipped</div>
+                        <div class="text-base font-bold text-slate-700">{{ result.counts.duplicates_disambiguated }} / {{ result.counts.blank_or_zero_cells_ignored }}</div>
+                    </div>
+                </div>
+            </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

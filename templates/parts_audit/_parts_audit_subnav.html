@@ -1,0 +1,55 @@
+{# Shared internal Parts Audit sub-navigation bar (1-query cached counts in CACHE_NS_PARTS_AUDIT). #}
+<div class="bg-white rounded-xl border border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+    <nav aria-label="Parts Audit navigation" class="flex flex-wrap items-center gap-1">
+        <a href="{% url 'parts_audit:dashboard' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if pa_nav_active == 'exceptions' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Exceptions</span>
+            {% if pa_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if pa_nav_active == 'exceptions' %}bg-red-500/30 text-red-100{% elif pa_subnav.open_exceptions > 0 %}bg-red-100 text-red-700{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ pa_subnav.open_exceptions }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'parts_audit:buying_guide' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if pa_nav_active == 'buying_guide' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Buying Guide &amp; Price Master</span>
+            {% if pa_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if pa_nav_active == 'buying_guide' %}bg-slate-700 text-slate-100{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ pa_subnav.catalog_count }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'parts_audit:unmapped_skus' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if pa_nav_active == 'unmapped' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Unmapped High-Spend SKUs</span>
+            {% if pa_subnav %}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono {% if pa_nav_active == 'unmapped' %}bg-amber-500/30 text-amber-100{% elif pa_subnav.unmapped_skus > 0 %}bg-amber-100 text-amber-800{% else %}bg-slate-100 text-slate-600{% endif %}">
+                    {{ pa_subnav.unmapped_skus }}
+                </span>
+            {% endif %}
+        </a>
+
+        <a href="{% url 'parts_audit:orders_ledger' %}"
+           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if pa_nav_active == 'orders' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+            <span>Orders Ledger</span>
+        </a>
+
+        {% if is_admin_staff %}
+            <a href="{% url 'parts_audit_settings:settings' %}"
+               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if pa_nav_active == 'settings' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+                <span>Settings</span>
+            </a>
+        {% endif %}
+    </nav>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+        {% if request.user.is_superuser %}
+            <a href="{% url 'parts_audit:import_workbook' %}"
+               class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold transition {% if pa_nav_active == 'import' %}border-indigo-700 bg-indigo-700 text-white{% else %}border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100{% endif %}">
+                Import Workbook
+            </a>
+        {% endif %}
+    </div>
+</div>

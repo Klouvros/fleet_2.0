@@ -1,0 +1,253 @@
+{% extends "base.html" %}
+{% load fleet_tables est_time %}
+
+{% block title %}Parts & Vendor Audit · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h1 class="text-lg font-bold text-slate-900">Parts Pricing, Fitment &amp; Vendor Audit</h1>
+            <span class="text-xs text-slate-500">External vendor parts exceptions &middot; Bekman's <code class="font-mono text-[11px]">pos_parts_order_lines</code></span>
+        </div>
+        <!-- Shop-Absorbed vs All toggle -->
+        <div class="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs shadow-sm">
+            <a href="?cost_bearer=shop{% if status_filter %}&status={{ status_filter }}{% endif %}{% if rule_filter %}&rule={{ rule_filter }}{% endif %}{% if q %}&q={{ q|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md font-semibold transition {% if cost_bearer == 'shop' %}bg-slate-900 text-white{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                Shop-Absorbed Only
+            </a>
+            <a href="?cost_bearer=all{% if status_filter %}&status={{ status_filter }}{% endif %}{% if rule_filter %}&rule={{ rule_filter }}{% endif %}{% if q %}&q={{ q|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md font-semibold transition {% if cost_bearer == 'all' %}bg-slate-900 text-white{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                All
+            </a>
+            <a href="?cost_bearer=driver{% if status_filter %}&status={{ status_filter }}{% endif %}{% if rule_filter %}&rule={{ rule_filter }}{% endif %}{% if q %}&q={{ q|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-md font-semibold transition {% if cost_bearer == 'driver' %}bg-slate-900 text-white{% else %}text-slate-600 hover:text-slate-900{% endif %}">
+                Driver-Charged
+            </a>
+        </div>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    {% if not kpis.mirror_available %}
+        <div class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+            <strong>Mirror Sync Pending:</strong> <code class="font-mono">pos_mirror.pos_parts_order_lines</code> has not been synced from the Office Windows Server yet. Run <code class="font-mono">sync_pos.py --once</code> on the Office server first.
+        </div>
+    {% endif %}
+
+    <!-- KPI Strip -->
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Open Exceptions</div>
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.open_exceptions > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ kpis.open_exceptions }}
+            </div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Est. Overpay / Variance</div>
+            <div class="mt-0.5 font-mono text-lg font-bold leading-tight text-amber-700">
+                ${{ kpis.est_variance_usd|floatformat:"2g" }}
+            </div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Fitment Mismatches</div>
+            <div class="mt-0.5 text-lg font-bold leading-tight {% if kpis.fitment_mismatches > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                {{ kpis.fitment_mismatches }}
+            </div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">30d Shop-Absorbed Spend</div>
+            <div class="mt-0.5 font-mono text-lg font-bold leading-tight text-slate-900">
+                ${{ kpis.shop_spend_30d|floatformat:"2g" }}
+            </div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Mapped Spend % (30d)</div>
+            <div class="mt-0.5 font-mono text-lg font-bold leading-tight text-emerald-700">
+                {{ kpis.mapped_spend_pct }}%
+            </div>
+        </div>
+    </div>
+
+    <!-- Rule Filter Pills & Search -->
+    <div class="bg-white rounded-xl border border-slate-200 p-3 shadow-sm space-y-2.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="?cost_bearer={{ cost_bearer }}&status={{ status_filter }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+               class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if not rule_filter %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                All Rules
+            </a>
+            {% for rcode, rlabel in rule_choices %}
+                <a href="?cost_bearer={{ cost_bearer }}&status={{ status_filter }}&rule={{ rcode }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+                   class="px-2.5 py-1 rounded-full text-xs font-semibold transition {% if rule_filter == rcode %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}">
+                    {{ rlabel }}
+                </a>
+            {% endfor %}
+        </div>
+
+        <form method="get" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
+            {% if rule_filter %}<input type="hidden" name="rule" value="{{ rule_filter }}">{% endif %}
+            <input type="text"
+                   name="q"
+                   value="{{ q }}"
+                   placeholder="Search medallion, VIN, vendor, invoice #, SKU, part description..."
+                   class="flex-1 min-w-[220px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none">
+            <select name="status"
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700">
+                <option value="OPEN" {% if status_filter == 'OPEN' %}selected{% endif %}>Status: Open</option>
+                {% for scode, slabel in status_choices %}
+                    {% if scode != 'OPEN' %}
+                        <option value="{{ scode }}" {% if status_filter == scode %}selected{% endif %}>{{ slabel }}</option>
+                    {% endif %}
+                {% endfor %}
+                <option value="ALL" {% if status_filter == 'ALL' %}selected{% endif %}>All Statuses</option>
+            </select>
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Filter
+            </button>
+            {% if q or rule_filter or status_filter != 'OPEN' %}
+                <a href="{% url 'parts_audit:dashboard' %}?cost_bearer={{ cost_bearer }}"
+                   class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    Reset
+                </a>
+            {% endif %}
+        </form>
+    </div>
+
+    <!-- Exceptions Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    <tr>
+                        {% sort_th "Date" "date" th_class="px-3 py-2.5 text-left" %}
+                        {% sort_th "Rule / Severity" "rule" th_class="px-3 py-2.5 text-left" %}
+                        {% sort_th "Vehicle" "medallion" th_class="px-3 py-2.5 text-left" %}
+                        {% sort_th "Vendor / Invoice" "vendor" th_class="px-3 py-2.5 text-left" %}
+                        <th class="px-3 py-2.5 text-left">Part &amp; Audit Finding</th>
+                        {% sort_th "Actual / Exp" "variance" align="right" th_class="px-3 py-2.5 text-right" %}
+                        {% sort_th "Status" "status" th_class="px-3 py-2.5 text-left" %}
+                        {% if can_edit %}<th class="px-3 py-2.5 text-right">Triage</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for exc in exceptions %}
+                        <tr class="hover:bg-slate-50/70 align-top">
+                            <td class="px-3 py-2.5 whitespace-nowrap text-slate-700 font-mono">
+                                {{ exc.effective_date|date:"Y-m-d"|default:"—" }}
+                                <div class="text-[10px] text-slate-400">Ord #{{ exc.order_id }}</div>
+                            </td>
+                            <td class="px-3 py-2.5 whitespace-nowrap">
+                                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold {% if exc.severity == 'HIGH' %}bg-red-100 text-red-800{% else %}bg-amber-100 text-amber-800{% endif %}">
+                                    {{ exc.get_rule_code_display }}
+                                </span>
+                                <div class="mt-1 flex items-center gap-1">
+                                    {% if exc.is_driver_charged %}
+                                        <span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-semibold">Driver</span>
+                                    {% else %}
+                                        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">Shop</span>
+                                    {% endif %}
+                                    <span class="text-[10px] text-slate-500">{{ exc.severity }}</span>
+                                </div>
+                            </td>
+                            <td class="px-3 py-2.5 whitespace-nowrap">
+                                {% if exc.medallion_no %}
+                                    {% if can_use_global_search %}
+                                        <button type="button"
+                                                onclick="window.openEntityDrawer('{% url 'entity_medallion_drawer' exc.medallion_no %}')"
+                                                class="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono font-bold hover:bg-indigo-100 transition">
+                                            {{ exc.medallion_no }}
+                                        </button>
+                                    {% else %}
+                                        <span class="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-mono font-bold">{{ exc.medallion_no }}</span>
+                                    {% endif %}
+                                {% else %}
+                                    <span class="text-slate-400 font-mono">{{ exc.platform_code|default:"STOCK" }}</span>
+                                {% endif %}
+                                <div class="mt-0.5 text-[10px] text-slate-500 font-mono">
+                                    {{ exc.platform_code }}{% if exc.vin %} &middot; …{{ exc.vin|slice:"-6:" }}{% endif %}
+                                </div>
+                            </td>
+                            <td class="px-3 py-2.5 whitespace-nowrap">
+                                <div class="font-semibold text-slate-900">{{ exc.vendor_name|default:"—" }}</div>
+                                <div class="text-[10px] text-slate-500 font-mono">Inv: {{ exc.vendor_inv|default:"—" }}</div>
+                            </td>
+                            <td class="px-3 py-2.5 max-w-md">
+                                <div class="font-semibold text-slate-900">
+                                    {{ exc.inventory_desc|default:"(No Description)" }}
+                                    <span class="text-[10px] font-mono text-slate-400">SKU #{{ exc.inventory_id }}</span>
+                                </div>
+                                <p class="mt-0.5 text-[11px] text-slate-600 leading-snug">{{ exc.details_text }}</p>
+                                {% if exc.resolution_note %}
+                                    <p class="mt-1 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5">
+                                        Note: {{ exc.resolution_note }}
+                                    </p>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-2.5 whitespace-nowrap text-right font-mono">
+                                {% if exc.estimated_variance_usd is not None %}
+                                    <div class="font-bold text-red-700">${{ exc.estimated_variance_usd|floatformat:"2g" }}</div>
+                                {% else %}
+                                    <div class="font-bold text-slate-700">${{ exc.total|floatformat:"2g" }}</div>
+                                {% endif %}
+                                <div class="text-[10px] text-slate-500">
+                                    {% if exc.actual_unit_price is not None %}Act ${{ exc.actual_unit_price|floatformat:2 }}{% endif %}
+                                    {% if exc.expected_price is not None %} / Exp ${{ exc.expected_price|floatformat:2 }}{% endif %}
+                                </div>
+                                <div class="text-[10px] text-slate-400">Qty {{ exc.quantity|floatformat:"-2" }} &middot; Tot ${{ exc.total|floatformat:2 }}</div>
+                            </td>
+                            <td class="px-3 py-2.5 whitespace-nowrap">
+                                <span class="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold {% if exc.status == 'OPEN' %}bg-red-50 text-red-700 border border-red-200{% elif exc.status == 'CREDIT_REQUESTED' %}bg-amber-50 text-amber-800 border border-amber-200{% elif exc.status == 'RESOLVED' or exc.status == 'APPROVED_VARIANCE' %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-slate-100 text-slate-600{% endif %}">
+                                    {{ exc.get_status_display }}
+                                </span>
+                                {% if exc.resolved_at %}
+                                    <div class="mt-0.5 text-[10px] text-slate-400">{{ exc.resolved_at|est_datetime }}</div>
+                                {% endif %}
+                            </td>
+                            {% if can_edit %}
+                                <td class="px-3 py-2.5 whitespace-nowrap text-right">
+                                    <form method="post" action="{% url 'parts_audit:triage_exception' exc.pk %}" class="space-y-1 text-right">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                        <input type="text"
+                                               name="resolution_note"
+                                               value="{{ exc.resolution_note }}"
+                                               placeholder="Short note..."
+                                               class="w-36 rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-800">
+                                        <div class="flex flex-wrap justify-end gap-1">
+                                            <button type="submit" name="status" value="CREDIT_REQUESTED"
+                                                    class="px-2 py-0.5 rounded bg-amber-100 text-amber-900 hover:bg-amber-200 text-[10px] font-semibold">
+                                                Credit
+                                            </button>
+                                            <button type="submit" name="status" value="APPROVED_VARIANCE"
+                                                    class="px-2 py-0.5 rounded bg-sky-100 text-sky-900 hover:bg-sky-200 text-[10px] font-semibold">
+                                                Approve
+                                            </button>
+                                            <button type="submit" name="status" value="RESOLVED"
+                                                    class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 hover:bg-emerald-200 text-[10px] font-semibold">
+                                                Resolve
+                                            </button>
+                                            <button type="submit" name="status" value="IGNORED"
+                                                    class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 hover:bg-slate-200 text-[10px] font-semibold">
+                                                Ignore
+                                            </button>
+                                        </div>
+                                    </form>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="{% if can_edit %}8{% else %}7{% endif %}" class="px-4 py-8 text-center text-slate-500">
+                                No exceptions match the current filters.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "includes/_pagination_bar.html" with pg=pagination label="exceptions" %}
+    </div>
+</div>
+{% endblock %}

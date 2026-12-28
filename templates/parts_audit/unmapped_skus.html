@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+
+{% block title %}Unmapped High-Spend SKUs · Parts Audit · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-none space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h1 class="text-lg font-bold text-slate-900">Unmapped High-Spend SKUs</h1>
+            <span class="text-xs text-slate-500">External Bekman's SKUs not yet mapped to the Price Master, ranked by trailing 12-month spend</span>
+        </div>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    {% if not mirror_available %}
+        <div class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+            <strong>Mirror Sync Pending:</strong> <code class="font-mono">pos_mirror.pos_parts_order_lines</code> has not been synced yet.
+        </div>
+    {% endif %}
+
+    <!-- Search & Vendor Filter -->
+    <div class="bg-white rounded-xl border border-slate-200 p-3 shadow-sm">
+        <form method="get" class="flex flex-wrap items-center gap-2">
+            <input type="text"
+                   name="q"
+                   value="{{ q }}"
+                   placeholder="Search SKU ID or Bekman's description..."
+                   class="flex-1 min-w-[220px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900">
+            <select name="vendor_id"
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700">
+                <option value="">All External Vendors</option>
+                {% for vid, vname in vendors %}
+                    {% if vid != 3 %}
+                        <option value="{{ vid }}" {% if vendor_id == vid %}selected{% endif %}>{{ vname }}</option>
+                    {% endif %}
+                {% endfor %}
+            </select>
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                Filter
+            </button>
+            {% if q or vendor_id %}
+                <a href="{% url 'parts_audit:unmapped_skus' %}"
+                   class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    Reset
+                </a>
+            {% endif %}
+        </form>
+    </div>
+
+    <!-- Unmapped SKUs Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    <tr>
+                        <th class="px-3 py-2.5 text-left">SKU &amp; Bekman's Description</th>
+                        <th class="px-3 py-2.5 text-left">Vendors</th>
+                        <th class="px-3 py-2.5 text-left">Platforms Billed</th>
+                        <th class="px-3 py-2.5 text-right">Lines / Med. Unit</th>
+                        <th class="px-3 py-2.5 text-right">12m Spend</th>
+                        {% if can_edit %}<th class="px-3 py-2.5 text-left">2-Click Mapping</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for sku in skus %}
+                        <tr class="hover:bg-slate-50/70 align-top">
+                            <td class="px-3 py-2.5">
+                                <div class="font-semibold text-slate-900">{{ sku.last_seen_desc|default:"(Blank Description)" }}</div>
+                                <div class="text-[10px] font-mono text-slate-500">
+                                    SKU #{{ sku.inventory_id }} &middot; Last billed {{ sku.last_order_date|date:"Y-m-d"|default:"—" }}
+                                </div>
+                            </td>
+                            <td class="px-3 py-2.5 text-slate-700 max-w-[180px]">{{ sku.vendors_str|default:"—" }}</td>
+                            <td class="px-3 py-2.5 font-mono text-[11px] text-slate-700">{{ sku.platforms_str|default:"—" }}</td>
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap font-mono">
+                                <div class="text-slate-900 font-semibold">{{ sku.line_count }} lines</div>
+                                <div class="text-[10px] text-slate-500">
+                                    {% if sku.median_unit_price is not None %}Med ${{ sku.median_unit_price|floatformat:2 }}{% else %}Med —{% endif %}
+                                </div>
+                            </td>
+                            <td class="px-3 py-2.5 text-right whitespace-nowrap font-mono font-bold text-slate-900">
+                                ${{ sku.spend_12m|floatformat:"2g" }}
+                            </td>
+                            {% if can_edit %}
+                                <td class="px-3 py-2.5 min-w-[340px] space-y-1.5">
+                                    <!-- Action 1: Map to Existing Catalog Part -->
+                                    <form method="post" action="{% url 'parts_audit:sku_map' %}" class="flex flex-wrap items-center gap-1">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="action" value="map_existing">
+                                        <input type="hidden" name="inventory_id" value="{{ sku.inventory_id }}">
+                                        <input type="hidden" name="last_seen_desc" value="{{ sku.last_seen_desc }}">
+                                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                        <select name="catalog_item_id" required
+                                                class="flex-1 min-w-[160px] rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800">
+                                            <option value="">Map to catalog part...</option>
+                                            {% for opt in catalog_options %}
+                                                <option value="{{ opt.id }}">[{{ opt.platform_code }}/{{ opt.category }}] {{ opt.canonical_name }}</option>
+                                            {% endfor %}
+                                        </select>
+                                        <select name="expected_grade"
+                                                class="rounded border border-slate-300 bg-white px-1.5 py-1 text-[11px] text-slate-700">
+                                            {% for gcode, glabel in grade_choices %}
+                                                <option value="{{ gcode }}">{{ gcode }}</option>
+                                            {% endfor %}
+                                        </select>
+                                        <button type="submit"
+                                                class="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800">
+                                            Map
+                                        </button>
+                                    </form>
+
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <!-- Action 2: Create & Map inline -->
+                                        <details class="text-[11px]">
+                                            <summary class="cursor-pointer font-semibold text-indigo-700 hover:underline">+ Create &amp; Map</summary>
+                                            <form method="post" action="{% url 'parts_audit:sku_map' %}" class="mt-1.5 p-2 rounded border border-indigo-200 bg-indigo-50/40 space-y-1.5">
+                                                {% csrf_token %}
+                                                <input type="hidden" name="action" value="create_and_map">
+                                                <input type="hidden" name="inventory_id" value="{{ sku.inventory_id }}">
+                                                <input type="hidden" name="last_seen_desc" value="{{ sku.last_seen_desc }}">
+                                                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                                <div class="grid grid-cols-2 gap-1">
+                                                    <select name="platform_code" required class="rounded border border-slate-300 bg-white px-1.5 py-1 text-[11px]">
+                                                        {% for pcode, plabel in platform_choices %}
+                                                            <option value="{{ pcode }}">{{ pcode }}</option>
+                                                        {% endfor %}
+                                                    </select>
+                                                    <select name="category" required class="rounded border border-slate-300 bg-white px-1.5 py-1 text-[11px]">
+                                                        {% for ccode, clabel in category_choices %}
+                                                            <option value="{{ ccode }}">{{ ccode }}</option>
+                                                        {% endfor %}
+                                                    </select>
+                                                </div>
+                                                <input type="text" name="canonical_name" value="{{ sku.last_seen_desc }}" required
+                                                       class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px]">
+                                                <button type="submit"
+                                                        class="px-2.5 py-1 rounded bg-indigo-700 text-white text-[11px] font-semibold hover:bg-indigo-800">
+                                                    Create &amp; Map
+                                                </button>
+                                            </form>
+                                        </details>
+
+                                        <!-- Action 3: Mark Generic / Blocked -->
+                                        <form method="post" action="{% url 'parts_audit:sku_map' %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="mark_generic">
+                                            <input type="hidden" name="inventory_id" value="{{ sku.inventory_id }}">
+                                            <input type="hidden" name="last_seen_desc" value="{{ sku.last_seen_desc }}">
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit"
+                                                    class="px-2 py-0.5 rounded border border-red-200 bg-red-50 text-red-700 text-[10px] font-semibold hover:bg-red-100">
+                                                Mark Generic / Blocked
+                                            </button>
+                                        </form>
+                                    </div>
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="{% if can_edit %}6{% else %}5{% endif %}" class="px-4 py-8 text-center text-slate-500">
+                                All active high-spend external SKUs are mapped!
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "includes/_pagination_bar.html" with pg=pagination label="unmapped SKUs" %}
+    </div>
+</div>
+{% endblock %}

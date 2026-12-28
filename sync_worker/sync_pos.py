@@ -47,7 +47,20 @@ FARES_SINGLE_QUERY_MAX_DAYS = 45
 FARES_CHUNK_DAYS = 28  # 4 full Mon-Sun weeks (<= 30 days) so weeks never split across chunks
 DEFAULT_ACCIDENT_DAYS = 60
 DEFAULT_TOLL_DAYS = 90
+DEFAULT_PARTS_DAYS = 60
+PARTS_DETAIL_ID_CHUNK_SIZE = 10000
 PG_UPSERT_PAGE_SIZE = 500
+
+PARTS_MAKEID_PLATFORM_MAP: dict[int, str] = {
+    11: "TRANSIT",
+    5: "NV200",
+    19: "RAV4",
+    10: "ESCAPE",
+    9: "SIENNA",
+    16: "PRIUS_V",
+    20: "STOCK",
+}
+PARTS_STOCK_VIN_ID = 2671710
 
 ACCIDENT_STATUS_MAP: dict[int, str] = {
     0: "DRAFT",
@@ -435,6 +448,60 @@ WHERE tr.[post date] >= DATEADD(day, -?, GETDATE())
   AND ISNULL(tr.TOLL, 0) > 0
 """.strip()
 
+SQL_PARTS_ORDER_LINES_BOUNDS = """
+SELECT
+    MIN(ORDERDETAILID),
+    MAX(ORDERDETAILID)
+FROM dbo.ORDERDETAIL WITH (NOLOCK)
+""".strip()
+
+_SQL_PARTS_ORDER_LINES_SELECT = """
+SELECT
+    od.ORDERDETAILID,
+    od.ORDERID,
+    od.INVENTORYID,
+    LTRIM(RTRIM(ISNULL(CAST(i.INVENTORY AS NVARCHAR(255)), ''))) AS inventory_desc,
+    ISNULL(od.PRICE, 0) AS raw_price,
+    ISNULL(od.NETPRICE, 0) AS net_price,
+    ISNULL(od.QUANTITY, 0) AS quantity,
+    ISNULL(od.AMOUNT, 0) AS amount,
+    ISNULL(od.TAX, 0) AS tax,
+    ISNULL(od.TOTAL, 0) AS total,
+    LTRIM(RTRIM(ISNULL(CAST(od.memo AS NVARCHAR(500)), ''))) AS memo,
+    o.VENDOR_ID,
+    LTRIM(RTRIM(ISNULL(CAST(v.VENDOR_NAME AS NVARCHAR(120)), ''))) AS vendor_name,
+    LTRIM(RTRIM(ISNULL(CAST(o.VENDOR_INV AS NVARCHAR(80)), ''))) AS vendor_inv,
+    o.ORDERDATE,
+    o.CLOSE_DATE,
+    o.ORDERSTATUSID,
+    o.VINID,
+    o.TAXIID,
+    o.DRIVERID,
+    o.DRPAYMENTID,
+    LTRIM(RTRIM(ISNULL(CAST(veh.VIN AS NVARCHAR(50)), ''))) AS vin,
+    veh.MAKEID,
+    veh.MAKEYEAR,
+    LTRIM(RTRIM(ISNULL(CAST(veh.CAB_NUMBER AS NVARCHAR(30)), ''))) AS cab_number,
+    ISNULL(veh.WAVAccessible, 0) AS wav_accessible
+FROM dbo.ORDERDETAIL od WITH (NOLOCK)
+JOIN dbo.INVENTORY i WITH (NOLOCK) ON i.INVENTORYID = od.INVENTORYID
+JOIN dbo.ORDERS o WITH (NOLOCK) ON o.ORDERID = od.ORDERID
+JOIN dbo.DIC_VENDOR v WITH (NOLOCK) ON v.VENDOR_ID = o.VENDOR_ID
+LEFT JOIN dbo.VEHICLES veh WITH (NOLOCK) ON veh.VINID = o.VINID
+""".strip()
+
+SQL_PARTS_ORDER_LINES_CHUNK = (
+    f"{_SQL_PARTS_ORDER_LINES_SELECT}\n"
+    "WHERE od.ORDERDETAILID BETWEEN ? AND ?"
+)
+
+SQL_PARTS_ORDER_LINES_INCREMENTAL = (
+    f"{_SQL_PARTS_ORDER_LINES_SELECT}\n"
+    "WHERE o.ORDERSTATUSID = 0\n"
+    "   OR o.ORDERDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))\n"
+    "   OR o.CLOSE_DATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))"
+)
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -450,6 +517,9 @@ ALL_SYNC_QUERIES = {
     "pos_weekly_fares_range": SQL_WEEKLY_FARES_RANGE,
     "pos_accidents": SQL_ACCIDENTS,
     "pos_unassigned_tolls": SQL_UNASSIGNED_TOLLS,
+    "pos_parts_order_lines_bounds": SQL_PARTS_ORDER_LINES_BOUNDS,
+    "pos_parts_order_lines_chunk": SQL_PARTS_ORDER_LINES_CHUNK,
+    "pos_parts_order_lines_incremental": SQL_PARTS_ORDER_LINES_INCREMENTAL,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -603,6 +673,54 @@ CREATE INDEX IF NOT EXISTS idx_pos_unassigned_tolls_tag
     ON pos_mirror.pos_unassigned_tolls (tag);
 CREATE INDEX IF NOT EXISTS idx_pos_unassigned_tolls_tran_datetime
     ON pos_mirror.pos_unassigned_tolls (tran_datetime);
+"""
+
+DDL_ENSURE_PARTS_ORDER_LINES = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_parts_order_lines (
+    order_detail_id BIGINT PRIMARY KEY,
+    order_id BIGINT NOT NULL,
+    inventory_id BIGINT NOT NULL,
+    inventory_desc VARCHAR(255) NOT NULL DEFAULT '',
+    raw_price NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    net_price NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    quantity NUMERIC(14, 4) NOT NULL DEFAULT 0.0000,
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    tax NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    total NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    memo VARCHAR(500) NOT NULL DEFAULT '',
+    vendor_id INTEGER NOT NULL DEFAULT 0,
+    vendor_name VARCHAR(120) NOT NULL DEFAULT '',
+    vendor_inv VARCHAR(80) NOT NULL DEFAULT '',
+    order_date TIMESTAMPTZ,
+    close_date TIMESTAMPTZ,
+    effective_date DATE,
+    order_status_id SMALLINT,
+    vin_id INTEGER,
+    taxi_id INTEGER,
+    driver_id INTEGER,
+    dr_payment_id BIGINT,
+    vin VARCHAR(50) NOT NULL DEFAULT '',
+    make_id INTEGER,
+    make_year SMALLINT,
+    cab_number VARCHAR(30) NOT NULL DEFAULT '',
+    wav_accessible BOOLEAN NOT NULL DEFAULT FALSE,
+    platform_code VARCHAR(16) NOT NULL DEFAULT 'OTHER',
+    is_internal_qml BOOLEAN NOT NULL DEFAULT FALSE,
+    is_driver_charged BOOLEAN NOT NULL DEFAULT FALSE,
+    effective_subtotal NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    effective_unit_price NUMERIC(12, 4),
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_parts_effective_date
+    ON pos_mirror.pos_parts_order_lines (effective_date);
+CREATE INDEX IF NOT EXISTS idx_pos_parts_vendor_date
+    ON pos_mirror.pos_parts_order_lines (vendor_id, effective_date);
+CREATE INDEX IF NOT EXISTS idx_pos_parts_inventory_date
+    ON pos_mirror.pos_parts_order_lines (inventory_id, effective_date);
+CREATE INDEX IF NOT EXISTS idx_pos_parts_vin_inv_date
+    ON pos_mirror.pos_parts_order_lines (vin_id, inventory_id, effective_date);
+CREATE INDEX IF NOT EXISTS idx_pos_parts_vendor_inv
+    ON pos_mirror.pos_parts_order_lines (vendor_id, vendor_inv);
 """
 
 
@@ -1203,6 +1321,203 @@ def ensure_pos_unassigned_tolls_table(cur) -> None:
             cur.execute(cleaned + ";")
 
 
+def map_parts_platform_code(make_id: int | None, vin_id: int | None = None) -> str:
+    """Map Bekman's VEHICLES.MAKEID (and stock VINID fallback) to normalized platform_code."""
+    if make_id is not None and make_id in PARTS_MAKEID_PLATFORM_MAP:
+        return PARTS_MAKEID_PLATFORM_MAP[make_id]
+    if vin_id == PARTS_STOCK_VIN_ID:
+        return "STOCK"
+    return "OTHER"
+
+
+def normalize_parts_order_line_row(
+    row: Iterable[Any],
+    *,
+    reference_year: int | None = None,
+) -> tuple:
+    """
+    Normalize a joined ORDERDETAIL + INVENTORY + ORDERS + DIC_VENDOR + VEHICLES row.
+    Preserves raw Bekman's fields while computing clean platform_code, effective_date,
+    effective_subtotal, effective_unit_price, is_internal_qml, and is_driver_charged.
+    """
+    vals = list(row)
+    order_detail_id = _clean_int(vals[0])
+    order_id = _clean_int(vals[1], default=0) or 0
+    inventory_id = _clean_int(vals[2], default=0) or 0
+    inventory_desc = (_clean_str(vals[3], 255, default="") or "").strip()
+
+    raw_price = (_clean_decimal(vals[4], default=Decimal("0.00")) or Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    net_price = (_clean_decimal(vals[5], default=Decimal("0.00")) or Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    quantity = (_clean_decimal(vals[6], default=Decimal("0.0000")) or Decimal("0.0000")).quantize(
+        Decimal("0.0001")
+    )
+    amount = (_clean_decimal(vals[7], default=Decimal("0.00")) or Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    tax = (_clean_decimal(vals[8], default=Decimal("0.00")) or Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    total = (_clean_decimal(vals[9], default=Decimal("0.00")) or Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    memo = (_clean_str(vals[10], 500, default="") or "").strip()
+
+    vendor_id = _clean_int(vals[11], default=0) or 0
+    vendor_name = (_clean_str(vals[12], 120, default="") or "").strip()
+    vendor_inv = (_clean_str(vals[13], 80, default="") or "").strip()
+
+    order_date_et = _attach_eastern_tz(vals[14])
+    close_date_et = _attach_eastern_tz(vals[15])
+    order_date_utc = order_date_et.astimezone(dt_timezone.utc) if order_date_et else None
+    close_date_utc = close_date_et.astimezone(dt_timezone.utc) if close_date_et else None
+
+    cur_year = (
+        int(reference_year)
+        if reference_year is not None
+        else datetime.now(dt_timezone.utc).astimezone(EASTERN_TZ).year
+    )
+    max_valid_year = cur_year + 1
+
+    effective_date: date | None = None
+    if order_date_et is not None and 2020 <= order_date_et.year <= max_valid_year:
+        effective_date = order_date_et.date()
+    elif close_date_et is not None and 2020 <= close_date_et.year <= max_valid_year:
+        effective_date = close_date_et.date()
+
+    order_status_id = _clean_int(vals[16])
+    vin_id = _clean_int(vals[17])
+    taxi_id = _clean_int(vals[18])
+    driver_id = _clean_int(vals[19])
+    dr_payment_id = _clean_int(vals[20])
+
+    vin = (_clean_str(vals[21], 50, default="") or "").strip().upper()
+    make_id = _clean_int(vals[22])
+    raw_year = _clean_int(vals[23])
+    make_year = raw_year if (raw_year is not None and 1980 <= raw_year <= 2099) else None
+    cab_number = (_clean_str(vals[24], 30, default="") or "").strip()
+    wav_accessible = _clean_bool(vals[25], default=False)
+
+    platform_code = map_parts_platform_code(make_id, vin_id)
+    is_internal_qml = vendor_id == 3
+    is_driver_charged = dr_payment_id is not None and dr_payment_id != 0
+
+    effective_subtotal = (amount if amount != Decimal("0.00") else (total - tax)).quantize(
+        Decimal("0.01")
+    )
+    if Decimal("0") < quantity <= Decimal("50") and effective_subtotal > Decimal("0.00"):
+        effective_unit_price: Decimal | None = (effective_subtotal / quantity).quantize(
+            Decimal("0.0001")
+        )
+    else:
+        effective_unit_price = None
+
+    return (
+        order_detail_id,
+        order_id,
+        inventory_id,
+        inventory_desc,
+        raw_price,
+        net_price,
+        quantity,
+        amount,
+        tax,
+        total,
+        memo,
+        vendor_id,
+        vendor_name,
+        vendor_inv,
+        order_date_utc,
+        close_date_utc,
+        effective_date,
+        order_status_id,
+        vin_id,
+        taxi_id,
+        driver_id,
+        dr_payment_id,
+        vin,
+        make_id,
+        make_year,
+        cab_number,
+        wav_accessible,
+        platform_code,
+        is_internal_qml,
+        is_driver_charged,
+        effective_subtotal,
+        effective_unit_price,
+    )
+
+
+def ensure_pos_parts_order_lines_table(cur) -> None:
+    """Auto-create pos_mirror.pos_parts_order_lines and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_PARTS_ORDER_LINES.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
+def is_pos_parts_table_empty(pg_conn: psycopg.Connection) -> bool:
+    """Return True if pos_mirror.pos_parts_order_lines does not exist yet or has 0 rows."""
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('pos_mirror.pos_parts_order_lines');")
+            reg = cur.fetchone()
+            if not reg or not reg[0]:
+                return True
+            cur.execute("SELECT 1 FROM pos_mirror.pos_parts_order_lines LIMIT 1;")
+            return cur.fetchone() is None
+    except Exception:
+        try:
+            pg_conn.rollback()
+        except Exception:
+            pass
+        return True
+
+
+def fetch_parts_order_lines_chunked(
+    cur,
+    *,
+    full_backfill: bool = False,
+    parts_days: int = DEFAULT_PARTS_DAYS,
+    chunk_size: int = PARTS_DETAIL_ID_CHUNK_SIZE,
+) -> list[tuple]:
+    """
+    Fetch normalized parts order lines from Bekman's SQL Server:
+      - full_backfill=True: chunks by ORDERDETAILID (10k/chunk) to backfill ~29k rows safely within 45s.
+      - full_backfill=False: rolling `parts_days` on ORDERDATE/CLOSE_DATE + open orders (ORDERSTATUSID = 0).
+    """
+    rows: list[tuple] = []
+    if full_backfill:
+        cur.execute(SQL_PARTS_ORDER_LINES_BOUNDS)
+        bounds = cur.fetchone()
+        if not bounds or bounds[0] is None or bounds[1] is None:
+            return []
+        min_id = int(bounds[0])
+        max_id = int(bounds[1])
+        step = max(1, int(chunk_size))
+        chunk_start = min_id
+        while chunk_start <= max_id:
+            chunk_end = min(chunk_start + step - 1, max_id)
+            cur.execute(SQL_PARTS_ORDER_LINES_CHUNK, (chunk_start, chunk_end))
+            for raw in cur.fetchall():
+                norm = normalize_parts_order_line_row(raw)
+                if norm[0] is not None:
+                    rows.append(norm)
+            chunk_start = chunk_end + 1
+        return rows
+
+    days = max(1, int(parts_days))
+    cur.execute(SQL_PARTS_ORDER_LINES_INCREMENTAL, (days, days))
+    for raw in cur.fetchall():
+        norm = normalize_parts_order_line_row(raw)
+        if norm[0] is not None:
+            rows.append(norm)
+    return rows
+
+
 def should_sync_weekly_fares(pg_conn: psycopg.Connection, *, force: bool = False) -> bool:
     """Return True if weekly fares should run (forced, never synced, or older than 60 minutes)."""
     if force:
@@ -1416,6 +1731,8 @@ def fetch_pos_data(
     fares_days: int = DEFAULT_FARES_DAYS,
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
     toll_days: int = DEFAULT_TOLL_DAYS,
+    parts_days: int = DEFAULT_PARTS_DAYS,
+    full_parts: bool = False,
     include_weekly_fares: bool = True,
 ) -> dict[str, list[tuple] | None]:
     """Fetch and normalize all allowlisted datasets from SQL Server."""
@@ -1474,6 +1791,12 @@ def fetch_pos_data(
     cur.execute(SQL_UNASSIGNED_TOLLS, (max(1, int(toll_days)),))
     unassigned_tolls = normalize_unassigned_toll_rows(cur.fetchall())
 
+    parts_order_lines = fetch_parts_order_lines_chunked(
+        cur,
+        full_backfill=full_parts,
+        parts_days=parts_days,
+    )
+
     cur.close()
     return {
         "owners": owners,
@@ -1488,6 +1811,7 @@ def fetch_pos_data(
         "weekly_fares": weekly_fares,
         "accidents": accidents,
         "unassigned_tolls": unassigned_tolls,
+        "parts_order_lines": parts_order_lines,
     }
 
 
@@ -1599,13 +1923,15 @@ def upsert_pos_mirror(
     weekly_fares: list[tuple] | None = None,
     accidents: list[tuple] | None = None,
     unassigned_tolls: list[tuple] | None = None,
+    parts_order_lines: list[tuple] | None = None,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
     IS DISTINCT FROM to minimize WAL and heap bloat), soft-delete stale presets
     missing from the active POS list, refresh savings/balance/live-metric/lease-card
     and unassigned-toll mirror tables only when changed, upsert receipt summaries,
-    weekly fares & accidents cleanly, and update pos_sync_heartbeat in one transaction.
+    weekly fares, accidents & parts order lines cleanly, and update pos_sync_heartbeat
+    in one transaction.
     """
     owners_modified = 0
     medallions_modified = 0
@@ -1620,6 +1946,7 @@ def upsert_pos_mirror(
     weekly_fares_modified = 0
     accidents_modified = 0
     unassigned_tolls_modified = 0
+    parts_order_lines_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
@@ -1628,6 +1955,7 @@ def upsert_pos_mirror(
     weekly_fares_count = len(weekly_fares) if weekly_fares is not None else 0
     accidents_count = len(accidents) if accidents is not None else 0
     unassigned_tolls_count = len(unassigned_tolls) if unassigned_tolls is not None else 0
+    parts_order_lines_count = len(parts_order_lines) if parts_order_lines is not None else 0
 
     with pg_conn.cursor() as cur:
         ensure_pos_medallions_inspection_columns(cur)
@@ -1637,6 +1965,7 @@ def upsert_pos_mirror(
         ensure_pos_csuite_tables(cur)
         ensure_pos_accidents_table(cur)
         ensure_pos_unassigned_tolls_table(cur)
+        ensure_pos_parts_order_lines_table(cur)
         if owners:
             cur.executemany(
                 """
@@ -2381,6 +2710,129 @@ def upsert_pos_mirror(
                     )
                 unassigned_tolls_modified = max(len(incoming_tolls), len(existing_tolls))
 
+        if parts_order_lines:
+            deduped_parts = _dedupe_by_first_key(parts_order_lines)
+            parts_order_lines_count = len(deduped_parts)
+            parts_order_lines_modified = _execute_values_batched(
+                cur,
+                """
+                INSERT INTO pos_mirror.pos_parts_order_lines (
+                    order_detail_id, order_id, inventory_id, inventory_desc,
+                    raw_price, net_price, quantity, amount, tax, total, memo,
+                    vendor_id, vendor_name, vendor_inv,
+                    order_date, close_date, effective_date, order_status_id,
+                    vin_id, taxi_id, driver_id, dr_payment_id,
+                    vin, make_id, make_year, cab_number, wav_accessible,
+                    platform_code, is_internal_qml, is_driver_charged,
+                    effective_subtotal, effective_unit_price, synced_at
+                )
+                VALUES
+                """,
+                "(" + ", ".join(["%s"] * 32) + ", NOW())",
+                """
+                ON CONFLICT (order_detail_id) DO UPDATE SET
+                    order_id = EXCLUDED.order_id,
+                    inventory_id = EXCLUDED.inventory_id,
+                    inventory_desc = EXCLUDED.inventory_desc,
+                    raw_price = EXCLUDED.raw_price,
+                    net_price = EXCLUDED.net_price,
+                    quantity = EXCLUDED.quantity,
+                    amount = EXCLUDED.amount,
+                    tax = EXCLUDED.tax,
+                    total = EXCLUDED.total,
+                    memo = EXCLUDED.memo,
+                    vendor_id = EXCLUDED.vendor_id,
+                    vendor_name = EXCLUDED.vendor_name,
+                    vendor_inv = EXCLUDED.vendor_inv,
+                    order_date = EXCLUDED.order_date,
+                    close_date = EXCLUDED.close_date,
+                    effective_date = EXCLUDED.effective_date,
+                    order_status_id = EXCLUDED.order_status_id,
+                    vin_id = EXCLUDED.vin_id,
+                    taxi_id = EXCLUDED.taxi_id,
+                    driver_id = EXCLUDED.driver_id,
+                    dr_payment_id = EXCLUDED.dr_payment_id,
+                    vin = EXCLUDED.vin,
+                    make_id = EXCLUDED.make_id,
+                    make_year = EXCLUDED.make_year,
+                    cab_number = EXCLUDED.cab_number,
+                    wav_accessible = EXCLUDED.wav_accessible,
+                    platform_code = EXCLUDED.platform_code,
+                    is_internal_qml = EXCLUDED.is_internal_qml,
+                    is_driver_charged = EXCLUDED.is_driver_charged,
+                    effective_subtotal = EXCLUDED.effective_subtotal,
+                    effective_unit_price = EXCLUDED.effective_unit_price,
+                    synced_at = NOW()
+                WHERE (
+                    pos_mirror.pos_parts_order_lines.order_id,
+                    pos_mirror.pos_parts_order_lines.inventory_id,
+                    pos_mirror.pos_parts_order_lines.inventory_desc,
+                    pos_mirror.pos_parts_order_lines.raw_price,
+                    pos_mirror.pos_parts_order_lines.net_price,
+                    pos_mirror.pos_parts_order_lines.quantity,
+                    pos_mirror.pos_parts_order_lines.amount,
+                    pos_mirror.pos_parts_order_lines.tax,
+                    pos_mirror.pos_parts_order_lines.total,
+                    pos_mirror.pos_parts_order_lines.memo,
+                    pos_mirror.pos_parts_order_lines.vendor_id,
+                    pos_mirror.pos_parts_order_lines.vendor_name,
+                    pos_mirror.pos_parts_order_lines.vendor_inv,
+                    pos_mirror.pos_parts_order_lines.order_date,
+                    pos_mirror.pos_parts_order_lines.close_date,
+                    pos_mirror.pos_parts_order_lines.effective_date,
+                    pos_mirror.pos_parts_order_lines.order_status_id,
+                    pos_mirror.pos_parts_order_lines.vin_id,
+                    pos_mirror.pos_parts_order_lines.taxi_id,
+                    pos_mirror.pos_parts_order_lines.driver_id,
+                    pos_mirror.pos_parts_order_lines.dr_payment_id,
+                    pos_mirror.pos_parts_order_lines.vin,
+                    pos_mirror.pos_parts_order_lines.make_id,
+                    pos_mirror.pos_parts_order_lines.make_year,
+                    pos_mirror.pos_parts_order_lines.cab_number,
+                    pos_mirror.pos_parts_order_lines.wav_accessible,
+                    pos_mirror.pos_parts_order_lines.platform_code,
+                    pos_mirror.pos_parts_order_lines.is_internal_qml,
+                    pos_mirror.pos_parts_order_lines.is_driver_charged,
+                    pos_mirror.pos_parts_order_lines.effective_subtotal,
+                    pos_mirror.pos_parts_order_lines.effective_unit_price
+                ) IS DISTINCT FROM (
+                    EXCLUDED.order_id,
+                    EXCLUDED.inventory_id,
+                    EXCLUDED.inventory_desc,
+                    EXCLUDED.raw_price,
+                    EXCLUDED.net_price,
+                    EXCLUDED.quantity,
+                    EXCLUDED.amount,
+                    EXCLUDED.tax,
+                    EXCLUDED.total,
+                    EXCLUDED.memo,
+                    EXCLUDED.vendor_id,
+                    EXCLUDED.vendor_name,
+                    EXCLUDED.vendor_inv,
+                    EXCLUDED.order_date,
+                    EXCLUDED.close_date,
+                    EXCLUDED.effective_date,
+                    EXCLUDED.order_status_id,
+                    EXCLUDED.vin_id,
+                    EXCLUDED.taxi_id,
+                    EXCLUDED.driver_id,
+                    EXCLUDED.dr_payment_id,
+                    EXCLUDED.vin,
+                    EXCLUDED.make_id,
+                    EXCLUDED.make_year,
+                    EXCLUDED.cab_number,
+                    EXCLUDED.wav_accessible,
+                    EXCLUDED.platform_code,
+                    EXCLUDED.is_internal_qml,
+                    EXCLUDED.is_driver_charged,
+                    EXCLUDED.effective_subtotal,
+                    EXCLUDED.effective_unit_price
+                );
+                """,
+                deduped_parts,
+                page_size=PG_UPSERT_PAGE_SIZE,
+            )
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -2394,6 +2846,7 @@ def upsert_pos_mirror(
             + weekly_fares_count
             + accidents_count
             + unassigned_tolls_count
+            + parts_order_lines_count
         )
         total_modified = (
             owners_modified
@@ -2409,6 +2862,7 @@ def upsert_pos_mirror(
             + weekly_fares_modified
             + accidents_modified
             + unassigned_tolls_modified
+            + parts_order_lines_modified
         )
         cur.execute(
             """
@@ -2443,6 +2897,7 @@ def upsert_pos_mirror(
         "weekly_fares": weekly_fares_count,
         "accidents": accidents_count,
         "unassigned_tolls": unassigned_tolls_count,
+        "parts_order_lines": parts_order_lines_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -2456,6 +2911,7 @@ def upsert_pos_mirror(
         "weekly_fares_modified": weekly_fares_modified,
         "accidents_modified": accidents_modified,
         "unassigned_tolls_modified": unassigned_tolls_modified,
+        "parts_order_lines_modified": parts_order_lines_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -2496,6 +2952,8 @@ def run_sync(
     fares_days: int = DEFAULT_FARES_DAYS,
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
     toll_days: int = DEFAULT_TOLL_DAYS,
+    parts_days: int = DEFAULT_PARTS_DAYS,
+    full_parts: bool = False,
     force_weekly_fares: bool = True,
 ) -> int:
     started_at = time.monotonic()
@@ -2503,9 +2961,13 @@ def run_sync(
     sql_conn = None
     try:
         include_weekly_fares = force_weekly_fares
-        if not dry_run and not force_weekly_fares:
+        do_full_parts = bool(full_parts)
+        if not dry_run:
             pg_conn = get_postgres_sync_connection(dbname=dbname)
-            include_weekly_fares = should_sync_weekly_fares(pg_conn, force=False)
+            if not force_weekly_fares:
+                include_weekly_fares = should_sync_weekly_fares(pg_conn, force=False)
+            if not do_full_parts:
+                do_full_parts = is_pos_parts_table_empty(pg_conn)
 
         sql_conn = get_sqlserver_connection()
         data = fetch_pos_data(
@@ -2514,6 +2976,8 @@ def run_sync(
             fares_days=fares_days,
             accident_days=accident_days,
             toll_days=toll_days,
+            parts_days=parts_days,
+            full_parts=do_full_parts,
             include_weekly_fares=include_weekly_fares,
         )
         fetch_elapsed = time.monotonic() - started_at
@@ -2522,6 +2986,7 @@ def run_sync(
             wf_count = len(data["weekly_fares"]) if data["weekly_fares"] is not None else 0
             acc_count = len(data["accidents"]) if data["accidents"] is not None else 0
             tolls_count = len(data["unassigned_tolls"]) if data["unassigned_tolls"] is not None else 0
+            parts_count = len(data["parts_order_lines"]) if data["parts_order_lines"] is not None else 0
             total = (
                 len(data["owners"])
                 + len(data["medallions"])
@@ -2535,6 +3000,7 @@ def run_sync(
                 + wf_count
                 + acc_count
                 + tolls_count
+                + parts_count
             )
             print(
                 f"[DRY-RUN] Fetched from SQL Server in {fetch_elapsed:.2f}s: "
@@ -2549,7 +3015,8 @@ def run_sync(
                 f"receipt_summaries={len(data['receipt_summaries'])}, "
                 f"weekly_fares={wf_count}, "
                 f"accidents={acc_count}, "
-                f"unassigned_tolls={tolls_count} (total={total}). "
+                f"unassigned_tolls={tolls_count}, "
+                f"parts_order_lines={parts_count} (total={total}). "
                 f"No PostgreSQL writes performed."
             )
             return 0
@@ -2571,6 +3038,7 @@ def run_sync(
             weekly_fares=data["weekly_fares"],
             accidents=data["accidents"],
             unassigned_tolls=data["unassigned_tolls"],
+            parts_order_lines=data["parts_order_lines"],
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -2588,7 +3056,8 @@ def run_sync(
             f"receipt_summaries={counts['receipt_summaries']}, "
             f"weekly_fares={counts['weekly_fares']}, "
             f"accidents={counts['accidents']}, "
-            f"unassigned_tolls={counts['unassigned_tolls']}], "
+            f"unassigned_tolls={counts['unassigned_tolls']}, "
+            f"parts_order_lines={counts['parts_order_lines']}], "
             f"modified={counts['total_modified']} "
             f"[owners={counts['owners_modified']}, medallions={counts['medallions_modified']}, "
             f"drivers={counts['drivers_modified']}, presets={counts['presets_modified']}, "
@@ -2600,7 +3069,8 @@ def run_sync(
             f"receipt_summaries={counts['receipt_summaries_modified']}, "
             f"weekly_fares={counts['weekly_fares_modified']}, "
             f"accidents={counts['accidents_modified']}, "
-            f"unassigned_tolls={counts['unassigned_tolls_modified']}]."
+            f"unassigned_tolls={counts['unassigned_tolls_modified']}, "
+            f"parts_order_lines={counts['parts_order_lines_modified']}]."
         )
         return 0
 
@@ -2676,6 +3146,17 @@ def main() -> None:
         help=f"Trailing post-date day window for pos_unassigned_tolls dbo.v_ez_tran10 query (default: {DEFAULT_TOLL_DAYS}).",
     )
     parser.add_argument(
+        "--parts-days",
+        type=int,
+        default=DEFAULT_PARTS_DAYS,
+        help=f"Rolling day window for pos_parts_order_lines incremental sync (default: {DEFAULT_PARTS_DAYS}).",
+    )
+    parser.add_argument(
+        "--full-parts",
+        action="store_true",
+        help="Force full chunked backfill of pos_parts_order_lines (~29k rows).",
+    )
+    parser.add_argument(
         "--throttle-weekly-fares",
         action="store_true",
         help="Skip V_triplog weekly fares query when synced within the last 60 minutes.",
@@ -2689,6 +3170,8 @@ def main() -> None:
             fares_days=args.fares_days,
             accident_days=args.accident_days,
             toll_days=args.toll_days,
+            parts_days=args.parts_days,
+            full_parts=args.full_parts,
             force_weekly_fares=not args.throttle_weekly_fares,
         )
     )

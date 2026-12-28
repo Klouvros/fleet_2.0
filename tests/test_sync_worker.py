@@ -21,6 +21,7 @@ from sync_worker.sync_pos import (
     normalize_driver_row,
     normalize_medallion_row,
     normalize_owner_row,
+    normalize_parts_order_line_row,
     normalize_preset_row,
     normalize_receipt_summary_row,
     normalize_savings_transaction_row,
@@ -65,6 +66,9 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_weekly_fares_range",
         "pos_accidents",
         "pos_unassigned_tolls",
+        "pos_parts_order_lines_bounds",
+        "pos_parts_order_lines_chunk",
+        "pos_parts_order_lines_incremental",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -963,5 +967,51 @@ def test_medallion_inspection_dates_normalized_and_sentinel_years_dropped():
     assert sentinel_row[42] is None
     assert sentinel_row[43] is None
     assert sentinel_row[44] is None
+
+
+def test_normalize_parts_order_line_row_handles_typos_and_dates():
+    # Normal line: MAKEID 11 -> TRANSIT, vendor 1 -> external, dr_payment_id None -> shop absorbed
+    normal = normalize_parts_order_line_row(
+        (
+            50001, 1001, 444, "  FRONT BRAKE PADS  ",
+            "45.00", "45.00", "2", "90.00", "7.99", "97.99", "  brake job ",
+            1, " ARM AUTO ", " INV-991 ",
+            datetime(2026, 11, 15, 10, 30), datetime(2026, 11, 16, 12, 0),
+            1, 9001, 701, 201, None,
+            "nm0gs9f73l1000001", 11, 2022, "1A22", 1,
+        ),
+        reference_year=2026,
+    )
+    assert normal[0] == 50001
+    assert normal[3] == "FRONT BRAKE PADS"
+    assert normal[16] == date(2026, 11, 15)  # effective_date
+    assert normal[22] == "NM0GS9F73L1000001"
+    assert normal[27] == "TRANSIT"
+    assert normal[28] is False  # is_internal_qml
+    assert normal[29] is False  # is_driver_charged
+    assert normal[30] == Decimal("90.00")  # effective_subtotal
+    assert normal[31] == Decimal("45.0000")  # effective_unit_price
+
+    # Typo order date (1926) falls back to close_date; amount==0 uses total-tax;
+    # qty 1240273 yields effective_unit_price=None; vendor 3 -> internal QML; dr_payment_id -> driver charged
+    typo = normalize_parts_order_line_row(
+        (
+            50002, 1002, 445, "GENERIC BATTERY",
+            "120.00", "120.00", "1240273", "0.00", "10.00", "130.00", "",
+            3, "QML", "QML-1",
+            datetime(1926, 5, 1, 9, 0), datetime(2026, 12, 2, 14, 0),
+            0, 2671710, None, None, 88212,
+            "", None, 1900, "0", 0,
+        ),
+        reference_year=2026,
+    )
+    assert typo[16] == date(2026, 12, 2)
+    assert typo[24] is None  # invalid year 1900 dropped
+    assert typo[27] == "STOCK"  # VINID 2671710 fallback
+    assert typo[28] is True   # is_internal_qml
+    assert typo[29] is True   # is_driver_charged
+    assert typo[30] == Decimal("120.00")  # total - tax
+    assert typo[31] is None   # qty > 50 excluded from unit price
+
 
 

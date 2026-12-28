@@ -31,6 +31,7 @@ from apps.core.cache_utils import (
     invalidate_csuite_cache,
     invalidate_insurance_cache,
     invalidate_ops_dashboard_cache,
+    invalidate_parts_audit_cache,
     invalidate_tif_cache,
     invalidate_tolls_cache,
 )
@@ -378,6 +379,23 @@ class Command(BaseCommand):
             errors.append(f"crm_auto_won: {exc}")
             parts.append("crm_auto_won=ERROR")
 
+        # 3e. Parts Pricing, Fitment & Vendor Audit Reconciliation (<= 6 SQL queries)
+        try:
+            from apps.parts_audit.services import reconcile_parts_audit_exceptions
+
+            pa_res = reconcile_parts_audit_exceptions(lookback_days=45)
+            if pa_res.get("skipped"):
+                parts.append(f"parts_audit=skipped({pa_res.get('reason', 'unavailable')[:40]})")
+            else:
+                pa_created = int(pa_res.get("created_count", 0))
+                pa_updated = int(pa_res.get("updated_count", 0))
+                parts.append(f"parts_audit=+{pa_created}/~{pa_updated}")
+                if pa_created > 0 or pa_updated > 0:
+                    any_changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"parts_audit: {exc}")
+            parts.append("parts_audit=ERROR")
+
         # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
         current_hb_iso = _read_current_heartbeat_iso()
         prev_hb_iso = cache.get(LAST_HEARTBEAT_CACHE_KEY) or ""
@@ -394,6 +412,7 @@ class Command(BaseCommand):
             invalidate_tif_cache()
             invalidate_tolls_cache()
             invalidate_crm_cache()
+            invalidate_parts_audit_cache()
             invalidate_ops_dashboard_cache()
             if flush_caches:
                 parts.append("caches=flushed")

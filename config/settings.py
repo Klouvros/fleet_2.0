@@ -83,6 +83,7 @@ INSTALLED_APPS = [
     "apps.crm.apps.CrmConfig",
     "apps.tolls.apps.TollsConfig",
     "apps.after_hours.apps.AfterHoursConfig",
+    "apps.parts_audit.apps.PartsAuditConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 
