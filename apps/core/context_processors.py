@@ -16,6 +16,7 @@ from apps.core.modules import (
     is_admin_user,
     is_garage_only_user,
     is_lead_setter_only_user,
+    user_can_use_global_search,
     user_has_finance_access,
 )
 from apps.core.time_utils import format_est_datetime
@@ -101,6 +102,7 @@ def staff_access_context(request):
         "is_admin_staff": False,
         "is_garage_only_user": False,
         "is_lead_setter_only_user": False,
+        "can_use_global_search": False,
         "current_module_access_level": module_level,
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
         "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
@@ -118,6 +120,7 @@ def staff_access_context(request):
         manage_tolls = can_manage_toll_settings(user)
         garage_only_flag = is_garage_only_user(user)
         lead_setter_only_flag = is_lead_setter_only_user(user)
+        global_search_flag = user_can_use_global_search(user)
         ops_nav = [
             m
             for m in get_ordered_modules(OPERATIONS_CATEGORY)
@@ -150,6 +153,7 @@ def staff_access_context(request):
             "is_admin_staff": admin_flag,
             "is_garage_only_user": garage_only_flag,
             "is_lead_setter_only_user": lead_setter_only_flag,
+            "can_use_global_search": global_search_flag,
         }
     )
     return base_ctx

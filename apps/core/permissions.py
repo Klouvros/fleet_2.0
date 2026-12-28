@@ -25,6 +25,7 @@ from apps.core.modules import (
     has_module_access,
     is_admin_user,
     is_finance_module,
+    user_can_use_global_search,
     user_has_finance_access,
 )
 
@@ -157,6 +158,36 @@ def require_tif_settings_access(view_func):
     return _wrapped
 
 
+def require_global_search_access(view_func):
+    """
+    View decorator enforcing Global Ctrl+K Omni-Search & 360° Entity Drawer access.
+    Blocks unauthenticated, non-STAFF, garage-kiosk-only, lead-setter-only, and
+    zero-module staff accounts with HTTP 403.
+    """
+
+    @wraps(view_func)
+    def _wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(
+                request.get_full_path(),
+                login_url=settings.LOGIN_URL,
+            )
+        if not user_can_use_global_search(request.user):
+            return render(
+                request,
+                "403.html",
+                {
+                    "denied_reason": (
+                        "Global fleet search and 360° entity drawers are not enabled for this account."
+                    )
+                },
+                status=403,
+            )
+        return view_func(request, *args, **kwargs)
+
+    return _wrapped
+
+
 def require_module_access(
     module_key: str,
     *,
@@ -278,10 +309,12 @@ __all__ = [
     "is_admin_user",
     "is_finance_module",
     "require_finance_access",
+    "require_global_search_access",
     "require_module_access",
     "require_superuser",
     "require_tif_settings_access",
     "staff_required",
+    "user_can_use_global_search",
     "user_has_finance_access",
     "user_is_ops_admin",
 ]

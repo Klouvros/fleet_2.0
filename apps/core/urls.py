@@ -8,6 +8,9 @@ from apps.insurance import views as insurance_views
 
 urlpatterns = [
     path("", views.ops_dashboard, name="ops_dashboard"),
+    path("search/", views.global_omni_search, name="global_omni_search"),
+    path("entity/medallion/<str:medallion_no>/", views.entity_medallion_drawer, name="entity_medallion_drawer"),
+    path("entity/driver/<int:driver_id>/", views.entity_driver_drawer, name="entity_driver_drawer"),
     path("inspections/", include("apps.inspections.urls")),
     path("inspections/", inspections_views.inspections_dashboard, name="inspections_dashboard"),
     path("inspections/export/", inspections_views.inspections_export_csv, name="inspections_export_csv"),

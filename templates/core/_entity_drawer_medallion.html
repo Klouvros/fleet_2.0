@@ -1,0 +1,295 @@
+<div class="space-y-4" data-entity-drawer="medallion" data-medallion-no="{{ medallion.medallion_no }}">
+    <!-- Core Header -->
+    <div class="border-b border-slate-200 pb-3.5 space-y-2">
+        <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-xl font-bold font-mono text-slate-900">{{ medallion.medallion_no }}</h2>
+            {% if medallion.is_active %}
+                <span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">Active</span>
+            {% else %}
+                <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 text-[11px] font-semibold">{{ medallion.status }}</span>
+            {% endif %}
+            {% if medallion.lease_type %}
+                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-[11px] font-semibold">{{ medallion.lease_type }}</span>
+            {% endif %}
+            {% if medallion.wav_accessible %}
+                <span class="px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[11px] font-semibold">WAV</span>
+            {% endif %}
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Plate</div>
+                <div class="font-mono font-semibold text-slate-900">{{ medallion.plate|default:"—" }}</div>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Date Hire</div>
+                <div class="font-medium text-slate-900">{{ medallion.date_hire_display }}</div>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 col-span-2 sm:col-span-1">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Owner / Corp</div>
+                <div class="font-medium text-slate-900 truncate" title="{{ medallion.owner_name }}">{{ medallion.owner_name|default:"—" }}</div>
+            </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+            {% if medallion.vehicle_desc %}<span>{{ medallion.vehicle_desc }}</span>{% endif %}
+            {% if medallion.vin %}<span>VIN: <span class="font-mono text-slate-800">{{ medallion.vin }}</span></span>{% endif %}
+            {% if medallion.company_name %}<span>Mgmt: <span class="font-medium text-slate-800">{{ medallion.company_name }}</span></span>{% endif %}
+        </div>
+
+        <!-- Active Primary & Secondary Drivers -->
+        <div class="pt-1">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Active Drivers (Bekman's)</div>
+            <div class="flex flex-wrap gap-1.5">
+                {% for drv in active_drivers %}
+                    {% if is_full_page %}
+                        <a href="{{ drv.drawer_url }}"
+                           class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-xs transition">
+                            <span class="font-semibold text-slate-900">{{ drv.full_name }}</span>
+                            {% if drv.hack_license %}<span class="font-mono text-[11px] text-slate-500">({{ drv.hack_license }})</span>{% endif %}
+                            <span class="text-[10px] font-bold {% if drv.role == 'Primary' %}text-indigo-700{% else %}text-slate-500{% endif %}">{{ drv.role }}</span>
+                        </a>
+                    {% else %}
+                        <button type="button"
+                                onclick="window.openEntityDrawer('{{ drv.drawer_url|escapejs }}')"
+                                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-xs transition">
+                            <span class="font-semibold text-slate-900">{{ drv.full_name }}</span>
+                            {% if drv.hack_license %}<span class="font-mono text-[11px] text-slate-500">({{ drv.hack_license }})</span>{% endif %}
+                            <span class="text-[10px] font-bold {% if drv.role == 'Primary' %}text-indigo-700{% else %}text-slate-500{% endif %}">{{ drv.role }}</span>
+                        </button>
+                    {% endif %}
+                {% empty %}
+                    <span class="text-xs text-slate-400 italic">No active Bekman's drivers assigned{% if medallion.man_driver %} (Man Driver: {{ medallion.man_driver }}){% endif %}</span>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Compliance Card (inspections / hack_ups / garage_check_in) -->
+    {% if compliance_card %}
+    <section class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5" data-drawer-card="compliance">
+        <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Compliance &amp; Fleet Status</h3>
+        {% if compliance_card.show_inspections and compliance_card.inspections %}
+        <div class="grid grid-cols-3 gap-2 text-xs">
+            {% with tlc=compliance_card.inspections.tlc %}
+            <div class="rounded-lg border p-2 {% if tlc.pill_tone == 'red' %}border-red-200 bg-red-50/70{% elif tlc.pill_tone == 'amber' %}border-amber-200 bg-amber-50/70{% elif tlc.pill_tone == 'emerald' %}border-emerald-200 bg-emerald-50/50{% else %}border-slate-200 bg-slate-50{% endif %}">
+                <div class="text-[10px] font-semibold uppercase text-slate-500">TLC Insp</div>
+                <div class="font-semibold text-slate-900 mt-0.5">{{ tlc.date_display }}</div>
+                {% if tlc.time_display %}<div class="text-[10px] text-slate-600">{{ tlc.time_display }}</div>{% endif %}
+                <span class="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold {% if tlc.pill_tone == 'red' %}bg-red-600 text-white{% elif tlc.pill_tone == 'amber' %}bg-amber-200 text-amber-900{% elif tlc.pill_tone == 'emerald' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-600{% endif %}">
+                    {{ tlc.pill_label }}
+                </span>
+            </div>
+            {% endwith %}
+            {% with mr=compliance_card.inspections.mile_run %}
+            <div class="rounded-lg border p-2 {% if mr.pill_tone == 'red' %}border-red-200 bg-red-50/70{% elif mr.pill_tone == 'amber' %}border-amber-200 bg-amber-50/70{% elif mr.pill_tone == 'emerald' %}border-emerald-200 bg-emerald-50/50{% else %}border-slate-200 bg-slate-50{% endif %}">
+                <div class="text-[10px] font-semibold uppercase text-slate-500">Mile Run</div>
+                <div class="font-semibold text-slate-900 mt-0.5">{{ mr.date_display }}</div>
+                <span class="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold {% if mr.pill_tone == 'red' %}bg-red-600 text-white{% elif mr.pill_tone == 'amber' %}bg-amber-200 text-amber-900{% elif mr.pill_tone == 'emerald' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-600{% endif %}">
+                    {{ mr.pill_label }}
+                </span>
+            </div>
+            {% endwith %}
+            {% with st=compliance_card.inspections.state %}
+            <div class="rounded-lg border p-2 {% if st.pill_tone == 'red' %}border-red-200 bg-red-50/70{% elif st.pill_tone == 'amber' %}border-amber-200 bg-amber-50/70{% elif st.pill_tone == 'emerald' %}border-emerald-200 bg-emerald-50/50{% else %}border-slate-200 bg-slate-50{% endif %}">
+                <div class="text-[10px] font-semibold uppercase text-slate-500">NY State</div>
+                <div class="font-semibold text-slate-900 mt-0.5">{{ st.date_display }}</div>
+                <span class="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold {% if st.pill_tone == 'red' %}bg-red-600 text-white{% elif st.pill_tone == 'amber' %}bg-amber-200 text-amber-900{% elif st.pill_tone == 'emerald' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-600{% endif %}">
+                    {{ st.pill_label }}
+                </span>
+            </div>
+            {% endwith %}
+        </div>
+        {% endif %}
+
+        {% if compliance_card.open_hack_up %}
+        <div class="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2 text-xs flex items-center justify-between gap-2">
+            <div>
+                <span class="font-bold text-indigo-900">Open Hack-Up:</span>
+                <span class="text-slate-800">{{ compliance_card.open_hack_up.hack_type }} &middot; {{ compliance_card.open_hack_up.vehicle_label }} ({{ compliance_card.open_hack_up.vehicle_type }})</span>
+            </div>
+            <span class="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[11px] shrink-0">{{ compliance_card.open_hack_up.stage }}</span>
+        </div>
+        {% endif %}
+
+        {% if compliance_card.active_garage %}
+        <div class="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs space-y-0.5">
+            <div class="flex items-center justify-between gap-2">
+                <span class="font-bold text-amber-900">In Garage Now &middot; {{ compliance_card.active_garage.reason }}</span>
+                <span class="text-[11px] text-amber-800">Mechanic: {{ compliance_card.active_garage.mechanic_name }}</span>
+            </div>
+            <div class="text-[11px] text-slate-700">
+                Checked in {{ compliance_card.active_garage.checked_in_est }}
+                {% if compliance_card.active_garage.issue_description %}&middot; {{ compliance_card.active_garage.issue_description }}{% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <!-- Insurance & Risk Card (insurance_ops; finance figures ONLY with insurance_finance + Finance Gate) -->
+    {% if insurance_card %}
+    <section class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5 text-xs" data-drawer-card="insurance">
+        <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Insurance &amp; Risk</h3>
+            {% with mc=insurance_card.mod_compliance %}
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold {% if mc.tone == 'red' %}bg-red-600 text-white{% elif mc.tone == 'amber' %}bg-amber-100 text-amber-900 border border-amber-200{% else %}bg-emerald-50 text-emerald-700 border border-emerald-200{% endif %}">
+                {{ mc.label }}
+            </span>
+            {% endwith %}
+        </div>
+
+        {% if insurance_card.mod_compliance.is_violation %}
+        <div class="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-red-900 font-semibold">
+            EXEMPTION VIOLATION: {{ insurance_card.mod_compliance.reason }}
+        </div>
+        {% endif %}
+
+        {% for na in insurance_card.not_approved_drivers %}
+        <div class="rounded-lg border border-red-300 bg-red-600 text-white px-3 py-2 font-semibold">
+            Not Approved Driver: {{ na.driver_name|default:na.driver_hack }} ({{ na.driver_hack }}){% if na.reason %} &mdash; {{ na.reason }}{% endif %}
+        </div>
+        {% endfor %}
+
+        <div class="grid grid-cols-2 gap-2">
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                <div class="text-[10px] font-semibold uppercase text-slate-400">Hereford Liability</div>
+                <div class="font-mono font-bold text-slate-900 mt-0.5">{{ insurance_card.liability_policy_no|default:"—" }}</div>
+                <div class="text-[11px] text-slate-500">
+                    {{ insurance_card.liability_status|default:"Status N/A" }}
+                    {% if insurance_card.liability_effective_display %}&middot; Eff {{ insurance_card.liability_effective_display }}{% endif %}
+                </div>
+            </div>
+            <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                <div class="text-[10px] font-semibold uppercase text-slate-400">Workers' Comp</div>
+                <div class="font-mono font-bold text-slate-900 mt-0.5">{{ insurance_card.wc_policy_no|default:"—" }}</div>
+                <div class="text-[11px] text-slate-500">
+                    {% if insurance_card.wc_managing_co %}Mgmt: {{ insurance_card.wc_managing_co }}{% else %}&nbsp;{% endif %}
+                </div>
+            </div>
+        </div>
+
+        {% if insurance_card.show_finance_figures and insurance_card.finance_figures %}
+        <div class="rounded-lg border border-emerald-200 bg-emerald-50/50 px-3 py-2 grid grid-cols-2 gap-2" data-finance-section="insurance">
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Liability Annual Prem</div>
+                <div class="font-mono font-bold text-emerald-950 text-sm">{{ insurance_card.finance_figures.liability_annual_premium }}</div>
+            </div>
+            <div>
+                <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-800">WC Annual Prem</div>
+                <div class="font-mono font-bold text-emerald-950 text-sm">{{ insurance_card.finance_figures.wc_annual_premium }}</div>
+            </div>
+        </div>
+        {% endif %}
+
+        <div class="flex flex-wrap items-center gap-1.5">
+            <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                Accidents (12m): {{ insurance_card.accidents.last_12m }} / Total: {{ insurance_card.accidents.total }}
+            </span>
+            {% if insurance_card.accidents.claims > 0 %}
+                <span class="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-semibold">
+                    Claims Against Us: {{ insurance_card.accidents.claims }}
+                </span>
+            {% endif %}
+            {% for wl in insurance_card.watch_list_entries %}
+                <span class="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                    Watch List: {{ wl.driver_name|default:wl.driver_hack }} ({{ wl.status }})
+                </span>
+            {% endfor %}
+        </div>
+
+        {% if insurance_card.surcharge_reasons %}
+        <div class="space-y-1 pt-1 border-t border-slate-100">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Active Surcharge Reasons</div>
+            {% for sr in insurance_card.surcharge_reasons %}
+            <div class="flex items-center justify-between gap-2 rounded bg-slate-50 px-2.5 py-1.5">
+                <span class="font-semibold text-slate-800">{{ sr.reason_label }}{% if sr.reason_note %} <span class="font-normal text-slate-500">&mdash; {{ sr.reason_note }}</span>{% endif %}</span>
+                <span class="text-[10px] font-semibold text-slate-500 shrink-0">{% if sr.scope == 'DRIVER' %}{{ sr.driver_name|default:sr.driver_hack }}{% else %}Medallion{% endif %}</span>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <!-- Finance / Unassigned Tolls Card (tolls + Finance Gate ONLY) -->
+    {% if tolls_card %}
+    <section class="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5 text-xs flex items-center justify-between gap-3" data-drawer-card="tolls" data-finance-section="tolls">
+        <div>
+            <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Finance &middot; Unassigned E-ZPass Tolls ({{ tolls_card.lookback_days }}d)</div>
+            <div class="mt-0.5 font-semibold text-slate-900">
+                {{ tolls_card.open_count }} open crossing{{ tolls_card.open_count|pluralize }}
+                {% if tolls_card.ezpass_num %}&middot; Tag <span class="font-mono">{{ tolls_card.ezpass_num }}</span>{% endif %}
+            </div>
+        </div>
+        <div class="text-right shrink-0">
+            <div class="font-mono text-base font-bold {% if tolls_card.open_count > 0 %}text-amber-800{% else %}text-emerald-800{% endif %}">
+                {{ tolls_card.open_total_formatted }}
+            </div>
+        </div>
+    </section>
+    {% endif %}
+
+    <!-- Recent Comms & After-Hours Card (after_hours / sms) -->
+    {% if comms_card %}
+    <section class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 text-xs" data-drawer-card="comms">
+        <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Recent Comms &amp; After-Hours</h3>
+
+        {% if comms_card.show_after_hours %}
+        <div class="space-y-1.5">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Retell After-Hours Calls</div>
+            {% for c in comms_card.after_hours_calls %}
+            <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 space-y-0.5">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-slate-900">{{ c.category_label }}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-bold {% if c.alert_tier == 'EMERGENCY' %}bg-red-600 text-white{% elif c.alert_tier == 'ROUTINE' %}bg-amber-100 text-amber-900{% else %}bg-slate-200 text-slate-600{% endif %}">
+                        {{ c.alert_tier }}
+                    </span>
+                </div>
+                {% if c.summary %}<p class="text-slate-600 leading-snug">{{ c.summary }}</p>{% endif %}
+                <div class="text-[10px] text-slate-400">{{ c.when_est }}</div>
+            </div>
+            {% empty %}
+            <div class="text-slate-400 italic">No recent after-hours calls for this medallion.</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if comms_card.show_sms %}
+        <div class="space-y-1.5 {% if comms_card.show_after_hours %}pt-2 border-t border-slate-100{% endif %}">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Recent SMS &amp; Driver Email</div>
+            {% for tp in comms_card.touchpoints %}
+            <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 space-y-0.5">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-slate-800">
+                        <span class="px-1 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-mono mr-1">{{ tp.channel }}</span>
+                        {{ tp.label|default:tp.target }}
+                    </span>
+                    <span class="text-[10px] font-semibold {% if tp.status == 'SENT' %}text-emerald-700{% elif tp.status == 'FAILED' %}text-red-700{% else %}text-slate-500{% endif %}">{{ tp.status }}</span>
+                </div>
+                {% if tp.preview %}<p class="text-slate-600 truncate">{{ tp.preview }}</p>{% endif %}
+                <div class="text-[10px] text-slate-400">{{ tp.created_at_est }}</div>
+            </div>
+            {% empty %}
+            <div class="text-slate-400 italic">No recent SMS or email touchpoints.</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </section>
+    {% endif %}
+
+    <!-- 1-Click Deep Links (Permission-Gated) -->
+    {% if deep_links %}
+    <div class="pt-2 border-t border-slate-200">
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Jump to Module</div>
+        <div class="flex flex-wrap gap-1.5">
+            {% for link in deep_links %}
+            <a href="{{ link.url }}"
+               class="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-semibold transition {% if link.is_write %}bg-slate-900 text-white hover:bg-slate-800{% else %}border border-slate-300 bg-white text-slate-700 hover:bg-slate-50{% endif %}">
+                {{ link.label }} &rarr;
+            </a>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+</div>

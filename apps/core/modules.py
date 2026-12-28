@@ -494,6 +494,29 @@ def is_lead_setter_only_user(user) -> bool:
     return get_allowed_modules(user) == {"crm_leads_setter"}
 
 
+SANDBOXED_ONLY_MODULES = frozenset({"garage_check_in", "crm_leads_setter"})
+
+
+def user_can_use_global_search(user) -> bool:
+    """
+    Return True if `user` is permitted to use Global Ctrl+K Omni-Search and
+    the Unified 360° Medallion & Driver Drawer:
+    - Must be an authenticated, active STAFF user.
+    - Strictly False for `is_garage_only_user` (kiosk) and `is_lead_setter_only_user` (sandbox).
+    - True for Superusers, Ops Admins, or STAFF with at least one non-sandboxed module.
+    """
+    if not _is_active_staff(user):
+        return False
+    if getattr(user, "is_superuser", False):
+        return True
+    if is_garage_only_user(user) or is_lead_setter_only_user(user):
+        return False
+    if is_admin_user(user):
+        return True
+    allowed = get_allowed_modules(user)
+    return bool(allowed - SANDBOXED_ONLY_MODULES)
+
+
 def get_user_module_keys(user) -> set[str]:
     """Backward-compatible alias for get_allowed_modules(user)."""
     return get_allowed_modules(user)

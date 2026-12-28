@@ -11,6 +11,7 @@ from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Q, Subquery
 from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
@@ -74,7 +75,17 @@ from apps.core.modules import (
     has_module_access,
     user_has_finance_access,
 )
-from apps.core.permissions import ADMIN_GROUP_NAME, admin_required, staff_required
+from apps.core.entity_drawer_services import (
+    build_driver_drawer_data,
+    build_medallion_drawer_data,
+)
+from apps.core.permissions import (
+    ADMIN_GROUP_NAME,
+    admin_required,
+    require_global_search_access,
+    staff_required,
+)
+from apps.core.search_services import run_global_omni_search
 from apps.crm.services import get_crm_ops_scorecard_summary
 from apps.csuite.services import get_csuite_medallion_ops_scorecard_summary
 from apps.driver_audit.services import get_driver_lease_audit
@@ -2001,3 +2012,100 @@ def missing_contacts_export_csv(request):
             ]
         )
     return response
+
+
+@require_global_search_access
+@require_GET
+def global_omni_search(request):
+    """HTMX Global Ctrl+K Omni-Search endpoint (<= 4 SQL queries, strict RBAC & Finance Gate)."""
+    data = run_global_omni_search(request.user, request.GET.get("q", ""))
+    html = render_to_string("core/_search_results.html", data)
+    return HttpResponse(html)
+
+
+@require_global_search_access
+@require_GET
+def entity_medallion_drawer(request, medallion_no: str):
+    """Unified 360° Medallion view (HTMX slide-over partial or full-page fallback)."""
+    data = build_medallion_drawer_data(request.user, medallion_no)
+    is_htmx = (request.headers.get("HX-Request") or "").lower() == "true"
+    if data is None:
+        if is_htmx:
+            return HttpResponse(
+                '<div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-800">'
+                "Medallion not found in Bekman's mirror."
+                "</div>",
+                status=404,
+            )
+        return render(
+            request,
+            "core/entity_drawer_page.html",
+            {
+                "not_found": True,
+                "not_found_label": f"Medallion {(medallion_no or '').strip().upper()} was not found.",
+                "page_title": "Medallion Not Found",
+            },
+            status=404,
+        )
+
+    if is_htmx:
+        html = render_to_string(
+            "core/_entity_drawer_medallion.html",
+            {**data, "is_full_page": False},
+        )
+        return HttpResponse(html)
+
+    return render(
+        request,
+        "core/entity_drawer_page.html",
+        {
+            **data,
+            "is_full_page": True,
+            "partial_template": "core/_entity_drawer_medallion.html",
+            "page_title": f"Medallion {data['medallion']['medallion_no']} · 360° View",
+        },
+    )
+
+
+@require_global_search_access
+@require_GET
+def entity_driver_drawer(request, driver_id: int):
+    """Unified 360° Driver view (HTMX slide-over partial or full-page fallback)."""
+    data = build_driver_drawer_data(request.user, driver_id)
+    is_htmx = (request.headers.get("HX-Request") or "").lower() == "true"
+    if data is None:
+        if is_htmx:
+            return HttpResponse(
+                '<div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-800">'
+                "Driver not found in Bekman's mirror."
+                "</div>",
+                status=404,
+            )
+        return render(
+            request,
+            "core/entity_drawer_page.html",
+            {
+                "not_found": True,
+                "not_found_label": f"Driver #{driver_id} was not found.",
+                "page_title": "Driver Not Found",
+            },
+            status=404,
+        )
+
+    if is_htmx:
+        html = render_to_string(
+            "core/_entity_drawer_driver.html",
+            {**data, "is_full_page": False},
+        )
+        return HttpResponse(html)
+
+    return render(
+        request,
+        "core/entity_drawer_page.html",
+        {
+            **data,
+            "is_full_page": True,
+            "partial_template": "core/_entity_drawer_driver.html",
+            "page_title": f"{data['driver']['full_name']} · 360° View",
+        },
+    )
