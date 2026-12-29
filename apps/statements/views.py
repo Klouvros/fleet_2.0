@@ -309,6 +309,7 @@ def statements_dashboard(request):
                 "secondary_items": sec_list,
                 "is_payout": rec.payment_amount < 0,
                 "payout_abs": abs(rec.payment_amount),
+                "ending_abs": abs(rec.ending_balance),
             }
         )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import zlib
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
@@ -25,7 +26,10 @@ from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import ADMIN_GROUP_NAME
 from apps.notifications.models import SmtpSettings
 from apps.sms.models import DriverEmailSettings
-from apps.statements.email_services import run_scheduled_statement_dispatch
+from apps.statements.email_services import (
+    build_statement_email_message,
+    run_scheduled_statement_dispatch,
+)
 from apps.statements.models import StatementDelivery, StatementRecord, StatementSettings
 from apps.statements.pdf_builder import render_statement_pdf
 from apps.statements.services import build_statement_payload, reconcile_statements
@@ -34,28 +38,95 @@ EASTERN_TZ = ZoneInfo("America/New_York")
 
 
 def _extract_pdf_streams_text(pdf_bytes: bytes) -> str:
-    """Decompress FlateDecode PDF streams to inspect rendered text tokens cleanly in tests."""
-    chunks: list[str] = [pdf_bytes.decode("latin-1", errors="ignore")]
-    idx = 0
-    while True:
-        start = pdf_bytes.find(b"stream", idx)
-        if start == -1:
-            break
-        start += 6
-        if pdf_bytes[start : start + 2] == b"\r\n":
-            start += 2
-        elif pdf_bytes[start : start + 1] == b"\n":
-            start += 1
-        end = pdf_bytes.find(b"endstream", start)
-        if end == -1:
-            break
-        raw_stream = pdf_bytes[start:end].strip(b"\r\n")
-        try:
-            chunks.append(zlib.decompress(raw_stream).decode("latin-1", errors="ignore"))
-        except zlib.error:
-            pass
-        idx = end + 9
-    return "\n".join(chunks)
+    """Decode Typst Identity-H CID PDF text streams via each font's ToUnicode CMap."""
+    objects: dict[int, tuple[bytes, bytes]] = {}
+    for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)endobj", pdf_bytes, re.S):
+        obj_num = int(m.group(1))
+        body = m.group(2)
+        sm = re.search(rb"stream\r?\n(.*?)\r?\n?endstream", body, re.S)
+        stream_data = b""
+        if sm:
+            raw = sm.group(1)
+            try:
+                stream_data = zlib.decompress(raw)
+            except zlib.error:
+                stream_data = raw
+        objects[obj_num] = (body, stream_data)
+
+    def _parse_cmap(data: bytes) -> dict[int, str]:
+        text = data.decode("latin-1", errors="ignore")
+        cmap: dict[int, str] = {}
+        for blk in re.findall(r"beginbfchar(.*?)endbfchar", text, re.S):
+            for cid_h, uni_h in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", blk):
+                cmap[int(cid_h, 16)] = bytes.fromhex(uni_h).decode("utf-16-be", errors="ignore")
+        for blk in re.findall(r"beginbfrange(.*?)endbfrange", text, re.S):
+            for line in blk.splitlines():
+                rm = re.match(r"\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", line)
+                if rm:
+                    s, e, dst = int(rm.group(1), 16), int(rm.group(2), 16), int(rm.group(3), 16)
+                    for idx, cid in enumerate(range(s, e + 1)):
+                        cmap[cid] = chr(dst + idx)
+        return cmap
+
+    font_cmaps: dict[str, dict[int, str]] = {}
+    for _obj_num, (hdr, _) in objects.items():
+        fm = re.search(rb"/Font\s*<<([^>]*)>>", hdr, re.S)
+        if not fm:
+            continue
+        for fname_b, fobj_b in re.findall(rb"/(f\d+)\s+(\d+)\s+0\s+R", fm.group(1)):
+            fhdr, _ = objects.get(int(fobj_b), (b"", b""))
+            tu = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", fhdr)
+            if tu:
+                _, cmap_bytes = objects.get(int(tu.group(1)), (b"", b""))
+                font_cmaps[fname_b.decode("ascii")] = _parse_cmap(cmap_bytes)
+
+    def _unescape_pdf_str(raw: bytes) -> bytes:
+        out = bytearray()
+        i = 0
+        n = len(raw)
+        while i < n:
+            b = raw[i]
+            if b == 0x5C and i + 1 < n:
+                nxt = raw[i + 1]
+                if 0x30 <= nxt <= 0x37:
+                    j = i + 1
+                    while j < min(i + 4, n) and 0x30 <= raw[j] <= 0x37:
+                        j += 1
+                    out.append(int(raw[i + 1 : j], 8) & 0xFF)
+                    i = j
+                else:
+                    esc = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+                    out.append(esc.get(nxt, nxt))
+                    i += 2
+            else:
+                out.append(b)
+                i += 1
+        return bytes(out)
+
+    parts: list[str] = []
+    for _obj_num, (_hdr, sdata) in objects.items():
+        if not sdata or b"BT" not in sdata:
+            continue
+        cur_font = None
+        for tok in re.finditer(rb"/(f\d+)\s+[\d.]+\s+Tf|\[(.*?)\]\s*TJ|\(((?:\\.|[^\\)])*)\)\s*Tj", sdata, re.S):
+            if tok.group(1):
+                cur_font = tok.group(1).decode("ascii")
+            else:
+                cmap = font_cmaps.get(cur_font or "", {})
+                raw_chunks = (
+                    [m.group(1) for m in re.finditer(rb"\(((?:\\.|[^\\)])*)\)", tok.group(2))]
+                    if tok.group(2) is not None
+                    else [tok.group(3)]
+                )
+                line_chars: list[str] = []
+                for chunk in raw_chunks:
+                    u = _unescape_pdf_str(chunk)
+                    for k in range(0, len(u) - 1, 2):
+                        cid = (u[k] << 8) | u[k + 1]
+                        line_chars.append(cmap.get(cid, ""))
+                if line_chars:
+                    parts.append("".join(line_chars))
+    return "\n".join(parts)
 
 
 def _clear_statement_mirror_tables(sync_writer_conn):
@@ -73,6 +144,8 @@ def _clear_statement_mirror_tables(sync_writer_conn):
             "pos_exptypes",
         ):
             cur.execute(f"DELETE FROM pos_mirror.{tbl};")
+        cur.execute("DELETE FROM pos_mirror.pos_savings_transactions WHERE driver_id IN (9001, 9002) OR hack_license IN ('5511001', '5522991');")
+        cur.execute("DELETE FROM pos_mirror.pos_driver_presets WHERE driver_id IN (9001, 9002);")
         cur.execute("DELETE FROM pos_mirror.pos_medallions WHERE taxi_id = 7701;")
         cur.execute("DELETE FROM pos_mirror.pos_drivers WHERE driver_id IN (9001, 9002);")
     sync_writer_conn.commit()
@@ -89,9 +162,16 @@ def _seed_exptypes(sync_writer_conn):
     rows = [
         (1, "MEDALLION LEASE", 1, 1, False, 7, 1),
         (5, "E-ZPASS TOLLS", 5, 5, False, 5, None),
+        (9, "MTA STATE SURCHARGE", 9, 9, False, 2, None),
         (67, "VIOLATION TICKETS", 67, 67, False, 5, None),
+        (86, "TAXI IMPROVEMENT FUND", 86, 86, False, 2, None),
+        (100, "VEHICLE INSTALLMENT LOAN", 100, 100, False, 8, None),
+        (1092, "NYS CONGESTION SURCHARGE", 19, 19, False, 2, None),
         (1093, "CREDIT CARD EARNINGS", 10, 10, False, 1, None),
+        (1098, "CONGESTION RELIEF ZONE", 21, 21, False, 2, None),
         (1099, "NYC TLC TAXES & SURCHARGES", 20, 20, False, 2, None),
+        (1101, "SAVINGS ACCOUNT REIMBURSEMENT", 30, 30, False, 10, None),
+        (1102, "AIRPORT ACCESS FEE", 22, 22, False, 2, None),
     ]
     with sync_writer_conn.cursor() as cur:
         cur.executemany(
@@ -276,7 +356,7 @@ def _seed_statement_404368(sync_writer_conn, *, mismatch_cents: Decimal = Decima
             cc_rows,
         )
 
-        # Trip summary with exact taxes summing to $348.50 + Cash trips
+        # Trip summary with exact taxes summing to $348.50 + Cash $307.40
         pick_start = datetime(2026, 12, 15, 6, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
         drop_end = datetime(2026, 12, 21, 23, 30, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
         cur.execute(
@@ -288,8 +368,8 @@ def _seed_statement_404368(sync_writer_conn, *, mismatch_cents: Decimal = Decima
                 min_pick_time, max_drop_time, synced_at
             ) VALUES (
                 'sum_404368_9001', 404368, 500001, 9001, '5511001',
-                75, 14, 210.00,
-                37.50, 75.00, 180.00, 41.00, 15.00,
+                75, 13, 307.40,
+                37.00, 75.00, 182.50, 54.00, 0.00,
                 %s, %s, NOW()
             );
             """,
@@ -352,7 +432,7 @@ def _configure_email_settings():
 
 @pytest.mark.django_db
 def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_conn):
-    """Exact Statement #404368 fixture: $0.00 diff, DRPROFLIC=0 Curb Credit $39.76, valid Typst PDF."""
+    """Exact Statement #404368 fixture: 62 unified CC trips (incl. DRPROFLIC=0 Curb trip 855394511), Trip & Fee Breakdown, valid Typst PDF."""
     _seed_statement_404368(sync_writer_conn)
 
     res = reconcile_statements(send_mismatch_alerts=False)
@@ -363,8 +443,8 @@ def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_c
     rec = StatementRecord.objects.get(receipt_id=404368)
     assert rec.reconciliation_status == StatementRecord.ReconciliationStatus.MATCHED
     assert rec.reconciliation_diff == Decimal("0.00")
-    assert rec.cc_trips_total == Decimal("1707.49")
-    assert rec.curb_credits_total == Decimal("39.76")
+    assert rec.cc_trips_total == Decimal("1747.25")
+    assert rec.curb_credits_total == Decimal("0.00")
     assert rec.cc_earnings_total == Decimal("1747.25")
     assert rec.total_charges == Decimal("1222.75")
     assert rec.payment_amount == Decimal("-524.50")
@@ -372,30 +452,62 @@ def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_c
 
     payload = build_statement_payload(404368, driver_id=9001, role="PRIMARY")
     assert payload is not None
-    assert payload["bridge"]["cc_trips_total"] == "1707.49"
-    assert payload["bridge"]["curb_credits_total"] == "39.76"
+    assert payload["bridge"]["cc_trips_count"] == 62
+    assert payload["bridge"]["cc_trips_total"] == "1747.25"
+    assert payload["bridge"]["cc_adjs_total"] == "0.00"
     assert payload["bridge"]["cc_earnings_total"] == "1747.25"
-    assert len(payload["curb_credits"]) == 1
-    assert payload["curb_credits"][0]["ref_num"] == "855394511"
-    assert payload["curb_credits"][0]["amount"] == "39.76"
+    assert len(payload["cc_trips"]) == 62
+    curb_row = next((t for t in payload["cc_trips"] if t["trip_num"] == "855394511"), None)
+    assert curb_row is not None
+    assert curb_row["source"] == "Curb"
+    assert curb_row["amount"] == "39.76"
+    assert payload["hero"]["label"] == "Paid to You (ACH)"
     assert payload["hero"]["amount_display"] == "+$524.50"
     assert payload["compliance"]["driver_tlc_exp"] == "Mar 31, 2027"
     assert "12:00:00" not in json.dumps(payload)
 
+    # Unified Trip & Statutory Fee Breakdown totals
+    totals = payload["trip_fee_totals"]
+    assert totals["cc_amt_display"] == "$1,747.25"
+    assert totals["cash_display"] == "$307.40"
+    assert totals["mta_display"] == "$37.00"
+    assert totals["imp_display"] == "$75.00"
+    assert totals["cong_display"] == "$182.50"
+    assert totals["crz_display"] == "$54.00"
+    assert totals["air_display"] == "$0.00"
+    assert totals["total_fees_display"] == "$348.50"
+
     pdf_bytes = render_statement_pdf(payload, role="PRIMARY")
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 5000
+    pdf_text = _extract_pdf_streams_text(pdf_bytes)
+    assert "Curb Credits & Adjustments" not in pdf_text
+    assert "--$" not in pdf_text
+    assert "-$0.00" not in pdf_text
+    for expected in (
+        "855394511",
+        "$1,747.25",
+        "$307.40",
+        "$37.00",
+        "$75.00",
+        "$182.50",
+        "$54.00",
+        "$348.50",
+        "(718) 784-9292",
+        "(917) 310-0331",
+    ):
+        assert expected in pdf_text, f"Expected token missing from #404368 PDF: {expected}"
 
 
 @pytest.mark.django_db
 def test_previous_balance_partitioned_by_taxi_and_driver_only(sync_writer_conn):
-    """Previous Balance uses (TAXIID, DRIVERID) boundary receipt and never inherits another medallion's balance."""
+    """Previous Balance uses (TAXIID, DRIVERID) boundary receipt with driver-perspective sign and never inherits another medallion's balance."""
     _seed_statement_404368(sync_writer_conn)
     prior_same_dt = datetime(2026, 12, 15, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
     prior_other_med_dt = datetime(2026, 12, 18, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
 
     with sync_writer_conn.cursor() as cur:
-        # Prior receipt on a DIFFERENT medallion (taxi_id=8888) for the SAME driver (9001): balance = +$999.00
+        # Prior receipt on a DIFFERENT medallion (taxi_id=8888) for the SAME driver (9001): balance = -$999.00
         # MUST be ignored for taxi_id=7701!
         cur.execute(
             """
@@ -404,12 +516,12 @@ def test_previous_balance_partitioned_by_taxi_and_driver_only(sync_writer_conn):
                 balance, payment, loan_balance, arch, is_boundary_only, synced_at
             ) VALUES (
                 404100, %s, '2026-12-18', 9001, 8888,
-                999.00, 0.00, 0.00, FALSE, TRUE, NOW()
+                -999.00, 0.00, 0.00, FALSE, TRUE, NOW()
             );
             """,
             (prior_other_med_dt,),
         )
-        # Prior boundary receipt on SAME (taxi_id=7701, driver_id=9001): balance = +$100.00
+        # Prior boundary receipt on SAME (taxi_id=7701, driver_id=9001): balance = -$100.00 (driver owed QML $100)
         cur.execute(
             """
             INSERT INTO pos_mirror.pos_receipts (
@@ -417,12 +529,12 @@ def test_previous_balance_partitioned_by_taxi_and_driver_only(sync_writer_conn):
                 balance, payment, loan_balance, arch, is_boundary_only, synced_at
             ) VALUES (
                 404050, %s, '2026-12-15', 9001, 7701,
-                100.00, 0.00, 0.00, FALSE, TRUE, NOW()
+                -100.00, 0.00, 0.00, FALSE, TRUE, NOW()
             );
             """,
             (prior_same_dt,),
         )
-        # Adjust #404368 payment from -524.50 to -424.50 so Prev(+100) + Net(-524.50) == Pay(-424.50) + End(0)
+        # Adjust #404368 payment from -524.50 to -424.50: prev_owed(+100) + activity(-524.50) == payment(-424.50) + end_owed(0)
         cur.execute(
             "UPDATE pos_mirror.pos_receipts SET payment = -424.50 WHERE receipt_id = 404368;"
         )
@@ -433,9 +545,373 @@ def test_previous_balance_partitioned_by_taxi_and_driver_only(sync_writer_conn):
     assert not StatementRecord.objects.filter(receipt_id__in=[404050, 404100]).exists()
 
     rec = StatementRecord.objects.get(receipt_id=404368)
-    assert rec.previous_balance == Decimal("100.00")
+    assert rec.previous_balance == Decimal("-100.00")
     assert rec.reconciliation_status == StatementRecord.ReconciliationStatus.MATCHED
     assert rec.reconciliation_diff == Decimal("0.00")
+
+
+@pytest.mark.django_db
+def test_statement_404566_reimbursement_sign_loan_info_only_expired_and_savings_as_of(sync_writer_conn):
+    """
+    Exact Statement #404566 regression:
+    - Prior receipt #404438 (Dec 28, 2026, balance = -549.30 owed to QML)
+    - EXPTYPE=1101 Savings Account Reimbursement credit = $549.30 + 10 clearing rows netting $0.00
+    - RECEIPT_LOAN ($340.00/wk, $59,840.00 remaining) -> rendered ONLY in INFO ONLY loan box
+    - Expired Driver TLC date (Aug 31, 2026) -> EXPIRED badge; due-soon inspection -> DUE SOON badge
+    - As-of apps/savings/ balance ($500.00 on Dec 29, 2026) excludes post-receipt Dec 30 deposit (+$100.00)
+    - Re-reconciliation clears stale MISMATCH_HELD / HELD_MISMATCH delivery rows
+    """
+    _clear_statement_mirror_tables(sync_writer_conn)
+    _seed_exptypes(sync_writer_conn)
+    _configure_email_settings()
+
+    prev_dt = datetime(2026, 12, 28, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    receipt_dt = datetime(2026, 12, 29, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    expired_tlc = datetime(2026, 8, 31, 0, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    ok_dmv = datetime(2028, 6, 15, 0, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, plate, vin, make_year, maker, model,
+                wav_accessible, ezpass_num, status_id, status, owner_id, owner_name,
+                tlc_inspection_date, mile_run_date, state_inspection_date, synced_at
+            ) VALUES (
+                7701, '5K21', 'Y205K21', '4T1B11HK5JU123456', '2024', 'TOYOTA', 'RAV4',
+                FALSE, '0081234567', 0, 'ACTIVE', 100, 'QML FLEET CORP',
+                '2027-01-15', '2027-05-15', '2027-06-30', NOW()
+            );
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, email, hack_license,
+                tlc_exp, dmv_exp, status_id, balance, medallion_no, lease_type_txt, synced_at
+            ) VALUES (
+                9001, 'Marcus', 'Thorne', 'marcus.thorne@example.com', '5511001',
+                %s, %s, 0, 0.00, '5K21', 'LT', NOW()
+            );
+            """,
+            (expired_tlc, ok_dmv),
+        )
+        # Prior receipt #404438 (Dec 28, 2026) with ending balance = -549.30
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id, batch,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (
+                404438, %s, '2026-12-28', 9001, 7701, 'B404438',
+                -549.30, 0.00, 59840.00, FALSE, TRUE, NOW()
+            );
+            """,
+            (prev_dt,),
+        )
+        # Receipt #404566 (Dec 29, 2026): payment=0.00, balance=0.00
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id, batch,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (
+                404566, %s, '2026-12-29', 9001, 7701, 'B404566',
+                0.00, 0.00, 59840.00, FALSE, FALSE, NOW()
+            );
+            """,
+            (receipt_dt,),
+        )
+        # EXPTYPE=1101 credit $549.30 + 10 clearing rows netting $0.00
+        dp_rows = [
+            (510001, 404566, 9001, receipt_dt, 1101, Decimal("549.30"), Decimal("0.00"), Decimal("0.00"), "Savings Reimb."),
+        ]
+        for idx in range(10):
+            amt = Decimal("54.93") if idx % 2 == 0 else Decimal("-54.93")
+            dp_rows.append(
+                (510010 + idx, 404566, 9001, receipt_dt, 1101, Decimal("0.00"), Decimal("0.00"), amt, "")
+            )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype,
+                credit, debit, payment, note, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            dp_rows,
+        )
+        # Informational pos_receipt_loans row ($340/wk, $59,840 remaining — NOT charged this week!)
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_loans (
+                receipt_loan_id, receipt_id, expense_type_id, amount,
+                date_from, date_to, total_amount, amount_left, note, synced_at
+            ) VALUES (
+                91001, 404566, 100, 340.00,
+                %s, NULL, 70000.00, 59840.00, 'Vehicle Purchase Plan', NOW()
+            );
+            """,
+            (prev_dt,),
+        )
+        # Savings transactions: 3 deposits (+$1,049.30), 1 Dec 29 withdrawal (-$549.30 => $500.00 as-of),
+        # plus 1 Dec 30 post-receipt deposit (+$100.00 => $600.00 current, excluded from as-of!)
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_savings_transactions (
+                driver_id, transaction_date, amount, receipt_id, driver_name, hack_license, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (9001, datetime(2026, 11, 10, 10, 0), Decimal("500.00"), "404101", "Marcus Thorne", "5511001"),
+                (9001, datetime(2026, 11, 24, 10, 0), Decimal("300.00"), "404202", "Marcus Thorne", "5511001"),
+                (9001, datetime(2026, 12, 15, 10, 0), Decimal("249.30"), "404303", "Marcus Thorne", "5511001"),
+                (9001, datetime(2026, 12, 29, 10, 0), Decimal("-549.30"), "404566", "Marcus Thorne", "5511001"),
+                (9001, datetime(2026, 12, 30, 10, 0), Decimal("100.00"), "404999", "Marcus Thorne", "5511001"),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    # Pre-seed stale MISMATCH_HELD record + HELD_MISMATCH delivery to verify re-reconciliation cleanup
+    stale_rec = StatementRecord.objects.create(
+        receipt_id=404566,
+        medallion_no="5K21",
+        taxi_id=7701,
+        primary_driver_id=9001,
+        primary_driver_name="Marcus Thorne",
+        primary_driver_hack="5511001",
+        receipt_date=date(2026, 12, 29),
+        reconciliation_status=StatementRecord.ReconciliationStatus.MISMATCH_HELD,
+        reconciliation_diff=Decimal("-1098.60"),
+        mismatch_alert_sent_at=timezone.now(),
+    )
+    StatementDelivery.objects.create(
+        statement=stale_rec,
+        driver_id=9001,
+        recipient_role=StatementDelivery.RecipientRole.PRIMARY,
+        status=StatementDelivery.Status.HELD_MISMATCH,
+        last_error="Old sign mismatch",
+    )
+
+    res = reconcile_statements(send_mismatch_alerts=False)
+    assert res["matched"] == 1
+    assert res["held"] == 0
+
+    stale_rec.refresh_from_db()
+    assert stale_rec.reconciliation_status == StatementRecord.ReconciliationStatus.MATCHED
+    assert stale_rec.reconciliation_diff == Decimal("0.00")
+    assert stale_rec.mismatch_alert_sent_at is None
+    assert not StatementDelivery.objects.filter(
+        statement=stale_rec, status=StatementDelivery.Status.HELD_MISMATCH
+    ).exists()
+
+    payload = build_statement_payload(404566, driver_id=9001, role="PRIMARY")
+    assert payload is not None
+    assert payload["hero"]["label"] == "Statement Settled"
+    assert payload["hero"]["amount_display"] == "$0.00"
+    assert payload["bridge"]["loans_total_display"] == "+$549.30"
+    assert payload["bridge"]["loans_tone"] == "emerald"
+    assert payload["bridge"]["previous_balance_display"] == "-$549.30"
+    assert payload["bridge"]["previous_balance_ref"] == "Carried from Statement #404438 · Dec 28, 2026"
+    # Weekly charges table must contain ONLY the actual DRIVERPAYMENT row, NOT the $340 / $59,840 loan snapshot
+    assert len(payload["loan_deposit_items"]) == 1
+    assert payload["loan_deposit_items"][0]["amount_display"] == "+$549.30"
+    assert len(payload["active_loans"]) == 1
+    assert payload["active_loans"][0]["remaining_balance_display"] == "$59,840.00"
+    assert payload["active_loans"][0]["weekly_schedule_display"] == "$340.00 / wk"
+    # Compliance pills
+    assert payload["compliance"]["driver_tlc_exp_status"] == "EXPIRED"
+    assert payload["compliance"]["driver_tlc_exp_badge"] == "EXPIRED"
+    assert payload["compliance"]["med_tlc_insp_status"] == "DUE_SOON"
+    assert payload["compliance"]["med_tlc_insp_badge"] == "DUE SOON"
+    # Historically accurate Savings Account Summary as of Dec 29, 2026 ($500.00, excluding Dec 30 +$100)
+    sav = payload["savings_summary"]
+    assert sav is not None
+    assert sav["as_of_balance"] == "500.00"
+    assert sav["as_of_balance_display"] == "$500.00"
+    assert sav["current_balance"] == "600.00"
+    assert sav["has_post_receipt_activity"] is True
+    assert sav["period_withdrawals_display"] == "-$549.30"
+    assert len(sav["recent_entries"]) == 4
+
+    pdf_bytes = render_statement_pdf(payload, role="PRIMARY")
+    assert pdf_bytes.startswith(b"%PDF-")
+    pdf_text = _extract_pdf_streams_text(pdf_bytes)
+    assert "--$" not in pdf_text
+    assert "-$0.00" not in pdf_text
+    for expected in (
+        "EXPIRED",
+        "DUE SOON",
+        "Carried from Statement #404438",
+        "+$549.30",
+        "ACTIVE INSTALLMENT & LOAN BALANCES (INFO ONLY)",
+        "$59,840.00",
+        "$340.00 / wk",
+        "SAVINGS ACCOUNT SUMMARY",
+        "$500.00",
+    ):
+        assert expected in pdf_text, f"Expected token missing from #404566 PDF: {expected}"
+
+    # Verify Primary email HTML & plain text also avoid --$ / -$0.00 and include Savings + Carryover
+    drv_cfg = DriverEmailSettings.get_solo()
+    msg = build_statement_email_message(
+        payload=payload,
+        role="PRIMARY",
+        to_email="marcus.thorne@example.com",
+        pdf_bytes=pdf_bytes,
+        driver_email_cfg=drv_cfg,
+    )
+    html_part = msg.alternatives[0][0]
+    assert "--$" not in html_part and "--$" not in msg.body
+    assert "-$0.00" not in html_part and "-$0.00" not in msg.body
+    assert "Carried from Statement #404438" in html_part
+    assert "$500.00" in html_part
+    assert "(718) 784-9292" in html_part
+
+
+@pytest.mark.django_db
+def test_statement_404535_credit_balance_held_and_partial_ach_payout(sync_writer_conn):
+    """
+    Exact Statement #404535 regression:
+    - prev_bal = 0.00, net activity (DEBIT - CREDIT) = -1263.76, payment = -636.90, end_bal = +626.86
+    - Asserts MATCHED (diff == 0.00), positive emerald Credit Balance framing, and driver-perspective
+      Bridge payment row (`Paid to You (ACH): -$636.90`).
+    """
+    _clear_statement_mirror_tables(sync_writer_conn)
+    _seed_exptypes(sync_writer_conn)
+    _configure_email_settings()
+
+    receipt_dt = datetime(2026, 12, 29, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    ach_dt = datetime(2026, 12, 30, 9, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, plate, vin, make_year, maker, model,
+                wav_accessible, ezpass_num, status_id, status, owner_id, owner_name, synced_at
+            ) VALUES (
+                7701, '5K21', 'Y205K21', '4T1B11HK5JU123456', '2024', 'TOYOTA', 'RAV4',
+                FALSE, '0081234567', 0, 'ACTIVE', 100, 'QML FLEET CORP', NOW()
+            );
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, email, hack_license,
+                status_id, balance, medallion_no, lease_type_txt, synced_at
+            ) VALUES (
+                9001, 'Marcus', 'Thorne', 'marcus.thorne@example.com', '5511001',
+                0, 626.86, '5K21', 'LT', NOW()
+            );
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id, batch,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (
+                404535, %s, '2026-12-29', 9001, 7701, 'B404535',
+                626.86, -636.90, 0.00, FALSE, FALSE, NOW()
+            );
+            """,
+            (receipt_dt,),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_details (
+                receipt_payment_id, receipt_id, payment_type_id, payment_type_name,
+                amount, dc_batch, ach_batch_date, ach_status, driver_id, memo, synced_at
+            ) VALUES (
+                88535, 404535, 3, 'ACH Direct Deposit', -636.90, 'ACH-404535', %s, 'POSTED', 9001, '', NOW()
+            );
+            """,
+            (ach_dt,),
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype,
+                credit, debit, payment, note, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (520001, 404535, 9001, receipt_dt, 1093, Decimal("2000.00"), Decimal("0.00"), Decimal("0.00"), "CC Batch"),
+                (520002, 404535, 9001, receipt_dt, 1, Decimal("0.00"), Decimal("736.24"), Decimal("0.00"), "Lease"),
+            ],
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_cc_trans (
+                cc_dr_tran_id, dr_payment_id, receipt_id, tr_date, cr_number, cab_num, note,
+                amount, dr_paid_amount, tolls, driver_id, taxi_id, cctype_id, dr_prof_lic,
+                trip_num, app_code, ehail, ehail_name, tax, comm, synced_at
+            ) VALUES (
+                620001, 520001, 404535, %s, '4111****9999', '5K21', 'Meter CC',
+                2000.00, 2000.00, 0.00, 9001, 7701, 1, '5511001',
+                'TRP990001', 'OK1', FALSE, '', 0.00, 0.00, NOW()
+            );
+            """,
+            (receipt_dt - timedelta(days=1),),
+        )
+    sync_writer_conn.commit()
+
+    res = reconcile_statements(send_mismatch_alerts=False)
+    assert res["matched"] == 1
+    assert res["held"] == 0
+
+    rec = StatementRecord.objects.get(receipt_id=404535)
+    assert rec.reconciliation_status == StatementRecord.ReconciliationStatus.MATCHED
+    assert rec.reconciliation_diff == Decimal("0.00")
+
+    payload = build_statement_payload(404535, driver_id=9001, role="PRIMARY")
+    assert payload is not None
+    assert payload["hero"]["tone"] == "emerald"
+    assert payload["hero"]["label"] == "Credit Balance Held for You"
+    assert payload["hero"]["amount_display"] == "+$626.86"
+    assert "+$636.90" in payload["hero"]["subtitle"]
+    assert payload["bridge"]["show_payment_row"] is True
+    assert payload["bridge"]["payment_row_label"] == "Paid to You (ACH)"
+    assert payload["bridge"]["payment_row_display"] == "-$636.90"
+    assert payload["bridge"]["ending_balance_display"] == "+$626.86"
+
+    pdf_bytes = render_statement_pdf(payload, role="PRIMARY")
+    assert pdf_bytes.startswith(b"%PDF-")
+    pdf_text = _extract_pdf_streams_text(pdf_bytes)
+    assert "CREDIT BALANCE HELD FOR YOU" in pdf_text
+    assert "+$626.86" in pdf_text
+    assert "-$636.90" in pdf_text
+    assert "--$" not in pdf_text
+    assert "-$0.00" not in pdf_text
+
+    # Also verify opposite payment direction (driver pays QML payment > 0 -> Payment Received from You: +$X.XX)
+    with sync_writer_conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE pos_mirror.pos_receipts
+            SET payment = 500.00, balance = 0.00
+            WHERE receipt_id = 404535;
+            """
+        )
+        cur.execute(
+            """
+            UPDATE pos_mirror.pos_receipt_driver_payments
+            SET debit = 2500.00
+            WHERE dr_payment_id = 520002;
+            """
+        )
+    sync_writer_conn.commit()
+    reconcile_statements(send_mismatch_alerts=False)
+    rec.refresh_from_db()
+    assert rec.reconciliation_status == StatementRecord.ReconciliationStatus.MATCHED
+    assert rec.reconciliation_diff == Decimal("0.00")
+    paid_payload = build_statement_payload(404535, driver_id=9001, role="PRIMARY")
+    assert paid_payload["bridge"]["show_payment_row"] is True
+    assert paid_payload["bridge"]["payment_row_label"] == "Payment Received from You"
+    assert paid_payload["bridge"]["payment_row_display"] == "+$500.00"
+    assert paid_payload["hero"]["label"] == "Statement Settled"
+    assert paid_payload["hero"]["amount_display"] == "$0.00"
 
 
 @pytest.mark.django_db
@@ -525,15 +1001,53 @@ def test_multi_driver_secondary_strict_isolation_payload_and_pdf(sync_writer_con
             """,
             (receipt_dt - timedelta(days=3),),
         )
-        # Update receipt payment for added $5.50 toll + $65.00 ticket on dp
+        # Also seed Primary-only sensitive data (apps/savings/, pos_receipt_loans, prior carryover #404438)
+        # to guarantee ZERO leakage into Secondary payload, PDF, or email!
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (
+                404438, %s, '2026-12-15', 9001, 7701,
+                -549.30, 0.00, 59840.00, FALSE, TRUE, NOW()
+            );
+            """,
+            (receipt_dt - timedelta(days=7),),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_loans (
+                receipt_loan_id, receipt_id, expense_type_id, amount,
+                date_from, date_to, total_amount, amount_left, note, synced_at
+            ) VALUES (
+                91099, 404368, 100, 340.00,
+                %s, NULL, 70000.00, 59840.00, 'Private Medallion Loan', NOW()
+            );
+            """,
+            (receipt_dt - timedelta(days=30),),
+        )
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_savings_transactions (
+                driver_id, transaction_date, amount, receipt_id, driver_name, hack_license, synced_at
+            ) VALUES (
+                9001, %s, 1234.56, '404100', 'Marcus Thorne', '5511001', NOW()
+            );
+            """,
+            (datetime(2026, 12, 10, 10, 0),),
+        )
+        # Update receipt payment for added $5.50 toll + $65.00 ticket + prev_owed($549.30):
+        # prev_owed(+549.30) + activity(-454.00) = +95.30 -> set balance=-95.30, payment=0.00 (or payment=+95.30, balance=0)
         cur.execute(
             "UPDATE pos_mirror.pos_receipt_driver_payments SET debit = 29.75 WHERE dr_payment_id = 500003;"
         )
         cur.execute(
-            "UPDATE pos_mirror.pos_receipts SET payment = -454.00 WHERE receipt_id = 404368;"
+            "UPDATE pos_mirror.pos_receipts SET payment = 95.30, balance = 0.00 WHERE receipt_id = 404368;"
         )
     sync_writer_conn.commit()
 
+    _configure_email_settings()
     reconcile_statements(send_mismatch_alerts=False)
     rec = StatementRecord.objects.get(receipt_id=404368)
     assert rec.driver_count == 2
@@ -549,12 +1063,18 @@ def test_multi_driver_secondary_strict_isolation_payload_and_pdf(sync_writer_con
     assert sec_payload["summary"]["tickets_total"] == "65.00"
     assert sec_payload["summary"]["net_driver_cc_earnings"] == "49.50"
     assert sec_payload["summary"]["cash_total"] == "82.50"
-    assert "Kept by Driver" in sec_payload["summary"]["cash_note"]
+    assert "Cash kept by driver" in sec_payload["summary"]["cash_note"]
+    assert sec_payload["trip_fee_row"]["mta_display"] == "$2.50"
+    assert sec_payload["trip_fee_row"]["imp_display"] == "$5.00"
+    assert sec_payload["trip_fee_row"]["cong_display"] == "$12.50"
+    assert sec_payload["trip_fee_row"]["total_fees_display"] == "$20.00"
     assert sec_payload["tickets"][0]["reason"] == "Bus Lane Camera Violation"
+    assert "savings_summary" not in sec_payload
+    assert "active_loans" not in sec_payload
 
     # Strict Zero-Leakage assertions on JSON payload
     payload_str = json.dumps(sec_payload)
-    for forbidden in (
+    forbidden_tokens = (
         "850.00",
         "454.00",
         "524.50",
@@ -566,24 +1086,41 @@ def test_multi_driver_secondary_strict_isolation_payload_and_pdf(sync_writer_con
         "5511001",
         "marcus.thorne@example.com",
         "ACH-20261222",
-    ):
+        "59,840",
+        "59840",
+        "340.00",
+        "Private Medallion Loan",
+        "1,234.56",
+        "1234.56",
+        "SAVINGS ACCOUNT",
+        "404438",
+        "549.30",
+        "Carried from",
+    )
+    for forbidden in forbidden_tokens:
         assert forbidden not in payload_str, f"Leak detected in Secondary payload: {forbidden}"
 
-    # Compile Secondary Typst PDF & verify rendered PDF text also has ZERO leakage
+    # Compile Secondary Typst PDF & verify decoded rendered PDF text also has ZERO leakage
     sec_pdf = render_statement_pdf(sec_payload, role="SECONDARY")
     assert sec_pdf.startswith(b"%PDF-")
     pdf_text = _extract_pdf_streams_text(sec_pdf)
-    for forbidden in (
-        "850.00",
-        "454.00",
-        "524.50",
-        "16.79",
-        "Marcus",
-        "Thorne",
-        "5511001",
-        "ACH-20261222",
-    ):
+    assert "--$" not in pdf_text
+    assert "-$0.00" not in pdf_text
+    for forbidden in forbidden_tokens:
         assert forbidden not in pdf_text, f"Leak detected in Secondary PDF: {forbidden}"
+
+    # Build Secondary email & verify HTML + plain text also have ZERO leakage
+    sec_msg = build_statement_email_message(
+        payload=sec_payload,
+        role="SECONDARY",
+        to_email="elena.vasquez@example.com",
+        pdf_bytes=sec_pdf,
+        driver_email_cfg=DriverEmailSettings.get_solo(),
+    )
+    sec_html = sec_msg.alternatives[0][0]
+    for forbidden in forbidden_tokens:
+        assert forbidden not in sec_html, f"Leak detected in Secondary email HTML: {forbidden}"
+        assert forbidden not in sec_msg.body, f"Leak detected in Secondary email text: {forbidden}"
 
 
 @pytest.mark.django_db

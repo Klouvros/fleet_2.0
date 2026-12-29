@@ -169,7 +169,7 @@
                             #{{ rec.receipt_id }}
                             {% if rec.curb_credits_total != 0 %}
                                 <span class="ml-1 inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
-                                    Curb +${{ rec.curb_credits_total|floatformat:2 }}
+                                    CC Adj ${{ rec.curb_credits_total|floatformat:2 }}
                                 </span>
                             {% endif %}
                         </td>
@@ -198,14 +198,20 @@
                             ${{ rec.total_charges|floatformat:2 }}
                         </td>
                         <td class="px-3 py-3 text-right font-mono font-semibold whitespace-nowrap">
-                            {% if item.is_payout %}
+                            {% if rec.ending_balance > 0 %}
+                                <span class="text-emerald-700">+${{ rec.ending_balance|floatformat:2 }}</span>
+                                <div class="text-[10px] font-sans text-emerald-600">
+                                    Credit Held{% if item.is_payout %} &middot; Paid +${{ item.payout_abs|floatformat:2 }}{% endif %}
+                                </div>
+                            {% elif item.is_payout and rec.ending_balance == 0 %}
                                 <span class="text-emerald-700">+${{ item.payout_abs|floatformat:2 }}</span>
                                 <div class="text-[10px] font-sans text-emerald-600">Paid to Driver</div>
-                            {% elif rec.ending_balance > 0 %}
-                                <span class="text-red-700">-${{ rec.ending_balance|floatformat:2 }}</span>
-                                <div class="text-[10px] font-sans text-red-600">Balance Due</div>
+                            {% elif rec.ending_balance < 0 %}
+                                <span class="text-red-700">-${{ item.ending_abs|floatformat:2 }}</span>
+                                <div class="text-[10px] font-sans text-red-600">Balance Owed</div>
                             {% else %}
-                                <span class="text-slate-700">${{ rec.payment_amount|floatformat:2 }}</span>
+                                <span class="text-slate-700">$0.00</span>
+                                <div class="text-[10px] font-sans text-slate-500">Settled</div>
                             {% endif %}
                         </td>
                         <td class="px-3 py-3 whitespace-nowrap">

@@ -995,14 +995,17 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
                 r_date = _parse_valid_date(st.get("receipt_date"))
                 pay_dec = Decimal(str(st.get("payment_amount") or ZERO)).quantize(Decimal("0.01"))
                 end_dec = Decimal(str(st.get("ending_balance") or ZERO)).quantize(Decimal("0.01"))
-                if pay_dec < ZERO:
+                if end_dec > ZERO:
+                    amt_lbl = f"+{_fmt_currency_abs(end_dec)} Credit"
+                    amt_tone = "emerald"
+                elif pay_dec < ZERO and end_dec == ZERO:
                     amt_lbl = f"+{_fmt_currency_abs(pay_dec)} Paid"
                     amt_tone = "emerald"
-                elif end_dec > ZERO:
-                    amt_lbl = f"-{_fmt_currency_abs(end_dec)} Due"
+                elif end_dec < ZERO:
+                    amt_lbl = f"-{_fmt_currency_abs(end_dec)} Owed"
                     amt_tone = "red"
                 else:
-                    amt_lbl = _fmt_money(pay_dec)
+                    amt_lbl = "$0.00 Settled"
                     amt_tone = "slate"
                 stmt_items.append(
                     {

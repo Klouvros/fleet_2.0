@@ -32,39 +32,67 @@
       </div>
 
       <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px;">
+        {% if payload.bridge.cc_trips_count > 0 %}
         <tr>
           <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Credit Card Trips ({{ payload.bridge.cc_trips_count }})</td>
           <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;">{{ payload.bridge.cc_trips_total_display }}</td>
         </tr>
-        {% if payload.bridge.curb_credits_count > 0 %}
+        {% endif %}
+        {% if payload.bridge.cc_adjs_count > 0 %}
         <tr>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#b45309;font-weight:600;">Curb Credits &amp; Adjustments ({{ payload.bridge.curb_credits_count }})</td>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;color:#b45309;">{{ payload.bridge.curb_credits_total_display }}</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Credit Card Adjustments ({{ payload.bridge.cc_adjs_count }})</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;">{{ payload.bridge.cc_adjs_total_display }}</td>
         </tr>
         {% endif %}
         <tr>
           <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;font-weight:700;">Total Credit Card Earnings</td>
           <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;">{{ payload.bridge.cc_earnings_total_display }}</td>
         </tr>
+        {% if payload.bridge.total_charges_is_nonzero %}
         <tr>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Total Charges &amp; Deductions</td>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;">-{{ payload.bridge.total_charges_display }}</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">{{ payload.bridge.total_charges_label }}</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;color:{% if payload.bridge.total_charges_tone == 'emerald' %}#047857{% else %}#0f172a{% endif %};">{{ payload.bridge.total_charges_display }}</td>
         </tr>
+        {% endif %}
+        {% if payload.bridge.previous_balance_is_nonzero %}
         <tr>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Previous Balance</td>
-          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;">{{ payload.bridge.previous_balance_display }}</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">
+            Previous Balance Carried Forward
+            {% if payload.bridge.previous_balance_ref %}
+            <div style="font-size:11px;color:#64748b;margin-top:2px;">{{ payload.bridge.previous_balance_ref }}</div>
+            {% endif %}
+          </td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;color:{% if payload.bridge.previous_balance_tone == 'emerald' %}#047857{% elif payload.bridge.previous_balance_tone == 'red' %}#b91c1c{% else %}#0f172a{% endif %};">{{ payload.bridge.previous_balance_display }}</td>
         </tr>
+        {% endif %}
+        {% if payload.bridge.show_payment_row %}
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">{{ payload.bridge.payment_row_label }}</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;color:{% if payload.bridge.payment_row_tone == 'emerald' %}#047857{% else %}#0f172a{% endif %};">{{ payload.bridge.payment_row_display }}</td>
+        </tr>
+        {% endif %}
         <tr>
           <td style="padding:8px 0;font-weight:700;">Ending Balance</td>
-          <td style="padding:8px 0;text-align:right;font-weight:700;">{{ payload.bridge.ending_balance_display }}</td>
+          <td style="padding:8px 0;text-align:right;font-weight:700;color:{% if payload.bridge.ending_balance_tone == 'emerald' %}#047857{% elif payload.bridge.ending_balance_tone == 'red' %}#b91c1c{% else %}#0f172a{% endif %};">{{ payload.bridge.ending_balance_display }}</td>
         </tr>
       </table>
 
+      {% if payload.savings_summary %}
+      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:16px;font-size:13px;">
+        <span style="color:#475569;font-weight:600;">Savings Account Balance (as of {{ payload.savings_summary.as_of_date_display }}):</span>
+        <strong style="float:right;color:{% if payload.savings_summary.as_of_balance_tone == 'emerald' %}#047857{% elif payload.savings_summary.as_of_balance_tone == 'red' %}#b91c1c{% else %}#0f172a{% endif %};">{{ payload.savings_summary.as_of_balance_display }}</strong>
+        <div style="clear:both;"></div>
+      </div>
+      {% endif %}
+
       <p style="margin:0 0 12px;font-size:13px;color:#475569;line-height:1.5;">
-        Your complete itemized PDF statement — including all-drivers rollup, statutory NYC TLC taxes/surcharges, leasing fees, tolls, tickets, and trip log — is attached to this email.
+        Your complete itemized PDF statement — including trip &amp; statutory fee breakdown, leasing fees, tolls, tickets, and chronological trip log — is attached to this email.
       </p>
 
       <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0 12px;">
+      <p style="margin:0 0 4px;font-size:12px;font-weight:600;color:#334155;">
+        Questions? {{ payload.support_contact }}
+      </p>
       <p style="margin:0;font-size:11px;color:#64748b;line-height:1.45;">
         Queens Medallion Leasing &middot; Issued per NYC TLC § 58-21 &amp; NY Tax Law Arts. 28/28-A.
       </p>

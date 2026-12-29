@@ -85,6 +85,8 @@ def build_statement_email_message(
     date_disp = payload.get("receipt_date_display") or ""
     driver_name = payload.get("driver", {}).get("name") or "Driver"
 
+    support_line = payload.get("support_contact") or "Office (718) 784-9292 · Text (917) 310-0331"
+
     if norm_role == StatementDelivery.RecipientRole.SECONDARY:
         base_subject = f"Weekly Driver Earnings Statement #{stmt_num} ({med_no} · {date_disp})"
         template_name = "statements/emails/secondary_statement_email.html"
@@ -93,22 +95,29 @@ def build_statement_email_message(
             f"Your weekly driver credit card earnings statement (#{stmt_num}) for Medallion {med_no} "
             f"({payload.get('period_label', date_disp)}) is attached as a PDF.\n\n"
             f"Your CC Earnings: {payload['summary']['cc_earnings_total_display']}\n"
-            f"Taxes & Surcharges: -{payload['summary']['taxes_total_display']}\n"
+            f"Taxes & Surcharges: {payload['summary']['taxes_bridge_display']}\n"
             f"Net Driver CC Earnings: {payload['summary']['net_driver_cc_earnings_display']}\n"
             f"Informational Cash: {payload['summary']['cash_total_display']} ({payload['summary']['cash_note']})\n\n"
+            f"Questions? {support_line}\n"
             "Queens Medallion Leasing\n"
         )
     else:
         base_subject = f"Weekly Medallion Statement #{stmt_num} — {med_no} ({date_disp})"
         template_name = "statements/emails/primary_statement_email.html"
+        savings_line = ""
+        sav = payload.get("savings_summary")
+        if sav:
+            savings_line = f"Savings Balance (as of {sav['as_of_date_display']}): {sav['as_of_balance_display']}\n"
         plain_body = (
             f"Hello {driver_name},\n\n"
             f"Your weekly medallion settlement statement (#{stmt_num}) for Medallion {med_no} "
             f"({payload.get('period_label', date_disp)}) is attached as a PDF.\n\n"
             f"{payload['hero']['label']}: {payload['hero']['amount_display']}\n"
             f"Total CC Earnings: {payload['bridge']['cc_earnings_total_display']}\n"
-            f"Total Charges: {payload['bridge']['total_charges_display']}\n"
-            f"Ending Balance: {payload['bridge']['ending_balance_display']}\n\n"
+            f"{payload['bridge']['total_charges_label']}: {payload['bridge']['total_charges_display']}\n"
+            f"Ending Balance: {payload['bridge']['ending_balance_display']}\n"
+            f"{savings_line}\n"
+            f"Questions? {support_line}\n"
             "Queens Medallion Leasing\n"
         )
 

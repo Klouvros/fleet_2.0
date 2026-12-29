@@ -12,12 +12,15 @@ from typing import Any
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import DatabaseError, connection, transaction
+from django.db.models import Q
+from django.db.models.functions import Trim, Upper
 from django.utils import timezone
 
 from apps.core.cache_utils import invalidate_statements_cache
 from apps.core.time_utils import EASTERN_TZ, format_est_datetime, to_eastern
 from apps.pos_mirror.models import (
     PosDriver,
+    PosDriverPreset,
     PosExpType,
     PosMedallion,
     PosReceipt,
@@ -29,6 +32,12 @@ from apps.pos_mirror.models import (
     PosReceiptLoan,
     PosReceiptTicket,
     PosReceiptTripSummary,
+    PosSavingsTransaction,
+)
+from apps.savings.services import (
+    ACTIVE_SAVINGS_DRIVER_STATUS_IDS,
+    SAVINGS_EXPENSE_TYPE_ID,
+    normalize_to_weekly_amount,
 )
 from apps.statements.models import StatementDelivery, StatementRecord, StatementSettings
 
@@ -40,6 +49,17 @@ TOLERANCE = Decimal("0.01")
 CC_EARNINGS_EXPTYPE = 1093
 EZPASS_EXPTYPE = 5
 TICKET_EXPTYPE = 67
+QML_SUPPORT_CONTACT = "Office (718) 784-9292 · Text (917) 310-0331"
+
+# Explicit Bekman's statutory tax/surcharge EXPTYPE IDs -> Trip Summary column bucket
+TAX_BUCKET_BY_EXPTYPE: dict[int, str] = {
+    9: "mta_tax",
+    86: "imp_surcharge",
+    1092: "congestion_surcharge",
+    1098: "crz_fee",
+    1102: "airport_fee",
+}
+TAX_EXPTYPE_IDS = frozenset(TAX_BUCKET_BY_EXPTYPE.keys())
 
 # Standardized NYC TLC / NY Tax Law labels for Tax & Surcharge expense types and trip summary columns
 TAX_SUMMARY_FIELDS: tuple[tuple[str, str], ...] = (
@@ -72,17 +92,104 @@ def _q2(val: Any) -> Decimal:
     if val is None or val == "":
         return ZERO
     if isinstance(val, Decimal):
-        return val.quantize(Decimal("0.01"))
-    return Decimal(str(val)).quantize(Decimal("0.01"))
+        dec = val.quantize(Decimal("0.01"))
+    else:
+        dec = Decimal(str(val)).quantize(Decimal("0.01"))
+    # Eliminate negative zero (-0.00) everywhere
+    return ZERO if dec == ZERO else dec
 
 
 def _fmt_currency(val: Decimal, *, show_plus: bool = False) -> str:
     dec = _q2(val)
+    if dec == ZERO:
+        return "$0.00"
     if dec < ZERO:
         return f"-${abs(dec):,.2f}"
-    if show_plus and dec > ZERO:
+    if show_plus:
         return f"+${dec:,.2f}"
     return f"${dec:,.2f}"
+
+
+def _fmt_bridge_charge(charge_amt: Decimal) -> tuple[str, str]:
+    """
+    Format a QML-perspective charge (`debit - credit`) in driver-perspective:
+    - Exact zero -> ("$0.00", "slate") (never "-$0.00")
+    - Positive charge/deduction -> ("-$X.XX", "slate")
+    - Negative charge (credit/reimbursement) -> ("+$X.XX", "emerald") (never "--$X.XX")
+    """
+    dec = _q2(charge_amt)
+    if dec == ZERO:
+        return "$0.00", "slate"
+    if dec > ZERO:
+        return f"-${dec:,.2f}", "slate"
+    return f"+${abs(dec):,.2f}", "emerald"
+
+
+def _fmt_driver_signed(val: Decimal) -> tuple[str, str]:
+    """Format a driver-perspective signed amount (+ = favorable emerald, - = owed red, 0 = $0.00)."""
+    dec = _q2(val)
+    if dec == ZERO:
+        return "$0.00", "slate"
+    if dec > ZERO:
+        return f"+${dec:,.2f}", "emerald"
+    return f"-${abs(dec):,.2f}", "red"
+
+
+def _to_valid_date(val: date | datetime | None) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        et = to_eastern(val) if val.tzinfo else val.replace(tzinfo=EASTERN_TZ)
+        d = et.date() if et else val.date()
+    else:
+        d = val
+    if d.year < 1950 or d.year > 2099:
+        return None
+    return d
+
+
+def _evaluate_compliance_date(
+    val: date | datetime | None,
+    as_of_date: date | None,
+) -> dict[str, Any]:
+    """Compare a compliance date against `receipt_date` -> EXPIRED (<0d), DUE SOON (0..30d), or OK."""
+    d = _to_valid_date(val)
+    if d is None:
+        return {
+            "date_display": "—",
+            "status": "NONE",
+            "badge": "",
+            "days_left": None,
+        }
+    date_disp = f"{d.strftime('%b')} {d.day}, {d.year}"
+    if as_of_date is None:
+        return {
+            "date_display": date_disp,
+            "status": "OK",
+            "badge": "",
+            "days_left": None,
+        }
+    delta = (d - as_of_date).days
+    if delta < 0:
+        return {
+            "date_display": date_disp,
+            "status": "EXPIRED",
+            "badge": "EXPIRED",
+            "days_left": delta,
+        }
+    if delta <= 30:
+        return {
+            "date_display": date_disp,
+            "status": "DUE_SOON",
+            "badge": "DUE SOON",
+            "days_left": delta,
+        }
+    return {
+        "date_display": date_disp,
+        "status": "OK",
+        "badge": "",
+        "days_left": delta,
+    }
 
 
 def _format_clean_date(val: date | datetime | None) -> str:
@@ -175,23 +282,27 @@ def is_clearing_payment_row(dp: PosReceiptDriverPayment) -> bool:
     )
 
 
-def is_curb_credit_or_adjustment(cc: PosReceiptCcTran | None) -> bool:
-    """
-    Classify a CC row as Curb Credit / Adjustment when:
-    - Missing CC child row (`cc is None`), OR
-    - `cctype_id == 10`, OR
-    - `app_code` starts with `cur` (case-insensitive), OR
-    - `cr_number` starts with `x` (case-insensitive).
-    """
+def is_curb_source(cc: PosReceiptCcTran | None) -> bool:
+    """Tag a CC_DR_TRAN trip as Curb (Way2Ride / cur000 / cctype 10) vs regular Meter."""
     if cc is None:
-        return True
+        return False
     if cc.cctype_id == 10:
         return True
     if (cc.app_code or "").strip().lower().startswith("cur"):
         return True
     if (cc.cr_number or "").strip().lower().startswith("x"):
         return True
+    if getattr(cc, "ehail", False):
+        return True
+    ehail_low = (cc.ehail_name or "").strip().lower()
+    if "curb" in ehail_low or "way2ride" in ehail_low:
+        return True
     return False
+
+
+def is_curb_credit_or_adjustment(cc: PosReceiptCcTran | None) -> bool:
+    """Only treat EXPTYPE=1093 rows with NO CC_DR_TRAN child (`cc is None`) as inline CC Adjustments."""
+    return cc is None
 
 
 def _cc_effective_amount(cc: PosReceiptCcTran) -> Decimal:
@@ -202,14 +313,15 @@ def _cc_effective_amount(cc: PosReceiptCcTran) -> Decimal:
 
 
 def _is_tax_exptype(exp_id: int, exptype_map: dict[int, PosExpType]) -> bool:
+    if exp_id in TAX_EXPTYPE_IDS:
+        return True
     meta = exptype_map.get(exp_id)
     if meta is None:
         return False
+    name_low = (meta.expense_type or "").lower()
     if meta.receipt in (1, 2, 3, 4, 5):
-        name_low = (meta.expense_type or "").lower()
         if any(kw in name_low for kw in ("tax", "mta", "imp", "tif", "cong", "crz", "cbdt", "airport", "surcharge", "health")):
             return True
-    name_low = (meta.expense_type or "").lower()
     return any(
         kw in name_low
         for kw in (
@@ -227,6 +339,25 @@ def _is_tax_exptype(exp_id: int, exptype_map: dict[int, PosExpType]) -> bool:
             "tlc tax",
         )
     )
+
+
+def _map_tax_bucket(exp_id: int, exptype_map: dict[int, PosExpType], fallback_note: str = "") -> str | None:
+    """Map a Bekman's tax EXPTYPE to one of the 5 statutory Trip Summary fee columns."""
+    if exp_id in TAX_BUCKET_BY_EXPTYPE:
+        return TAX_BUCKET_BY_EXPTYPE[exp_id]
+    meta = exptype_map.get(exp_id)
+    text = f"{meta.expense_type if meta else ''} {fallback_note or ''}".strip().lower()
+    if "mta" in text:
+        return "mta_tax"
+    if any(k in text for k in ("imptax", "imp", "tif", "improvement")):
+        return "imp_surcharge"
+    if any(k in text for k in ("cbdt", "crz", "congrelief", "congestion relief")):
+        return "crz_fee"
+    if "congestion" in text or "health" in text:
+        return "congestion_surcharge"
+    if "airport" in text:
+        return "airport_fee"
+    return None
 
 
 def _standardize_tax_label(raw_name: str) -> str:
@@ -265,16 +396,16 @@ def _driver_display_name(driver: PosDriver | None, driver_id: int) -> str:
     return "Unassigned"
 
 
-def _fetch_previous_balance_for_receipt(receipt: PosReceipt) -> Decimal:
+def _fetch_previous_balance_for_receipt(receipt: PosReceipt) -> dict[str, Any]:
     """
-    Fetch the immediately preceding receipt's ending BALANCE strictly partitioned
-    by (taxi_id, driver_id) so a driver switching medallions never inherits
-    another medallion's balance.
+    Fetch the immediately preceding receipt's (receipt_id, receipt_day, balance)
+    strictly partitioned by (taxi_id, driver_id) so a driver switching medallions
+    never inherits another medallion's balance.
     """
     with connection.cursor() as cur:
         cur.execute(
             """
-            SELECT balance
+            SELECT receipt_id, receipt_day, balance
             FROM pos_mirror.pos_receipts
             WHERE taxi_id = %s
               AND driver_id = %s
@@ -294,7 +425,13 @@ def _fetch_previous_balance_for_receipt(receipt: PosReceipt) -> Decimal:
             ],
         )
         row = cur.fetchone()
-    return _q2(row[0]) if row and row[0] is not None else ZERO
+    if not row:
+        return {"receipt_id": None, "receipt_day": None, "balance": ZERO}
+    return {
+        "receipt_id": int(row[0]) if row[0] is not None else None,
+        "receipt_day": row[1],
+        "balance": _q2(row[2]),
+    }
 
 
 def _fetch_all_previous_balances(receipt_ids: list[int] | None = None) -> dict[int, Decimal]:
@@ -397,7 +534,7 @@ def _load_receipt_bundle(receipt_id: int) -> dict[str, Any] | None:
         if drv_med:
             medallion = PosMedallion.objects.filter(medallion_no__iexact=drv_med).order_by("status_id", "-taxi_id").first()
 
-    prev_balance = _fetch_previous_balance_for_receipt(receipt)
+    prev_info = _fetch_previous_balance_for_receipt(receipt)
 
     return {
         "receipt": receipt,
@@ -412,7 +549,9 @@ def _load_receipt_bundle(receipt_id: int) -> dict[str, Any] | None:
         "loans": loans,
         "balances": balances,
         "drivers_by_id": drivers_by_id,
-        "previous_balance": prev_balance,
+        "previous_balance": prev_info["balance"],
+        "prev_receipt_id": prev_info["receipt_id"],
+        "prev_receipt_day": prev_info["receipt_day"],
     }
 
 
@@ -456,7 +595,8 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     for dp in cc_dp_rows:
         matched_ccs = cc_by_drp.get(int(dp.dr_payment_id), [])
         if not matched_ccs:
-            amt = (_q2(dp.credit) - _q2(dp.debit)).quantize(Decimal("0.01"))
+            # Inline CC Adjustment ONLY when EXPTYPE=1093 has no CC_DR_TRAN child row at all
+            amt = _q2(_q2(dp.credit) - _q2(dp.debit))
             eff_drv = int(dp.driver_id or primary_driver_id)
             curb_credit_items.append(
                 {
@@ -465,11 +605,13 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     "driver_id": eff_drv,
                     "date": dp.dr_payment_date,
                     "date_display": _format_short_datetime(dp.dr_payment_date),
+                    "trip_num": f"DP-{dp.dr_payment_id}",
                     "ref_num": f"DP-{dp.dr_payment_id}",
-                    "note": (dp.note or "Curb Credit / Adjustment").strip(),
+                    "note": (dp.note or "CC Adjustment").strip(),
                     "amount": amt,
                     "amount_display": _fmt_currency(amt),
-                    "source_tag": "Curb Credit",
+                    "source": "CC Adj",
+                    "source_tag": "CC Adj",
                 }
             )
             continue
@@ -477,71 +619,66 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         for cc in matched_ccs:
             eff_drv = int(cc.driver_id) if cc.driver_id else int(dp.driver_id or primary_driver_id)
             amt = _cc_effective_amount(cc)
-            if is_curb_credit_or_adjustment(cc):
-                ref_num = (cc.trip_num or cc.cr_number or f"CC-{cc.cc_dr_tran_id}").strip()
-                note = (cc.note or cc.ehail_name or dp.note or "Curb Credit / Adjustment").strip()
-                curb_credit_items.append(
-                    {
-                        "dr_payment_id": dp.dr_payment_id,
-                        "cc_dr_tran_id": cc.cc_dr_tran_id,
-                        "driver_id": eff_drv,
-                        "date": cc.tr_date or dp.dr_payment_date,
-                        "date_display": _format_short_datetime(cc.tr_date or dp.dr_payment_date),
-                        "ref_num": ref_num,
-                        "note": note,
-                        "amount": amt,
-                        "amount_display": _fmt_currency(amt),
-                        "source_tag": "Curb Credit",
-                    }
-                )
-            else:
-                trip_ref = (cc.trip_num or cc.cr_number or str(cc.cc_dr_tran_id)).strip()
-                cc_trip_items.append(
-                    {
-                        "dr_payment_id": dp.dr_payment_id,
-                        "cc_dr_tran_id": cc.cc_dr_tran_id,
-                        "driver_id": eff_drv,
-                        "date": cc.tr_date or dp.dr_payment_date,
-                        "date_display": _format_short_datetime(cc.tr_date or dp.dr_payment_date),
-                        "trip_num": trip_ref,
-                        "card_ref": (cc.cr_number or "").strip(),
-                        "ehail_name": (cc.ehail_name or "").strip(),
-                        "amount": amt,
-                        "amount_display": _fmt_currency(amt),
-                        "tolls": _q2(cc.tolls),
-                        "tax": _q2(cc.tax),
-                        "comm": _q2(cc.comm),
-                    }
-                )
+            trip_ref = (cc.trip_num or cc.cr_number or str(cc.cc_dr_tran_id)).strip()
+            source_label = "Curb" if is_curb_source(cc) else "Meter"
+            cc_trip_items.append(
+                {
+                    "dr_payment_id": dp.dr_payment_id,
+                    "cc_dr_tran_id": cc.cc_dr_tran_id,
+                    "driver_id": eff_drv,
+                    "date": cc.tr_date or dp.dr_payment_date,
+                    "date_display": _format_short_datetime(cc.tr_date or dp.dr_payment_date),
+                    "trip_num": trip_ref,
+                    "card_ref": (cc.cr_number or "").strip(),
+                    "ehail_name": (cc.ehail_name or "").strip(),
+                    "source": source_label,
+                    "amount": amt,
+                    "amount_display": _fmt_currency(amt),
+                    "tolls": _q2(cc.tolls),
+                    "tax": _q2(cc.tax),
+                    "comm": _q2(cc.comm),
+                }
+            )
 
-    cc_trips_total = sum((item["amount"] for item in cc_trip_items), ZERO).quantize(Decimal("0.01"))
-    curb_credits_total = sum((item["amount"] for item in curb_credit_items), ZERO).quantize(Decimal("0.01"))
-    cc_combined_total = (cc_trips_total + curb_credits_total).quantize(Decimal("0.01"))
+    # Sort unified CC trips chronologically (preserving stable order by cc_dr_tran_id)
+    cc_trip_items.sort(
+        key=lambda item: (
+            item["date"].timestamp() if isinstance(item.get("date"), datetime) else 0.0,
+            int(item.get("cc_dr_tran_id") or 0),
+        )
+    )
 
-    # Equation (1): CC Trips + Curb Credits == SUM(DRIVERPAYMENT EXPTYPE=1093 CREDIT - DEBIT)
-    eq1_diff = (cc_combined_total - dp_cc_earnings_sum).quantize(Decimal("0.01"))
+    cc_trips_total = _q2(sum((item["amount"] for item in cc_trip_items), ZERO))
+    curb_credits_total = _q2(sum((item["amount"] for item in curb_credit_items), ZERO))
+    cc_combined_total = _q2(cc_trips_total + curb_credits_total)
 
-    # Equation (2): Previous Balance + SUM(Activity DEBIT - CREDIT) == RECEIPT.PAYMENT + RECEIPT.BALANCE
-    activity_net_debit = sum(
-        (_q2(dp.debit) - _q2(dp.credit) for dp in activity_rows),
-        ZERO,
-    ).quantize(Decimal("0.01"))
-    eq2_lhs = (prev_balance + activity_net_debit).quantize(Decimal("0.01"))
-    eq2_rhs = (_q2(receipt.payment) + _q2(receipt.balance)).quantize(Decimal("0.01"))
-    eq2_diff = (eq2_lhs - eq2_rhs).quantize(Decimal("0.01"))
+    # Equation (1): Unified CC Trips (+ inline CC Adjustments if cc is None) == SUM(DRIVERPAYMENT EXPTYPE=1093 CREDIT - DEBIT)
+    eq1_diff = _q2(cc_combined_total - dp_cc_earnings_sum)
+
+    # Equation (2): Bekman's RECEIPT.BALANCE is driver-perspective (<0 owed to QML, >0 credit held for driver),
+    # while DRIVERPAYMENT (DEBIT - CREDIT) and RECEIPT.PAYMENT are QML-receivable perspective.
+    # Convert balances to QML-owed perspective before reconciling:
+    prev_owed = _q2(-prev_balance)
+    end_owed = _q2(-_q2(receipt.balance))
+    activity_net_debit = _q2(
+        sum((_q2(dp.debit) - _q2(dp.credit) for dp in activity_rows), ZERO)
+    )
+    eq2_lhs = _q2(prev_owed + activity_net_debit)
+    eq2_rhs = _q2(_q2(receipt.payment) + end_owed)
+    eq2_diff = _q2(eq2_lhs - eq2_rhs)
 
     notes: list[str] = []
     if abs(eq1_diff) > TOLERANCE:
         notes.append(
             f"CC Earnings mismatch: CC Trips ({_fmt_currency(cc_trips_total)}) + "
-            f"Curb Credits ({_fmt_currency(curb_credits_total)}) = {_fmt_currency(cc_combined_total)} "
+            f"CC Adjustments ({_fmt_currency(curb_credits_total)}) = {_fmt_currency(cc_combined_total)} "
             f"vs DRIVERPAYMENT 1093 ({_fmt_currency(dp_cc_earnings_sum)}), diff {_fmt_currency(eq1_diff)}."
         )
     if abs(eq2_diff) > TOLERANCE:
         notes.append(
-            f"Settlement balance mismatch: Prev Bal ({_fmt_currency(prev_balance)}) + "
+            f"Settlement balance mismatch: Prev Owed ({_fmt_currency(prev_owed)}) + "
             f"Activity Net ({_fmt_currency(activity_net_debit)}) = {_fmt_currency(eq2_lhs)} "
-            f"vs Payment ({_fmt_currency(receipt.payment)}) + Ending Bal ({_fmt_currency(receipt.balance)}) = {_fmt_currency(eq2_rhs)}, "
+            f"vs Payment ({_fmt_currency(receipt.payment)}) + Ending Owed ({_fmt_currency(end_owed)}) = {_fmt_currency(eq2_rhs)}, "
             f"diff {_fmt_currency(eq2_diff)}."
         )
 
@@ -550,16 +687,15 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         if notes
         else StatementRecord.ReconciliationStatus.MATCHED
     )
-    reconciliation_diff = (
+    reconciliation_diff = _q2(
         eq2_diff if abs(eq2_diff) >= abs(eq1_diff) else eq1_diff
-    ).quantize(Decimal("0.01"))
+    )
 
     # Total non-CC charges (positive = debit charged to medallion, negative = non-CC credit)
     non_cc_activity_rows = [dp for dp in activity_rows if int(dp.exptype) != CC_EARNINGS_EXPTYPE]
-    total_charges = sum(
-        (_q2(dp.debit) - _q2(dp.credit) for dp in non_cc_activity_rows),
-        ZERO,
-    ).quantize(Decimal("0.01"))
+    total_charges = _q2(
+        sum((_q2(dp.debit) - _q2(dp.credit) for dp in non_cc_activity_rows), ZERO)
+    )
 
     # Period start / end from trip_summaries or CC transactions
     period_dates: list[date] = []
@@ -613,6 +749,15 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
 
     secondary_driver_ids = sorted(did for did in active_driver_ids if did != primary_driver_id and did > 0)
 
+    payment_dec = _q2(receipt.payment)
+    ending_dec = _q2(receipt.balance)
+    if ending_dec != ZERO:
+        net_payout_or_due = ending_dec
+    elif payment_dec != ZERO:
+        net_payout_or_due = _q2(-payment_dec)
+    else:
+        net_payout_or_due = ZERO
+
     return {
         "receipt": receipt,
         "primary_driver_id": primary_driver_id,
@@ -628,9 +773,9 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         "cc_earnings_total": dp_cc_earnings_sum,
         "total_charges": total_charges,
         "previous_balance": prev_balance,
-        "payment_amount": _q2(receipt.payment),
-        "ending_balance": _q2(receipt.balance),
-        "net_payout_or_due": (-_q2(receipt.payment) if _q2(receipt.payment) < ZERO else -_q2(receipt.balance)).quantize(Decimal("0.01")),
+        "payment_amount": payment_dec,
+        "ending_balance": ending_dec,
+        "net_payout_or_due": net_payout_or_due,
         "period_start": period_start,
         "period_end": period_end,
         "reconciliation_status": reconciliation_status,
@@ -640,18 +785,22 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_driver_tax_breakdown(
+def _build_trip_fee_breakdown(
     *,
+    ordered_driver_ids: list[int],
+    primary_driver_id: int,
+    drivers_by_id: dict[int, PosDriver],
+    cc_trip_items: list[dict[str, Any]],
+    curb_credit_items: list[dict[str, Any]],
     trip_summaries: list[PosReceiptTripSummary],
     tax_dps: list[PosReceiptDriverPayment],
     exptypes: dict[int, PosExpType],
-    primary_driver_id: int,
-    drivers_by_id: dict[int, PosDriver],
-) -> tuple[dict[int, dict[str, Decimal]], Decimal]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[int, dict[str, Any]], Decimal]:
     """
-    Build per-driver tax & surcharge breakdowns using standardized NYC TLC labels.
-    Prefers `pos_receipt_trip_summary` per-driver columns when non-zero; falls back
-    to `DRIVERPAYMENT` tax rows so receipts without TRIPDATA rows still report exact taxes.
+    Build the unified per-driver Trip & Statutory Fee Breakdown table and Medallion Total footer.
+    Guarantees that Medallion Total `total_fees` reconciles penny-for-penny with billed
+    `DRIVERPAYMENT` taxes (adding an `Adjustment / Unassigned` row if `pos_receipt_trip_summary`
+    ever differs by rounding or unassigned trips).
     """
     hack_to_drv: dict[str, int] = {}
     for did, drv in drivers_by_id.items():
@@ -659,56 +808,369 @@ def _collect_driver_tax_breakdown(
         if hk:
             hack_to_drv[hk] = did
 
-    by_driver: dict[int, dict[str, Decimal]] = defaultdict(lambda: defaultdict(lambda: ZERO))
-    summary_total = ZERO
+    def _empty_stats() -> dict[str, Any]:
+        return {
+            "trips": 0,
+            "cash_trips": 0,
+            "cc_amt": ZERO,
+            "cash": ZERO,
+            "mta_tax": ZERO,
+            "imp_surcharge": ZERO,
+            "congestion_surcharge": ZERO,
+            "crz_fee": ZERO,
+            "airport_fee": ZERO,
+            "other_fees": ZERO,
+        }
 
+    stats_by_drv: dict[int, dict[str, Any]] = defaultdict(_empty_stats)
+
+    # Aggregate CC amounts & counts per driver
+    cc_count_by_drv: dict[int, int] = defaultdict(int)
+    for item in cc_trip_items:
+        did = int(item["driver_id"] or primary_driver_id)
+        cc_count_by_drv[did] += 1
+        stats_by_drv[did]["cc_amt"] = _q2(stats_by_drv[did]["cc_amt"] + _q2(item["amount"]))
+    for item in curb_credit_items:
+        did = int(item["driver_id"] or primary_driver_id)
+        stats_by_drv[did]["cc_amt"] = _q2(stats_by_drv[did]["cc_amt"] + _q2(item["amount"]))
+
+    # Aggregate pos_receipt_trip_summary columns per driver
+    ts_fee_total = ZERO
     for ts in trip_summaries:
         did = int(ts.driver_id) if ts.driver_id else hack_to_drv.get((ts.driver_lic or "").strip().upper(), primary_driver_id)
-        for field_name, label in TAX_SUMMARY_FIELDS:
+        st = stats_by_drv[did]
+        st["trips"] += int(ts.total_trip_count or 0)
+        st["cash_trips"] += int(ts.cash_trip_count or 0)
+        st["cash"] = _q2(st["cash"] + _q2(ts.cash_total))
+        for field_name, _lbl in TAX_SUMMARY_FIELDS:
             val = _q2(getattr(ts, field_name, ZERO))
             if val != ZERO:
-                by_driver[did][label] = (by_driver[did][label] + val).quantize(Decimal("0.01"))
-                summary_total = (summary_total + val).quantize(Decimal("0.01"))
+                st[field_name] = _q2(st[field_name] + val)
+                ts_fee_total = _q2(ts_fee_total + val)
 
-    dp_tax_total = sum((_q2(dp.debit) - _q2(dp.credit) for dp in tax_dps), ZERO).quantize(Decimal("0.01"))
+    # Billed DRIVERPAYMENT tax total + per-bucket breakdown for fallback or adjustment row
+    dp_tax_total = _q2(sum((_q2(dp.debit) - _q2(dp.credit) for dp in tax_dps), ZERO))
+    dp_buckets_total: dict[str, Decimal] = {f: ZERO for f, _ in TAX_SUMMARY_FIELDS}
+    dp_unbucketed_total = ZERO
+    for dp in tax_dps:
+        amt = _q2(_q2(dp.debit) - _q2(dp.credit))
+        if amt == ZERO:
+            continue
+        bucket = _map_tax_bucket(int(dp.exptype), exptypes, dp.note or "")
+        if bucket:
+            dp_buckets_total[bucket] = _q2(dp_buckets_total[bucket] + amt)
+        else:
+            dp_unbucketed_total = _q2(dp_unbucketed_total + amt)
 
-    if summary_total == ZERO and dp_tax_total != ZERO:
+    # If TRIPDATA summary had zero fees while DRIVERPAYMENT had billed taxes, attribute DP taxes per driver
+    if ts_fee_total == ZERO and dp_tax_total != ZERO:
         for dp in tax_dps:
-            did = int(dp.driver_id) if dp.driver_id else primary_driver_id
-            amt = (_q2(dp.debit) - _q2(dp.credit)).quantize(Decimal("0.01"))
+            amt = _q2(_q2(dp.debit) - _q2(dp.credit))
             if amt == ZERO:
                 continue
-            meta = exptypes.get(int(dp.exptype))
-            raw_label = (meta.expense_type if meta else "") or (dp.note or "")
-            label = _standardize_tax_label(raw_label)
-            by_driver[did][label] = (by_driver[did][label] + amt).quantize(Decimal("0.01"))
-        return by_driver, dp_tax_total
+            did = int(dp.driver_id) if dp.driver_id else primary_driver_id
+            bucket = _map_tax_bucket(int(dp.exptype), exptypes, dp.note or "")
+            if bucket:
+                stats_by_drv[did][bucket] = _q2(stats_by_drv[did][bucket] + amt)
+            else:
+                stats_by_drv[did]["other_fees"] = _q2(stats_by_drv[did]["other_fees"] + amt)
 
-    # If both exist and trip_summary covers part of dp_tax_total, keep exact dp_tax_total reconciled
-    return by_driver, (summary_total if dp_tax_total == ZERO else dp_tax_total)
+    def _format_row(
+        *,
+        driver_id: int | None,
+        driver_name: str,
+        hack_license: str,
+        role: str,
+        st: dict[str, Any],
+        is_adjustment: bool = False,
+    ) -> dict[str, Any]:
+        trips_val = st["trips"]
+        if not is_adjustment and trips_val == 0 and driver_id is not None:
+            trips_val = cc_count_by_drv.get(driver_id, 0) + st["cash_trips"]
+        row_fees = _q2(
+            st["mta_tax"]
+            + st["imp_surcharge"]
+            + st["congestion_surcharge"]
+            + st["crz_fee"]
+            + st["airport_fee"]
+            + st["other_fees"]
+        )
+        return {
+            "driver_id": driver_id,
+            "driver_name": driver_name,
+            "hack_license": hack_license,
+            "role": role,
+            "is_adjustment": is_adjustment,
+            "trips": int(trips_val),
+            "cash_trips": int(st["cash_trips"]),
+            "cc_amt": st["cc_amt"],
+            "cc_amt_display": _fmt_currency(st["cc_amt"]),
+            "cash": st["cash"],
+            "cash_display": _fmt_currency(st["cash"]),
+            "mta": st["mta_tax"],
+            "mta_display": _fmt_currency(st["mta_tax"]),
+            "imp": st["imp_surcharge"],
+            "imp_display": _fmt_currency(st["imp_surcharge"]),
+            "cong": st["congestion_surcharge"],
+            "cong_display": _fmt_currency(st["congestion_surcharge"]),
+            "crz": st["crz_fee"],
+            "crz_display": _fmt_currency(st["crz_fee"]),
+            "air": st["airport_fee"],
+            "air_display": _fmt_currency(st["airport_fee"]),
+            "total_fees": row_fees,
+            "total_fees_display": _fmt_currency(row_fees),
+        }
+
+    rows: list[dict[str, Any]] = []
+    by_driver_formatted: dict[int, dict[str, Any]] = {}
+
+    for did in ordered_driver_ids:
+        drv = drivers_by_id.get(did)
+        d_name = _driver_display_name(drv, did)
+        d_hack = (drv.hack_license or "").strip().upper() if drv else ""
+        d_role = "Primary" if did == primary_driver_id else "Secondary"
+        st = stats_by_drv[did]
+        formatted = _format_row(
+            driver_id=did,
+            driver_name=d_name,
+            hack_license=d_hack,
+            role=d_role,
+            st=st,
+        )
+        by_driver_formatted[did] = formatted
+        rows.append(formatted)
+
+    # Check if summed driver fees match billed DRIVERPAYMENT taxes; if not, append Adjustment / Unassigned row
+    sum_mta = _q2(sum((r["mta"] for r in rows), ZERO))
+    sum_imp = _q2(sum((r["imp"] for r in rows), ZERO))
+    sum_cong = _q2(sum((r["cong"] for r in rows), ZERO))
+    sum_crz = _q2(sum((r["crz"] for r in rows), ZERO))
+    sum_air = _q2(sum((r["air"] for r in rows), ZERO))
+    sum_fees = _q2(sum((r["total_fees"] for r in rows), ZERO))
+
+    target_taxes = dp_tax_total if dp_tax_total != ZERO else sum_fees
+    fee_delta = _q2(target_taxes - sum_fees)
+    if fee_delta != ZERO:
+        adj_st = _empty_stats()
+        bucketed_dp_sum = _q2(sum(dp_buckets_total.values(), ZERO))
+        if dp_unbucketed_total == ZERO and bucketed_dp_sum == dp_tax_total:
+            adj_st["mta_tax"] = _q2(dp_buckets_total["mta_tax"] - sum_mta)
+            adj_st["imp_surcharge"] = _q2(dp_buckets_total["imp_surcharge"] - sum_imp)
+            adj_st["congestion_surcharge"] = _q2(dp_buckets_total["congestion_surcharge"] - sum_cong)
+            adj_st["crz_fee"] = _q2(dp_buckets_total["crz_fee"] - sum_crz)
+            adj_st["airport_fee"] = _q2(dp_buckets_total["airport_fee"] - sum_air)
+            bucket_delta_sum = _q2(
+                adj_st["mta_tax"]
+                + adj_st["imp_surcharge"]
+                + adj_st["congestion_surcharge"]
+                + adj_st["crz_fee"]
+                + adj_st["airport_fee"]
+            )
+            adj_st["other_fees"] = _q2(fee_delta - bucket_delta_sum)
+        else:
+            adj_st["other_fees"] = fee_delta
+        rows.append(
+            _format_row(
+                driver_id=None,
+                driver_name="Adjustment / Unassigned",
+                hack_license="",
+                role="Adjustment",
+                st=adj_st,
+                is_adjustment=True,
+            )
+        )
+
+    tot_trips = sum(r["trips"] for r in rows)
+    tot_cc = _q2(sum((r["cc_amt"] for r in rows), ZERO))
+    tot_cash = _q2(sum((r["cash"] for r in rows), ZERO))
+    tot_mta = _q2(sum((r["mta"] for r in rows), ZERO))
+    tot_imp = _q2(sum((r["imp"] for r in rows), ZERO))
+    tot_cong = _q2(sum((r["cong"] for r in rows), ZERO))
+    tot_crz = _q2(sum((r["crz"] for r in rows), ZERO))
+    tot_air = _q2(sum((r["air"] for r in rows), ZERO))
+    tot_fees = _q2(sum((r["total_fees"] for r in rows), ZERO))
+
+    totals = {
+        "trips": tot_trips,
+        "cc_amt": str(tot_cc),
+        "cc_amt_display": _fmt_currency(tot_cc),
+        "cash": str(tot_cash),
+        "cash_display": _fmt_currency(tot_cash),
+        "mta": str(tot_mta),
+        "mta_display": _fmt_currency(tot_mta),
+        "imp": str(tot_imp),
+        "imp_display": _fmt_currency(tot_imp),
+        "cong": str(tot_cong),
+        "cong_display": _fmt_currency(tot_cong),
+        "crz": str(tot_crz),
+        "crz_display": _fmt_currency(tot_crz),
+        "air": str(tot_air),
+        "air_display": _fmt_currency(tot_air),
+        "total_fees": str(tot_fees),
+        "total_fees_display": _fmt_currency(tot_fees),
+        "has_activity": bool(
+            tot_trips > 0 or tot_cc != ZERO or tot_cash != ZERO or tot_fees != ZERO
+        ),
+    }
+
+    # Convert Decimal values inside rows to JSON-safe strings for payload serialization
+    serialized_rows: list[dict[str, Any]] = []
+    for r in rows:
+        serialized_rows.append(
+            {
+                "driver_id": r["driver_id"],
+                "driver_name": r["driver_name"],
+                "hack_license": r["hack_license"],
+                "role": r["role"],
+                "is_adjustment": r["is_adjustment"],
+                "trips": r["trips"],
+                "cash_trips": r["cash_trips"],
+                "cc_amt": str(r["cc_amt"]),
+                "cc_amt_display": r["cc_amt_display"],
+                "cash": str(r["cash"]),
+                "cash_display": r["cash_display"],
+                "mta": str(r["mta"]),
+                "mta_display": r["mta_display"],
+                "imp": str(r["imp"]),
+                "imp_display": r["imp_display"],
+                "cong": str(r["cong"]),
+                "cong_display": r["cong_display"],
+                "crz": str(r["crz"]),
+                "crz_display": r["crz_display"],
+                "air": str(r["air"]),
+                "air_display": r["air_display"],
+                "total_fees": str(r["total_fees"]),
+                "total_fees_display": r["total_fees_display"],
+            }
+        )
+
+    return serialized_rows, totals, by_driver_formatted, target_taxes
 
 
-def _collect_driver_cash_summary(
+def _build_primary_savings_summary(
     *,
-    trip_summaries: list[PosReceiptTripSummary],
+    primary_driver: PosDriver | None,
     primary_driver_id: int,
-    drivers_by_id: dict[int, PosDriver],
-) -> dict[int, dict[str, Any]]:
-    hack_to_drv: dict[str, int] = {}
-    for did, drv in drivers_by_id.items():
-        hk = (drv.hack_license or "").strip().upper()
-        if hk:
-            hack_to_drv[hk] = did
+    receipt: PosReceipt,
+    period_start: date | None,
+) -> dict[str, Any] | None:
+    """
+    Historically accurate Primary-only Savings Account Summary as of `receipt.receipt_day`.
+    Queries `pos_mirror.pos_savings_transactions` (and active EXPTYPE=1101 preset) strictly
+    inside single-statement `build_statement_payload(role=PRIMARY)` — NEVER in list views
+    and NEVER in Secondary statements. Gracefully returns None if no savings account exists
+    or if a DatabaseError occurs.
+    """
+    as_of_date = receipt.receipt_day
+    norm_hack = (primary_driver.hack_license or "").strip().upper() if primary_driver else ""
+    if not norm_hack and not primary_driver_id:
+        return None
 
-    out: dict[int, dict[str, Any]] = defaultdict(
-        lambda: {"cash_trips": 0, "cash_total": ZERO, "total_trips": 0}
-    )
-    for ts in trip_summaries:
-        did = int(ts.driver_id) if ts.driver_id else hack_to_drv.get((ts.driver_lic or "").strip().upper(), primary_driver_id)
-        out[did]["cash_trips"] += int(ts.cash_trip_count or 0)
-        out[did]["cash_total"] = (out[did]["cash_total"] + _q2(ts.cash_total)).quantize(Decimal("0.01"))
-        out[did]["total_trips"] += int(ts.total_trip_count or 0)
-    return out
+    try:
+        if norm_hack:
+            tx_qs = (
+                PosSavingsTransaction.objects.exclude(hack_license__isnull=True)
+                .annotate(norm_hack=Upper(Trim("hack_license")))
+                .filter(norm_hack=norm_hack)
+                .order_by("transaction_date", "id")
+            )
+            eligible_driver_ids = list(
+                PosDriver.objects.exclude(hack_license__isnull=True)
+                .annotate(norm_hack=Upper(Trim("hack_license")))
+                .filter(norm_hack=norm_hack, status_id__in=ACTIVE_SAVINGS_DRIVER_STATUS_IDS)
+                .values_list("driver_id", flat=True)
+            )
+            if primary_driver_id and primary_driver_id not in eligible_driver_ids:
+                eligible_driver_ids.append(primary_driver_id)
+        else:
+            tx_qs = PosSavingsTransaction.objects.filter(
+                driver_id=primary_driver_id
+            ).order_by("transaction_date", "id")
+            eligible_driver_ids = [primary_driver_id]
+
+        all_tx = list(tx_qs)
+
+        weekly_preset = ZERO
+        if eligible_driver_ids:
+            presets = (
+                PosDriverPreset.objects.filter(
+                    expense_type_id=SAVINGS_EXPENSE_TYPE_ID,
+                    driver_id__in=eligible_driver_ids,
+                )
+                .filter(Q(pause=False) | Q(pause__isnull=True))
+                .filter(Q(deleted=False) | Q(deleted__isnull=True))
+                .order_by("driver_preset_id")
+            )
+            for p in presets:
+                amt = _q2(p.amount)
+                if amt > ZERO:
+                    weekly_preset = _q2(weekly_preset + normalize_to_weekly_amount(amt, p.per_type))
+    except DatabaseError:
+        return None
+
+    as_of_running = ZERO
+    current_running = ZERO
+    period_deposits = ZERO
+    period_withdrawals = ZERO
+    as_of_entries: list[dict[str, Any]] = []
+    receipt_id_str = str(receipt.receipt_id)
+
+    for tx in all_tx:
+        amt = _q2(tx.amount)
+        tx_date = _to_valid_date(tx.transaction_date)
+        current_running = _q2(current_running + amt)
+
+        if tx_date is not None and as_of_date is not None and tx_date > as_of_date:
+            continue
+
+        as_of_running = _q2(as_of_running + amt)
+        tx_rid = (tx.receipt_id or "").strip()
+        in_period = (tx_rid == receipt_id_str) or (
+            period_start is not None
+            and tx_date is not None
+            and as_of_date is not None
+            and period_start <= tx_date <= as_of_date
+        )
+        if in_period:
+            if amt > ZERO:
+                period_deposits = _q2(period_deposits + amt)
+            elif amt < ZERO:
+                period_withdrawals = _q2(period_withdrawals + amt)
+
+        is_deposit = amt >= ZERO
+        as_of_entries.append(
+            {
+                "date_display": _format_clean_date(tx_date or tx.transaction_date),
+                "type_label": "Deposit" if is_deposit else "Withdrawal / Reimb.",
+                "note": f"Statement #{tx_rid}" if tx_rid else ("Savings Deposit" if is_deposit else "Savings Reimbursement"),
+                "amount": str(amt),
+                "amount_display": _fmt_currency(amt, show_plus=True),
+                "amount_tone": "emerald" if amt > ZERO else ("red" if amt < ZERO else "slate"),
+                "running_balance": str(as_of_running),
+                "running_balance_display": _fmt_currency(as_of_running),
+            }
+        )
+
+    if not as_of_entries and weekly_preset == ZERO:
+        return None
+
+    as_of_bal_tone = "red" if as_of_running < ZERO else ("emerald" if as_of_running > ZERO else "slate")
+    return {
+        "as_of_date_display": _format_clean_date(as_of_date),
+        "as_of_balance": str(as_of_running),
+        "as_of_balance_display": _fmt_currency(as_of_running),
+        "as_of_balance_tone": as_of_bal_tone,
+        "current_balance": str(current_running),
+        "current_balance_display": _fmt_currency(current_running),
+        "has_post_receipt_activity": current_running != as_of_running,
+        "period_deposits": str(period_deposits),
+        "period_deposits_display": _fmt_currency(period_deposits, show_plus=True) if period_deposits > ZERO else "$0.00",
+        "period_withdrawals": str(period_withdrawals),
+        "period_withdrawals_display": _fmt_currency(period_withdrawals),
+        "weekly_preset_display": f"{_fmt_currency(weekly_preset)} / wk" if weekly_preset > ZERO else "",
+        "recent_entries": as_of_entries[-5:],
+        "total_entries_count": len(as_of_entries),
+    }
 
 
 def build_statement_payload(
@@ -718,12 +1180,13 @@ def build_statement_payload(
 ) -> dict[str, Any] | None:
     """
     Build a strictly scoped JSON-serializable payload for Typst PDF compilation and email summaries.
-    - `PRIMARY`: Full medallion settlement bridge, all-drivers rollup, lease/garage/loans/other,
-      Curb credits, taxes, matched + UNASSIGNED tolls/tickets, compliance dates.
-    - `SECONDARY`: Strictly `driver_id`'s own CC trips, Curb credits, informational cash,
-      own taxes, own matched tolls, and own matched tickets -> Net Driver Credit Card Earnings.
-      Contains ZERO lease charges, repairs, loans, deposits, medallion balance, ACH payout,
-      UNASSIGNED tolls/tickets, or other drivers' PII/earnings.
+    - `PRIMARY`: Full medallion settlement bridge, unified Trip & Statutory Fee Breakdown,
+      lease/garage/loans/other, Savings Account Summary as of receipt_date, Active Installment &
+      Loan Balances (INFO ONLY), matched + UNASSIGNED tolls/tickets, compliance expiry pills.
+    - `SECONDARY`: Strictly `driver_id`'s own unified CC trips, single-driver Trip & Statutory Fee
+      Breakdown, informational cash, own matched tolls, and own matched tickets -> Net Driver Credit
+      Card Earnings. Contains ZERO savings data, loans, prior balance/reference, lease charges,
+      repairs, medallion balance, ACH payout, UNASSIGNED tolls/tickets, or other drivers' PII/earnings.
     """
     bundle = _load_receipt_bundle(receipt_id)
     if bundle is None:
@@ -776,40 +1239,53 @@ def build_statement_payload(
     )
 
     tax_dps = [dp for dp in analysis["non_cc_activity_rows"] if _is_tax_exptype(int(dp.exptype), exptypes)]
-    tax_by_driver, total_taxes_amount = _collect_driver_tax_breakdown(
+    ordered_driver_ids = ([primary_driver_id] if primary_driver_id else []) + analysis["secondary_driver_ids"]
+    trip_fee_rows, trip_fee_totals, trip_fee_by_driver, total_taxes_amount = _build_trip_fee_breakdown(
+        ordered_driver_ids=ordered_driver_ids,
+        primary_driver_id=primary_driver_id,
+        drivers_by_id=drivers_by_id,
+        cc_trip_items=analysis["cc_trip_items"],
+        curb_credit_items=analysis["curb_credit_items"],
         trip_summaries=trip_summaries,
         tax_dps=tax_dps,
         exptypes=exptypes,
-        primary_driver_id=primary_driver_id,
-        drivers_by_id=drivers_by_id,
-    )
-    cash_by_driver = _collect_driver_cash_summary(
-        trip_summaries=trip_summaries,
-        primary_driver_id=primary_driver_id,
-        drivers_by_id=drivers_by_id,
     )
 
     # =========================================================================
-    # SECONDARY PAYLOAD — STRICT ALLOWLIST ISOLATION (ZERO MEDALLION / OTHER DRIVER DATA)
+    # SECONDARY PAYLOAD — STRICT ALLOWLIST ISOLATION (ZERO MEDALLION / SAVINGS / LOAN / OTHER DRIVER DATA)
     # =========================================================================
     if norm_role == StatementDelivery.RecipientRole.SECONDARY:
         own_cc_trips = [t for t in analysis["cc_trip_items"] if int(t["driver_id"]) == target_driver_id]
-        own_curb_credits = [c for c in analysis["curb_credit_items"] if int(c["driver_id"]) == target_driver_id]
-        own_cc_trips_total = sum((t["amount"] for t in own_cc_trips), ZERO).quantize(Decimal("0.01"))
-        own_curb_total = sum((c["amount"] for c in own_curb_credits), ZERO).quantize(Decimal("0.01"))
-        own_cc_earnings = (own_cc_trips_total + own_curb_total).quantize(Decimal("0.01"))
+        own_cc_adjs = [c for c in analysis["curb_credit_items"] if int(c["driver_id"]) == target_driver_id]
+        own_cc_trips_total = _q2(sum((t["amount"] for t in own_cc_trips), ZERO))
+        own_cc_adjs_total = _q2(sum((c["amount"] for c in own_cc_adjs), ZERO))
+        own_cc_earnings = _q2(own_cc_trips_total + own_cc_adjs_total)
 
-        own_tax_map = tax_by_driver.get(target_driver_id, {})
-        own_tax_rows = [
-            {
-                "label": label,
-                "amount": str(_q2(amt)),
-                "amount_display": _fmt_currency(_q2(amt)),
+        own_breakdown = trip_fee_by_driver.get(target_driver_id)
+        if own_breakdown is None:
+            own_breakdown = {
+                "trips": len(own_cc_trips),
+                "cash_trips": 0,
+                "cc_amt": own_cc_earnings,
+                "cc_amt_display": _fmt_currency(own_cc_earnings),
+                "cash": ZERO,
+                "cash_display": "$0.00",
+                "mta": ZERO,
+                "mta_display": "$0.00",
+                "imp": ZERO,
+                "imp_display": "$0.00",
+                "cong": ZERO,
+                "cong_display": "$0.00",
+                "crz": ZERO,
+                "crz_display": "$0.00",
+                "air": ZERO,
+                "air_display": "$0.00",
+                "total_fees": ZERO,
+                "total_fees_display": "$0.00",
             }
-            for label, amt in own_tax_map.items()
-            if _q2(amt) != ZERO
-        ]
-        own_taxes_total = sum((_q2(amt) for amt in own_tax_map.values()), ZERO).quantize(Decimal("0.01"))
+        own_taxes_total = _q2(own_breakdown["total_fees"])
+        own_cash_total = _q2(own_breakdown["cash"])
+        own_cash_trips = int(own_breakdown["cash_trips"])
 
         # Strictly matched tolls/tickets belonging ONLY to target_driver_id (never driver_id == 0 / UNASSIGNED)
         own_ezpass = [
@@ -819,12 +1295,14 @@ def build_statement_payload(
                 "lane": (ez.exit_lane or "").strip(),
                 "tag": (ez.tag or "").strip(),
                 "amount": str(_q2(ez.toll)),
-                "amount_display": _fmt_currency(_q2(ez.toll)),
+                "amount_display": _fmt_bridge_charge(_q2(ez.toll))[0],
             }
             for ez in ezpass_rows
             if int(ez.driver_id or 0) == target_driver_id and target_driver_id > 0
         ]
-        own_ezpass_total = sum((_q2(ez.toll) for ez in ezpass_rows if int(ez.driver_id or 0) == target_driver_id and target_driver_id > 0), ZERO).quantize(Decimal("0.01"))
+        own_ezpass_total = _q2(
+            sum((_q2(ez.toll) for ez in ezpass_rows if int(ez.driver_id or 0) == target_driver_id and target_driver_id > 0), ZERO)
+        )
 
         own_tickets = [
             {
@@ -833,15 +1311,45 @@ def build_statement_payload(
                 "reason": (tk.ticket_reason or tk.note or "Violation / Ticket").strip(),
                 "note": (tk.note or "").strip(),
                 "amount": str(_q2(tk.amount)),
-                "amount_display": _fmt_currency(_q2(tk.amount)),
+                "amount_display": _fmt_bridge_charge(_q2(tk.amount))[0],
             }
             for tk in ticket_rows
             if int(tk.driver_id or 0) == target_driver_id and target_driver_id > 0
         ]
-        own_tickets_total = sum((_q2(tk.amount) for tk in ticket_rows if int(tk.driver_id or 0) == target_driver_id and target_driver_id > 0), ZERO).quantize(Decimal("0.01"))
+        own_tickets_total = _q2(
+            sum((_q2(tk.amount) for tk in ticket_rows if int(tk.driver_id or 0) == target_driver_id and target_driver_id > 0), ZERO)
+        )
 
-        own_cash = cash_by_driver.get(target_driver_id, {"cash_trips": 0, "cash_total": ZERO, "total_trips": 0})
-        net_driver_cc_earnings = (own_cc_earnings - own_taxes_total - own_ezpass_total - own_tickets_total).quantize(Decimal("0.01"))
+        net_driver_cc_earnings = _q2(own_cc_earnings - own_taxes_total - own_ezpass_total - own_tickets_total)
+        own_taxes_bridge_disp, own_taxes_bridge_tone = _fmt_bridge_charge(own_taxes_total)
+        own_ezpass_bridge_disp, own_ezpass_bridge_tone = _fmt_bridge_charge(own_ezpass_total)
+        own_tickets_bridge_disp, own_tickets_bridge_tone = _fmt_bridge_charge(own_tickets_total)
+        own_tolls_tickets_total = _q2(own_ezpass_total + own_tickets_total)
+        own_tolls_tickets_bridge_disp, own_tolls_tickets_bridge_tone = _fmt_bridge_charge(own_tolls_tickets_total)
+
+        sec_tlc_eval = _evaluate_compliance_date(target_driver.tlc_exp if target_driver else None, receipt.receipt_day)
+        sec_dmv_eval = _evaluate_compliance_date(target_driver.dmv_exp if target_driver else None, receipt.receipt_day)
+
+        unified_sec_trips = [
+            {
+                "date_display": t["date_display"],
+                "trip_num": t["trip_num"],
+                "source": t["source"],
+                "amount": str(t["amount"]),
+                "amount_display": t["amount_display"],
+            }
+            for t in own_cc_trips
+        ]
+        for adj in own_cc_adjs:
+            unified_sec_trips.append(
+                {
+                    "date_display": adj["date_display"],
+                    "trip_num": adj["trip_num"],
+                    "source": "CC Adj",
+                    "amount": str(adj["amount"]),
+                    "amount_display": adj["amount_display"],
+                }
+            )
 
         return {
             "role": "SECONDARY",
@@ -851,74 +1359,96 @@ def build_statement_payload(
             "period_label": period_label,
             "medallion_no": med_no,
             "plate": plate,
+            "support_contact": QML_SUPPORT_CONTACT,
             "driver": {
                 "driver_id": target_driver_id,
                 "name": _driver_display_name(target_driver, target_driver_id),
                 "hack_license": (target_driver.hack_license or "").strip().upper() if target_driver else "",
-                "tlc_exp": _format_clean_date(target_driver.tlc_exp if target_driver else None),
-                "dmv_exp": _format_clean_date(target_driver.dmv_exp if target_driver else None),
+                "tlc_exp": sec_tlc_eval["date_display"],
+                "tlc_exp_status": sec_tlc_eval["status"],
+                "tlc_exp_badge": sec_tlc_eval["badge"],
+                "dmv_exp": sec_dmv_eval["date_display"],
+                "dmv_exp_status": sec_dmv_eval["status"],
+                "dmv_exp_badge": sec_dmv_eval["badge"],
             },
             "hero": {
                 "label": "Net Driver Credit Card Earnings",
                 "amount": str(net_driver_cc_earnings),
                 "amount_display": _fmt_currency(net_driver_cc_earnings),
                 "tone": "emerald" if net_driver_cc_earnings >= ZERO else "red",
-                "subtitle": "Driver-only credit card earnings less your taxes, surcharges, and matched tolls/tickets.",
+                "subtitle": "Driver-only credit card earnings less your statutory taxes and matched tolls/tickets.",
             },
             "summary": {
                 "cc_trips_count": len(own_cc_trips),
                 "cc_trips_total": str(own_cc_trips_total),
                 "cc_trips_total_display": _fmt_currency(own_cc_trips_total),
-                "curb_credits_count": len(own_curb_credits),
-                "curb_credits_total": str(own_curb_total),
-                "curb_credits_total_display": _fmt_currency(own_curb_total),
+                "cc_adjs_count": len(own_cc_adjs),
+                "cc_adjs_total": str(own_cc_adjs_total),
+                "cc_adjs_total_display": _fmt_currency(own_cc_adjs_total),
                 "cc_earnings_total": str(own_cc_earnings),
                 "cc_earnings_total_display": _fmt_currency(own_cc_earnings),
                 "taxes_total": str(own_taxes_total),
                 "taxes_total_display": _fmt_currency(own_taxes_total),
+                "taxes_bridge_display": own_taxes_bridge_disp,
+                "taxes_bridge_tone": own_taxes_bridge_tone,
+                "taxes_is_nonzero": own_taxes_total != ZERO,
                 "ezpass_total": str(own_ezpass_total),
                 "ezpass_total_display": _fmt_currency(own_ezpass_total),
+                "ezpass_bridge_display": own_ezpass_bridge_disp,
+                "ezpass_bridge_tone": own_ezpass_bridge_tone,
+                "ezpass_is_nonzero": own_ezpass_total != ZERO,
                 "tickets_total": str(own_tickets_total),
                 "tickets_total_display": _fmt_currency(own_tickets_total),
-                "deductions_total": str((own_taxes_total + own_ezpass_total + own_tickets_total).quantize(Decimal("0.01"))),
+                "tickets_bridge_display": own_tickets_bridge_disp,
+                "tickets_bridge_tone": own_tickets_bridge_tone,
+                "tickets_is_nonzero": own_tickets_total != ZERO,
+                "tolls_tickets_total": str(own_tolls_tickets_total),
+                "tolls_tickets_bridge_display": own_tolls_tickets_bridge_disp,
+                "tolls_tickets_bridge_tone": own_tolls_tickets_bridge_tone,
+                "tolls_tickets_is_nonzero": own_tolls_tickets_total != ZERO,
+                "deductions_total": str(_q2(own_taxes_total + own_ezpass_total + own_tickets_total)),
                 "deductions_total_display": _fmt_currency(own_taxes_total + own_ezpass_total + own_tickets_total),
                 "net_driver_cc_earnings": str(net_driver_cc_earnings),
                 "net_driver_cc_earnings_display": _fmt_currency(net_driver_cc_earnings),
-                "cash_trips_count": int(own_cash["cash_trips"]),
-                "cash_total": str(_q2(own_cash["cash_total"])),
-                "cash_total_display": _fmt_currency(_q2(own_cash["cash_total"])),
-                "cash_note": "Kept by Driver — Not Settled by QML",
+                "cash_trips_count": own_cash_trips,
+                "cash_total": str(own_cash_total),
+                "cash_total_display": _fmt_currency(own_cash_total),
+                "cash_note": "Cash kept by driver (informational — not settled by QML)",
             },
-            "curb_credits": [
-                {
-                    "date_display": c["date_display"],
-                    "ref_num": c["ref_num"],
-                    "note": c["note"],
-                    "amount": str(c["amount"]),
-                    "amount_display": c["amount_display"],
-                    "source_tag": c["source_tag"],
-                }
-                for c in own_curb_credits
-            ],
-            "taxes": own_tax_rows,
+            "trip_fee_row": {
+                "trips": int(own_breakdown["trips"]),
+                "cc_amt": str(_q2(own_breakdown["cc_amt"])),
+                "cc_amt_display": own_breakdown["cc_amt_display"],
+                "cash": str(own_cash_total),
+                "cash_display": own_breakdown["cash_display"],
+                "mta": str(_q2(own_breakdown["mta"])),
+                "mta_display": own_breakdown["mta_display"],
+                "imp": str(_q2(own_breakdown["imp"])),
+                "imp_display": own_breakdown["imp_display"],
+                "cong": str(_q2(own_breakdown["cong"])),
+                "cong_display": own_breakdown["cong_display"],
+                "crz": str(_q2(own_breakdown["crz"])),
+                "crz_display": own_breakdown["crz_display"],
+                "air": str(_q2(own_breakdown["air"])),
+                "air_display": own_breakdown["air_display"],
+                "total_fees": str(own_taxes_total),
+                "total_fees_display": own_breakdown["total_fees_display"],
+                "has_activity": bool(
+                    int(own_breakdown["trips"]) > 0
+                    or own_cc_earnings != ZERO
+                    or own_cash_total != ZERO
+                    or own_taxes_total != ZERO
+                ),
+            },
             "ezpass": own_ezpass,
             "tickets": own_tickets,
-            "cc_trips": [
-                {
-                    "date_display": t["date_display"],
-                    "trip_num": t["trip_num"],
-                    "amount": str(t["amount"]),
-                    "amount_display": t["amount_display"],
-                }
-                for t in own_cc_trips
-            ],
+            "cc_trips": unified_sec_trips,
             "generated_est": format_est_datetime(timezone.now()),
         }
 
     # =========================================================================
     # PRIMARY PAYLOAD — FULL MEDALLION SETTLEMENT BRIDGE
     # =========================================================================
-    # ACH / Payment settlement metadata from pos_receipt_details
     settlement_details: list[dict[str, Any]] = []
     ach_batch_num = ""
     ach_date_label = ""
@@ -947,10 +1477,36 @@ def build_statement_payload(
     payment_val = analysis["payment_amount"]
     ending_bal = analysis["ending_balance"]
     prev_bal = analysis["previous_balance"]
+    prev_receipt_id = bundle.get("prev_receipt_id")
+    prev_receipt_day = bundle.get("prev_receipt_day")
 
-    if payment_val < ZERO:
+    prev_balance_ref = ""
+    if prev_bal != ZERO and prev_receipt_id:
+        prev_date_str = _format_clean_date(prev_receipt_day) if prev_receipt_day else ""
+        prev_balance_ref = (
+            f"Carried from Statement #{prev_receipt_id} · {prev_date_str}"
+            if prev_date_str and prev_date_str != "—"
+            else f"Carried from Statement #{prev_receipt_id}"
+        )
+
+    method_short = "ACH" if (ach_batch_num or "ach" in payment_method_label.lower()) else payment_method_label
+
+    # Plain-English settlement outcomes (RECEIPT.BALANCE is driver-perspective: <0 owed to QML, >0 credit held for driver)
+    if ending_bal > ZERO:
+        hero_label = "Credit Balance Held for You"
+        hero_amount_display = _fmt_currency(ending_bal, show_plus=True)
+        hero_tone = "emerald"
+        if payment_val < ZERO:
+            payout_str = _fmt_currency(abs(payment_val), show_plus=True)
+            batch_note = f" (ACH Batch #{ach_batch_num} · {ach_date_label})" if ach_batch_num else ""
+            hero_subtitle = f"Also paid to you ({method_short}): {payout_str}{batch_note} · Remaining credit held on account"
+        elif payment_val > ZERO:
+            hero_subtitle = f"Payment received from you: {_fmt_currency(payment_val, show_plus=True)} · Credit held on account"
+        else:
+            hero_subtitle = "Credit balance held on your account by Queens Medallion Leasing"
+    elif payment_val < ZERO and ending_bal == ZERO:
         payout_amt = abs(payment_val)
-        hero_label = f"Amount Paid to You ({'ACH' if ach_batch_num or 'ach' in payment_method_label.lower() else payment_method_label})"
+        hero_label = f"Paid to You ({method_short})"
         hero_amount_display = _fmt_currency(payout_amt, show_plus=True)
         hero_tone = "emerald"
         hero_subtitle = (
@@ -958,53 +1514,73 @@ def build_statement_payload(
             if ach_batch_num
             else f"{payment_method_label} · Settlement completed"
         )
-    elif ending_bal > ZERO:
-        hero_label = "Balance Due to QML"
-        hero_amount_display = _fmt_currency(-ending_bal)
+    elif ending_bal < ZERO:
+        hero_label = "Balance Owed to QML"
+        hero_amount_display = _fmt_currency(abs(ending_bal))
         hero_tone = "red"
-        hero_subtitle = (
-            f"Payment received: {_fmt_currency(payment_val)} · Remaining balance due"
-            if payment_val > ZERO
-            else "Carry-forward balance due to Queens Medallion Leasing"
-        )
-    elif payment_val > ZERO:
-        hero_label = f"Amount Paid to QML ({payment_method_label})"
-        hero_amount_display = _fmt_currency(payment_val)
+        if payment_val > ZERO:
+            hero_subtitle = f"Payment received from you: {_fmt_currency(payment_val, show_plus=True)} · Remaining balance owed to QML"
+        elif payment_val < ZERO:
+            hero_subtitle = f"Paid to you ({method_short}): {_fmt_currency(abs(payment_val), show_plus=True)} · Remaining balance owed to QML"
+        else:
+            hero_subtitle = "Carry-forward balance owed to Queens Medallion Leasing"
+    elif payment_val > ZERO and ending_bal == ZERO:
+        hero_label = "Statement Settled"
+        hero_amount_display = "$0.00"
         hero_tone = "slate"
-        hero_subtitle = "Settled in full · Ending balance $0.00"
+        hero_subtitle = f"Payment received from you ({payment_method_label}): {_fmt_currency(payment_val)} · Ending balance $0.00"
     else:
         hero_label = "Statement Settled"
         hero_amount_display = "$0.00"
         hero_tone = "slate"
         hero_subtitle = "No payout or balance due for this period"
 
+    # Driver-perspective Bridge payment row (shown whenever payment_val != 0 and NOT already the sole Hero outcome)
+    # Guardrail #1:
+    #   - QML pays driver (payment < 0) -> Paid to You (ACH): -$X.XX (reduces net earnings to ending credit/zero)
+    #   - Driver pays QML (payment > 0) -> Payment Received from You: +$X.XX (offsets negative balance owed to $0.00)
+    show_bridge_payment_row = False
+    bridge_payment_label = ""
+    bridge_payment_display = "$0.00"
+    bridge_payment_tone = "slate"
+    if payment_val < ZERO and ending_bal != ZERO:
+        show_bridge_payment_row = True
+        bridge_payment_label = f"Paid to You ({method_short})"
+        bridge_payment_display = f"-${abs(payment_val):,.2f}"
+        bridge_payment_tone = "slate"
+    elif payment_val > ZERO:
+        show_bridge_payment_row = True
+        bridge_payment_label = "Payment Received from You"
+        bridge_payment_display = f"+${payment_val:,.2f}"
+        bridge_payment_tone = "emerald"
+
     # Categorize non-CC activity lines cleanly using pos_exptypes.receipt + ord_med_lease
+    # STRICTLY actual DRIVERPAYMENT activity rows (credit != 0 or debit != 0) — NEVER mix pos_receipt_loans here!
     leasing_items: list[tuple[tuple, dict[str, Any]]] = []
     garage_items: list[dict[str, Any]] = []
     loan_deposit_items: list[dict[str, Any]] = []
     other_items: list[dict[str, Any]] = []
 
-    loans_by_exptype: dict[int, PosReceiptLoan] = {
-        int(ln.expense_type_id): ln for ln in loans
-    }
-
     for dp in analysis["non_cc_activity_rows"]:
         exp_id = int(dp.exptype)
         if _is_tax_exptype(exp_id, exptypes) or _is_ezpass_exptype(exp_id, exptypes) or _is_ticket_exptype(exp_id, exptypes):
             continue
-        amt = (_q2(dp.debit) - _q2(dp.credit)).quantize(Decimal("0.01"))
+        amt = _q2(_q2(dp.debit) - _q2(dp.credit))
         if amt == ZERO:
             continue
         meta = exptypes.get(exp_id)
         exp_name = (meta.expense_type if meta and meta.expense_type else f"Expense #{exp_id}").strip()
         receipt_grp = meta.receipt if meta else None
+        amt_disp, amt_tone = _fmt_bridge_charge(amt)
         item_dict = {
             "exptype": exp_id,
             "label": exp_name,
             "note": (dp.note or "").strip(),
             "date_display": _format_short_date(dp.dr_payment_date),
             "amount": str(amt),
-            "amount_display": _fmt_currency(amt),
+            "amount_display": amt_disp,
+            "amount_tone": amt_tone,
+            "is_credit": amt < ZERO,
         }
         if receipt_grp == 7 or exp_id == 1:
             sort_key = (
@@ -1015,11 +1591,7 @@ def build_statement_payload(
             leasing_items.append((sort_key, item_dict))
         elif receipt_grp == 6:
             garage_items.append(item_dict)
-        elif receipt_grp in (8, 9, 10, 12):
-            ln = loans_by_exptype.get(exp_id)
-            if ln is not None:
-                item_dict["total_amount_display"] = _fmt_currency(_q2(ln.total_amount))
-                item_dict["amount_left_display"] = _fmt_currency(_q2(ln.amount_left))
+        elif receipt_grp in (8, 9, 10, 12) or exp_id == SAVINGS_EXPENSE_TYPE_ID:
             loan_deposit_items.append(item_dict)
         else:
             other_items.append(item_dict)
@@ -1027,28 +1599,32 @@ def build_statement_payload(
     leasing_items.sort(key=lambda pair: pair[0])
     leasing_list = [pair[1] for pair in leasing_items]
 
-    # Add any receipt_loans rows that did not have a matching activity line (for remaining balance visibility)
-    seen_loan_exps = {item["exptype"] for item in loan_deposit_items}
+    # Dedicated informational card for pos_receipt_loans (completely separated from weekly charges!)
+    active_loans: list[dict[str, Any]] = []
     for ln in loans:
-        if int(ln.expense_type_id) not in seen_loan_exps and _q2(ln.amount_left) != ZERO:
-            meta = exptypes.get(int(ln.expense_type_id))
-            loan_deposit_items.append(
-                {
-                    "exptype": int(ln.expense_type_id),
-                    "label": (meta.expense_type if meta and meta.expense_type else f"Loan #{ln.expense_type_id}").strip(),
-                    "note": (ln.note or "Active balance").strip(),
-                    "date_display": _format_short_date(ln.date_from),
-                    "amount": str(_q2(ln.amount)),
-                    "amount_display": _fmt_currency(_q2(ln.amount)),
-                    "total_amount_display": _fmt_currency(_q2(ln.total_amount)),
-                    "amount_left_display": _fmt_currency(_q2(ln.amount_left)),
-                }
-            )
+        sched_amt = _q2(ln.amount)
+        rem_amt = _q2(ln.amount_left)
+        tot_amt = _q2(ln.total_amount)
+        if rem_amt == ZERO and sched_amt == ZERO:
+            continue
+        meta = exptypes.get(int(ln.expense_type_id))
+        active_loans.append(
+            {
+                "exptype": int(ln.expense_type_id),
+                "label": (meta.expense_type if meta and meta.expense_type else f"Loan #{ln.expense_type_id}").strip(),
+                "note": (ln.note or "—").strip(),
+                "weekly_schedule": str(abs(sched_amt)),
+                "weekly_schedule_display": f"{_fmt_currency(abs(sched_amt))} / wk" if sched_amt != ZERO else "—",
+                "remaining_balance": str(abs(rem_amt)),
+                "remaining_balance_display": _fmt_currency(abs(rem_amt)),
+                "total_amount_display": _fmt_currency(abs(tot_amt)) if tot_amt != ZERO else "—",
+            }
+        )
 
-    leasing_total = sum((_q2(x["amount"]) for x in leasing_list), ZERO).quantize(Decimal("0.01"))
-    garage_total = sum((_q2(x["amount"]) for x in garage_items), ZERO).quantize(Decimal("0.01"))
-    loans_total = sum((_q2(x["amount"]) for x in loan_deposit_items if x["exptype"] in seen_loan_exps), ZERO).quantize(Decimal("0.01"))
-    other_total = sum((_q2(x["amount"]) for x in other_items), ZERO).quantize(Decimal("0.01"))
+    leasing_total = _q2(sum((_q2(x["amount"]) for x in leasing_list), ZERO))
+    garage_total = _q2(sum((_q2(x["amount"]) for x in garage_items), ZERO))
+    loans_total = _q2(sum((_q2(x["amount"]) for x in loan_deposit_items), ZERO))
+    other_total = _q2(sum((_q2(x["amount"]) for x in other_items), ZERO))
 
     # E-ZPass (Matched + UNASSIGNED inline)
     ezpass_items: list[dict[str, Any]] = []
@@ -1056,6 +1632,8 @@ def build_statement_payload(
         did = int(ez.driver_id or 0)
         drv = drivers_by_id.get(did) if did else None
         is_unassigned = did == 0
+        toll_amt = _q2(ez.toll)
+        toll_disp, toll_tone = _fmt_bridge_charge(toll_amt)
         ezpass_items.append(
             {
                 "date_display": _format_short_datetime(ez.tran_date),
@@ -1063,23 +1641,28 @@ def build_statement_payload(
                 "is_unassigned": is_unassigned,
                 "plaza": (ez.exit_plaza or ez.exit_lane or "Toll Crossing").strip(),
                 "tag": (ez.tag or "").strip(),
-                "amount": str(_q2(ez.toll)),
-                "amount_display": _fmt_currency(_q2(ez.toll)),
+                "amount": str(toll_amt),
+                "amount_display": toll_disp,
+                "amount_tone": toll_tone,
             }
         )
-    ezpass_total = sum((_q2(ez.toll) for ez in ezpass_rows), ZERO).quantize(Decimal("0.01"))
+    ezpass_total = _q2(sum((_q2(ez.toll) for ez in ezpass_rows), ZERO))
     if ezpass_total == ZERO:
-        ezpass_total = sum(
-            (_q2(dp.debit) - _q2(dp.credit) for dp in analysis["non_cc_activity_rows"] if _is_ezpass_exptype(int(dp.exptype), exptypes)),
-            ZERO,
-        ).quantize(Decimal("0.01"))
+        ezpass_total = _q2(
+            sum(
+                (_q2(dp.debit) - _q2(dp.credit) for dp in analysis["non_cc_activity_rows"] if _is_ezpass_exptype(int(dp.exptype), exptypes)),
+                ZERO,
+            )
+        )
 
-    # Tickets (Matched + UNASSIGNED inline)
+    # Tickets (Matched + UNASSIGNED inline — strictly billed pos_receipt_tickets only)
     ticket_items: list[dict[str, Any]] = []
     for tk in ticket_rows:
         did = int(tk.driver_id or 0)
         drv = drivers_by_id.get(did) if did else None
         is_unassigned = did == 0
+        tk_amt = _q2(tk.amount)
+        tk_disp, tk_tone = _fmt_bridge_charge(tk_amt)
         ticket_items.append(
             {
                 "date_display": _format_clean_date(tk.ticket_date),
@@ -1088,92 +1671,102 @@ def build_statement_payload(
                 "ticket_num": (tk.ticket_num or "—").strip(),
                 "reason": (tk.ticket_reason or tk.note or "Ticket").strip(),
                 "note": (tk.note or "").strip(),
-                "amount": str(_q2(tk.amount)),
-                "amount_display": _fmt_currency(_q2(tk.amount)),
+                "amount": str(tk_amt),
+                "amount_display": tk_disp,
+                "amount_tone": tk_tone,
             }
         )
-    tickets_total = sum((_q2(tk.amount) for tk in ticket_rows), ZERO).quantize(Decimal("0.01"))
+    tickets_total = _q2(sum((_q2(tk.amount) for tk in ticket_rows), ZERO))
     if tickets_total == ZERO:
-        tickets_total = sum(
-            (_q2(dp.debit) - _q2(dp.credit) for dp in analysis["non_cc_activity_rows"] if _is_ticket_exptype(int(dp.exptype), exptypes)),
-            ZERO,
-        ).quantize(Decimal("0.01"))
-
-    # All-Drivers Rollup Table
-    ordered_driver_ids = ([primary_driver_id] if primary_driver_id else []) + analysis["secondary_driver_ids"]
-    driver_rollup: list[dict[str, Any]] = []
-    taxes_by_driver_rows: list[dict[str, Any]] = []
-
-    for did in ordered_driver_ids:
-        drv = drivers_by_id.get(did)
-        d_name = _driver_display_name(drv, did)
-        d_hack = (drv.hack_license or "").strip().upper() if drv else ""
-        d_role = "Primary" if did == primary_driver_id else "Secondary"
-
-        d_cc_trips = [t for t in analysis["cc_trip_items"] if int(t["driver_id"]) == did]
-        d_curb = [c for c in analysis["curb_credit_items"] if int(c["driver_id"]) == did]
-        d_cc_amt = sum((t["amount"] for t in d_cc_trips), ZERO).quantize(Decimal("0.01"))
-        d_curb_amt = sum((c["amount"] for c in d_curb), ZERO).quantize(Decimal("0.01"))
-        d_cc_total = (d_cc_amt + d_curb_amt).quantize(Decimal("0.01"))
-
-        d_tax_map = tax_by_driver.get(did, {})
-        d_tax_total = sum((_q2(v) for v in d_tax_map.values()), ZERO).quantize(Decimal("0.01"))
-        d_ez_total = sum((_q2(ez.toll) for ez in ezpass_rows if int(ez.driver_id or 0) == did), ZERO).quantize(Decimal("0.01"))
-        d_tk_total = sum((_q2(tk.amount) for tk in ticket_rows if int(tk.driver_id or 0) == did), ZERO).quantize(Decimal("0.01"))
-        d_cash = cash_by_driver.get(did, {"cash_trips": 0, "cash_total": ZERO, "total_trips": 0})
-        d_net = (d_cc_total - d_tax_total - d_ez_total - d_tk_total).quantize(Decimal("0.01"))
-
-        driver_rollup.append(
-            {
-                "driver_id": did,
-                "name": d_name,
-                "hack_license": d_hack,
-                "role": d_role,
-                "cc_trips_count": len(d_cc_trips),
-                "cc_trips_display": _fmt_currency(d_cc_amt),
-                "curb_credits_display": _fmt_currency(d_curb_amt),
-                "cc_total_display": _fmt_currency(d_cc_total),
-                "taxes_display": _fmt_currency(d_tax_total),
-                "tolls_tickets_display": _fmt_currency(d_ez_total + d_tk_total),
-                "cash_trips": int(d_cash["cash_trips"]),
-                "cash_total_display": _fmt_currency(_q2(d_cash["cash_total"])),
-                "net_display": _fmt_currency(d_net),
-            }
+        tickets_total = _q2(
+            sum(
+                (_q2(dp.debit) - _q2(dp.credit) for dp in analysis["non_cc_activity_rows"] if _is_ticket_exptype(int(dp.exptype), exptypes)),
+                ZERO,
+            )
         )
 
-        if d_tax_map:
-            taxes_by_driver_rows.append(
-                {
-                    "driver_name": d_name,
-                    "hack_license": d_hack,
-                    "role": d_role,
-                    "items": [
-                        {
-                            "label": lbl,
-                            "amount": str(_q2(amt)),
-                            "amount_display": _fmt_currency(_q2(amt)),
-                        }
-                        for lbl, amt in d_tax_map.items()
-                        if _q2(amt) != ZERO
-                    ],
-                    "subtotal_display": _fmt_currency(d_tax_total),
-                }
-            )
+    # Bridge category displays (driver-perspective: charges -$X.XX, credits +$X.XX emerald, zero $0.00)
+    taxes_b_disp, taxes_b_tone = _fmt_bridge_charge(total_taxes_amount)
+    leasing_b_disp, leasing_b_tone = _fmt_bridge_charge(leasing_total)
+    garage_b_disp, garage_b_tone = _fmt_bridge_charge(garage_total)
+    loans_b_disp, loans_b_tone = _fmt_bridge_charge(loans_total)
+    other_b_disp, other_b_tone = _fmt_bridge_charge(other_total)
+    ezpass_b_disp, ezpass_b_tone = _fmt_bridge_charge(ezpass_total)
+    tickets_b_disp, tickets_b_tone = _fmt_bridge_charge(tickets_total)
+    total_charges_b_disp, total_charges_b_tone = _fmt_bridge_charge(analysis["total_charges"])
+    prev_bal_disp, prev_bal_tone = _fmt_driver_signed(prev_bal)
+    end_bal_disp, end_bal_tone = _fmt_driver_signed(ending_bal)
 
     primary_driver = drivers_by_id.get(primary_driver_id)
+    comp_tlc = _evaluate_compliance_date(primary_driver.tlc_exp if primary_driver else None, receipt.receipt_day)
+    comp_dmv = _evaluate_compliance_date(primary_driver.dmv_exp if primary_driver else None, receipt.receipt_day)
+    comp_med_tlc = _evaluate_compliance_date(
+        (medallion.tlc_inspection_date or medallion.tlc_inspection) if medallion else None,
+        receipt.receipt_day,
+    )
+    comp_mile_run = _evaluate_compliance_date(
+        (medallion.mile_run_date or medallion.mile_run) if medallion else None,
+        receipt.receipt_day,
+    )
+    comp_state_insp = _evaluate_compliance_date(
+        (medallion.state_inspection_date or medallion.state_inspection) if medallion else None,
+        receipt.receipt_day,
+    )
     compliance = {
-        "driver_tlc_exp": _format_clean_date(primary_driver.tlc_exp if primary_driver else None),
-        "driver_dmv_exp": _format_clean_date(primary_driver.dmv_exp if primary_driver else None),
-        "med_tlc_insp": _format_clean_date(
-            (medallion.tlc_inspection_date or medallion.tlc_inspection) if medallion else None
-        ),
-        "med_mile_run": _format_clean_date(
-            (medallion.mile_run_date or medallion.mile_run) if medallion else None
-        ),
-        "med_state_insp": _format_clean_date(
-            (medallion.state_inspection_date or medallion.state_inspection) if medallion else None
-        ),
+        "driver_tlc_exp": comp_tlc["date_display"],
+        "driver_tlc_exp_status": comp_tlc["status"],
+        "driver_tlc_exp_badge": comp_tlc["badge"],
+        "driver_dmv_exp": comp_dmv["date_display"],
+        "driver_dmv_exp_status": comp_dmv["status"],
+        "driver_dmv_exp_badge": comp_dmv["badge"],
+        "med_tlc_insp": comp_med_tlc["date_display"],
+        "med_tlc_insp_status": comp_med_tlc["status"],
+        "med_tlc_insp_badge": comp_med_tlc["badge"],
+        "med_mile_run": comp_mile_run["date_display"],
+        "med_mile_run_status": comp_mile_run["status"],
+        "med_mile_run_badge": comp_mile_run["badge"],
+        "med_state_insp": comp_state_insp["date_display"],
+        "med_state_insp_status": comp_state_insp["status"],
+        "med_state_insp_badge": comp_state_insp["badge"],
     }
+
+    # Primary-only Savings Account Summary (as of receipt_date)
+    savings_summary = _build_primary_savings_summary(
+        primary_driver=primary_driver,
+        primary_driver_id=primary_driver_id,
+        receipt=receipt,
+        period_start=analysis["period_start"],
+    )
+
+    # Unified chronological CC Trips list (includes Curb trips; appends inline CC Adj only if cc is None)
+    unified_cc_trips = [
+        {
+            "date_display": t["date_display"],
+            "driver_name": _driver_display_name(drivers_by_id.get(t["driver_id"]), t["driver_id"]),
+            "trip_num": t["trip_num"],
+            "source": t["source"],
+            "amount": str(t["amount"]),
+            "amount_display": t["amount_display"],
+        }
+        for t in analysis["cc_trip_items"]
+    ]
+    for adj in analysis["curb_credit_items"]:
+        unified_cc_trips.append(
+            {
+                "date_display": adj["date_display"],
+                "driver_name": _driver_display_name(drivers_by_id.get(adj["driver_id"]), adj["driver_id"]),
+                "trip_num": adj["trip_num"],
+                "source": "CC Adj",
+                "amount": str(adj["amount"]),
+                "amount_display": adj["amount_display"],
+            }
+        )
+
+    total_charges_label = (
+        "Net Credits & Reimbursements"
+        if analysis["total_charges"] < ZERO
+        else "Total Charges & Deductions"
+    )
 
     return {
         "role": "PRIMARY",
@@ -1184,6 +1777,7 @@ def build_statement_payload(
         "medallion_no": med_no,
         "plate": plate,
         "vehicle_desc": vehicle_desc,
+        "support_contact": QML_SUPPORT_CONTACT,
         "driver": {
             "driver_id": primary_driver_id,
             "name": _driver_display_name(primary_driver, primary_driver_id),
@@ -1208,65 +1802,75 @@ def build_statement_payload(
             "cc_trips_count": len(analysis["cc_trip_items"]),
             "cc_trips_total": str(analysis["cc_trips_total"]),
             "cc_trips_total_display": _fmt_currency(analysis["cc_trips_total"]),
-            "curb_credits_count": len(analysis["curb_credit_items"]),
-            "curb_credits_total": str(analysis["curb_credits_total"]),
-            "curb_credits_total_display": _fmt_currency(analysis["curb_credits_total"]),
+            "cc_adjs_count": len(analysis["curb_credit_items"]),
+            "cc_adjs_total": str(analysis["curb_credits_total"]),
+            "cc_adjs_total_display": _fmt_currency(analysis["curb_credits_total"]),
             "cc_earnings_total": str(analysis["cc_earnings_total"]),
             "cc_earnings_total_display": _fmt_currency(analysis["cc_earnings_total"]),
-            "taxes_total_display": _fmt_currency(total_taxes_amount),
-            "leasing_total_display": _fmt_currency(leasing_total),
-            "garage_total_display": _fmt_currency(garage_total),
-            "loans_total_display": _fmt_currency(loans_total),
-            "other_total_display": _fmt_currency(other_total),
-            "ezpass_total_display": _fmt_currency(ezpass_total),
-            "tickets_total_display": _fmt_currency(tickets_total),
+            "taxes_total_display": taxes_b_disp,
+            "taxes_tone": taxes_b_tone,
+            "taxes_is_nonzero": total_taxes_amount != ZERO,
+            "leasing_total_display": leasing_b_disp,
+            "leasing_tone": leasing_b_tone,
+            "leasing_is_nonzero": leasing_total != ZERO or len(leasing_list) > 0,
+            "garage_total_display": garage_b_disp,
+            "garage_tone": garage_b_tone,
+            "garage_is_nonzero": garage_total != ZERO or len(garage_items) > 0,
+            "loans_total_display": loans_b_disp,
+            "loans_tone": loans_b_tone,
+            "loans_is_nonzero": loans_total != ZERO or len(loan_deposit_items) > 0,
+            "other_total_display": other_b_disp,
+            "other_tone": other_b_tone,
+            "other_is_nonzero": other_total != ZERO or len(other_items) > 0,
+            "ezpass_total_display": ezpass_b_disp,
+            "ezpass_tone": ezpass_b_tone,
+            "ezpass_is_nonzero": ezpass_total != ZERO or len(ezpass_items) > 0,
+            "tickets_total_display": tickets_b_disp,
+            "tickets_tone": tickets_b_tone,
+            "tickets_is_nonzero": tickets_total != ZERO or len(ticket_items) > 0,
             "total_charges": str(analysis["total_charges"]),
-            "total_charges_display": _fmt_currency(analysis["total_charges"]),
+            "total_charges_label": total_charges_label,
+            "total_charges_display": total_charges_b_disp,
+            "total_charges_tone": total_charges_b_tone,
+            "total_charges_is_nonzero": analysis["total_charges"] != ZERO,
             "previous_balance": str(prev_bal),
-            "previous_balance_display": _fmt_currency(prev_bal),
+            "previous_balance_display": prev_bal_disp,
+            "previous_balance_tone": prev_bal_tone,
+            "previous_balance_is_nonzero": prev_bal != ZERO,
+            "previous_balance_ref": prev_balance_ref,
+            "prev_receipt_id": prev_receipt_id,
             "payment_amount": str(payment_val),
             "payment_amount_display": _fmt_currency(payment_val),
+            "show_payment_row": show_bridge_payment_row,
+            "payment_row_label": bridge_payment_label,
+            "payment_row_display": bridge_payment_display,
+            "payment_row_tone": bridge_payment_tone,
             "ending_balance": str(ending_bal),
-            "ending_balance_display": _fmt_currency(ending_bal),
+            "ending_balance_display": end_bal_disp,
+            "ending_balance_tone": end_bal_tone,
         },
         "settlement_details": settlement_details,
-        "driver_rollup": driver_rollup,
-        "curb_credits": [
-            {
-                "date_display": c["date_display"],
-                "driver_name": _driver_display_name(drivers_by_id.get(c["driver_id"]), c["driver_id"]),
-                "ref_num": c["ref_num"],
-                "note": c["note"],
-                "amount": str(c["amount"]),
-                "amount_display": c["amount_display"],
-                "source_tag": c["source_tag"],
-            }
-            for c in analysis["curb_credit_items"]
-        ],
-        "taxes_by_driver": taxes_by_driver_rows,
-        "taxes_total_display": _fmt_currency(total_taxes_amount),
+        "trip_fee_rows": trip_fee_rows,
+        "trip_fee_totals": trip_fee_totals,
         "leasing_items": leasing_list,
-        "leasing_total_display": _fmt_currency(leasing_total),
+        "leasing_total_display": leasing_b_disp,
+        "leasing_total_tone": leasing_b_tone,
         "garage_items": garage_items,
-        "garage_total_display": _fmt_currency(garage_total),
+        "garage_total_display": garage_b_disp,
+        "garage_total_tone": garage_b_tone,
         "loan_deposit_items": loan_deposit_items,
-        "loans_total_display": _fmt_currency(loans_total),
+        "loans_total_display": loans_b_disp,
+        "loans_total_tone": loans_b_tone,
         "other_items": other_items,
-        "other_total_display": _fmt_currency(other_total),
+        "other_total_display": other_b_disp,
+        "other_total_tone": other_b_tone,
+        "active_loans": active_loans,
+        "savings_summary": savings_summary,
         "ezpass": ezpass_items,
-        "ezpass_total_display": _fmt_currency(ezpass_total),
+        "ezpass_total_display": ezpass_b_disp,
         "tickets": ticket_items,
-        "tickets_total_display": _fmt_currency(tickets_total),
-        "cc_trips": [
-            {
-                "date_display": t["date_display"],
-                "driver_name": _driver_display_name(drivers_by_id.get(t["driver_id"]), t["driver_id"]),
-                "trip_num": t["trip_num"],
-                "amount": str(t["amount"]),
-                "amount_display": t["amount_display"],
-            }
-            for t in analysis["cc_trip_items"]
-        ],
+        "tickets_total_display": tickets_b_disp,
+        "cc_trips": unified_cc_trips,
         "secondary_driver_ids": analysis["secondary_driver_ids"],
         "generated_est": format_est_datetime(timezone.now()),
     }
@@ -1430,6 +2034,7 @@ def reconcile_statements(
     matched = 0
     held = 0
     newly_held: list[StatementRecord] = []
+    newly_matched_pks: list[int] = []
     now = timezone.now()
 
     with transaction.atomic():
@@ -1496,6 +2101,7 @@ def reconcile_statements(
                 if is_held:
                     newly_held.append(rec)
             else:
+                was_held = existing.reconciliation_status == StatementRecord.ReconciliationStatus.MISMATCH_HELD
                 changed_fields = []
                 for fname, new_val in defaults.items():
                     if getattr(existing, fname) != new_val:
@@ -1508,8 +2114,19 @@ def reconcile_statements(
                     changed_fields.append("reconciled_at")
                     existing.save(update_fields=changed_fields)
                     updated += 1
+                if not is_held:
+                    newly_matched_pks.append(existing.pk)
                 if is_held and existing.mismatch_alert_sent_at is None:
                     newly_held.append(existing)
+
+        # Guardrail #2: clear any stale unsent HELD_MISMATCH delivery rows for matched statements
+        # so manual and 3:00 PM ET dispatch are never blocked after re-reconciliation.
+        if newly_matched_pks:
+            StatementDelivery.objects.filter(
+                statement_id__in=newly_matched_pks,
+                status=StatementDelivery.Status.HELD_MISMATCH,
+                sent_at__isnull=True,
+            ).delete()
 
     alerts_sent = 0
     if send_mismatch_alerts and newly_held:
