@@ -12,6 +12,7 @@ from django.db.models import Count, Q, Subquery
 from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
+from django.templatetags.static import static
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
@@ -116,6 +117,139 @@ def healthz(request):
     except DatabaseError:
         return JsonResponse({"status": "error"}, status=503)
     return JsonResponse({"status": "ok"}, status=200)
+
+
+PWA_SERVICE_WORKER_JS = """\
+// Fleet 2.0 PWA Service Worker — Strict Zero-PII / Network-Only Security Policy
+// NEVER caches /ops/*, /api/*, /accounts/*, /login/*, /logout/*, /admin/*, or HTML documents.
+const STATIC_CACHE = "fleet2-pwa-static-v1";
+
+self.addEventListener("install", function () {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", function (event) {
+  event.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(
+        keys
+          .filter(function (key) {
+            return key !== STATIC_CACHE;
+          })
+          .map(function (key) {
+            return caches.delete(key);
+          })
+      );
+    }).then(function () {
+      return self.clients.claim();
+    })
+  );
+});
+
+self.addEventListener("fetch", function (event) {
+  var req = event.request;
+  // Early-return native browser pass-through for non-GET and all HTML navigations
+  if (req.method !== "GET" || req.mode === "navigate") {
+    return;
+  }
+
+  var url;
+  try {
+    url = new URL(req.url);
+  } catch (e) {
+    return;
+  }
+
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  var path = url.pathname || "";
+  // Strictly never intercept authenticated, API, or dynamic routes
+  if (
+    path.startsWith("/ops") ||
+    path.startsWith("/api") ||
+    path.startsWith("/accounts") ||
+    path.startsWith("/login") ||
+    path.startsWith("/logout") ||
+    path.startsWith("/admin") ||
+    path.startsWith("/apply")
+  ) {
+    return;
+  }
+
+  // Only cache static PWA manifest and app icon PNGs
+  var isAllowedStatic =
+    path === "/manifest.webmanifest" || path.startsWith("/static/icons/");
+  if (!isAllowedStatic) {
+    return;
+  }
+
+  event.respondWith(
+    caches.match(req).then(function (cached) {
+      if (cached) {
+        return cached;
+      }
+      return fetch(req).then(function (resp) {
+        if (resp && resp.status === 200 && resp.type === "basic") {
+          var copy = resp.clone();
+          caches.open(STATIC_CACHE).then(function (cache) {
+            cache.put(req, copy);
+          });
+        }
+        return resp;
+      });
+    })
+  );
+});
+"""
+
+
+@require_GET
+def pwa_manifest(request):
+    """Serve the Fleet 2.0 Web App Manifest with 0 SQL queries."""
+    manifest = {
+        "name": "Fleet 2.0",
+        "short_name": "Fleet 2.0",
+        "description": "Fleet 2.0 Internal Operations Console",
+        "start_url": "/ops/",
+        "scope": "/",
+        "display": "standalone",
+        "theme_color": "#0f172a",
+        "background_color": "#f8fafc",
+        "icons": [
+            {
+                "src": static("icons/icon-192.png"),
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any maskable",
+            },
+            {
+                "src": static("icons/icon-512.png"),
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any maskable",
+            },
+        ],
+    }
+    response = JsonResponse(
+        manifest,
+        content_type="application/manifest+json; charset=utf-8",
+    )
+    response["Cache-Control"] = "public, max-age=3600"
+    return response
+
+
+@require_GET
+def pwa_service_worker(request):
+    """Serve the minimal network-only-for-auth Fleet 2.0 service worker with 0 SQL queries."""
+    response = HttpResponse(
+        PWA_SERVICE_WORKER_JS,
+        content_type="application/javascript; charset=utf-8",
+    )
+    response["Service-Worker-Allowed"] = "/"
+    response["Cache-Control"] = "no-cache"
+    return response
 
 
 @staff_required

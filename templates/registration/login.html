@@ -3,15 +3,27 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Fleet 2.0">
+    <link rel="manifest" href="{% url 'pwa_manifest' %}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{% static 'icons/apple-touch-icon.png' %}">
     <title>Sign In &middot; Fleet 2.0</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
 </head>
 <body class="bg-slate-100 min-h-screen flex items-center justify-center p-4">
-    <div class="w-full max-w-md bg-white rounded-xl shadow-sm border border-slate-200 p-8">
-        <div class="mb-6">
-            <h1 class="text-2xl font-bold text-slate-900">Fleet 2.0 Operations</h1>
-            <p class="text-sm text-slate-500 mt-1">Sign in with your authorized staff account.</p>
+    <div class="w-full max-w-md bg-white rounded-xl shadow-sm border border-slate-200 p-6 sm:p-8">
+        <div class="mb-6 flex items-center gap-3">
+            <img src="{% static 'icons/icon-192.png' %}"
+                 alt="Fleet 2.0"
+                 class="h-11 w-11 rounded-xl shadow-xs shrink-0">
+            <div class="min-w-0">
+                <h1 class="text-xl sm:text-2xl font-bold text-slate-900 leading-tight">Fleet 2.0 Operations</h1>
+                <p class="text-sm text-slate-500 mt-0.5">Sign in with your authorized staff account.</p>
+            </div>
         </div>
 
         {% if form.errors %}
@@ -27,9 +39,13 @@
                 <input type="text"
                        name="username"
                        id="id_username"
+                       autocomplete="username"
+                       autocapitalize="none"
+                       autocorrect="off"
+                       spellcheck="false"
                        autofocus
                        required
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       class="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             </div>
 
             <div>
@@ -37,8 +53,9 @@
                 <input type="password"
                        name="password"
                        id="id_password"
+                       autocomplete="current-password"
                        required
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
+                       class="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">
             </div>
 
             {% if next %}
@@ -46,7 +63,7 @@
             {% endif %}
 
             <button type="submit"
-                    class="w-full bg-slate-900 hover:bg-slate-800 text-white font-medium py-2.5 rounded-lg text-sm transition">
+                    class="w-full min-h-[44px] bg-slate-900 hover:bg-slate-800 text-white font-semibold py-3 sm:py-2.5 rounded-lg text-base sm:text-sm transition">
                 Sign In
             </button>
         </form>

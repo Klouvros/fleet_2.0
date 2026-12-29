@@ -30,7 +30,7 @@
 
     <!-- Compact 4-Tab Navigation -->
     <div class="border-b border-slate-200">
-        <nav class="-mb-px flex flex-wrap gap-1" aria-label="Insurance Financials Tabs">
+        <nav class="-mb-px flex flex-wrap gap-1 mobile-scroll-tabs" aria-label="Insurance Financials Tabs">
             <a href="{% url 'insurance:finance_dashboard' %}?tab=summary"
                class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'summary' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Summary

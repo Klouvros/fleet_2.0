@@ -5,7 +5,7 @@ from __future__ import annotations
 from django.db.models import Q, Subquery
 
 from apps.core.cache_utils import CACHE_NS_OPS_DASHBOARD, cached_call
-from apps.core.modules import get_user_module_keys, has_module_access
+from apps.core.modules import get_user_module_keys, has_module_access, is_admin_user
 from apps.core.permissions import ADMIN_GROUP_NAME
 from apps.crm.models import CrmContact
 from apps.inspections.services import get_fleet_inspection_compliance
@@ -37,7 +37,7 @@ def user_can_view_ops_contact_alerts(user) -> bool:
         return False
     if getattr(user, "is_superuser", False):
         return True
-    if user.groups.filter(name=ADMIN_GROUP_NAME).exists():
+    if is_admin_user(user):
         return True
     allowed = get_user_module_keys(user)
     return bool(allowed & OPS_CONTACT_ALERT_MODULE_KEYS)

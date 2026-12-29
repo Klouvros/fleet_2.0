@@ -27,15 +27,15 @@
             {% if show_hidden %}
                 <input type="hidden" name="show_hidden" value="1">
             {% endif %}
-            <div class="flex-1 min-w-[240px]">
+            <div class="w-full sm:w-auto sm:flex-1 sm:min-w-[240px]">
                 <input type="text"
                        name="q"
                        value="{{ unified_q }}"
                        placeholder="Search part name, vendor, Medallion #, or VIN (last 6)..."
-                       class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
+                       class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
             </div>
             <button type="submit"
-                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                    class="min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
                 Search
             </button>
             {% if unified_q or platform_filter or not repeat_only or show_hidden %}

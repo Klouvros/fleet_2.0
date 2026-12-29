@@ -51,7 +51,7 @@ class User(AbstractUser):
         return bool(
             self.is_active
             and self.user_type == self.UserType.STAFF
-            and (self.is_superuser or self.groups.filter(name="Admin").exists())
+            and (self.is_superuser or "Admin" in self.get_cached_group_names())
         )
 
 

@@ -20,21 +20,21 @@
     </div>
 
     {% if pg.has_other_pages %}
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
             {% if pg.page_obj.has_previous %}
                 <a href="{{ pg.page_prefix }}page=1"
-                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">&laquo; First</a>
+                   class="inline-flex items-center justify-center min-h-[40px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 sm:py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">&laquo; First</a>
                 <a href="{{ pg.page_prefix }}page={{ pg.page_obj.previous_page_number }}"
-                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Previous</a>
+                   class="inline-flex items-center justify-center min-h-[40px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 sm:py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Previous</a>
             {% endif %}
             <span class="px-2.5 py-1 font-semibold text-slate-800">
                 Page {{ pg.page_obj.number }} of {{ pg.page_obj.paginator.num_pages }}
             </span>
             {% if pg.page_obj.has_next %}
                 <a href="{{ pg.page_prefix }}page={{ pg.page_obj.next_page_number }}"
-                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Next</a>
+                   class="inline-flex items-center justify-center min-h-[40px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 sm:py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Next</a>
                 <a href="{{ pg.page_prefix }}page={{ pg.page_obj.paginator.num_pages }}"
-                   class="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Last &raquo;</a>
+                   class="inline-flex items-center justify-center min-h-[40px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 sm:py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700 hover:bg-slate-100">Last &raquo;</a>
             {% endif %}
         </div>
     {% endif %}

@@ -256,6 +256,14 @@ LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/ops/"
 LOGOUT_REDIRECT_URL = "/login/"
 
+# 7-day bounded mobile/PWA session (non-sliding cap, zero extra DB write per request)
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 7  # 604800 seconds
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+SESSION_SAVE_EVERY_REQUEST = False
+SESSION_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+
 # Required for split-screen same-origin PDF iframe preview
 X_FRAME_OPTIONS = "SAMEORIGIN"
 

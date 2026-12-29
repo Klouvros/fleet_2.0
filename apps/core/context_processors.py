@@ -5,7 +5,9 @@ from apps.core.models import DashboardSettings
 from apps.core.modules import (
     ACCESS_READ_ONLY,
     FINANCE_CATEGORY,
+    MODULE_BY_KEY,
     OPERATIONS_CATEGORY,
+    SANDBOXED_ONLY_MODULES,
     can_manage_tif_settings,
     can_manage_toll_settings,
     get_allowed_finance_modules,
@@ -23,6 +25,82 @@ from apps.core.time_utils import format_est_datetime
 from apps.pos_mirror.models import PosSyncHeartbeat
 
 SYNC_FRESHNESS_THRESHOLD_MINUTES = 15
+
+MOBILE_QUICK_NAV_PRIORITY: tuple[tuple[str, str], ...] = (
+    ("csuite", "C-Suite"),
+    ("after_hours", "After-Hrs"),
+    ("parts_audit", "Parts"),
+    ("crm", "CRM"),
+    ("balances", "Balances"),
+    ("inspections", "Inspect"),
+    ("insurance_ops", "Insurance"),
+    ("sms", "SMS"),
+    ("hack_ups", "Hack Ups"),
+    ("check_ins", "Check-In"),
+)
+
+MOBILE_QUICK_NAV_FALLBACK_LABELS: dict[str, str] = {
+    "contracts": "Contracts",
+    "driver_audit": "Audit",
+    "savings": "Savings",
+    "driver_requests": "Drivers",
+    "tif": "TIF",
+    "insurance_finance": "Ins Fin",
+    "tolls": "Tolls",
+}
+
+
+def _build_mobile_quick_nav(
+    *,
+    allowed_ops: set[str],
+    allowed_fin: set[str],
+    finance_flag: bool,
+    ops_nav: list[dict],
+    fin_nav: list[dict],
+) -> list[dict]:
+    """
+    Build up to 2 role-appropriate bottom-bar module shortcuts using already-loaded
+    RBAC sets (0 extra SQL queries). Strictly enforces Finance Gate for Finance items.
+    """
+    selected: list[dict] = []
+    seen: set[str] = set()
+
+    def _try_add(key: str, short_label: str) -> None:
+        if len(selected) >= 2 or key in seen or key in SANDBOXED_ONLY_MODULES:
+            return
+        mod = MODULE_BY_KEY.get(key)
+        if not mod or not mod.get("is_live"):
+            return
+        if mod.get("category") == FINANCE_CATEGORY:
+            if not (finance_flag and key in allowed_fin):
+                return
+        elif key not in allowed_ops:
+            return
+        seen.add(key)
+        selected.append(
+            {
+                "key": key,
+                "label": short_label,
+                "full_label": mod["label"],
+                "url_name": mod["url_name"],
+                "active_prefix": mod.get("active_prefix", ""),
+                "icon_path": mod.get("icon_path", ""),
+            }
+        )
+
+    for key, short_label in MOBILE_QUICK_NAV_PRIORITY:
+        _try_add(key, short_label)
+        if len(selected) >= 2:
+            return selected
+
+    for mod in list(ops_nav) + list(fin_nav):
+        key = mod["key"]
+        short_label = MOBILE_QUICK_NAV_FALLBACK_LABELS.get(key, mod["label"].split()[0])
+        _try_add(key, short_label)
+        if len(selected) >= 2:
+            break
+
+    return selected
 
 
 def pos_sync_status(request):
@@ -103,6 +181,8 @@ def staff_access_context(request):
         "is_garage_only_user": False,
         "is_lead_setter_only_user": False,
         "can_use_global_search": False,
+        "show_mobile_bottom_bar": False,
+        "mobile_quick_nav": [],
         "current_module_access_level": module_level,
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
         "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
@@ -136,6 +216,22 @@ def staff_access_context(request):
             if finance_flag and allowed_fin
             else []
         )
+        show_mobile_bar = bool(
+            not garage_only_flag
+            and not lead_setter_only_flag
+            and bool(allowed)
+        )
+        mobile_quick_nav = (
+            _build_mobile_quick_nav(
+                allowed_ops=allowed_ops,
+                allowed_fin=allowed_fin,
+                finance_flag=finance_flag,
+                ops_nav=ops_nav,
+                fin_nav=fin_nav,
+            )
+            if show_mobile_bar
+            else []
+        )
     except (OperationalError, ProgrammingError):
         return base_ctx
 
@@ -154,6 +250,8 @@ def staff_access_context(request):
             "is_garage_only_user": garage_only_flag,
             "is_lead_setter_only_user": lead_setter_only_flag,
             "can_use_global_search": global_search_flag,
+            "show_mobile_bottom_bar": show_mobile_bar,
+            "mobile_quick_nav": mobile_quick_nav,
         }
     )
     return base_ctx

@@ -1,6 +1,6 @@
 {# Shared internal CRM sub-navigation bar. NEVER include for crm_leads_setter users. #}
-<div class="bg-white rounded-xl border border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-    <nav aria-label="CRM navigation" class="flex flex-wrap items-center gap-1">
+<div class="bg-white rounded-xl border border-slate-200 px-3 py-2 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 shadow-sm">
+    <nav aria-label="CRM navigation" class="flex flex-wrap items-center gap-1 mobile-scroll-tabs">
         <a href="{% url 'crm:dashboard' %}?tab=cases"
            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if crm_nav_active == 'pipeline' %}bg-slate-900 text-white shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
             <span>Dashboard / Pipeline</span>

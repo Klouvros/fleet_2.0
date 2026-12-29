@@ -53,3 +53,41 @@
 .af-flash {
   animation: afFlashPulse 650ms ease-out;
 }
+
+/* Mobile PWA safe-area & responsive touch helpers (zero desktop regressions) */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (max-width: 767px) {
+  .pt-safe-header {
+    padding-top: max(0.375rem, env(safe-area-inset-top, 0px));
+  }
+
+  .mobile-bottom-nav-pad {
+    padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Prevent iOS Safari auto-zoom on focused form fields while preserving desktop text-xs/text-sm */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="file"]):not([type="range"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  /* Horizontally scrollable subnavs and tab strips without ugly wrapping */
+  .mobile-scroll-tabs {
+    display: flex;
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .mobile-scroll-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .mobile-scroll-tabs > * {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}

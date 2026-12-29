@@ -46,7 +46,7 @@
     {% endif %}
 
     {# 3 Clean KPI Cards #}
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3">
         <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active Price Hikes</div>
             <div class="mt-1 text-2xl font-bold font-mono text-slate-900">{{ kpis.active_hikes }}</div>
@@ -76,11 +76,11 @@
             </a>
         </div>
 
-        <form method="get" class="flex flex-wrap items-center gap-2">
+        <form method="get" class="w-full sm:w-auto flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
             <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
             <select name="status"
                     onchange="this.form.submit()"
-                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-900 focus:outline-none">
+                    class="w-full sm:w-auto rounded-lg border border-slate-300 bg-white px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-700 focus:border-slate-900 focus:outline-none">
                 {% for val, label in status_choices %}
                     <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
                 {% endfor %}
@@ -90,9 +90,9 @@
                    name="q"
                    value="{{ q }}"
                    placeholder="Filter part or vendor..."
-                   class="w-48 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none">
+                   class="w-full sm:w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none">
             <button type="submit"
-                    class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                    class="min-h-[44px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
                 Filter
             </button>
         </form>

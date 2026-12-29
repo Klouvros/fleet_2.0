@@ -3,8 +3,15 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Fleet 2.0">
     <meta name="csrf-token" content="{{ csrf_token }}">
+    <link rel="manifest" href="{% url 'pwa_manifest' %}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{% static 'icons/apple-touch-icon.png' %}">
     <title>{% block title %}Fleet 2.0 Ops{% endblock %}</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
     <script src="{% static 'js/htmx.min.js' %}" defer></script>
@@ -72,7 +79,7 @@
 
     <!-- Collapsible Left Sidebar -->
     <aside id="app-sidebar"
-           class="fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 -translate-x-full md:sticky md:top-0 md:bottom-auto md:self-start md:h-screen md:translate-x-0 transition-all duration-200">
+           class="fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] md:w-64 bg-slate-900 text-slate-100 flex flex-col shrink-0 -translate-x-full md:sticky md:top-0 md:bottom-auto md:self-start md:h-screen md:translate-x-0 transition-all duration-200">
         <!-- Brand Header -->
         <div class="sidebar-header-inner shrink-0 px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2 min-h-[64px]">
             <div class="sidebar-label min-w-0">
@@ -83,6 +90,14 @@
                  title="Fleet 2.0">
                 F2
             </div>
+            <button type="button"
+                    id="mobile-sidebar-close-btn"
+                    aria-label="Close navigation menu"
+                    class="md:hidden inline-flex items-center justify-center h-11 w-11 -mr-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white transition shrink-0">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+            </button>
         </div>
 
         <!-- Primary Navigation (Sole Module Navigation Menu) -->
@@ -91,7 +106,7 @@
             {% if not is_lead_setter_only_user %}
             <a href="{% url 'ops_dashboard' %}"
                title="Dashboard"
-               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 min-h-[44px] md:min-h-0 rounded-lg font-medium transition {% if path == '/ops/' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                 <span class="flex items-center gap-3 min-w-0">
                     <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -104,12 +119,18 @@
             </a>
             {% endif %}
 
+            {% if ops_nav_modules and not is_lead_setter_only_user %}
+            <div class="md:hidden pt-2 pb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Operations
+            </div>
+            {% endif %}
+
             {% for ops_mod in ops_nav_modules %}
             {% url ops_mod.url_name as ops_url %}
             <a href="{{ ops_url }}"
                data-nav-module="{{ ops_mod.key }}"
                title="{{ ops_mod.label }}"
-               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if ops_mod.active_prefix and ops_mod.active_prefix in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 min-h-[44px] md:min-h-0 rounded-lg font-medium transition {% if ops_mod.active_prefix and ops_mod.active_prefix in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                 <span class="flex items-center gap-3 min-w-0">
                     <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="{{ ops_mod.icon_path }}" />
@@ -135,7 +156,7 @@
                 <a href="{{ fin_url }}"
                    data-nav-module="{{ fin_mod.key }}"
                    title="{{ fin_mod.label }}"
-                   class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if fin_url and fin_url in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+                   class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 min-h-[44px] md:min-h-0 rounded-lg font-medium transition {% if fin_url and fin_url in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                     <span class="flex items-center gap-3 min-w-0">
                         <svg class="h-5 w-5 shrink-0 text-emerald-400/90" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" />
@@ -151,9 +172,12 @@
             {% endif %}
 
             {% if is_admin_staff %}
+            <div class="md:hidden pt-3 mt-2 border-t border-slate-800/80 pb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Admin
+            </div>
             <a href="{% url 'settings_hub' %}"
                title="Settings"
-               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg font-medium transition {% if '/ops/settings/' in path or '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+               class="sidebar-nav-item flex items-center justify-between gap-3 px-3 py-2.5 min-h-[44px] md:min-h-0 rounded-lg font-medium transition {% if '/ops/settings/' in path or '/ops/staff/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                 <span class="flex items-center gap-3 min-w-0">
                     <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
@@ -170,11 +194,15 @@
         </nav>
 
         <!-- Account Footer Links (Icons + Tooltips when collapsed) -->
-        <div class="sidebar-footer-area shrink-0 px-2.5 py-3 border-t border-slate-800 space-y-1 text-sm">
+        <div class="sidebar-footer-area shrink-0 px-2.5 py-3 pb-safe border-t border-slate-800 space-y-1.5 text-sm">
+            <div class="md:hidden px-3 py-1.5 border-b border-slate-800/80 mb-1">
+                <div class="font-semibold text-white text-xs truncate">{{ request.user.username }}</div>
+                <div class="text-[11px] text-slate-400 truncate">{{ request.user.primary_role_group }}</div>
+            </div>
             {% with path=request.path %}
             <a href="{% url 'account_password_change' %}"
                title="Change Password"
-               class="sidebar-nav-item flex items-center gap-3 px-3 py-2 rounded-lg font-medium transition {% if '/ops/account/password/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
+               class="sidebar-nav-item flex items-center gap-3 px-3 py-2 min-h-[44px] md:min-h-0 rounded-lg font-medium transition {% if '/ops/account/password/' in path %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800/60 hover:text-white{% endif %}">
                 <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
                 </svg>
@@ -186,7 +214,7 @@
                 {% csrf_token %}
                 <button type="submit"
                         title="Log Out"
-                        class="sidebar-nav-item w-full flex items-center gap-3 px-3 py-2 rounded-lg font-medium text-slate-300 hover:bg-slate-800/60 hover:text-white transition text-left">
+                        class="sidebar-nav-item w-full flex items-center gap-3 px-3 py-2.5 md:py-2 min-h-[44px] md:min-h-0 rounded-lg font-semibold md:font-medium bg-slate-800 md:bg-transparent text-white md:text-slate-300 hover:bg-red-600/90 md:hover:bg-slate-800/60 hover:text-white transition text-left">
                     <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
                     </svg>
@@ -198,19 +226,32 @@
 
     <!-- Main Area -->
     <div class="flex-1 flex flex-col min-w-0">
-        <!-- Slim Utility Header Bar (No Duplicate Navigation Menu) -->
-        <header class="bg-white border-b border-slate-200 px-4 lg:px-5 py-2 flex items-center justify-between gap-3">
-            <div class="flex items-center gap-2.5">
-                <!-- Mobile Drawer Toggle -->
+        <!-- Slim Utility Header Bar (Sticky on Mobile with Safe Area, Static on Desktop) -->
+        <header class="sticky top-0 z-20 md:static bg-white/95 md:bg-white backdrop-blur md:backdrop-blur-none border-b border-slate-200 px-2.5 sm:px-4 lg:px-5 py-1.5 md:py-2 flex items-center justify-between gap-2 md:gap-3 pt-safe-header">
+            <div class="flex items-center gap-2 min-w-0">
+                <!-- Mobile Drawer Toggle (44x44px comfortable touch target) -->
                 <button type="button"
                         id="mobile-sidebar-btn"
                         aria-label="Open navigation menu"
                         title="Open navigation menu"
-                        class="md:hidden inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 transition">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        class="md:hidden inline-flex items-center justify-center h-11 w-11 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 active:bg-slate-200 transition shrink-0">
+                    <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
                     </svg>
                 </button>
+
+                <!-- Mobile Brand Title + Compact Sync Status Indicator -->
+                <div class="md:hidden flex items-center gap-2 min-w-0">
+                    <a href="{% if is_lead_setter_only_user %}{% url 'crm:lead_queue' %}{% else %}{% url 'ops_dashboard' %}{% endif %}"
+                       class="text-base font-bold tracking-tight text-slate-900 truncate">
+                        Fleet 2.0
+                    </a>
+                    {% if not is_lead_setter_only_user %}
+                        <span class="h-2.5 w-2.5 rounded-full shrink-0 {% if pos_sync.is_fresh %}bg-emerald-500{% else %}bg-red-500{% endif %}"
+                              title="{{ pos_sync.label }}{% if pos_sync.last_success_at_est %} &middot; {{ pos_sync.last_success_at_est }}{% endif %}"
+                              aria-label="{{ pos_sync.label }}"></span>
+                    {% endif %}
+                </div>
 
                 <!-- Desktop Minimize / Expand Sidebar Toggle -->
                 <button type="button"
@@ -224,32 +265,47 @@
                 </button>
 
                 {% if can_use_global_search %}
-                <!-- Global Ctrl+K Omni-Search Trigger -->
+                <!-- Global Ctrl+K Omni-Search Trigger (Desktop) -->
                 <button type="button"
                         id="omni-search-trigger"
                         data-omni-search-trigger="true"
                         onclick="window.openOmniSearch && window.openOmniSearch()"
                         aria-label="Search fleet (Ctrl+K)"
                         title="Search medallions, drivers, policies, and CRM (Ctrl+K)"
-                        class="inline-flex items-center gap-2.5 h-8 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs text-slate-500 hover:text-slate-800 transition sm:w-64 justify-between">
+                        class="hidden md:inline-flex items-center gap-2.5 h-8 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs text-slate-500 hover:text-slate-800 transition w-64 justify-between">
                     <span class="inline-flex items-center gap-2 min-w-0">
                         <svg class="h-3.5 w-3.5 text-slate-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 1010.5 18a7.5 7.5 0 006.15-3.35z" />
                         </svg>
                         <span class="truncate">Search fleet&hellip;</span>
                     </span>
-                    <kbd id="omni-search-kbd" class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] font-semibold text-slate-500 shadow-2xs shrink-0">Ctrl+K</kbd>
+                    <kbd id="omni-search-kbd" class="inline-flex items-center px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] font-semibold text-slate-500 shadow-2xs shrink-0">Ctrl+K</kbd>
                 </button>
                 {% endif %}
             </div>
 
-            <div class="flex items-center gap-4 text-sm">
+            <div class="flex items-center gap-2 md:gap-4 text-sm shrink-0">
+                {% if can_use_global_search %}
+                <!-- Mobile Omni-Search Trigger (44x44px) -->
+                <button type="button"
+                        id="mobile-omni-search-trigger"
+                        data-mobile-search-trigger="true"
+                        onclick="window.openOmniSearch && window.openOmniSearch()"
+                        aria-label="Search fleet"
+                        title="Search medallions, drivers, policies, and CRM"
+                        class="md:hidden inline-flex items-center justify-center h-11 w-11 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 active:bg-slate-200 transition">
+                    <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 1010.5 18a7.5 7.5 0 006.15-3.35z" />
+                    </svg>
+                </button>
+                {% endif %}
+
                 {% if not is_lead_setter_only_user %}
                 {% if pos_sync.is_fresh %}
                     <span id="pos-sync-badge"
                           data-sync-status="fresh"
                           {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
-                          class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          class="hidden md:inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                         <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
                         {{ pos_sync.label }}
                     </span>
@@ -257,14 +313,14 @@
                     <span id="pos-sync-badge"
                           data-sync-status="stale"
                           {% if pos_sync.last_success_at_est %}title="Last synced: {{ pos_sync.last_success_at_est }}"{% endif %}
-                          class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
+                          class="hidden md:inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-red-50 text-red-700 border border-red-200">
                         <span class="h-2 w-2 rounded-full bg-red-500"></span>
                         {{ pos_sync.label }}
                     </span>
                 {% endif %}
                 {% endif %}
 
-                <div class="text-right">
+                <div class="hidden md:block text-right">
                     <div class="font-medium text-slate-900 leading-tight">{{ request.user.username }}</div>
                     <div class="text-xs text-slate-500 leading-tight">{{ request.user.primary_role_group }}</div>
                 </div>
@@ -274,19 +330,19 @@
         {% if not pos_sync.is_fresh and not is_lead_setter_only_user %}
             <div id="pos-sync-warning-banner"
                  data-sync-warning="true"
-                 class="bg-red-600 text-white px-6 py-2.5 text-sm font-medium flex items-center justify-between">
+                 class="bg-red-600 text-white px-4 md:px-6 py-2.5 text-xs md:text-sm font-medium flex items-center justify-between">
                 <span>Warning: Bekman's mirror data is stale or unavailable ({{ pos_sync.label }}{% if pos_sync.last_success_at_est %} &middot; Last sync: {{ pos_sync.last_success_at_est }}{% endif %}). Verify the sync worker before making operational decisions.</span>
             </div>
         {% endif %}
         {% if dashboard_settings.announcement_banner %}
-            <div class="bg-slate-900 text-slate-100 px-6 py-2 text-xs font-medium flex items-center gap-2 border-b border-slate-800">
-                <span class="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-bold text-[10px] uppercase">Notice</span>
+            <div class="bg-slate-900 text-slate-100 px-4 md:px-6 py-2 text-xs font-medium flex items-center gap-2 border-b border-slate-800">
+                <span class="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-bold text-[10px] uppercase shrink-0">Notice</span>
                 <span>{{ dashboard_settings.announcement_banner }}</span>
             </div>
         {% endif %}
 
         <!-- Page Content -->
-        <main class="flex-1 w-full max-w-none px-4 lg:px-5 py-3">
+        <main class="flex-1 w-full max-w-none px-3 sm:px-4 lg:px-5 py-3 {% if show_mobile_bottom_bar %}mobile-bottom-nav-pad{% endif %}">
             {% if current_module_is_readonly %}
                 <div data-readonly-banner="true"
                      class="mb-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 flex items-center gap-2">
@@ -309,6 +365,52 @@
             {% block content %}{% endblock %}
         </main>
     </div>
+
+    {% if show_mobile_bottom_bar %}
+    <!-- Mobile Role-Based Bottom Quick-Bar (Hidden for Sandboxed & Zero-Module Users) -->
+    <nav id="mobile-bottom-nav"
+         data-mobile-bottom-nav="true"
+         aria-label="Mobile quick navigation"
+         class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.06)] pb-safe">
+        {% with path=request.path %}
+        <div class="grid grid-flow-col auto-cols-fr items-stretch h-14">
+            <a href="{% url 'ops_dashboard' %}"
+               data-mobile-nav-slot="home"
+               class="flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-semibold transition {% if path == '/ops/' %}text-slate-950{% else %}text-slate-500 hover:text-slate-900{% endif %}">
+                <svg class="h-5 w-5 shrink-0 {% if path == '/ops/' %}text-emerald-600{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
+                </svg>
+                <span class="truncate max-w-full">Home</span>
+            </a>
+
+            {% if can_use_global_search %}
+            <button type="button"
+                    data-mobile-nav-slot="search"
+                    onclick="window.openOmniSearch && window.openOmniSearch()"
+                    aria-label="Search fleet"
+                    class="flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-semibold text-slate-500 hover:text-slate-900 transition">
+                <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 1010.5 18a7.5 7.5 0 006.15-3.35z" />
+                </svg>
+                <span class="truncate max-w-full">Search</span>
+            </button>
+            {% endif %}
+
+            {% for item in mobile_quick_nav %}
+            {% url item.url_name as mobile_item_url %}
+            <a href="{{ mobile_item_url }}"
+               data-mobile-nav-module="{{ item.key }}"
+               class="flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-semibold transition {% if item.active_prefix and item.active_prefix in path %}text-slate-950{% else %}text-slate-500 hover:text-slate-900{% endif %}">
+                <svg class="h-5 w-5 shrink-0 {% if item.active_prefix and item.active_prefix in path %}text-emerald-600{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="{{ item.icon_path }}" />
+                </svg>
+                <span class="truncate max-w-full">{{ item.label }}</span>
+            </a>
+            {% endfor %}
+        </div>
+        {% endwith %}
+    </nav>
+    {% endif %}
 
     <script>
         (function () {
@@ -334,6 +436,7 @@
             const STORAGE_KEY = "fleet2_sidebar_collapsed";
             const desktopBtn = document.getElementById("sidebar-toggle-btn");
             const mobileBtn = document.getElementById("mobile-sidebar-btn");
+            const mobileCloseBtn = document.getElementById("mobile-sidebar-close-btn");
             const sidebar = document.getElementById("app-sidebar");
             const backdrop = document.getElementById("mobile-sidebar-backdrop");
 
@@ -362,6 +465,14 @@
                     }
                 });
                 backdrop.addEventListener("click", closeMobileSidebar);
+                if (mobileCloseBtn) {
+                    mobileCloseBtn.addEventListener("click", closeMobileSidebar);
+                }
+                document.addEventListener("keydown", function (ev) {
+                    if (ev.key === "Escape" && !sidebar.classList.contains("-translate-x-full")) {
+                        closeMobileSidebar();
+                    }
+                });
             }
 
             // Lightweight 2px top progress bar for instant visual feedback on page navigation
@@ -415,5 +526,12 @@
     {% endif %}
     <script src="{% static 'js/autofield.js' %}" defer></script>
     <script src="{% static 'js/table_sort.js' %}" defer></script>
+    <script>
+        if ("serviceWorker" in navigator) {
+            window.addEventListener("load", function () {
+                navigator.serviceWorker.register("{% url 'pwa_service_worker' %}", { scope: "/" }).catch(function () {});
+            });
+        }
+    </script>
 </body>
 </html>

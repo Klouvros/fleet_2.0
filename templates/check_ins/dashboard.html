@@ -27,7 +27,7 @@
 
     <!-- Compact 3 Navigation Tabs -->
     <div class="border-b border-slate-200">
-        <nav aria-label="Check-In tabs" class="flex flex-wrap items-center gap-1 -mb-px">
+        <nav aria-label="Check-In tabs" class="flex flex-wrap items-center gap-1 -mb-px mobile-scroll-tabs">
             <a href="{% url 'check_ins:dashboard' %}?tab=live"
                class="px-3 py-1.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 {% if active_tab == 'live' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 <span>Live Service</span>
@@ -76,13 +76,13 @@
             <div class="p-4 border-b border-slate-200 bg-slate-50/70 space-y-3">
                 <form method="get" action="{% url 'check_ins:dashboard' %}" class="flex flex-wrap items-end gap-2.5">
                     <input type="hidden" name="tab" value="history">
-                    <div>
+                    <div class="w-full sm:w-auto">
                         <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Search</label>
                         <input type="text"
                                name="q"
                                value="{{ history_filters.q }}"
                                placeholder="Name, Hack, Med, Reason..."
-                               class="w-52 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900">
+                               class="w-full sm:w-52 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-base sm:text-sm text-slate-900">
                     </div>
                     <div>
                         <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">From</label>

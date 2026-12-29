@@ -101,7 +101,7 @@
     </div>
 
     <!-- Module Tabs -->
-    <div class="border-b border-slate-200 flex items-center gap-1">
+    <div class="border-b border-slate-200 flex items-center gap-1 mobile-scroll-tabs">
         <a href="{% url 'balances:dashboard' %}"
            class="px-3.5 py-2 text-xs font-semibold border-b-2 transition whitespace-nowrap {% if active_tab != 'at_risk' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Weekly Collections

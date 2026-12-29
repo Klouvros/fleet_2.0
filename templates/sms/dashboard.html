@@ -86,7 +86,7 @@
 
     <!-- Compact Tab Navigation -->
     <div class="border-b border-slate-200">
-        <nav class="-mb-px flex flex-wrap gap-1" aria-label="SMS and Email Tabs">
+        <nav class="-mb-px flex flex-wrap gap-1 mobile-scroll-tabs" aria-label="SMS and Email Tabs">
             <a href="{% url 'sms:dashboard' %}?tab=batch"
                class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'batch' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300{% endif %}">
                 Send / Schedule SMS

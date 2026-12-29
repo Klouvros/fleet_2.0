@@ -10,6 +10,8 @@ from apps.sms import views as sms_views
 urlpatterns = [
     path("", RedirectView.as_view(url="/ops/", permanent=False), name="root"),
     path("healthz/", core_views.healthz, name="healthz"),
+    path("manifest.webmanifest", core_views.pwa_manifest, name="pwa_manifest"),
+    path("sw.js", core_views.pwa_service_worker, name="pwa_service_worker"),
     path("apply/", crm_lead_views.public_lead_apply, name="public_lead_apply"),
     path("api/voice/after-hours/", include("apps.after_hours.api_urls")),
     path("api/insurance/", include("apps.insurance.api_urls")),

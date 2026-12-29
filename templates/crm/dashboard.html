@@ -48,7 +48,7 @@
 
     <!-- Compact 6-Tab Bar -->
     <div class="border-b border-slate-200">
-        <nav aria-label="CRM sections" class="flex flex-wrap items-center gap-1 -mb-px">
+        <nav aria-label="CRM sections" class="flex flex-wrap items-center gap-1 -mb-px mobile-scroll-tabs">
             <a href="{% url 'crm:dashboard' %}?tab=cases"
                class="px-3 py-1.5 text-xs font-semibold border-b-2 transition {% if active_tab == 'cases' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
                 Returns &amp; Inventory
