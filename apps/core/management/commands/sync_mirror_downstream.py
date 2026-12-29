@@ -32,6 +32,7 @@ from apps.core.cache_utils import (
     invalidate_insurance_cache,
     invalidate_ops_dashboard_cache,
     invalidate_parts_audit_cache,
+    invalidate_statements_cache,
     invalidate_tif_cache,
     invalidate_tolls_cache,
 )
@@ -401,6 +402,26 @@ class Command(BaseCommand):
             errors.append(f"parts_audit: {exc}")
             parts.append("parts_audit=ERROR")
 
+        # 3f. Weekly Driver & Medallion Statements Reconciliation
+        try:
+            from apps.statements.services import reconcile_statements
+
+            st_res = reconcile_statements(send_mismatch_alerts=send_emails)
+            if st_res.get("skipped"):
+                parts.append(f"statements=skipped({st_res.get('reason', 'unavailable')[:40]})")
+            else:
+                st_created = int(st_res.get("created", 0))
+                st_updated = int(st_res.get("updated", 0))
+                st_held = int(st_res.get("held", 0))
+                parts.append(
+                    f"statements=+{st_created}/~{st_updated}/held={st_held}"
+                )
+                if st_created > 0 or st_updated > 0:
+                    any_changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"statements: {exc}")
+            parts.append("statements=ERROR")
+
         # 4. Heartbeat-advance detection: bump caches if Bekman's sync advanced since last run
         current_hb_iso = _read_current_heartbeat_iso()
         prev_hb_iso = cache.get(LAST_HEARTBEAT_CACHE_KEY) or ""
@@ -418,6 +439,7 @@ class Command(BaseCommand):
             invalidate_tolls_cache()
             invalidate_crm_cache()
             invalidate_parts_audit_cache()
+            invalidate_statements_cache()
             invalidate_ops_dashboard_cache()
             if flush_caches:
                 parts.append("caches=flushed")

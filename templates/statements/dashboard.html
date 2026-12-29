@@ -1,0 +1,326 @@
+{% extends "base.html" %}
+{% load fleet_tables %}
+
+{% block title %}Weekly Statements &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+            <div class="flex flex-wrap items-center gap-2">
+                <h1 class="text-2xl font-bold text-slate-900">Weekly Statements</h1>
+                {% if config.shadow_mode_enabled %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+                        Shadow Mode &rarr; {{ config.shadow_recipient_email }}
+                    </span>
+                {% else %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        Live Driver Delivery
+                    </span>
+                {% endif %}
+                {% if config.auto_send_enabled %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-900 text-white">
+                        Auto-Send {{ config.auto_send_hour_et }}:00 ET
+                    </span>
+                {% else %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                        Auto-Send Paused
+                    </span>
+                {% endif %}
+            </div>
+            <p class="mt-1 text-sm text-slate-600">
+                Penny-exact reconciled Primary medallion &amp; Secondary driver Typst PDF statements via <span class="font-mono text-xs">drive@qmltaxi.com</span>.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            {% if can_edit %}
+            <form method="post" action="{% url 'statements:reconcile_now' %}">
+                {% csrf_token %}
+                <button type="submit"
+                        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                    Reconcile Now
+                </button>
+            </form>
+            {% endif %}
+            {% if is_ops_admin %}
+            <a href="{% url 'statements_settings:settings' %}"
+               class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 transition">
+                Settings
+            </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- KPI Strip -->
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <a href="?recon=MATCHED" class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-emerald-300 transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Reconciled</div>
+            <div class="mt-1 text-2xl font-bold text-emerald-700">{{ kpis.reconciled }}</div>
+            <div class="text-[11px] text-slate-500">Matched to $0.01</div>
+        </a>
+        <a href="?recon=MISMATCH_HELD" class="bg-white rounded-xl border {% if kpis.held_mismatch > 0 %}border-red-300 bg-red-50/40{% else %}border-slate-200{% endif %} p-4 shadow-sm hover:border-red-400 transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Held Mismatch</div>
+            <div class="mt-1 text-2xl font-bold {% if kpis.held_mismatch > 0 %}text-red-700{% else %}text-slate-900{% endif %}">{{ kpis.held_mismatch }}</div>
+            <div class="text-[11px] text-slate-500">Auto-send blocked</div>
+        </a>
+        <a href="?delivery=SENT" class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-slate-400 transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Sent</div>
+            <div class="mt-1 text-2xl font-bold text-slate-900">{{ kpis.sent }}</div>
+            <div class="text-[11px] text-slate-500">Delivered via Gmail API</div>
+        </a>
+        <a href="?delivery=QUEUED" class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-amber-300 transition">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Queued / Pending</div>
+            <div class="mt-1 text-2xl font-bold text-amber-700">{{ kpis.queued_pending }}</div>
+            <div class="text-[11px] text-slate-500">{% if kpis.failed > 0 %}{{ kpis.failed }} failed{% else %}Ready for batch{% endif %}</div>
+        </a>
+        <a href="?delivery=SKIPPED_NO_EMAIL" class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm hover:border-slate-400 transition col-span-2 sm:col-span-1">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Missing Email</div>
+            <div class="mt-1 text-2xl font-bold text-slate-700">{{ kpis.missing_email }}</div>
+            <div class="text-[11px] text-slate-500">Skipped in Live Mode</div>
+        </a>
+    </div>
+
+    <!-- Filters -->
+    <form method="get" class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+            <div class="lg:col-span-2">
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Search Medallion, Driver, Hack, or #</label>
+                <input type="text"
+                       name="q"
+                       value="{{ filters.q }}"
+                       placeholder="e.g. 5K21, 404368, Smith..."
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm focus:border-slate-900 focus:outline-none">
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Date From</label>
+                <input type="date"
+                       name="date_from"
+                       value="{{ filters.date_from }}"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm focus:border-slate-900 focus:outline-none">
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Date To</label>
+                <input type="date"
+                       name="date_to"
+                       value="{{ filters.date_to }}"
+                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm focus:border-slate-900 focus:outline-none">
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Reconciliation</label>
+                <select name="recon"
+                        class="w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm bg-white focus:border-slate-900 focus:outline-none">
+                    <option value="all" {% if filters.recon == 'ALL' %}selected{% endif %}>All</option>
+                    <option value="MATCHED" {% if filters.recon == 'MATCHED' %}selected{% endif %}>Matched</option>
+                    <option value="MISMATCH_HELD" {% if filters.recon == 'MISMATCH_HELD' %}selected{% endif %}>Mismatch Held</option>
+                </select>
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Delivery</label>
+                <select name="delivery"
+                        class="w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm bg-white focus:border-slate-900 focus:outline-none">
+                    <option value="all" {% if filters.delivery == 'ALL' %}selected{% endif %}>All</option>
+                    <option value="SENT" {% if filters.delivery == 'SENT' %}selected{% endif %}>Sent</option>
+                    <option value="QUEUED" {% if filters.delivery == 'QUEUED' %}selected{% endif %}>Queued</option>
+                    <option value="UNSENT" {% if filters.delivery == 'UNSENT' %}selected{% endif %}>Unsent</option>
+                    <option value="FAILED" {% if filters.delivery == 'FAILED' %}selected{% endif %}>Failed</option>
+                    <option value="SKIPPED_NO_EMAIL" {% if filters.delivery == 'SKIPPED_NO_EMAIL' %}selected{% endif %}>Missing Email</option>
+                </select>
+            </div>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+            <button type="submit"
+                    class="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                Apply Filters
+            </button>
+            <a href="{% url 'statements:dashboard' %}"
+               class="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50 transition">
+                Reset
+            </a>
+        </div>
+    </form>
+
+    <!-- Paginated Statements Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+                <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        {% sort_th "Receipt #" "receipt_id" %}
+                        {% sort_th "Date" "date" %}
+                        {% sort_th "Medallion" "medallion" %}
+                        {% sort_th "Primary Driver" "driver" %}
+                        {% sort_th "CC Earnings" "cc_earnings" "right" %}
+                        {% sort_th "Charges" "charges" "right" %}
+                        {% sort_th "Settlement" "payment" "right" %}
+                        {% sort_th "Recon" "status" %}
+                        <th class="px-3 py-3 text-left">Delivery &amp; PDFs</th>
+                        {% if can_edit %}
+                        <th class="px-3 py-3 text-right">Actions</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for item in rows %}
+                    {% with rec=item.record pdeliv=item.primary_delivery %}
+                    <tr class="hover:bg-slate-50/80 transition">
+                        <td class="px-3 py-3 font-mono text-xs font-bold text-slate-900 whitespace-nowrap">
+                            #{{ rec.receipt_id }}
+                            {% if rec.curb_credits_total != 0 %}
+                                <span class="ml-1 inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                                    Curb +${{ rec.curb_credits_total|floatformat:2 }}
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 whitespace-nowrap text-slate-700 text-xs">
+                            {{ rec.receipt_date|date:"M j, Y" }}
+                            {% if rec.period_start and rec.period_end %}
+                                <div class="text-[11px] text-slate-400">{{ rec.period_start|date:"M j" }}–{{ rec.period_end|date:"M j" }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 whitespace-nowrap font-mono font-bold text-slate-900">
+                            {{ rec.medallion_no|default:"—" }}
+                            {% if rec.driver_count > 1 %}
+                                <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-sans font-semibold">{{ rec.driver_count }} drv</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 text-slate-900">
+                            <div class="font-medium">{{ rec.primary_driver_name|default:"—" }}</div>
+                            {% if rec.primary_driver_hack %}
+                                <div class="font-mono text-[11px] text-slate-500">{{ rec.primary_driver_hack }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 text-right font-mono text-slate-900 whitespace-nowrap">
+                            ${{ rec.cc_earnings_total|floatformat:2 }}
+                        </td>
+                        <td class="px-3 py-3 text-right font-mono text-slate-600 whitespace-nowrap">
+                            ${{ rec.total_charges|floatformat:2 }}
+                        </td>
+                        <td class="px-3 py-3 text-right font-mono font-semibold whitespace-nowrap">
+                            {% if item.is_payout %}
+                                <span class="text-emerald-700">+${{ item.payout_abs|floatformat:2 }}</span>
+                                <div class="text-[10px] font-sans text-emerald-600">Paid to Driver</div>
+                            {% elif rec.ending_balance > 0 %}
+                                <span class="text-red-700">-${{ rec.ending_balance|floatformat:2 }}</span>
+                                <div class="text-[10px] font-sans text-red-600">Balance Due</div>
+                            {% else %}
+                                <span class="text-slate-700">${{ rec.payment_amount|floatformat:2 }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 whitespace-nowrap">
+                            {% if rec.reconciliation_status == 'MATCHED' %}
+                                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Matched
+                                </span>
+                            {% else %}
+                                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800 border border-red-200"
+                                      title="{{ rec.reconciliation_notes }}">
+                                    Held (${{ rec.reconciliation_diff }})
+                                </span>
+                            {% endif %}
+                        </td>
+                        <td class="px-3 py-3 text-xs space-y-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <a href="{% url 'statements:pdf_preview' rec.receipt_id rec.primary_driver_id 'PRIMARY' %}"
+                                   target="_blank"
+                                   class="inline-flex items-center px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 font-semibold text-[11px]">
+                                    Primary PDF
+                                </a>
+                                {% if pdeliv %}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-bold
+                                        {% if pdeliv.status == 'SENT' %}bg-emerald-50 text-emerald-700
+                                        {% elif pdeliv.status == 'FAILED' %}bg-red-100 text-red-800
+                                        {% elif pdeliv.status == 'QUEUED' or pdeliv.status == 'SENDING' %}bg-amber-100 text-amber-800
+                                        {% else %}bg-slate-100 text-slate-600{% endif %}"
+                                        title="{{ pdeliv.recipient_email }} {{ pdeliv.last_error }}">
+                                        {{ pdeliv.get_status_display }}{% if pdeliv.is_shadow %} (Shadow){% endif %}
+                                    </span>
+                                {% else %}
+                                    <span class="text-[11px] text-slate-400">Not sent</span>
+                                {% endif %}
+                            </div>
+                            {% for sec in item.secondary_items %}
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <a href="{% url 'statements:pdf_preview' rec.receipt_id sec.driver_id 'SECONDARY' %}"
+                                   target="_blank"
+                                   class="inline-flex items-center px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 font-semibold text-[11px]">
+                                    2nd: {{ sec.driver_name }}
+                                </a>
+                                {% if sec.delivery %}
+                                    <span class="text-[10px] font-semibold {% if sec.delivery.status == 'SENT' %}text-emerald-700{% elif sec.delivery.status == 'FAILED' %}text-red-700{% else %}text-slate-500{% endif %}">
+                                        {{ sec.delivery.get_status_display }}
+                                    </span>
+                                {% endif %}
+                                {% if can_edit and rec.reconciliation_status == 'MATCHED' %}
+                                <form method="post" action="{% url 'statements:send_delivery' rec.receipt_id sec.driver_id 'SECONDARY' %}" class="inline">
+                                    {% csrf_token %}
+                                    <button type="submit" class="text-[10px] font-semibold text-indigo-700 hover:underline">
+                                        {% if sec.delivery and sec.delivery.status == 'SENT' %}Resend{% else %}Send{% endif %}
+                                    </button>
+                                </form>
+                                {% endif %}
+                            </div>
+                            {% endfor %}
+                        </td>
+                        {% if can_edit %}
+                        <td class="px-3 py-3 text-right whitespace-nowrap space-x-1">
+                            <form method="post" action="{% url 'statements:send_test' rec.receipt_id %}" class="inline">
+                                {% csrf_token %}
+                                <input type="hidden" name="driver_id" value="{{ rec.primary_driver_id }}">
+                                <input type="hidden" name="role" value="PRIMARY">
+                                <input type="hidden" name="to_email" value="{{ staff_email }}">
+                                <button type="submit"
+                                        class="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-medium">
+                                    Test to Me
+                                </button>
+                            </form>
+                            {% if rec.reconciliation_status == 'MATCHED' %}
+                            <form method="post" action="{% url 'statements:send_delivery' rec.receipt_id rec.primary_driver_id 'PRIMARY' %}" class="inline">
+                                {% csrf_token %}
+                                <button type="submit"
+                                        class="px-2.5 py-1 rounded-md bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold">
+                                    {% if pdeliv and pdeliv.status == 'SENT' %}Resend{% else %}Send{% endif %}
+                                </button>
+                            </form>
+                            {% endif %}
+                        </td>
+                        {% endif %}
+                    </tr>
+                    {% endwith %}
+                    {% empty %}
+                    <tr>
+                        <td colspan="{% if can_edit %}10{% else %}9{% endif %}" class="px-6 py-12 text-center text-slate-500">
+                            No reconciled statements match the current filters.
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if page_obj.paginator.num_pages > 1 %}
+        <div class="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <div>
+                Showing {{ page_obj.start_index }}–{{ page_obj.end_index }} of {{ page_obj.paginator.count }} statements
+            </div>
+            <div class="flex items-center gap-1.5">
+                {% if page_obj.has_previous %}
+                <a href="?page={{ page_obj.previous_page_number }}{% if filter_qs %}&{{ filter_qs }}{% endif %}{% if sort_qs %}&{{ sort_qs }}{% endif %}"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                    &larr; Prev
+                </a>
+                {% endif %}
+                <span class="px-2 font-semibold">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+                {% if page_obj.has_next %}
+                <a href="?page={{ page_obj.next_page_number }}{% if filter_qs %}&{{ filter_qs }}{% endif %}{% if sort_qs %}&{{ sort_qs }}{% endif %}"
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium">
+                    Next &rarr;
+                </a>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

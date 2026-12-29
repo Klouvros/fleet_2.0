@@ -23,6 +23,7 @@ CACHE_NS_CRM = "crm"
 CACHE_NS_TOLLS = "tolls"
 CACHE_NS_AFTER_HOURS = "after_hours"
 CACHE_NS_PARTS_AUDIT = "parts_audit"
+CACHE_NS_STATEMENTS = "statements"
 CACHE_NS_OPS_DASHBOARD = "ops_dashboard"
 
 DEFAULT_CACHE_TTL = 600
@@ -128,4 +129,9 @@ def invalidate_after_hours_cache() -> None:
 
 def invalidate_parts_audit_cache() -> None:
     bump_cache_version(CACHE_NS_PARTS_AUDIT)
+    bump_cache_version(CACHE_NS_OPS_DASHBOARD)
+
+
+def invalidate_statements_cache() -> None:
+    bump_cache_version(CACHE_NS_STATEMENTS)
     bump_cache_version(CACHE_NS_OPS_DASHBOARD)

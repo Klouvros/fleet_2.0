@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:16px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#0f172a;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+    <div style="background:#0f172a;color:#ffffff;padding:18px 20px;">
+      <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#94a3b8;font-weight:600;">
+        Queens Medallion Leasing &middot; Weekly Medallion Statement
+      </div>
+      <div style="font-size:18px;font-weight:700;margin-top:4px;">
+        Medallion {{ payload.medallion_no }} &middot; Statement #{{ payload.statement_number }}
+      </div>
+      <div style="font-size:13px;color:#cbd5e1;margin-top:2px;">
+        {{ payload.driver.name }} &middot; {{ payload.period_label }}
+      </div>
+    </div>
+
+    <div style="padding:20px;">
+      {% if is_shadow %}
+      <div style="background:#fffbeb;border:1px solid #f59e0b;border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:12px;color:#92400e;">
+        <strong>Shadow Mode Delivery:</strong> Redirected for internal verification before live driver launch.
+      </div>
+      {% endif %}
+
+      <div style="background:{% if payload.hero.tone == 'emerald' %}#ecfdf5;border:1px solid #059669;{% elif payload.hero.tone == 'red' %}#fef2f2;border:1px solid #dc2626;{% else %}#f8fafc;border:1px solid #cbd5e1;{% endif %}border-radius:10px;padding:16px;margin-bottom:16px;">
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:{% if payload.hero.tone == 'emerald' %}#047857{% elif payload.hero.tone == 'red' %}#b91c1c{% else %}#334155{% endif %};">
+          {{ payload.hero.label }}
+        </div>
+        <div style="font-size:28px;font-weight:800;margin-top:4px;color:{% if payload.hero.tone == 'emerald' %}#047857{% elif payload.hero.tone == 'red' %}#b91c1c{% else %}#0f172a{% endif %};">
+          {{ payload.hero.amount_display }}
+        </div>
+        <div style="font-size:12px;color:#475569;margin-top:4px;">{{ payload.hero.subtitle }}</div>
+      </div>
+
+      <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px;">
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Credit Card Trips ({{ payload.bridge.cc_trips_count }})</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;">{{ payload.bridge.cc_trips_total_display }}</td>
+        </tr>
+        {% if payload.bridge.curb_credits_count > 0 %}
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#b45309;font-weight:600;">Curb Credits &amp; Adjustments ({{ payload.bridge.curb_credits_count }})</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;color:#b45309;">{{ payload.bridge.curb_credits_total_display }}</td>
+        </tr>
+        {% endif %}
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;font-weight:700;">Total Credit Card Earnings</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:700;">{{ payload.bridge.cc_earnings_total_display }}</td>
+        </tr>
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Total Charges &amp; Deductions</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:600;">-{{ payload.bridge.total_charges_display }}</td>
+        </tr>
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;color:#475569;">Previous Balance</td>
+          <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;text-align:right;">{{ payload.bridge.previous_balance_display }}</td>
+        </tr>
+        <tr>
+          <td style="padding:8px 0;font-weight:700;">Ending Balance</td>
+          <td style="padding:8px 0;text-align:right;font-weight:700;">{{ payload.bridge.ending_balance_display }}</td>
+        </tr>
+      </table>
+
+      <p style="margin:0 0 12px;font-size:13px;color:#475569;line-height:1.5;">
+        Your complete itemized PDF statement — including all-drivers rollup, statutory NYC TLC taxes/surcharges, leasing fees, tolls, tickets, and trip log — is attached to this email.
+      </p>
+
+      <hr style="border:none;border-top:1px solid #e2e8f0;margin:16px 0 12px;">
+      <p style="margin:0;font-size:11px;color:#64748b;line-height:1.45;">
+        Queens Medallion Leasing &middot; Issued per NYC TLC § 58-21 &amp; NY Tax Law Arts. 28/28-A.
+      </p>
+    </div>
+  </div>
+</body>
+</html>

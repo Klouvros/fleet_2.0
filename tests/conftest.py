@@ -10,6 +10,7 @@ from sync_worker.seed_mock_pos import get_sync_writer_connection, seed_mock_pos
 from sync_worker.sync_pos import (
     ensure_pos_medallions_inspection_columns,
     ensure_pos_parts_order_lines_table,
+    ensure_pos_statement_tables,
     ensure_pos_unassigned_tolls_table,
 )
 
@@ -50,6 +51,7 @@ def django_db_setup(django_db_blocker):
                 ensure_pos_medallions_inspection_columns(cur)
                 ensure_pos_unassigned_tolls_table(cur)
                 ensure_pos_parts_order_lines_table(cur)
+                ensure_pos_statement_tables(cur)
             sw_conn.commit()
         finally:
             sw_conn.close()

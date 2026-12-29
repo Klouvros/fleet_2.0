@@ -486,6 +486,233 @@ class PosPartsOrderLine(models.Model):
         return f"Detail #{self.order_detail_id} ({self.vendor_name} - {self.inventory_desc})"
 
 
+class PosExpType(models.Model):
+    expense_type_id = models.IntegerField(primary_key=True)
+    expense_type = models.CharField(max_length=100, default="")
+    ord = models.IntegerField(null=True, blank=True)
+    pay_order = models.IntegerField(null=True, blank=True)
+    is_deleted = models.BooleanField(default=False)
+    receipt = models.SmallIntegerField(null=True, blank=True)
+    ord_med_lease = models.IntegerField(null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_exptypes"
+        ordering = ["ord", "expense_type_id"]
+        verbose_name = "POS Expense Type"
+        verbose_name_plural = "POS Expense Types"
+
+    def __str__(self) -> str:
+        return f"{self.expense_type_id} - {self.expense_type}"
+
+
+class PosReceipt(models.Model):
+    receipt_id = models.BigIntegerField(primary_key=True)
+    receipt_date = models.DateTimeField()
+    receipt_day = models.DateField(db_index=True)
+    driver_id = models.IntegerField(default=0)
+    taxi_id = models.IntegerField(default=0)
+    batch = models.CharField(max_length=50, default="", blank=True)
+    balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    payment = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    loan_balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    arch = models.BooleanField(default=False)
+    email_date = models.DateTimeField(null=True, blank=True)
+    is_boundary_only = models.BooleanField(default=False)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipts"
+        ordering = ["-receipt_date", "-receipt_id"]
+        verbose_name = "POS Receipt"
+        verbose_name_plural = "POS Receipts"
+
+    def __str__(self) -> str:
+        return f"Receipt #{self.receipt_id} ({self.receipt_day})"
+
+
+class PosReceiptDetail(models.Model):
+    receipt_payment_id = models.BigIntegerField(primary_key=True)
+    receipt_id = models.BigIntegerField(db_index=True)
+    payment_type_id = models.IntegerField(null=True, blank=True)
+    payment_type_name = models.CharField(max_length=100, default="", blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    check_num = models.CharField(max_length=60, default="", blank=True)
+    check_date = models.DateTimeField(null=True, blank=True)
+    dc_batch = models.CharField(max_length=60, default="", blank=True)
+    ach_batch_date = models.DateTimeField(null=True, blank=True)
+    ach_status = models.CharField(max_length=60, default="", blank=True)
+    driver_id = models.IntegerField(null=True, blank=True)
+    memo = models.CharField(max_length=500, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_details"
+        ordering = ["receipt_payment_id"]
+        verbose_name = "POS Receipt Detail"
+        verbose_name_plural = "POS Receipt Details"
+
+
+class PosReceiptBalance(models.Model):
+    receipt_bal_id = models.BigIntegerField(primary_key=True)
+    receipt_id = models.BigIntegerField(db_index=True)
+    exp_type_id = models.IntegerField(default=0)
+    balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_balances"
+        ordering = ["receipt_bal_id"]
+        verbose_name = "POS Receipt Balance"
+        verbose_name_plural = "POS Receipt Balances"
+
+
+class PosReceiptLoan(models.Model):
+    receipt_loan_id = models.BigIntegerField(primary_key=True)
+    receipt_id = models.BigIntegerField(db_index=True)
+    expense_type_id = models.IntegerField(default=0)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    date_from = models.DateTimeField(null=True, blank=True)
+    date_to = models.DateTimeField(null=True, blank=True)
+    total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    amount_left = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    note = models.CharField(max_length=500, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_loans"
+        ordering = ["receipt_loan_id"]
+        verbose_name = "POS Receipt Loan"
+        verbose_name_plural = "POS Receipt Loans"
+
+
+class PosReceiptDriverPayment(models.Model):
+    dr_payment_id = models.BigIntegerField(primary_key=True)
+    receipt_id = models.BigIntegerField(db_index=True)
+    driver_id = models.IntegerField(default=0)
+    dr_payment_date = models.DateTimeField(null=True, blank=True)
+    exptype = models.IntegerField(default=0)
+    credit = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    debit = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    payment = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    note = models.CharField(max_length=500, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_driver_payments"
+        ordering = ["dr_payment_id"]
+        verbose_name = "POS Receipt Driver Payment"
+        verbose_name_plural = "POS Receipt Driver Payments"
+
+
+class PosReceiptCcTran(models.Model):
+    cc_dr_tran_id = models.BigIntegerField(primary_key=True)
+    dr_payment_id = models.BigIntegerField(db_index=True)
+    receipt_id = models.BigIntegerField(default=0, db_index=True)
+    tr_date = models.DateTimeField(null=True, blank=True)
+    cr_number = models.CharField(max_length=60, default="", blank=True)
+    cab_num = models.CharField(max_length=30, default="", blank=True)
+    note = models.CharField(max_length=500, default="", blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    dr_paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tolls = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    driver_id = models.IntegerField(default=0)
+    taxi_id = models.IntegerField(default=0)
+    cctype_id = models.IntegerField(null=True, blank=True)
+    dr_prof_lic = models.CharField(max_length=40, default="", blank=True)
+    trip_num = models.CharField(max_length=60, default="", blank=True)
+    app_code = models.CharField(max_length=40, default="", blank=True)
+    ehail = models.BooleanField(default=False)
+    ehail_name = models.CharField(max_length=60, default="", blank=True)
+    tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    comm = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_cc_trans"
+        ordering = ["tr_date", "cc_dr_tran_id"]
+        verbose_name = "POS Receipt CC Transaction"
+        verbose_name_plural = "POS Receipt CC Transactions"
+
+
+class PosReceiptTripSummary(models.Model):
+    summary_key = models.CharField(max_length=64, primary_key=True)
+    receipt_id = models.BigIntegerField(default=0, db_index=True)
+    dr_payment_id = models.BigIntegerField(db_index=True)
+    driver_id = models.IntegerField(default=0)
+    driver_lic = models.CharField(max_length=40, default="", blank=True)
+    total_trip_count = models.IntegerField(default=0)
+    cash_trip_count = models.IntegerField(default=0)
+    cash_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    mta_tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    imp_surcharge = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    congestion_surcharge = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    crz_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    airport_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    min_pick_time = models.DateTimeField(null=True, blank=True)
+    max_drop_time = models.DateTimeField(null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_trip_summary"
+        ordering = ["dr_payment_id", "driver_id"]
+        verbose_name = "POS Receipt Trip Summary"
+        verbose_name_plural = "POS Receipt Trip Summaries"
+
+
+class PosReceiptEzpass(models.Model):
+    ezpass_tran_id = models.BigIntegerField(primary_key=True)
+    dr_payment_id = models.BigIntegerField(db_index=True)
+    receipt_id = models.BigIntegerField(default=0, db_index=True)
+    tran_date = models.DateTimeField(null=True, blank=True)
+    tag = models.CharField(max_length=50, default="", blank=True)
+    exit_lane = models.CharField(max_length=60, default="", blank=True)
+    exit_plaza = models.CharField(max_length=120, default="", blank=True)
+    toll = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    driver_id = models.IntegerField(default=0)
+    taxi_id = models.IntegerField(default=0)
+    driver_lic = models.CharField(max_length=40, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_ezpass"
+        ordering = ["tran_date", "ezpass_tran_id"]
+        verbose_name = "POS Receipt E-ZPass"
+        verbose_name_plural = "POS Receipt E-ZPass"
+
+
+class PosReceiptTicket(models.Model):
+    ticket_id = models.BigIntegerField(primary_key=True)
+    dr_payment_id = models.BigIntegerField(db_index=True)
+    receipt_id = models.BigIntegerField(default=0, db_index=True)
+    ticket_date = models.DateTimeField(null=True, blank=True)
+    ticket_num = models.CharField(max_length=60, default="", blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    driver_id = models.IntegerField(default=0)
+    taxi_id = models.IntegerField(default=0)
+    driver_lic = models.CharField(max_length=40, default="", blank=True)
+    ticket_reason_id = models.IntegerField(null=True, blank=True)
+    ticket_reason = models.CharField(max_length=150, default="", blank=True)
+    note = models.CharField(max_length=500, default="", blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_tickets"
+        ordering = ["ticket_date", "ticket_id"]
+        verbose_name = "POS Receipt Ticket"
+        verbose_name_plural = "POS Receipt Tickets"
+
+
 class PosSyncHeartbeat(models.Model):
     PRIMARY_JOB_NAME = "pos_full_sync"
 

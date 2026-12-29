@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+
+{% block title %}Weekly Statements Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Weekly Statements Settings</h1>
+            <p class="mt-1 text-sm text-slate-600">
+                Control Shadow Mode, 3:00 PM ET automated Gmail dispatch (<span class="font-mono text-xs">drive@qmltaxi.com</span>), cutoff safety guard, and mismatch alerts.
+            </p>
+        </div>
+        <a href="{% url 'statements:dashboard' %}"
+           class="inline-flex items-center px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50">
+            &larr; Statements Dashboard
+        </a>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <!-- Safety Banner -->
+    {% if config.shadow_mode_enabled %}
+    <div class="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+        <strong>Shadow Mode is ON:</strong> All automated and manual statement emails are redirected strictly to
+        <span class="font-mono font-semibold">{{ config.shadow_recipient_email }}</span> with a <span class="font-mono">[SHADOW]</span> prefix.
+    </div>
+    {% else %}
+    <div class="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-900">
+        <strong>Live Mode is ON:</strong> Statements send directly to drivers' Bekman's email addresses via <span class="font-mono font-semibold">drive@qmltaxi.com</span>.
+    </div>
+    {% endif %}
+
+    <form method="post" class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+        {% csrf_token %}
+        {% if form.errors %}
+        <div class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+            Please correct the errors below: {{ form.errors }}
+        </div>
+        {% endif %}
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
+            <div class="space-y-1">
+                <label class="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    {{ form.shadow_mode_enabled }}
+                    <span>Shadow Mode Enabled</span>
+                </label>
+                <p class="text-xs text-slate-500">Redirects all statement emails strictly to Shadow Recipient Email.</p>
+            </div>
+            <div class="space-y-1">
+                <label class="block text-sm font-semibold text-slate-900">Shadow Recipient Email</label>
+                {{ form.shadow_recipient_email }}
+            </div>
+        </div>
+
+        <hr class="border-slate-200">
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
+            <div class="space-y-1">
+                <label class="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    {{ form.auto_send_enabled }}
+                    <span>Auto-Send Enabled (5-min Notifications Timer)</span>
+                </label>
+                <p class="text-xs text-slate-500">Runs at/after the configured Eastern Time hour when a cutoff date is set.</p>
+            </div>
+            <div class="space-y-1">
+                <label class="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    {{ form.send_secondary_statements }}
+                    <span>Send Secondary Driver Statements</span>
+                </label>
+                <p class="text-xs text-slate-500">Generates isolated driver-only PDFs for Secondary drivers.</p>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-5">
+            <div class="space-y-1">
+                <label class="block text-sm font-semibold text-slate-900">Auto-Send Cutoff Date (Hard Guard)</label>
+                {{ form.auto_send_cutoff_date }}
+                <p class="text-xs text-slate-500">Never auto-queues receipts older than this date.</p>
+            </div>
+            <div class="space-y-1">
+                <label class="block text-sm font-semibold text-slate-900">Auto-Send Hour (ET, 0–23)</label>
+                {{ form.auto_send_hour_et }}
+                <p class="text-xs text-slate-500">Default 15 = 3:00 PM America/New_York.</p>
+            </div>
+            <div class="space-y-1">
+                <label class="block text-sm font-semibold text-slate-900">Batch Size Per Tick</label>
+                {{ form.batch_size_per_tick }}
+                <p class="text-xs text-slate-500">Max emails claimed per 5-minute tick (default 40).</p>
+            </div>
+        </div>
+
+        <div class="space-y-1">
+            <label class="block text-sm font-semibold text-slate-900">Mismatch Alert Recipients (via kosta@qmltaxi.com)</label>
+            {{ form.mismatch_alert_recipients }}
+            <p class="text-xs text-slate-500">Comma- or newline-separated emails notified once per newly held mismatch statement.</p>
+        </div>
+
+        <div class="pt-2 flex flex-wrap items-center justify-between gap-3">
+            <button type="submit"
+                    class="px-5 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+                Save Statement Settings
+            </button>
+        </div>
+    </form>
+
+    <!-- Manual Auto-Dispatch Check Trigger -->
+    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h2 class="text-base font-semibold text-slate-900">Run 3 PM Auto-Dispatch Check Now</h2>
+            <p class="text-xs text-slate-600 mt-0.5">
+                Executes the exact production dispatch worker with all active safety guards (Shadow Mode, Cutoff Date, Auto-Send Hour ET, and Reconciliation Hold).
+            </p>
+        </div>
+        <form method="post" action="{% url 'statements_settings:run_dispatch' %}">
+            {% csrf_token %}
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg border border-slate-900 bg-white text-slate-900 hover:bg-slate-900 hover:text-white text-sm font-semibold transition whitespace-nowrap">
+                Run 3 PM Auto-Dispatch Check Now
+            </button>
+        </form>
+    </div>
+</div>
+{% endblock %}

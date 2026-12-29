@@ -95,7 +95,8 @@ def send_mime_message_via_gmail_api(
     timeout: int = 15,
     max_retries: int = 2,
     sleep_fn=None,
-) -> int:
+    return_message_id: bool = False,
+) -> int | str:
     """
     Send a full Django EmailMessage / EmailMultiAlternatives (including multipart/related
     MIMEImage Content-ID inline attachments, From, To, Reply-To, Subject, and HTML) over
@@ -121,6 +122,14 @@ def send_mime_message_via_gmail_api(
             )
             status_code = int(getattr(resp, "status_code", 0) or 0)
             if 200 <= status_code < 300:
+                if return_message_id:
+                    try:
+                        body = resp.json()
+                        if isinstance(body, dict):
+                            return str(body.get("id") or "").strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return ""
                 return 1
 
             detail = _extract_google_api_error(resp)

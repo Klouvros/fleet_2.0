@@ -128,6 +128,11 @@ def _fmt_money(val) -> str:
     return f"${dec:,.2f}"
 
 
+def _fmt_currency_abs(val) -> str:
+    dec = abs(Decimal(str(val or ZERO)).quantize(Decimal("0.01")))
+    return f"${dec:,.2f}"
+
+
 def _classify_inspection_date(target: date | None, today_ny: date, warn_days: int) -> dict:
     if target is None:
         return {
@@ -300,6 +305,7 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
     can_after_hours = "after_hours" in allowed
     can_sms = "sms" in allowed
     can_sms_edit = "sms" in editable
+    can_statements = "statements" in allowed
 
     # ------------------------------------------------------------------
     # Q1: Core Medallion + Owner + Active Primary/Secondary Drivers
@@ -869,10 +875,11 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
         }
 
     # ------------------------------------------------------------------
-    # Q5: Recent Comms & After-Hours Card (ONLY if after_hours or sms)
+    # Q5: Recent Comms, After-Hours & Statements Card (ONLY if authorized)
     # ------------------------------------------------------------------
     comms_card = None
-    if can_after_hours or can_sms:
+    statements_card = None
+    if can_after_hours or can_sms or can_statements:
         q5_fields: list[str] = []
         q5_params: list = []
         if can_after_hours:
@@ -940,6 +947,29 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
             q5_params.extend(
                 [med_key, active_hacks, active_hacks, med_key, active_hacks, active_hacks]
             )
+        if can_statements:
+            q5_fields.append(
+                """
+                'statements', COALESCE((
+                    SELECT json_agg(row_to_json(st))
+                    FROM (
+                        SELECT
+                            receipt_id,
+                            receipt_date,
+                            primary_driver_id,
+                            primary_driver_name,
+                            payment_amount,
+                            ending_balance,
+                            reconciliation_status
+                        FROM statements_record
+                        WHERE UPPER(TRIM(COALESCE(medallion_no, ''))) = %s
+                        ORDER BY receipt_date DESC, receipt_id DESC
+                        LIMIT 4
+                    ) st
+                ), '[]'::json)
+                """
+            )
+            q5_params.append(med_key)
 
         q5_data: dict = {}
         try:
@@ -950,12 +980,42 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
         except DatabaseError:
             q5_data = {}
 
-        comms_card = {
-            "show_after_hours": can_after_hours,
-            "show_sms": can_sms,
-            "after_hours_calls": _format_after_hours_rows(q5_data.get("after_hours") or []),
-            "touchpoints": _format_comms_rows(q5_data.get("touchpoints") or []),
-        }
+        if can_after_hours or can_sms:
+            comms_card = {
+                "show_after_hours": can_after_hours,
+                "show_sms": can_sms,
+                "after_hours_calls": _format_after_hours_rows(q5_data.get("after_hours") or []),
+                "touchpoints": _format_comms_rows(q5_data.get("touchpoints") or []),
+            }
+        if can_statements:
+            stmt_items: list[dict] = []
+            for st in q5_data.get("statements") or []:
+                rid = int(st.get("receipt_id") or 0)
+                p_drv = int(st.get("primary_driver_id") or 0)
+                r_date = _parse_valid_date(st.get("receipt_date"))
+                pay_dec = Decimal(str(st.get("payment_amount") or ZERO)).quantize(Decimal("0.01"))
+                end_dec = Decimal(str(st.get("ending_balance") or ZERO)).quantize(Decimal("0.01"))
+                if pay_dec < ZERO:
+                    amt_lbl = f"+{_fmt_currency_abs(pay_dec)} Paid"
+                    amt_tone = "emerald"
+                elif end_dec > ZERO:
+                    amt_lbl = f"-{_fmt_currency_abs(end_dec)} Due"
+                    amt_tone = "red"
+                else:
+                    amt_lbl = _fmt_money(pay_dec)
+                    amt_tone = "slate"
+                stmt_items.append(
+                    {
+                        "receipt_id": rid,
+                        "date_display": _format_date_short(r_date) if r_date else "—",
+                        "driver_name": (st.get("primary_driver_name") or "").strip(),
+                        "amount_label": amt_lbl,
+                        "amount_tone": amt_tone,
+                        "status": (st.get("reconciliation_status") or "").strip(),
+                        "pdf_url": reverse("statements:pdf_preview", args=[rid, p_drv, "PRIMARY"]),
+                    }
+                )
+            statements_card = {"items": stmt_items}
 
     # ------------------------------------------------------------------
     # Permission-Gated 1-Click Deep Links (READ_ONLY hides write CTAs)
@@ -1034,6 +1094,13 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
                 "url": f"{reverse('after_hours:dashboard')}?{urlencode({'q': med_key})}",
             }
         )
+    if can_statements:
+        deep_links.append(
+            {
+                "label": "Statements",
+                "url": f"{reverse('statements:dashboard')}?{urlencode({'q': med_key})}",
+            }
+        )
 
     return {
         "entity_type": "medallion",
@@ -1057,6 +1124,7 @@ def build_medallion_drawer_data(user, medallion_no: str) -> dict | None:
         "insurance_card": insurance_card,
         "tolls_card": tolls_card,
         "comms_card": comms_card,
+        "statements_card": statements_card,
         "deep_links": deep_links,
     }
 
@@ -1085,6 +1153,7 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
     can_after_hours = "after_hours" in allowed
     can_crm = "crm" in allowed
     can_check_ins = "check_ins" in allowed
+    can_statements = "statements" in allowed
 
     # ------------------------------------------------------------------
     # Q1: Core Driver + Linked Medallions + Optional NotApprovedDriver
@@ -1358,10 +1427,11 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
         }
 
     # ------------------------------------------------------------------
-    # Q3: Recent Comms & After-Hours Card (ONLY if sms or after_hours)
+    # Q3: Recent Comms, After-Hours & Statements Card (ONLY if authorized)
     # ------------------------------------------------------------------
     comms_card = None
-    if can_sms or can_after_hours:
+    statements_card = None
+    if can_sms or can_after_hours or can_statements:
         q3_fields: list[str] = []
         q3_params: list = []
         phone_like = f"%{phone_last10}" if phone_last10 else ""
@@ -1421,6 +1491,47 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
                 """
             )
             q3_params.extend([str(driver_id), hack, hack, phone_last10, phone_like])
+        if can_statements:
+            q3_fields.append(
+                """
+                'statements', COALESCE((
+                    SELECT json_agg(row_to_json(st))
+                    FROM (
+                        SELECT DISTINCT ON (receipt_id)
+                            receipt_id,
+                            receipt_date,
+                            medallion_no,
+                            role,
+                            reconciliation_status
+                        FROM (
+                            SELECT
+                                r.receipt_id,
+                                r.receipt_date,
+                                r.medallion_no,
+                                'PRIMARY' AS role,
+                                r.reconciliation_status,
+                                0 AS role_ord
+                            FROM statements_record r
+                            WHERE r.primary_driver_id = %s
+                            UNION ALL
+                            SELECT
+                                r.receipt_id,
+                                r.receipt_date,
+                                r.medallion_no,
+                                d.recipient_role AS role,
+                                r.reconciliation_status,
+                                1 AS role_ord
+                            FROM statements_delivery d
+                            JOIN statements_record r ON r.id = d.statement_id
+                            WHERE d.driver_id = %s
+                        ) combined
+                        ORDER BY receipt_id DESC, role_ord ASC
+                        LIMIT 4
+                    ) st
+                ), '[]'::json)
+                """
+            )
+            q3_params.extend([driver_id, driver_id])
 
         q3_data: dict = {}
         try:
@@ -1431,12 +1542,30 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
         except DatabaseError:
             q3_data = {}
 
-        comms_card = {
-            "show_sms": can_sms,
-            "show_after_hours": can_after_hours,
-            "touchpoints": _format_comms_rows(q3_data.get("touchpoints") or []),
-            "after_hours_calls": _format_after_hours_rows(q3_data.get("after_hours") or []),
-        }
+        if can_sms or can_after_hours:
+            comms_card = {
+                "show_sms": can_sms,
+                "show_after_hours": can_after_hours,
+                "touchpoints": _format_comms_rows(q3_data.get("touchpoints") or []),
+                "after_hours_calls": _format_after_hours_rows(q3_data.get("after_hours") or []),
+            }
+        if can_statements:
+            stmt_items_drv: list[dict] = []
+            for st in q3_data.get("statements") or []:
+                rid = int(st.get("receipt_id") or 0)
+                role_str = (st.get("role") or "PRIMARY").upper()
+                r_date = _parse_valid_date(st.get("receipt_date"))
+                stmt_items_drv.append(
+                    {
+                        "receipt_id": rid,
+                        "date_display": _format_date_short(r_date) if r_date else "—",
+                        "medallion_no": (st.get("medallion_no") or "").strip(),
+                        "role": role_str,
+                        "status": (st.get("reconciliation_status") or "").strip(),
+                        "pdf_url": reverse("statements:pdf_preview", args=[rid, driver_id, role_str]),
+                    }
+                )
+            statements_card = {"items": stmt_items_drv}
 
     # ------------------------------------------------------------------
     # Q4: CRM Pipeline Card (ONLY if crm)
@@ -1617,6 +1746,13 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
                 "url": f"{reverse('after_hours:dashboard')}?{urlencode({'q': hack or phone_disp or full_name})}",
             }
         )
+    if can_statements:
+        deep_links.append(
+            {
+                "label": "Statements",
+                "url": f"{reverse('statements:dashboard')}?{urlencode({'q': hack or primary_medallion or full_name})}",
+            }
+        )
 
     tlc_exp_d = _parse_valid_date(drv.get("tlc_exp"))
     dmv_exp_d = _parse_valid_date(drv.get("dmv_exp"))
@@ -1647,6 +1783,7 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
         "not_approved_banner": not_approved_banner,
         "balances_card": balances_card,
         "comms_card": comms_card,
+        "statements_card": statements_card,
         "crm_card": crm_card,
         "deep_links": deep_links,
     }

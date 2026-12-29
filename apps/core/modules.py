@@ -162,6 +162,16 @@ MODULE_REGISTRY = (
         "is_live": True,
     },
     {
+        "key": "statements",
+        "label": "Weekly Statements",
+        "description": "Reconciled weekly Primary medallion & Secondary driver PDF statements with automated 3:00 PM ET Gmail delivery.",
+        "url_name": "statements:dashboard",
+        "active_prefix": "/ops/statements/",
+        "icon_path": "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z",
+        "category": OPERATIONS_CATEGORY,
+        "is_live": True,
+    },
+    {
         "key": "tif",
         "label": "TIF Payments",
         "description": "TLC TIF WAV hack-up grants, 16-quarter operational payments, live 750-trip pace tracker, Bank ACH posting, and annual revenue forecast.",

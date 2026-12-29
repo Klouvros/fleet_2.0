@@ -84,6 +84,7 @@ INSTALLED_APPS = [
     "apps.tolls.apps.TollsConfig",
     "apps.after_hours.apps.AfterHoursConfig",
     "apps.parts_audit.apps.PartsAuditConfig",
+    "apps.statements.apps.StatementsConfig",
     "apps.notifications.apps.NotificationsConfig",
 ]
 

@@ -278,6 +278,36 @@
     </section>
     {% endif %}
 
+    <!-- Recent Weekly Statements Card (statements ONLY) -->
+    {% if statements_card %}
+    <section class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2 text-xs" data-drawer-card="statements">
+        <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-700">Recent Weekly Statements</h3>
+            <span class="text-[10px] text-slate-400">Last 4</span>
+        </div>
+        {% for st in statements_card.items %}
+        <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 flex items-center justify-between gap-2">
+            <div>
+                <div class="font-semibold text-slate-900">
+                    <span class="font-mono">#{{ st.receipt_id }}</span> &middot; {{ st.date_display }}
+                </div>
+                <div class="text-[11px] text-slate-500">
+                    {{ st.driver_name|default:"Primary" }} &middot;
+                    <span class="font-mono font-semibold {% if st.amount_tone == 'emerald' %}text-emerald-700{% elif st.amount_tone == 'red' %}text-red-700{% else %}text-slate-700{% endif %}">{{ st.amount_label }}</span>
+                </div>
+            </div>
+            <a href="{{ st.pdf_url }}?download=1"
+               target="_blank"
+               class="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 font-semibold text-[11px] shrink-0">
+                PDF &darr;
+            </a>
+        </div>
+        {% empty %}
+        <div class="text-slate-400 italic">No recent statements reconciled for this medallion.</div>
+        {% endfor %}
+    </section>
+    {% endif %}
+
     <!-- 1-Click Deep Links (Permission-Gated) -->
     {% if deep_links %}
     <div class="pt-2 border-t border-slate-200">

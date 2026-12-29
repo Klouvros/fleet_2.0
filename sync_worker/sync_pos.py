@@ -49,6 +49,9 @@ DEFAULT_ACCIDENT_DAYS = 60
 DEFAULT_TOLL_DAYS = 90
 DEFAULT_PARTS_DAYS = 60
 PARTS_DETAIL_ID_CHUNK_SIZE = 10000
+DEFAULT_STATEMENT_DAYS = 45
+DEFAULT_STATEMENT_PRUNE_DAYS = 90
+STATEMENT_ID_CHUNK_SIZE = 300
 PG_UPSERT_PAGE_SIZE = 500
 
 PARTS_MAKEID_PLATFORM_MAP: dict[int, str] = {
@@ -502,6 +505,227 @@ SQL_PARTS_ORDER_LINES_INCREMENTAL = (
     "   OR o.CLOSE_DATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))"
 )
 
+SQL_EXPTYPES = """
+SELECT
+    ExpenseTypeID,
+    LTRIM(RTRIM(ISNULL(CAST(ExpenseType AS NVARCHAR(100)), ''))) AS expense_type,
+    ord,
+    PAYORDER,
+    ISNULL(IsDeleted, 0) AS is_deleted,
+    Receipt,
+    ordMedLease
+FROM dbo.EXPTYPE WITH (NOLOCK)
+""".strip()
+
+SQL_STATEMENTS_RECEIPTS = """
+SELECT
+    RECEIPTID,
+    RECEIPTDATE,
+    ISNULL(DRIVERID, 0) AS driver_id,
+    ISNULL(TAXIID, 0) AS taxi_id,
+    LTRIM(RTRIM(ISNULL(CAST(BATCH AS NVARCHAR(50)), ''))) AS batch,
+    ISNULL(BALANCE, 0) AS balance,
+    ISNULL(PAYMENT, 0) AS payment,
+    ISNULL(LOAN_BALANCE, 0) AS loan_balance,
+    ISNULL(ARCH, 0) AS arch,
+    EMAIL_DATE
+FROM dbo.RECEIPT WITH (NOLOCK)
+WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+""".strip()
+
+# Fetch 1 immediately preceding receipt prior to the window per (TAXIID, DRIVERID)
+# so the oldest statement in the rolling window reconciles its Previous Balance cleanly.
+SQL_STATEMENTS_PRIOR_BOUNDARY = """
+WITH window_pairs AS (
+    SELECT
+        ISNULL(TAXIID, 0) AS taxi_id,
+        ISNULL(DRIVERID, 0) AS driver_id,
+        MIN(RECEIPTID) AS first_receipt_id,
+        MIN(RECEIPTDATE) AS first_receipt_date
+    FROM dbo.RECEIPT WITH (NOLOCK)
+    WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
+    GROUP BY ISNULL(TAXIID, 0), ISNULL(DRIVERID, 0)
+),
+prior_ranked AS (
+    SELECT
+        r.RECEIPTID,
+        r.RECEIPTDATE,
+        ISNULL(r.DRIVERID, 0) AS driver_id,
+        ISNULL(r.TAXIID, 0) AS taxi_id,
+        LTRIM(RTRIM(ISNULL(CAST(r.BATCH AS NVARCHAR(50)), ''))) AS batch,
+        ISNULL(r.BALANCE, 0) AS balance,
+        ISNULL(r.PAYMENT, 0) AS payment,
+        ISNULL(r.LOAN_BALANCE, 0) AS loan_balance,
+        ISNULL(r.ARCH, 0) AS arch,
+        r.EMAIL_DATE,
+        ROW_NUMBER() OVER (
+            PARTITION BY ISNULL(r.TAXIID, 0), ISNULL(r.DRIVERID, 0)
+            ORDER BY r.RECEIPTDATE DESC, r.RECEIPTID DESC
+        ) AS rn
+    FROM dbo.RECEIPT r WITH (NOLOCK)
+    JOIN window_pairs wp
+      ON ISNULL(r.TAXIID, 0) = wp.taxi_id
+     AND ISNULL(r.DRIVERID, 0) = wp.driver_id
+    WHERE r.RECEIPTID < wp.first_receipt_id
+      AND r.RECEIPTDATE <= wp.first_receipt_date
+)
+SELECT
+    RECEIPTID,
+    RECEIPTDATE,
+    driver_id,
+    taxi_id,
+    batch,
+    balance,
+    payment,
+    loan_balance,
+    arch,
+    EMAIL_DATE
+FROM prior_ranked
+WHERE rn = 1
+""".strip()
+
+SQL_STATEMENTS_RECEIPT_DETAILS_BASE = """
+SELECT
+    rd.RECEIPTPAYMENTID,
+    rd.RECEIPTID,
+    rd.PAYMENTTYPE,
+    LTRIM(RTRIM(ISNULL(CAST(pt.PaymentType AS NVARCHAR(100)), ''))) AS payment_type_name,
+    ISNULL(rd.AMOUNT, 0) AS amount,
+    LTRIM(RTRIM(ISNULL(CAST(rd.CHECKNUM AS NVARCHAR(60)), ''))) AS check_num,
+    rd.CHECKDATE,
+    LTRIM(RTRIM(ISNULL(CAST(rd.DCBATCH AS NVARCHAR(60)), ''))) AS dc_batch,
+    ab.ACH_DATE AS ach_batch_date,
+    LTRIM(RTRIM(ISNULL(CAST(ab.ACH_STATUS AS NVARCHAR(60)), ''))) AS ach_status,
+    rd.DRIVERID,
+    LTRIM(RTRIM(ISNULL(CAST(rd.Memo AS NVARCHAR(500)), ''))) AS memo
+FROM dbo.RECEIPT_DETAIL rd WITH (NOLOCK)
+LEFT JOIN dbo.PAYMENT_TYPE pt WITH (NOLOCK) ON pt.PaymentTypeID = rd.PAYMENTTYPE
+LEFT JOIN dbo.ACH_DBATCH ab WITH (NOLOCK) ON rd.DCBATCH = ab.ACH_BATCH
+WHERE rd.RECEIPTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_RECEIPT_BALANCES_BASE = """
+SELECT
+    RECEIPTBALID,
+    RECEIPTID,
+    ISNULL(EXPTTYPEID, 0) AS exp_type_id,
+    ISNULL(BALANCE, 0) AS balance
+FROM dbo.RECEIPT_BALANCE WITH (NOLOCK)
+WHERE RECEIPTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_RECEIPT_LOANS_BASE = """
+SELECT
+    RECEIPT_LOAN,
+    RECEIPTID,
+    ISNULL(ExpenseTypeID, 0) AS expense_type_id,
+    ISNULL(AMOUNT, 0) AS amount,
+    DATEFROM,
+    DATETO,
+    ISNULL(TOTAL_AMOUNT, 0) AS total_amount,
+    ISNULL(AMOUNT_LEFT, 0) AS amount_left,
+    LTRIM(RTRIM(ISNULL(CAST(NOTE AS NVARCHAR(500)), ''))) AS note
+FROM dbo.RECEIPT_LOAN WITH (NOLOCK)
+WHERE RECEIPTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_DRIVER_PAYMENTS_BASE = """
+SELECT
+    DRPAYMENTID,
+    RECEIPTID,
+    ISNULL(DRIVERID, 0) AS driver_id,
+    DRPAYMENTDATE,
+    ISNULL(EXPTYPE, 0) AS exptype,
+    ISNULL(CREDIT, 0) AS credit,
+    ISNULL(DEBIT, 0) AS debit,
+    ISNULL(PAYMENT, 0) AS payment,
+    LTRIM(RTRIM(ISNULL(CAST(NOTE AS NVARCHAR(500)), ''))) AS note
+FROM dbo.DRIVERPAYMENT WITH (NOLOCK)
+WHERE RECEIPTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_CC_TRANS_BASE = """
+SELECT
+    CC_DR_TRANID,
+    DRPAYMENTID,
+    TRDATE,
+    LTRIM(RTRIM(ISNULL(CAST(CRNUMBER AS NVARCHAR(60)), ''))) AS cr_number,
+    LTRIM(RTRIM(ISNULL(CAST(CABNUM AS NVARCHAR(30)), ''))) AS cab_num,
+    LTRIM(RTRIM(ISNULL(CAST(NOTE AS NVARCHAR(500)), ''))) AS note,
+    ISNULL(AMOUNT, 0) AS amount,
+    ISNULL(DRPAIDAMOUNT, 0) AS dr_paid_amount,
+    ISNULL(TOLLS, 0) AS tolls,
+    ISNULL(DRIVERID, 0) AS driver_id,
+    ISNULL(TAXIID, 0) AS taxi_id,
+    CCTYPEID,
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRPROFLIC AS NVARCHAR(40)), '')))) AS dr_prof_lic,
+    LTRIM(RTRIM(ISNULL(CAST(TRIPNUM AS NVARCHAR(60)), ''))) AS trip_num,
+    LTRIM(RTRIM(ISNULL(CAST(APPCODE AS NVARCHAR(40)), ''))) AS app_code,
+    ISNULL(EHAIL, 0) AS ehail,
+    LTRIM(RTRIM(ISNULL(CAST(EHAILNAME AS NVARCHAR(60)), ''))) AS ehail_name,
+    ISNULL(TAX, 0) AS tax,
+    ISNULL(COMM, 0) AS comm
+FROM dbo.CC_DR_TRAN WITH (NOLOCK)
+WHERE DRPAYMENTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_TRIP_SUMMARY_BASE = """
+SELECT
+    DRPAYMENTID,
+    ISNULL(DRIVERID, 0) AS driver_id,
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVERLIC AS NVARCHAR(40)), '')))) AS driver_lic,
+    COUNT(1) AS total_trip_count,
+    SUM(CASE WHEN TYPE = 0 THEN 1 ELSE 0 END) AS cash_trip_count,
+    SUM(CASE WHEN TYPE = 0 THEN ISNULL(AMOUNT, 0) ELSE 0 END) AS cash_total,
+    SUM(ISNULL(TAX, 0)) AS mta_tax,
+    SUM(ISNULL(IM_SUR, 0)) AS imp_surcharge,
+    SUM(ISNULL(HEALTH, 0)) AS congestion_surcharge,
+    SUM(ISNULL(CongRelief, 0)) AS crz_fee,
+    SUM(ISNULL(airportFee, 0)) AS airport_fee,
+    MIN(PICKTIME) AS min_pick_time,
+    MAX(DROPTIME) AS max_drop_time
+FROM dbo.TRIPDATA WITH (NOLOCK)
+WHERE DRPAYMENTID IN ({placeholders})
+GROUP BY
+    DRPAYMENTID,
+    ISNULL(DRIVERID, 0),
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVERLIC AS NVARCHAR(40)), ''))))
+""".strip()
+
+SQL_STATEMENTS_EZPASS_BASE = """
+SELECT
+    EZPASSTRANID,
+    DRPAYMENTID,
+    TRANDATE,
+    LTRIM(RTRIM(ISNULL(CAST(TAG AS NVARCHAR(50)), ''))) AS tag,
+    LTRIM(RTRIM(ISNULL(CAST([Exit Lane] AS NVARCHAR(60)), ''))) AS exit_lane,
+    LTRIM(RTRIM(ISNULL(CAST([Exit Plaza] AS NVARCHAR(120)), ''))) AS exit_plaza,
+    ISNULL(TOLL, 0) AS toll,
+    ISNULL(DriverID, 0) AS driver_id,
+    ISNULL(TaxiID, 0) AS taxi_id,
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVER_LIC AS NVARCHAR(40)), '')))) AS driver_lic
+FROM dbo.EZPASS_TRAN WITH (NOLOCK)
+WHERE DRPAYMENTID IN ({placeholders})
+""".strip()
+
+SQL_STATEMENTS_TICKETS_BASE = """
+SELECT
+    t.TICKETID,
+    t.DRPAYMENTID,
+    t.TICKETDATE,
+    LTRIM(RTRIM(ISNULL(CAST(t.TICKETNUM AS NVARCHAR(60)), ''))) AS ticket_num,
+    ISNULL(t.AMOUNT, 0) AS amount,
+    ISNULL(t.DRIVERID, 0) AS driver_id,
+    ISNULL(t.TAXIID, 0) AS taxi_id,
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(t.DRIVER_LIC AS NVARCHAR(40)), '')))) AS driver_lic,
+    t.TICKETREASONID,
+    LTRIM(RTRIM(ISNULL(CAST(tr.TICKETREASON AS NVARCHAR(150)), ''))) AS ticket_reason,
+    LTRIM(RTRIM(ISNULL(CAST(t.NOTE AS NVARCHAR(500)), ''))) AS note
+FROM dbo.TICKETS t WITH (NOLOCK)
+LEFT JOIN dbo.TICKET_REASON tr WITH (NOLOCK) ON tr.TICKETREASONID = t.TICKETREASONID
+WHERE t.DRPAYMENTID IN ({placeholders})
+""".strip()
+
 ALL_SYNC_QUERIES = {
     "pos_owners": SQL_OWNERS,
     "pos_medallions": SQL_MEDALLIONS,
@@ -520,6 +744,17 @@ ALL_SYNC_QUERIES = {
     "pos_parts_order_lines_bounds": SQL_PARTS_ORDER_LINES_BOUNDS,
     "pos_parts_order_lines_chunk": SQL_PARTS_ORDER_LINES_CHUNK,
     "pos_parts_order_lines_incremental": SQL_PARTS_ORDER_LINES_INCREMENTAL,
+    "pos_exptypes": SQL_EXPTYPES,
+    "pos_receipts": SQL_STATEMENTS_RECEIPTS,
+    "pos_receipts_prior_boundary": SQL_STATEMENTS_PRIOR_BOUNDARY,
+    "pos_receipt_details": SQL_STATEMENTS_RECEIPT_DETAILS_BASE,
+    "pos_receipt_balances": SQL_STATEMENTS_RECEIPT_BALANCES_BASE,
+    "pos_receipt_loans": SQL_STATEMENTS_RECEIPT_LOANS_BASE,
+    "pos_receipt_driver_payments": SQL_STATEMENTS_DRIVER_PAYMENTS_BASE,
+    "pos_receipt_cc_trans": SQL_STATEMENTS_CC_TRANS_BASE,
+    "pos_receipt_trip_summary": SQL_STATEMENTS_TRIP_SUMMARY_BASE,
+    "pos_receipt_ezpass": SQL_STATEMENTS_EZPASS_BASE,
+    "pos_receipt_tickets": SQL_STATEMENTS_TICKETS_BASE,
 }
 
 DDL_ENSURE_SAVINGS_TRANSACTIONS = """
@@ -721,6 +956,189 @@ CREATE INDEX IF NOT EXISTS idx_pos_parts_vin_inv_date
     ON pos_mirror.pos_parts_order_lines (vin_id, inventory_id, effective_date);
 CREATE INDEX IF NOT EXISTS idx_pos_parts_vendor_inv
     ON pos_mirror.pos_parts_order_lines (vendor_id, vendor_inv);
+"""
+
+DDL_ENSURE_STATEMENT_TABLES = """
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_exptypes (
+    expense_type_id INTEGER PRIMARY KEY,
+    expense_type VARCHAR(100) NOT NULL DEFAULT '',
+    ord INTEGER,
+    pay_order INTEGER,
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    receipt SMALLINT,
+    ord_med_lease INTEGER,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipts (
+    receipt_id BIGINT PRIMARY KEY,
+    receipt_date TIMESTAMPTZ NOT NULL,
+    receipt_day DATE NOT NULL,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    taxi_id INTEGER NOT NULL DEFAULT 0,
+    batch VARCHAR(50) NOT NULL DEFAULT '',
+    balance NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    payment NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    loan_balance NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    arch BOOLEAN NOT NULL DEFAULT FALSE,
+    email_date TIMESTAMPTZ,
+    is_boundary_only BOOLEAN NOT NULL DEFAULT FALSE,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipts_day
+    ON pos_mirror.pos_receipts (receipt_day);
+CREATE INDEX IF NOT EXISTS idx_pos_receipts_taxi_driver_date
+    ON pos_mirror.pos_receipts (taxi_id, driver_id, receipt_date DESC, receipt_id DESC);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_details (
+    receipt_payment_id BIGINT PRIMARY KEY,
+    receipt_id BIGINT NOT NULL,
+    payment_type_id INTEGER,
+    payment_type_name VARCHAR(100) NOT NULL DEFAULT '',
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    check_num VARCHAR(60) NOT NULL DEFAULT '',
+    check_date TIMESTAMPTZ,
+    dc_batch VARCHAR(60) NOT NULL DEFAULT '',
+    ach_batch_date TIMESTAMPTZ,
+    ach_status VARCHAR(60) NOT NULL DEFAULT '',
+    driver_id INTEGER,
+    memo VARCHAR(500) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_details_receipt_id
+    ON pos_mirror.pos_receipt_details (receipt_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_balances (
+    receipt_bal_id BIGINT PRIMARY KEY,
+    receipt_id BIGINT NOT NULL,
+    exp_type_id INTEGER NOT NULL DEFAULT 0,
+    balance NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_balances_receipt_id
+    ON pos_mirror.pos_receipt_balances (receipt_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_loans (
+    receipt_loan_id BIGINT PRIMARY KEY,
+    receipt_id BIGINT NOT NULL,
+    expense_type_id INTEGER NOT NULL DEFAULT 0,
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    date_from TIMESTAMPTZ,
+    date_to TIMESTAMPTZ,
+    total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    amount_left NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    note VARCHAR(500) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_loans_receipt_id
+    ON pos_mirror.pos_receipt_loans (receipt_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_driver_payments (
+    dr_payment_id BIGINT PRIMARY KEY,
+    receipt_id BIGINT NOT NULL,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    dr_payment_date TIMESTAMPTZ,
+    exptype INTEGER NOT NULL DEFAULT 0,
+    credit NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    debit NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    payment NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    note VARCHAR(500) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_dp_receipt_id
+    ON pos_mirror.pos_receipt_driver_payments (receipt_id);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_dp_receipt_exp
+    ON pos_mirror.pos_receipt_driver_payments (receipt_id, exptype);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_cc_trans (
+    cc_dr_tran_id BIGINT PRIMARY KEY,
+    dr_payment_id BIGINT NOT NULL,
+    receipt_id BIGINT NOT NULL DEFAULT 0,
+    tr_date TIMESTAMPTZ,
+    cr_number VARCHAR(60) NOT NULL DEFAULT '',
+    cab_num VARCHAR(30) NOT NULL DEFAULT '',
+    note VARCHAR(500) NOT NULL DEFAULT '',
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    dr_paid_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    tolls NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    taxi_id INTEGER NOT NULL DEFAULT 0,
+    cctype_id INTEGER,
+    dr_prof_lic VARCHAR(40) NOT NULL DEFAULT '',
+    trip_num VARCHAR(60) NOT NULL DEFAULT '',
+    app_code VARCHAR(40) NOT NULL DEFAULT '',
+    ehail BOOLEAN NOT NULL DEFAULT FALSE,
+    ehail_name VARCHAR(60) NOT NULL DEFAULT '',
+    tax NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    comm NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_cc_receipt_id
+    ON pos_mirror.pos_receipt_cc_trans (receipt_id);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_cc_dr_payment_id
+    ON pos_mirror.pos_receipt_cc_trans (dr_payment_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_trip_summary (
+    summary_key VARCHAR(64) PRIMARY KEY,
+    receipt_id BIGINT NOT NULL DEFAULT 0,
+    dr_payment_id BIGINT NOT NULL,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    driver_lic VARCHAR(40) NOT NULL DEFAULT '',
+    total_trip_count INTEGER NOT NULL DEFAULT 0,
+    cash_trip_count INTEGER NOT NULL DEFAULT 0,
+    cash_total NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    mta_tax NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    imp_surcharge NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    congestion_surcharge NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    crz_fee NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    airport_fee NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    min_pick_time TIMESTAMPTZ,
+    max_drop_time TIMESTAMPTZ,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_trip_summary_receipt_id
+    ON pos_mirror.pos_receipt_trip_summary (receipt_id);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_trip_summary_dr_payment_id
+    ON pos_mirror.pos_receipt_trip_summary (dr_payment_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_ezpass (
+    ezpass_tran_id BIGINT PRIMARY KEY,
+    dr_payment_id BIGINT NOT NULL,
+    receipt_id BIGINT NOT NULL DEFAULT 0,
+    tran_date TIMESTAMPTZ,
+    tag VARCHAR(50) NOT NULL DEFAULT '',
+    exit_lane VARCHAR(60) NOT NULL DEFAULT '',
+    exit_plaza VARCHAR(120) NOT NULL DEFAULT '',
+    toll NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    taxi_id INTEGER NOT NULL DEFAULT 0,
+    driver_lic VARCHAR(40) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_ezpass_receipt_id
+    ON pos_mirror.pos_receipt_ezpass (receipt_id);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_ezpass_dr_payment_id
+    ON pos_mirror.pos_receipt_ezpass (dr_payment_id);
+
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_tickets (
+    ticket_id BIGINT PRIMARY KEY,
+    dr_payment_id BIGINT NOT NULL,
+    receipt_id BIGINT NOT NULL DEFAULT 0,
+    ticket_date TIMESTAMPTZ,
+    ticket_num VARCHAR(60) NOT NULL DEFAULT '',
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    taxi_id INTEGER NOT NULL DEFAULT 0,
+    driver_lic VARCHAR(40) NOT NULL DEFAULT '',
+    ticket_reason_id INTEGER,
+    ticket_reason VARCHAR(150) NOT NULL DEFAULT '',
+    note VARCHAR(500) NOT NULL DEFAULT '',
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_tickets_receipt_id
+    ON pos_mirror.pos_receipt_tickets (receipt_id);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_tickets_dr_payment_id
+    ON pos_mirror.pos_receipt_tickets (dr_payment_id);
 """
 
 
@@ -1459,6 +1877,364 @@ def ensure_pos_parts_order_lines_table(cur) -> None:
             cur.execute(cleaned + ";")
 
 
+def ensure_pos_statement_tables(cur) -> None:
+    """Auto-create all 10 pos_mirror statement tables and indexes as sync_writer if missing."""
+    for stmt in DDL_ENSURE_STATEMENT_TABLES.strip().split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            cur.execute(cleaned + ";")
+
+
+def _to_utc_from_eastern(value: Any) -> datetime | None:
+    et = _attach_eastern_tz(value)
+    if et is None:
+        return None
+    if et.year < 1950 or et.year > 2099:
+        return None
+    return et.astimezone(dt_timezone.utc)
+
+
+def _money_q2(value: Any) -> Decimal:
+    dec = _clean_decimal(value, default=Decimal("0.00"))
+    return (dec if dec is not None else Decimal("0.00")).quantize(Decimal("0.01"))
+
+
+def normalize_exptype_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        (_clean_str(vals[1], 100, default="") or "").strip(),
+        _clean_int(vals[2]),
+        _clean_int(vals[3]),
+        _clean_bool(vals[4], default=False),
+        _clean_int(vals[5]),
+        _clean_int(vals[6]),
+    )
+
+
+def normalize_pos_receipt_row(row: Iterable[Any], *, is_boundary_only: bool = False) -> tuple:
+    vals = list(row)
+    receipt_id = _clean_int(vals[0])
+    receipt_et = _attach_eastern_tz(vals[1])
+    receipt_utc = receipt_et.astimezone(dt_timezone.utc) if receipt_et else None
+    receipt_day = receipt_et.date() if receipt_et else _clean_date(vals[1])
+    return (
+        receipt_id,
+        receipt_utc,
+        receipt_day,
+        _clean_int(vals[2], default=0) or 0,
+        _clean_int(vals[3], default=0) or 0,
+        (_clean_str(vals[4], 50, default="") or "").strip(),
+        _money_q2(vals[5]),
+        _money_q2(vals[6]),
+        _money_q2(vals[7]),
+        _clean_bool(vals[8], default=False),
+        _to_utc_from_eastern(vals[9]),
+        bool(is_boundary_only),
+    )
+
+
+def normalize_pos_receipt_detail_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        _clean_int(vals[2]),
+        (_clean_str(vals[3], 100, default="") or "").strip(),
+        _money_q2(vals[4]),
+        (_clean_str(vals[5], 60, default="") or "").strip(),
+        _to_utc_from_eastern(vals[6]),
+        (_clean_str(vals[7], 60, default="") or "").strip(),
+        _to_utc_from_eastern(vals[8]),
+        (_clean_str(vals[9], 60, default="") or "").strip(),
+        _clean_int(vals[10]),
+        (_clean_str(vals[11], 500, default="") or "").strip(),
+    )
+
+
+def normalize_pos_receipt_balance_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        _clean_int(vals[2], default=0) or 0,
+        _money_q2(vals[3]),
+    )
+
+
+def normalize_pos_receipt_loan_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        _clean_int(vals[2], default=0) or 0,
+        _money_q2(vals[3]),
+        _to_utc_from_eastern(vals[4]),
+        _to_utc_from_eastern(vals[5]),
+        _money_q2(vals[6]),
+        _money_q2(vals[7]),
+        (_clean_str(vals[8], 500, default="") or "").strip(),
+    )
+
+
+def normalize_pos_receipt_driver_payment_row(row: Iterable[Any]) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        _clean_int(vals[2], default=0) or 0,
+        _to_utc_from_eastern(vals[3]),
+        _clean_int(vals[4], default=0) or 0,
+        _money_q2(vals[5]),
+        _money_q2(vals[6]),
+        _money_q2(vals[7]),
+        (_clean_str(vals[8], 500, default="") or "").strip(),
+    )
+
+
+def normalize_pos_receipt_cc_tran_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        int(receipt_id or 0),
+        _to_utc_from_eastern(vals[2]),
+        (_clean_str(vals[3], 60, default="") or "").strip(),
+        (_clean_str(vals[4], 30, default="") or "").strip(),
+        (_clean_str(vals[5], 500, default="") or "").strip(),
+        _money_q2(vals[6]),
+        _money_q2(vals[7]),
+        _money_q2(vals[8]),
+        _clean_int(vals[9], default=0) or 0,
+        _clean_int(vals[10], default=0) or 0,
+        _clean_int(vals[11]),
+        (_clean_str(vals[12], 40, default="") or "").strip().upper(),
+        (_clean_str(vals[13], 60, default="") or "").strip(),
+        (_clean_str(vals[14], 40, default="") or "").strip(),
+        _clean_bool(vals[15], default=False),
+        (_clean_str(vals[16], 60, default="") or "").strip(),
+        _money_q2(vals[17]),
+        _money_q2(vals[18]),
+    )
+
+
+def normalize_pos_receipt_trip_summary_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple:
+    vals = list(row)
+    dr_payment_id = _clean_int(vals[0], default=0) or 0
+    driver_id = _clean_int(vals[1], default=0) or 0
+    driver_lic = (_clean_str(vals[2], 40, default="") or "").strip().upper()
+    summary_key = hashlib.sha256(
+        f"{dr_payment_id}|{driver_id}|{driver_lic}".encode("utf-8")
+    ).hexdigest()
+    return (
+        summary_key,
+        int(receipt_id or 0),
+        dr_payment_id,
+        driver_id,
+        driver_lic,
+        _clean_int(vals[3], default=0) or 0,
+        _clean_int(vals[4], default=0) or 0,
+        _money_q2(vals[5]),
+        _money_q2(vals[6]),
+        _money_q2(vals[7]),
+        _money_q2(vals[8]),
+        _money_q2(vals[9]),
+        _money_q2(vals[10]),
+        _to_utc_from_eastern(vals[11]),
+        _to_utc_from_eastern(vals[12]),
+    )
+
+
+def normalize_pos_receipt_ezpass_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        int(receipt_id or 0),
+        _to_utc_from_eastern(vals[2]),
+        (_clean_str(vals[3], 50, default="") or "").strip(),
+        (_clean_str(vals[4], 60, default="") or "").strip(),
+        (_clean_str(vals[5], 120, default="") or "").strip(),
+        _money_q2(vals[6]),
+        _clean_int(vals[7], default=0) or 0,
+        _clean_int(vals[8], default=0) or 0,
+        (_clean_str(vals[9], 40, default="") or "").strip().upper(),
+    )
+
+
+def normalize_pos_receipt_ticket_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple:
+    vals = list(row)
+    return (
+        _clean_int(vals[0]),
+        _clean_int(vals[1], default=0) or 0,
+        int(receipt_id or 0),
+        _to_utc_from_eastern(vals[2]),
+        (_clean_str(vals[3], 60, default="") or "").strip(),
+        _money_q2(vals[4]),
+        _clean_int(vals[5], default=0) or 0,
+        _clean_int(vals[6], default=0) or 0,
+        (_clean_str(vals[7], 40, default="") or "").strip().upper(),
+        _clean_int(vals[8]),
+        (_clean_str(vals[9], 150, default="") or "").strip(),
+        (_clean_str(vals[10], 500, default="") or "").strip(),
+    )
+
+
+def _fetch_by_id_chunks(cur, sql_template: str, ids: list[int], chunk_size: int = STATEMENT_ID_CHUNK_SIZE) -> list[tuple]:
+    """Fetch rows safely from SQL Server using chunked IN (?, ?, ...) queries."""
+    if not ids:
+        return []
+    unique_ids = sorted({int(x) for x in ids if x is not None and int(x) > 0})
+    results: list[tuple] = []
+    step = max(1, int(chunk_size))
+    for i in range(0, len(unique_ids), step):
+        batch = unique_ids[i : i + step]
+        placeholders = ", ".join("?" for _ in batch)
+        cur.execute(sql_template.format(placeholders=placeholders), batch)
+        results.extend(cur.fetchall())
+    return results
+
+
+def fetch_statement_data_chunked(
+    cur,
+    *,
+    statement_days: int = DEFAULT_STATEMENT_DAYS,
+    chunk_size: int = STATEMENT_ID_CHUNK_SIZE,
+) -> dict[str, list[tuple]]:
+    """
+    Fetch rolling-window Weekly Statement tables from Bekman's SQL Server WITHOUT
+    ever full-scanning DRIVERPAYMENT (52M), TRIPDATA (28.6M), or CC_DR_TRAN (23.3M).
+    Also fetches 1 boundary receipt prior to the window per active (TAXIID, DRIVERID)
+    so the oldest receipt in the rolling window reconciles its Previous Balance.
+    """
+    days = max(1, int(statement_days))
+
+    cur.execute(SQL_EXPTYPES)
+    exptypes = [
+        r for r in (normalize_exptype_row(raw) for raw in cur.fetchall()) if r[0] is not None
+    ]
+
+    cur.execute(SQL_STATEMENTS_RECEIPTS, (days,))
+    window_receipts = [
+        r
+        for r in (normalize_pos_receipt_row(raw, is_boundary_only=False) for raw in cur.fetchall())
+        if r[0] is not None and r[1] is not None and r[2] is not None
+    ]
+    window_receipt_ids = [r[0] for r in window_receipts]
+
+    cur.execute(SQL_STATEMENTS_PRIOR_BOUNDARY, (days,))
+    window_rid_set = set(window_receipt_ids)
+    boundary_receipts = [
+        r
+        for r in (normalize_pos_receipt_row(raw, is_boundary_only=True) for raw in cur.fetchall())
+        if r[0] is not None and r[1] is not None and r[2] is not None and r[0] not in window_rid_set
+    ]
+    receipts = window_receipts + boundary_receipts
+
+    if not window_receipt_ids:
+        return {
+            "pos_exptypes": exptypes,
+            "pos_receipts": receipts,
+            "pos_receipt_details": [],
+            "pos_receipt_balances": [],
+            "pos_receipt_loans": [],
+            "pos_receipt_driver_payments": [],
+            "pos_receipt_cc_trans": [],
+            "pos_receipt_trip_summary": [],
+            "pos_receipt_ezpass": [],
+            "pos_receipt_tickets": [],
+        }
+
+    raw_details = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_RECEIPT_DETAILS_BASE, window_receipt_ids, chunk_size=chunk_size
+    )
+    receipt_details = [
+        r for r in (normalize_pos_receipt_detail_row(raw) for raw in raw_details) if r[0] is not None
+    ]
+
+    raw_balances = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_RECEIPT_BALANCES_BASE, window_receipt_ids, chunk_size=chunk_size
+    )
+    receipt_balances = [
+        r for r in (normalize_pos_receipt_balance_row(raw) for raw in raw_balances) if r[0] is not None
+    ]
+
+    raw_loans = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_RECEIPT_LOANS_BASE, window_receipt_ids, chunk_size=chunk_size
+    )
+    receipt_loans = [
+        r for r in (normalize_pos_receipt_loan_row(raw) for raw in raw_loans) if r[0] is not None
+    ]
+
+    raw_dps = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_DRIVER_PAYMENTS_BASE, window_receipt_ids, chunk_size=chunk_size
+    )
+    driver_payments = [
+        r
+        for r in (normalize_pos_receipt_driver_payment_row(raw) for raw in raw_dps)
+        if r[0] is not None
+    ]
+
+    drp_to_receipt: dict[int, int] = {dp[0]: dp[1] for dp in driver_payments}
+    all_drp_ids = list(drp_to_receipt.keys())
+    cc_drp_ids = [dp[0] for dp in driver_payments if dp[4] == 1093]
+
+    raw_cc = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_CC_TRANS_BASE, cc_drp_ids or all_drp_ids, chunk_size=chunk_size
+    )
+    cc_trans = [
+        normalize_pos_receipt_cc_tran_row(raw, receipt_id=drp_to_receipt.get(_clean_int(raw[1], default=0) or 0, 0))
+        for raw in raw_cc
+        if _clean_int(raw[0]) is not None
+    ]
+
+    raw_trips = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_TRIP_SUMMARY_BASE, all_drp_ids, chunk_size=chunk_size
+    )
+    trip_summaries = [
+        normalize_pos_receipt_trip_summary_row(
+            raw, receipt_id=drp_to_receipt.get(_clean_int(raw[0], default=0) or 0, 0)
+        )
+        for raw in raw_trips
+        if (_clean_int(raw[0], default=0) or 0) > 0
+    ]
+
+    raw_ez = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_EZPASS_BASE, all_drp_ids, chunk_size=chunk_size
+    )
+    ezpass_rows = [
+        normalize_pos_receipt_ezpass_row(
+            raw, receipt_id=drp_to_receipt.get(_clean_int(raw[1], default=0) or 0, 0)
+        )
+        for raw in raw_ez
+        if _clean_int(raw[0]) is not None
+    ]
+
+    raw_tickets = _fetch_by_id_chunks(
+        cur, SQL_STATEMENTS_TICKETS_BASE, all_drp_ids, chunk_size=chunk_size
+    )
+    ticket_rows = [
+        normalize_pos_receipt_ticket_row(
+            raw, receipt_id=drp_to_receipt.get(_clean_int(raw[1], default=0) or 0, 0)
+        )
+        for raw in raw_tickets
+        if _clean_int(raw[0]) is not None
+    ]
+
+    return {
+        "pos_exptypes": exptypes,
+        "pos_receipts": receipts,
+        "pos_receipt_details": receipt_details,
+        "pos_receipt_balances": receipt_balances,
+        "pos_receipt_loans": receipt_loans,
+        "pos_receipt_driver_payments": driver_payments,
+        "pos_receipt_cc_trans": cc_trans,
+        "pos_receipt_trip_summary": trip_summaries,
+        "pos_receipt_ezpass": ezpass_rows,
+        "pos_receipt_tickets": ticket_rows,
+    }
+
+
 def is_pos_parts_table_empty(pg_conn: psycopg.Connection) -> bool:
     """Return True if pos_mirror.pos_parts_order_lines does not exist yet or has 0 rows."""
     try:
@@ -1732,9 +2508,10 @@ def fetch_pos_data(
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
     toll_days: int = DEFAULT_TOLL_DAYS,
     parts_days: int = DEFAULT_PARTS_DAYS,
+    statement_days: int = DEFAULT_STATEMENT_DAYS,
     full_parts: bool = False,
     include_weekly_fares: bool = True,
-) -> dict[str, list[tuple] | None]:
+) -> dict[str, Any]:
     """Fetch and normalize all allowlisted datasets from SQL Server."""
     cur = sql_conn.cursor()
     cur.execute(SQL_OWNERS)
@@ -1797,6 +2574,11 @@ def fetch_pos_data(
         parts_days=parts_days,
     )
 
+    statement_data = fetch_statement_data_chunked(
+        cur,
+        statement_days=statement_days,
+    )
+
     cur.close()
     return {
         "owners": owners,
@@ -1812,6 +2594,7 @@ def fetch_pos_data(
         "accidents": accidents,
         "unassigned_tolls": unassigned_tolls,
         "parts_order_lines": parts_order_lines,
+        "statement_data": statement_data,
     }
 
 
@@ -1924,6 +2707,8 @@ def upsert_pos_mirror(
     accidents: list[tuple] | None = None,
     unassigned_tolls: list[tuple] | None = None,
     parts_order_lines: list[tuple] | None = None,
+    statement_data: dict[str, list[tuple]] | None = None,
+    statement_prune_days: int = DEFAULT_STATEMENT_PRUNE_DAYS,
 ) -> dict[str, int]:
     """
     Batch-upsert all pos_mirror tables (skipping unchanged tuples via
@@ -1947,6 +2732,8 @@ def upsert_pos_mirror(
     accidents_modified = 0
     unassigned_tolls_modified = 0
     parts_order_lines_modified = 0
+    statement_rows_count = 0
+    statement_rows_modified = 0
     savings_count = len(savings_transactions) if savings_transactions else 0
     balances_count = len(driver_balances) if driver_balances is not None else 0
     live_metrics_count = len(driver_live_metrics) if driver_live_metrics is not None else 0
@@ -1966,6 +2753,7 @@ def upsert_pos_mirror(
         ensure_pos_accidents_table(cur)
         ensure_pos_unassigned_tolls_table(cur)
         ensure_pos_parts_order_lines_table(cur)
+        ensure_pos_statement_tables(cur)
         if owners:
             cur.executemany(
                 """
@@ -2833,6 +3621,581 @@ def upsert_pos_mirror(
                 page_size=PG_UPSERT_PAGE_SIZE,
             )
 
+        if statement_data is not None:
+            st_exptypes = _dedupe_by_first_key(statement_data.get("pos_exptypes") or [])
+            st_receipts = _dedupe_by_first_key(statement_data.get("pos_receipts") or [])
+            st_details = _dedupe_by_first_key(statement_data.get("pos_receipt_details") or [])
+            st_balances = _dedupe_by_first_key(statement_data.get("pos_receipt_balances") or [])
+            st_loans = _dedupe_by_first_key(statement_data.get("pos_receipt_loans") or [])
+            st_dps = _dedupe_by_first_key(statement_data.get("pos_receipt_driver_payments") or [])
+            st_cc = _dedupe_by_first_key(statement_data.get("pos_receipt_cc_trans") or [])
+            st_trips = _dedupe_by_first_key(statement_data.get("pos_receipt_trip_summary") or [])
+            st_ez = _dedupe_by_first_key(statement_data.get("pos_receipt_ezpass") or [])
+            st_tickets = _dedupe_by_first_key(statement_data.get("pos_receipt_tickets") or [])
+
+            statement_rows_count = (
+                len(st_exptypes)
+                + len(st_receipts)
+                + len(st_details)
+                + len(st_balances)
+                + len(st_loans)
+                + len(st_dps)
+                + len(st_cc)
+                + len(st_trips)
+                + len(st_ez)
+                + len(st_tickets)
+            )
+
+            if st_exptypes:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_exptypes (
+                        expense_type_id, expense_type, ord, pay_order,
+                        is_deleted, receipt, ord_med_lease, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (expense_type_id) DO UPDATE SET
+                        expense_type = EXCLUDED.expense_type,
+                        ord = EXCLUDED.ord,
+                        pay_order = EXCLUDED.pay_order,
+                        is_deleted = EXCLUDED.is_deleted,
+                        receipt = EXCLUDED.receipt,
+                        ord_med_lease = EXCLUDED.ord_med_lease,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_exptypes.expense_type,
+                        pos_mirror.pos_exptypes.ord,
+                        pos_mirror.pos_exptypes.pay_order,
+                        pos_mirror.pos_exptypes.is_deleted,
+                        pos_mirror.pos_exptypes.receipt,
+                        pos_mirror.pos_exptypes.ord_med_lease
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.expense_type,
+                        EXCLUDED.ord,
+                        EXCLUDED.pay_order,
+                        EXCLUDED.is_deleted,
+                        EXCLUDED.receipt,
+                        EXCLUDED.ord_med_lease
+                    );
+                    """,
+                    st_exptypes,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_receipts:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipts (
+                        receipt_id, receipt_date, receipt_day, driver_id, taxi_id,
+                        batch, balance, payment, loan_balance, arch, email_date,
+                        is_boundary_only, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (receipt_id) DO UPDATE SET
+                        receipt_date = EXCLUDED.receipt_date,
+                        receipt_day = EXCLUDED.receipt_day,
+                        driver_id = EXCLUDED.driver_id,
+                        taxi_id = EXCLUDED.taxi_id,
+                        batch = EXCLUDED.batch,
+                        balance = EXCLUDED.balance,
+                        payment = EXCLUDED.payment,
+                        loan_balance = EXCLUDED.loan_balance,
+                        arch = EXCLUDED.arch,
+                        email_date = EXCLUDED.email_date,
+                        is_boundary_only = (pos_mirror.pos_receipts.is_boundary_only AND EXCLUDED.is_boundary_only),
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipts.receipt_date,
+                        pos_mirror.pos_receipts.receipt_day,
+                        pos_mirror.pos_receipts.driver_id,
+                        pos_mirror.pos_receipts.taxi_id,
+                        pos_mirror.pos_receipts.batch,
+                        pos_mirror.pos_receipts.balance,
+                        pos_mirror.pos_receipts.payment,
+                        pos_mirror.pos_receipts.loan_balance,
+                        pos_mirror.pos_receipts.arch,
+                        pos_mirror.pos_receipts.email_date,
+                        pos_mirror.pos_receipts.is_boundary_only
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_date,
+                        EXCLUDED.receipt_day,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.taxi_id,
+                        EXCLUDED.batch,
+                        EXCLUDED.balance,
+                        EXCLUDED.payment,
+                        EXCLUDED.loan_balance,
+                        EXCLUDED.arch,
+                        EXCLUDED.email_date,
+                        (pos_mirror.pos_receipts.is_boundary_only AND EXCLUDED.is_boundary_only)
+                    );
+                    """,
+                    st_receipts,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_details:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_details (
+                        receipt_payment_id, receipt_id, payment_type_id, payment_type_name,
+                        amount, check_num, check_date, dc_batch, ach_batch_date,
+                        ach_status, driver_id, memo, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (receipt_payment_id) DO UPDATE SET
+                        receipt_id = EXCLUDED.receipt_id,
+                        payment_type_id = EXCLUDED.payment_type_id,
+                        payment_type_name = EXCLUDED.payment_type_name,
+                        amount = EXCLUDED.amount,
+                        check_num = EXCLUDED.check_num,
+                        check_date = EXCLUDED.check_date,
+                        dc_batch = EXCLUDED.dc_batch,
+                        ach_batch_date = EXCLUDED.ach_batch_date,
+                        ach_status = EXCLUDED.ach_status,
+                        driver_id = EXCLUDED.driver_id,
+                        memo = EXCLUDED.memo,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_details.receipt_id,
+                        pos_mirror.pos_receipt_details.payment_type_id,
+                        pos_mirror.pos_receipt_details.payment_type_name,
+                        pos_mirror.pos_receipt_details.amount,
+                        pos_mirror.pos_receipt_details.check_num,
+                        pos_mirror.pos_receipt_details.check_date,
+                        pos_mirror.pos_receipt_details.dc_batch,
+                        pos_mirror.pos_receipt_details.ach_batch_date,
+                        pos_mirror.pos_receipt_details.ach_status,
+                        pos_mirror.pos_receipt_details.driver_id,
+                        pos_mirror.pos_receipt_details.memo
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.payment_type_id,
+                        EXCLUDED.payment_type_name,
+                        EXCLUDED.amount,
+                        EXCLUDED.check_num,
+                        EXCLUDED.check_date,
+                        EXCLUDED.dc_batch,
+                        EXCLUDED.ach_batch_date,
+                        EXCLUDED.ach_status,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.memo
+                    );
+                    """,
+                    st_details,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_balances:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_balances (
+                        receipt_bal_id, receipt_id, exp_type_id, balance, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (receipt_bal_id) DO UPDATE SET
+                        receipt_id = EXCLUDED.receipt_id,
+                        exp_type_id = EXCLUDED.exp_type_id,
+                        balance = EXCLUDED.balance,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_balances.receipt_id,
+                        pos_mirror.pos_receipt_balances.exp_type_id,
+                        pos_mirror.pos_receipt_balances.balance
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.exp_type_id,
+                        EXCLUDED.balance
+                    );
+                    """,
+                    st_balances,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_loans:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_loans (
+                        receipt_loan_id, receipt_id, expense_type_id, amount,
+                        date_from, date_to, total_amount, amount_left, note, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (receipt_loan_id) DO UPDATE SET
+                        receipt_id = EXCLUDED.receipt_id,
+                        expense_type_id = EXCLUDED.expense_type_id,
+                        amount = EXCLUDED.amount,
+                        date_from = EXCLUDED.date_from,
+                        date_to = EXCLUDED.date_to,
+                        total_amount = EXCLUDED.total_amount,
+                        amount_left = EXCLUDED.amount_left,
+                        note = EXCLUDED.note,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_loans.receipt_id,
+                        pos_mirror.pos_receipt_loans.expense_type_id,
+                        pos_mirror.pos_receipt_loans.amount,
+                        pos_mirror.pos_receipt_loans.date_from,
+                        pos_mirror.pos_receipt_loans.date_to,
+                        pos_mirror.pos_receipt_loans.total_amount,
+                        pos_mirror.pos_receipt_loans.amount_left,
+                        pos_mirror.pos_receipt_loans.note
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.expense_type_id,
+                        EXCLUDED.amount,
+                        EXCLUDED.date_from,
+                        EXCLUDED.date_to,
+                        EXCLUDED.total_amount,
+                        EXCLUDED.amount_left,
+                        EXCLUDED.note
+                    );
+                    """,
+                    st_loans,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_dps:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                        dr_payment_id, receipt_id, driver_id, dr_payment_date,
+                        exptype, credit, debit, payment, note, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (dr_payment_id) DO UPDATE SET
+                        receipt_id = EXCLUDED.receipt_id,
+                        driver_id = EXCLUDED.driver_id,
+                        dr_payment_date = EXCLUDED.dr_payment_date,
+                        exptype = EXCLUDED.exptype,
+                        credit = EXCLUDED.credit,
+                        debit = EXCLUDED.debit,
+                        payment = EXCLUDED.payment,
+                        note = EXCLUDED.note,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_driver_payments.receipt_id,
+                        pos_mirror.pos_receipt_driver_payments.driver_id,
+                        pos_mirror.pos_receipt_driver_payments.dr_payment_date,
+                        pos_mirror.pos_receipt_driver_payments.exptype,
+                        pos_mirror.pos_receipt_driver_payments.credit,
+                        pos_mirror.pos_receipt_driver_payments.debit,
+                        pos_mirror.pos_receipt_driver_payments.payment,
+                        pos_mirror.pos_receipt_driver_payments.note
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.dr_payment_date,
+                        EXCLUDED.exptype,
+                        EXCLUDED.credit,
+                        EXCLUDED.debit,
+                        EXCLUDED.payment,
+                        EXCLUDED.note
+                    );
+                    """,
+                    st_dps,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_cc:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_cc_trans (
+                        cc_dr_tran_id, dr_payment_id, receipt_id, tr_date, cr_number,
+                        cab_num, note, amount, dr_paid_amount, tolls, driver_id,
+                        taxi_id, cctype_id, dr_prof_lic, trip_num, app_code,
+                        ehail, ehail_name, tax, comm, synced_at
+                    ) VALUES
+                    """,
+                    "(" + ", ".join(["%s"] * 20) + ", NOW())",
+                    """
+                    ON CONFLICT (cc_dr_tran_id) DO UPDATE SET
+                        dr_payment_id = EXCLUDED.dr_payment_id,
+                        receipt_id = EXCLUDED.receipt_id,
+                        tr_date = EXCLUDED.tr_date,
+                        cr_number = EXCLUDED.cr_number,
+                        cab_num = EXCLUDED.cab_num,
+                        note = EXCLUDED.note,
+                        amount = EXCLUDED.amount,
+                        dr_paid_amount = EXCLUDED.dr_paid_amount,
+                        tolls = EXCLUDED.tolls,
+                        driver_id = EXCLUDED.driver_id,
+                        taxi_id = EXCLUDED.taxi_id,
+                        cctype_id = EXCLUDED.cctype_id,
+                        dr_prof_lic = EXCLUDED.dr_prof_lic,
+                        trip_num = EXCLUDED.trip_num,
+                        app_code = EXCLUDED.app_code,
+                        ehail = EXCLUDED.ehail,
+                        ehail_name = EXCLUDED.ehail_name,
+                        tax = EXCLUDED.tax,
+                        comm = EXCLUDED.comm,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_cc_trans.dr_payment_id,
+                        pos_mirror.pos_receipt_cc_trans.receipt_id,
+                        pos_mirror.pos_receipt_cc_trans.tr_date,
+                        pos_mirror.pos_receipt_cc_trans.cr_number,
+                        pos_mirror.pos_receipt_cc_trans.cab_num,
+                        pos_mirror.pos_receipt_cc_trans.note,
+                        pos_mirror.pos_receipt_cc_trans.amount,
+                        pos_mirror.pos_receipt_cc_trans.dr_paid_amount,
+                        pos_mirror.pos_receipt_cc_trans.tolls,
+                        pos_mirror.pos_receipt_cc_trans.driver_id,
+                        pos_mirror.pos_receipt_cc_trans.taxi_id,
+                        pos_mirror.pos_receipt_cc_trans.cctype_id,
+                        pos_mirror.pos_receipt_cc_trans.dr_prof_lic,
+                        pos_mirror.pos_receipt_cc_trans.trip_num,
+                        pos_mirror.pos_receipt_cc_trans.app_code,
+                        pos_mirror.pos_receipt_cc_trans.ehail,
+                        pos_mirror.pos_receipt_cc_trans.ehail_name,
+                        pos_mirror.pos_receipt_cc_trans.tax,
+                        pos_mirror.pos_receipt_cc_trans.comm
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.dr_payment_id,
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.tr_date,
+                        EXCLUDED.cr_number,
+                        EXCLUDED.cab_num,
+                        EXCLUDED.note,
+                        EXCLUDED.amount,
+                        EXCLUDED.dr_paid_amount,
+                        EXCLUDED.tolls,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.taxi_id,
+                        EXCLUDED.cctype_id,
+                        EXCLUDED.dr_prof_lic,
+                        EXCLUDED.trip_num,
+                        EXCLUDED.app_code,
+                        EXCLUDED.ehail,
+                        EXCLUDED.ehail_name,
+                        EXCLUDED.tax,
+                        EXCLUDED.comm
+                    );
+                    """,
+                    st_cc,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_trips:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_trip_summary (
+                        summary_key, receipt_id, dr_payment_id, driver_id, driver_lic,
+                        total_trip_count, cash_trip_count, cash_total, mta_tax,
+                        imp_surcharge, congestion_surcharge, crz_fee, airport_fee,
+                        min_pick_time, max_drop_time, synced_at
+                    ) VALUES
+                    """,
+                    "(" + ", ".join(["%s"] * 15) + ", NOW())",
+                    """
+                    ON CONFLICT (summary_key) DO UPDATE SET
+                        receipt_id = EXCLUDED.receipt_id,
+                        dr_payment_id = EXCLUDED.dr_payment_id,
+                        driver_id = EXCLUDED.driver_id,
+                        driver_lic = EXCLUDED.driver_lic,
+                        total_trip_count = EXCLUDED.total_trip_count,
+                        cash_trip_count = EXCLUDED.cash_trip_count,
+                        cash_total = EXCLUDED.cash_total,
+                        mta_tax = EXCLUDED.mta_tax,
+                        imp_surcharge = EXCLUDED.imp_surcharge,
+                        congestion_surcharge = EXCLUDED.congestion_surcharge,
+                        crz_fee = EXCLUDED.crz_fee,
+                        airport_fee = EXCLUDED.airport_fee,
+                        min_pick_time = EXCLUDED.min_pick_time,
+                        max_drop_time = EXCLUDED.max_drop_time,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_trip_summary.receipt_id,
+                        pos_mirror.pos_receipt_trip_summary.total_trip_count,
+                        pos_mirror.pos_receipt_trip_summary.cash_trip_count,
+                        pos_mirror.pos_receipt_trip_summary.cash_total,
+                        pos_mirror.pos_receipt_trip_summary.mta_tax,
+                        pos_mirror.pos_receipt_trip_summary.imp_surcharge,
+                        pos_mirror.pos_receipt_trip_summary.congestion_surcharge,
+                        pos_mirror.pos_receipt_trip_summary.crz_fee,
+                        pos_mirror.pos_receipt_trip_summary.airport_fee,
+                        pos_mirror.pos_receipt_trip_summary.min_pick_time,
+                        pos_mirror.pos_receipt_trip_summary.max_drop_time
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.total_trip_count,
+                        EXCLUDED.cash_trip_count,
+                        EXCLUDED.cash_total,
+                        EXCLUDED.mta_tax,
+                        EXCLUDED.imp_surcharge,
+                        EXCLUDED.congestion_surcharge,
+                        EXCLUDED.crz_fee,
+                        EXCLUDED.airport_fee,
+                        EXCLUDED.min_pick_time,
+                        EXCLUDED.max_drop_time
+                    );
+                    """,
+                    st_trips,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_ez:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_ezpass (
+                        ezpass_tran_id, dr_payment_id, receipt_id, tran_date,
+                        tag, exit_lane, exit_plaza, toll, driver_id, taxi_id,
+                        driver_lic, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (ezpass_tran_id) DO UPDATE SET
+                        dr_payment_id = EXCLUDED.dr_payment_id,
+                        receipt_id = EXCLUDED.receipt_id,
+                        tran_date = EXCLUDED.tran_date,
+                        tag = EXCLUDED.tag,
+                        exit_lane = EXCLUDED.exit_lane,
+                        exit_plaza = EXCLUDED.exit_plaza,
+                        toll = EXCLUDED.toll,
+                        driver_id = EXCLUDED.driver_id,
+                        taxi_id = EXCLUDED.taxi_id,
+                        driver_lic = EXCLUDED.driver_lic,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_ezpass.dr_payment_id,
+                        pos_mirror.pos_receipt_ezpass.receipt_id,
+                        pos_mirror.pos_receipt_ezpass.tran_date,
+                        pos_mirror.pos_receipt_ezpass.tag,
+                        pos_mirror.pos_receipt_ezpass.exit_lane,
+                        pos_mirror.pos_receipt_ezpass.exit_plaza,
+                        pos_mirror.pos_receipt_ezpass.toll,
+                        pos_mirror.pos_receipt_ezpass.driver_id,
+                        pos_mirror.pos_receipt_ezpass.taxi_id,
+                        pos_mirror.pos_receipt_ezpass.driver_lic
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.dr_payment_id,
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.tran_date,
+                        EXCLUDED.tag,
+                        EXCLUDED.exit_lane,
+                        EXCLUDED.exit_plaza,
+                        EXCLUDED.toll,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.taxi_id,
+                        EXCLUDED.driver_lic
+                    );
+                    """,
+                    st_ez,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            if st_tickets:
+                statement_rows_modified += _execute_values_batched(
+                    cur,
+                    """
+                    INSERT INTO pos_mirror.pos_receipt_tickets (
+                        ticket_id, dr_payment_id, receipt_id, ticket_date,
+                        ticket_num, amount, driver_id, taxi_id, driver_lic,
+                        ticket_reason_id, ticket_reason, note, synced_at
+                    ) VALUES
+                    """,
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                    """
+                    ON CONFLICT (ticket_id) DO UPDATE SET
+                        dr_payment_id = EXCLUDED.dr_payment_id,
+                        receipt_id = EXCLUDED.receipt_id,
+                        ticket_date = EXCLUDED.ticket_date,
+                        ticket_num = EXCLUDED.ticket_num,
+                        amount = EXCLUDED.amount,
+                        driver_id = EXCLUDED.driver_id,
+                        taxi_id = EXCLUDED.taxi_id,
+                        driver_lic = EXCLUDED.driver_lic,
+                        ticket_reason_id = EXCLUDED.ticket_reason_id,
+                        ticket_reason = EXCLUDED.ticket_reason,
+                        note = EXCLUDED.note,
+                        synced_at = NOW()
+                    WHERE (
+                        pos_mirror.pos_receipt_tickets.dr_payment_id,
+                        pos_mirror.pos_receipt_tickets.receipt_id,
+                        pos_mirror.pos_receipt_tickets.ticket_date,
+                        pos_mirror.pos_receipt_tickets.ticket_num,
+                        pos_mirror.pos_receipt_tickets.amount,
+                        pos_mirror.pos_receipt_tickets.driver_id,
+                        pos_mirror.pos_receipt_tickets.taxi_id,
+                        pos_mirror.pos_receipt_tickets.driver_lic,
+                        pos_mirror.pos_receipt_tickets.ticket_reason_id,
+                        pos_mirror.pos_receipt_tickets.ticket_reason,
+                        pos_mirror.pos_receipt_tickets.note
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.dr_payment_id,
+                        EXCLUDED.receipt_id,
+                        EXCLUDED.ticket_date,
+                        EXCLUDED.ticket_num,
+                        EXCLUDED.amount,
+                        EXCLUDED.driver_id,
+                        EXCLUDED.taxi_id,
+                        EXCLUDED.driver_lic,
+                        EXCLUDED.ticket_reason_id,
+                        EXCLUDED.ticket_reason,
+                        EXCLUDED.note
+                    );
+                    """,
+                    st_tickets,
+                    page_size=PG_UPSERT_PAGE_SIZE,
+                )
+
+            # Prune non-boundary statement mirror rows older than `statement_prune_days` (default 90d)
+            if statement_prune_days and int(statement_prune_days) > 0:
+                prune_cutoff = (
+                    datetime.now(dt_timezone.utc).astimezone(EASTERN_TZ).date()
+                    - timedelta(days=int(statement_prune_days))
+                )
+                cur.execute(
+                    """
+                    SELECT receipt_id
+                    FROM pos_mirror.pos_receipts
+                    WHERE is_boundary_only = FALSE
+                      AND receipt_day < %s;
+                    """,
+                    (prune_cutoff,),
+                )
+                stale_rids = [r[0] for r in cur.fetchall()]
+                if stale_rids:
+                    for child_tbl in (
+                        "pos_receipt_details",
+                        "pos_receipt_balances",
+                        "pos_receipt_loans",
+                        "pos_receipt_driver_payments",
+                        "pos_receipt_cc_trans",
+                        "pos_receipt_trip_summary",
+                        "pos_receipt_ezpass",
+                        "pos_receipt_tickets",
+                    ):
+                        cur.execute(
+                            f"DELETE FROM pos_mirror.{child_tbl} WHERE receipt_id = ANY(%s);",
+                            (stale_rids,),
+                        )
+                    cur.execute(
+                        "DELETE FROM pos_mirror.pos_receipts WHERE receipt_id = ANY(%s);",
+                        (stale_rids,),
+                    )
+
         total_rows = (
             len(owners)
             + len(medallions)
@@ -2847,6 +4210,7 @@ def upsert_pos_mirror(
             + accidents_count
             + unassigned_tolls_count
             + parts_order_lines_count
+            + statement_rows_count
         )
         total_modified = (
             owners_modified
@@ -2863,6 +4227,7 @@ def upsert_pos_mirror(
             + accidents_modified
             + unassigned_tolls_modified
             + parts_order_lines_modified
+            + statement_rows_modified
         )
         cur.execute(
             """
@@ -2898,6 +4263,7 @@ def upsert_pos_mirror(
         "accidents": accidents_count,
         "unassigned_tolls": unassigned_tolls_count,
         "parts_order_lines": parts_order_lines_count,
+        "statement_rows": statement_rows_count,
         "owners_modified": owners_modified,
         "medallions_modified": medallions_modified,
         "drivers_modified": drivers_modified,
@@ -2912,6 +4278,7 @@ def upsert_pos_mirror(
         "accidents_modified": accidents_modified,
         "unassigned_tolls_modified": unassigned_tolls_modified,
         "parts_order_lines_modified": parts_order_lines_modified,
+        "statement_rows_modified": statement_rows_modified,
         "total_rows": total_rows,
         "total_modified": total_modified,
     }
@@ -2953,6 +4320,8 @@ def run_sync(
     accident_days: int = DEFAULT_ACCIDENT_DAYS,
     toll_days: int = DEFAULT_TOLL_DAYS,
     parts_days: int = DEFAULT_PARTS_DAYS,
+    statement_days: int = DEFAULT_STATEMENT_DAYS,
+    statement_prune_days: int = DEFAULT_STATEMENT_PRUNE_DAYS,
     full_parts: bool = False,
     force_weekly_fares: bool = True,
 ) -> int:
@@ -2977,6 +4346,7 @@ def run_sync(
             accident_days=accident_days,
             toll_days=toll_days,
             parts_days=parts_days,
+            statement_days=statement_days,
             full_parts=do_full_parts,
             include_weekly_fares=include_weekly_fares,
         )
@@ -3039,6 +4409,8 @@ def run_sync(
             accidents=data["accidents"],
             unassigned_tolls=data["unassigned_tolls"],
             parts_order_lines=data["parts_order_lines"],
+            statement_data=data.get("statement_data"),
+            statement_prune_days=statement_prune_days,
         )
         upsert_elapsed = time.monotonic() - upsert_started_at
         total_elapsed = time.monotonic() - started_at
@@ -3152,6 +4524,18 @@ def main() -> None:
         help=f"Rolling day window for pos_parts_order_lines incremental sync (default: {DEFAULT_PARTS_DAYS}).",
     )
     parser.add_argument(
+        "--statement-days",
+        type=int,
+        default=DEFAULT_STATEMENT_DAYS,
+        help=f"Rolling day window for Weekly Statement mirror tables (default: {DEFAULT_STATEMENT_DAYS}).",
+    )
+    parser.add_argument(
+        "--statement-prune-days",
+        type=int,
+        default=DEFAULT_STATEMENT_PRUNE_DAYS,
+        help=f"Retain non-boundary statement mirror rows in Postgres for N days (default: {DEFAULT_STATEMENT_PRUNE_DAYS}).",
+    )
+    parser.add_argument(
         "--full-parts",
         action="store_true",
         help="Force full chunked backfill of pos_parts_order_lines (~29k rows).",
@@ -3171,6 +4555,8 @@ def main() -> None:
             accident_days=args.accident_days,
             toll_days=args.toll_days,
             parts_days=args.parts_days,
+            statement_days=args.statement_days,
+            statement_prune_days=args.statement_prune_days,
             full_parts=args.full_parts,
             force_weekly_fares=not args.throttle_weekly_fares,
         )

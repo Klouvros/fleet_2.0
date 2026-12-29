@@ -1662,6 +1662,7 @@ def settings_hub(request):
     from apps.notifications.models import SmtpSettings
     from apps.parts_audit.models import PartsAuditSettings
     from apps.sms.models import DriverEmailSettings, JustCallSettings
+    from apps.statements.models import StatementSettings
     from apps.tif.models import TifSettings
     from apps.tolls.models import TollSettings
 
@@ -1670,6 +1671,7 @@ def settings_hub(request):
     hu_cfg = HackUpSettings.get_solo()
     garage_cfg = GarageCheckInSettings.get_solo()
     parts_cfg = PartsAuditSettings.get_solo()
+    stmt_cfg = StatementSettings.get_solo()
     ins_cfg = InsuranceSettings.get_solo()
     curb_cfg = CurbApiSettings.get_solo()
     ah_cfg = AfterHoursSettings.get_solo()
@@ -1768,6 +1770,17 @@ def settings_hub(request):
             "url": reverse("parts_audit_settings:settings"),
             "badge": f"+{parts_cfg.price_breach_pct}% breach / {parts_cfg.wrong_vendor_pct}% vendor",
             "badge_tone": "emerald",
+        },
+        {
+            "title": "Weekly Statements",
+            "description": "Configure Shadow Mode, 3:00 PM ET automated Gmail delivery (drive@qmltaxi.com), historical cutoff guard, and mismatch alerts.",
+            "url": reverse("statements_settings:settings"),
+            "badge": (
+                "Shadow Mode"
+                if stmt_cfg.shadow_mode_enabled
+                else ("Auto-Send ON" if stmt_cfg.auto_send_enabled else "Live · Manual")
+            ),
+            "badge_tone": "amber" if stmt_cfg.shadow_mode_enabled else "emerald",
         },
     ]
     if can_tif and tif_cfg is not None:

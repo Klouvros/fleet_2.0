@@ -36,3 +36,17 @@ class Command(BaseCommand):
                 self.stdout.write(f"[notifications:parts_audit_digest] {pa_status}: {pa_msg}")
         except Exception as exc:  # noqa: BLE001
             self.stderr.write(f"[notifications:parts_audit_digest] ERROR: {exc}")
+
+        # Daily 3:00 PM ET Weekly Driver & Medallion Statements Auto-Dispatch (5-min fleet2-notifications.timer)
+        try:
+            from apps.statements.email_services import run_scheduled_statement_dispatch
+
+            st_res = run_scheduled_statement_dispatch(dry_run=dry_run)
+            st_status = st_res.get("status", "UNKNOWN")
+            st_msg = st_res.get("message", "")
+            if st_status == "FAILED":
+                self.stderr.write(f"[notifications:statements_dispatch] {st_status}: {st_msg}")
+            else:
+                self.stdout.write(f"[notifications:statements_dispatch] {st_status}: {st_msg}")
+        except Exception as exc:  # noqa: BLE001
+            self.stderr.write(f"[notifications:statements_dispatch] ERROR: {exc}")

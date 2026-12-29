@@ -69,6 +69,17 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_parts_order_lines_bounds",
         "pos_parts_order_lines_chunk",
         "pos_parts_order_lines_incremental",
+        "pos_exptypes",
+        "pos_receipts",
+        "pos_receipts_prior_boundary",
+        "pos_receipt_details",
+        "pos_receipt_balances",
+        "pos_receipt_loans",
+        "pos_receipt_driver_payments",
+        "pos_receipt_cc_trans",
+        "pos_receipt_trip_summary",
+        "pos_receipt_ezpass",
+        "pos_receipt_tickets",
     }
 
     for table_name, query in ALL_SYNC_QUERIES.items():
@@ -83,9 +94,12 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
                 f"Forbidden column '{forbidden}' found in {table_name} query"
             )
 
-        # Ensure no CUR_* GPS columns appear in any query
+        # Ensure no CUR_* GPS columns or CC_PROVIDER credentials table appear in any query
         assert not re.search(r"\bCUR_[A-Z0-9_]+\b", query, re.IGNORECASE), (
             f"Forbidden CUR_* GPS column found in {table_name} query"
+        )
+        assert not re.search(r"\bCC_PROVIDER\b", query, re.IGNORECASE), (
+            f"Forbidden CC_PROVIDER table found in {table_name} query"
         )
 
     assert "WHERE DEL = 0" in ALL_SYNC_QUERIES["pos_driver_presets"]
