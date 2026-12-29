@@ -798,3 +798,342 @@ def test_rbac_sandbox_query_budget_and_360_drawers(client, sync_writer_conn):
     assert med_drawer_no["statements_card"] is None
     drv_drawer_no = build_driver_drawer_data(no_stmt_user, 9001)
     assert drv_drawer_no["statements_card"] is None
+
+
+def test_sync_statement_ach_columns_and_strict_exptype_child_filtering():
+    """Verify ACH_DBATCH DATED/STATUS columns and strict activity-row EXPTYPE child filtering with zero fallback."""
+    from sync_worker.sync_pos import (
+        SQL_STATEMENTS_RECEIPT_DETAILS_BASE,
+        fetch_statement_data_chunked,
+    )
+
+    # 1. ACH_DBATCH column names fixed
+    assert "ab.DATED AS ach_batch_date" in SQL_STATEMENTS_RECEIPT_DETAILS_BASE
+    assert "ab.STATUS" in SQL_STATEMENTS_RECEIPT_DETAILS_BASE
+    assert "AS ach_status" in SQL_STATEMENTS_RECEIPT_DETAILS_BASE
+    assert "ab.ACH_DATE" not in SQL_STATEMENTS_RECEIPT_DETAILS_BASE
+    assert "ab.ACH_STATUS" not in SQL_STATEMENTS_RECEIPT_DETAILS_BASE
+
+    # 2. Strict EXPTYPE filtering + activity-row-only check (no clearing rows, no all_drp_ids fallback)
+    executed_queries: list[tuple[str, list]] = []
+
+    class FakeSqlCursor:
+        def __init__(self, dp_rows):
+            self._dp_rows = dp_rows
+            self._last_results = []
+
+        def execute(self, sql, params=None):
+            executed_queries.append((sql, list(params) if params is not None else []))
+            if "FROM dbo.EXPTYPE" in sql:
+                self._last_results = [(1093, "CC", 1, 1, 0, 1, None)]
+            elif "WITH window_pairs AS" in sql:
+                self._last_results = []
+            elif "FROM dbo.RECEIPT WITH (NOLOCK)" in sql:
+                self._last_results = [
+                    (404368, datetime(2026, 12, 22, 10, 0), 9001, 7701, "B1", Decimal("0.00"), Decimal("-500.00"), Decimal("0.00"), 0, None)
+                ]
+            elif "FROM dbo.DRIVERPAYMENT WITH (NOLOCK)" in sql:
+                self._last_results = list(self._dp_rows)
+            else:
+                self._last_results = []
+
+        def fetchall(self):
+            return list(self._last_results)
+
+    dp_fixture = [
+        # (DRPAYMENTID, RECEIPTID, DRIVERID, DRPAYMENTDATE, EXPTYPE, CREDIT, DEBIT, PAYMENT, NOTE)
+        (101, 404368, 9001, datetime(2026, 12, 22, 10, 0), 1093, Decimal("1000.00"), Decimal("0.00"), Decimal("0.00"), "CC"),
+        (102, 404368, 9001, datetime(2026, 12, 22, 10, 0), 69, Decimal("25.00"), Decimal("0.00"), Decimal("0.00"), "CC Adj"),
+        # Clearing-only row for 1093 (credit=0, debit=0, payment!=0) -> MUST be excluded!
+        (103, 404368, 9001, datetime(2026, 12, 22, 10, 0), 1093, Decimal("0.00"), Decimal("0.00"), Decimal("-500.00"), ""),
+        # MTA TAX activity row (EXPTYPE=9) -> ONLY this goes to TRIPDATA
+        (104, 404368, 9001, datetime(2026, 12, 22, 10, 0), 9, Decimal("0.00"), Decimal("37.50"), Decimal("0.00"), "MTA"),
+        # Clearing-only row for EXPTYPE=9 -> MUST be excluded!
+        (105, 404368, 9001, datetime(2026, 12, 22, 10, 0), 9, Decimal("0.00"), Decimal("0.00"), Decimal("37.50"), ""),
+        # EZPASS activity row (EXPTYPE=5)
+        (106, 404368, 9001, datetime(2026, 12, 22, 10, 0), 5, Decimal("0.00"), Decimal("24.25"), Decimal("0.00"), "EZ"),
+        # TICKET activity row (EXPTYPE=67)
+        (107, 404368, 9001, datetime(2026, 12, 22, 10, 0), 67, Decimal("0.00"), Decimal("65.00"), Decimal("0.00"), "TKT"),
+        # LEASE activity row (EXPTYPE=1) -> MUST NOT be sent to any child table!
+        (108, 404368, 9001, datetime(2026, 12, 22, 10, 0), 1, Decimal("0.00"), Decimal("850.00"), Decimal("0.00"), "Lease"),
+    ]
+    fetch_statement_data_chunked(
+        FakeSqlCursor(dp_fixture),
+        statement_days=45,
+        full_backfill=True,
+        today_et=date(2026, 12, 29),
+    )
+
+    by_table = {}
+    for sql, params in executed_queries:
+        for tbl in ("dbo.CC_DR_TRAN", "dbo.TRIPDATA", "dbo.EZPASS_TRAN", "dbo.TICKETS"):
+            if f"FROM {tbl}" in sql:
+                by_table.setdefault(tbl, []).extend(params)
+
+    assert by_table["dbo.CC_DR_TRAN"] == [101, 102]
+    assert by_table["dbo.TRIPDATA"] == [104]
+    assert by_table["dbo.EZPASS_TRAN"] == [106]
+    assert by_table["dbo.TICKETS"] == [107]
+
+    # 3. Zero fallback when EXPTYPEs are absent (only EXPTYPE=1 lease row present -> skip all 4 heavy child tables)
+    executed_queries.clear()
+    lease_only = [
+        (201, 404368, 9001, datetime(2026, 12, 22, 10, 0), 1, Decimal("0.00"), Decimal("850.00"), Decimal("0.00"), "Lease"),
+    ]
+    fetch_statement_data_chunked(
+        FakeSqlCursor(lease_only),
+        statement_days=45,
+        full_backfill=True,
+        today_et=date(2026, 12, 29),
+    )
+    for sql, _params in executed_queries:
+        assert "FROM dbo.CC_DR_TRAN" not in sql
+        assert "FROM dbo.TRIPDATA" not in sql
+        assert "FROM dbo.EZPASS_TRAN" not in sql
+        assert "FROM dbo.TICKETS" not in sql
+
+
+@pytest.mark.django_db
+def test_sync_statement_incremental_skip_and_self_heal(sync_writer_conn):
+    """Incremental mode skips complete receipts >2d old, self-heals partial receipts, keeps <=2d & new, and always refreshes details."""
+    from sync_worker.sync_pos import (
+        fetch_statement_data_chunked,
+        get_completed_statement_receipt_ids,
+    )
+
+    _clear_statement_mirror_tables(sync_writer_conn)
+    today_et = date(2026, 12, 29)
+    old_day = date(2026, 12, 19)    # 10 days old (> 2d)
+    recent_day = date(2026, 12, 28) # 1 day old (<= 2d)
+
+    old_dt = datetime(2026, 12, 19, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    recent_dt = datetime(2026, 12, 28, 10, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+
+    # Seed pos_mirror:
+    # 7001 = old + complete (in pos_receipts AND pos_receipt_driver_payments) -> SKIP heavy children
+    # 7002 = old + partial (in pos_receipts ONLY, missing driver_payments) -> SELF-HEAL (fetch!)
+    # 7003 = recent (<=2d) + complete -> ALWAYS fetch heavy children
+    # 7004 = brand new (not in Postgres) -> ALWAYS fetch heavy children
+    with sync_writer_conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (%s, %s, %s, 9001, 7701, 0, 0, 0, FALSE, FALSE, NOW());
+            """,
+            [
+                (7001, old_dt, old_day),
+                (7002, old_dt, old_day),
+                (7003, recent_dt, recent_day),
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype,
+                credit, debit, payment, note, synced_at
+            ) VALUES (%s, %s, 9001, %s, 1, 0, 850, 0, 'Lease', NOW());
+            """,
+            [
+                (87001, 7001, old_dt),
+                (87003, 7003, recent_dt),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    completed = get_completed_statement_receipt_ids(
+        sync_writer_conn, statement_days=45, today_et=today_et
+    )
+    assert completed == {7001, 7003}
+    assert 7002 not in completed  # partial receipt NOT marked complete
+
+    executed: list[tuple[str, list]] = []
+
+    class FakeIncCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            executed.append((sql, list(params) if params is not None else []))
+            if "FROM dbo.EXPTYPE" in sql:
+                self._rows = []
+            elif "WITH window_pairs AS" in sql:
+                self._rows = []
+            elif "FROM dbo.RECEIPT WITH (NOLOCK)" in sql:
+                self._rows = [
+                    (7001, datetime(2026, 12, 19, 10, 0), 9001, 7701, "", 0, 0, 0, 0, None),
+                    (7002, datetime(2026, 12, 19, 10, 0), 9001, 7701, "", 0, 0, 0, 0, None),
+                    (7003, datetime(2026, 12, 28, 10, 0), 9001, 7701, "", 0, 0, 0, 0, None),
+                    (7004, datetime(2026, 12, 24, 10, 0), 9001, 7701, "", 0, 0, 0, 0, None),
+                ]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    fetch_statement_data_chunked(
+        FakeIncCursor(),
+        statement_days=45,
+        existing_complete_receipt_ids=completed,
+        full_backfill=False,
+        today_et=today_et,
+    )
+
+    detail_rids = []
+    dp_rids = []
+    bal_rids = []
+    for sql, params in executed:
+        if "FROM dbo.RECEIPT_DETAIL" in sql:
+            detail_rids.extend(params)
+        elif "FROM dbo.DRIVERPAYMENT" in sql:
+            dp_rids.extend(params)
+        elif "FROM dbo.RECEIPT_BALANCE" in sql:
+            bal_rids.extend(params)
+
+    # Lightweight RECEIPT_DETAIL always refreshes ALL 4 rolling-window receipts
+    assert detail_rids == [7001, 7002, 7003, 7004]
+    # Heavy child tables skip 7001 (complete & >2d), while keeping 7002 (partial), 7003 (<=2d), and 7004 (new)
+    assert dp_rids == [7002, 7003, 7004]
+    assert bal_rids == [7002, 7003, 7004]
+
+    # With full_backfill=True, all 4 receipts are fetched for heavy child tables
+    executed.clear()
+    fetch_statement_data_chunked(
+        FakeIncCursor(),
+        statement_days=45,
+        existing_complete_receipt_ids=completed,
+        full_backfill=True,
+        today_et=today_et,
+    )
+    dp_rids_full = [p for sql, params in executed if "FROM dbo.DRIVERPAYMENT" in sql for p in params]
+    assert dp_rids_full == [7001, 7002, 7003, 7004]
+
+
+@pytest.mark.django_db
+def test_copy_upsert_via_temp_table_dedup_and_idempotent_merge(sync_writer_conn):
+    """_copy_upsert_via_temp_table deduplicates PKs before COPY and skips unchanged rows via IS DISTINCT FROM."""
+    from sync_worker.sync_pos import (
+        _copy_upsert_via_temp_table,
+        normalize_pos_receipt_trip_summary_row,
+    )
+
+    _clear_statement_mirror_tables(sync_writer_conn)
+    ts_utc = datetime(2026, 12, 22, 15, 0, tzinfo=dt_timezone.utc)
+
+    dp_cols = (
+        "dr_payment_id",
+        "receipt_id",
+        "driver_id",
+        "dr_payment_date",
+        "exptype",
+        "credit",
+        "debit",
+        "payment",
+        "note",
+    )
+    dp_upd = dp_cols[1:]
+
+    # Pass 1: includes duplicate dr_payment_id=910001 -> must NOT raise CardinalityViolation; last row wins!
+    rows_pass1 = [
+        (910001, 404368, 9001, ts_utc, 1093, Decimal("100.00"), Decimal("0.00"), Decimal("0.00"), "Old"),
+        (910001, 404368, 9001, ts_utc, 1093, Decimal("125.50"), Decimal("0.00"), Decimal("0.00"), "Final"),
+        (910002, 404368, 9001, ts_utc, 9, Decimal("0.00"), Decimal("37.50"), Decimal("0.00"), "MTA"),
+    ]
+    with sync_writer_conn.cursor() as cur:
+        mod1 = _copy_upsert_via_temp_table(
+            cur,
+            "pos_mirror.pos_receipt_driver_payments",
+            columns=dp_cols,
+            pk_columns=("dr_payment_id",),
+            update_columns=dp_upd,
+            rows=rows_pass1,
+        )
+    sync_writer_conn.commit()
+    assert mod1 == 2
+
+    # Pass 2: identical rows -> 0 rows modified (IS DISTINCT FROM prevents WAL bloat)
+    with sync_writer_conn.cursor() as cur:
+        mod2 = _copy_upsert_via_temp_table(
+            cur,
+            "pos_mirror.pos_receipt_driver_payments",
+            columns=dp_cols,
+            pk_columns=("dr_payment_id",),
+            update_columns=dp_upd,
+            rows=rows_pass1[1:],
+        )
+    sync_writer_conn.commit()
+    assert mod2 == 0
+
+    # Pass 3: mutate 1 row -> exactly 1 row modified
+    rows_pass3 = [
+        (910001, 404368, 9001, ts_utc, 1093, Decimal("130.00"), Decimal("0.00"), Decimal("0.00"), "Final"),
+        (910002, 404368, 9001, ts_utc, 9, Decimal("0.00"), Decimal("37.50"), Decimal("0.00"), "MTA"),
+    ]
+    with sync_writer_conn.cursor() as cur:
+        mod3 = _copy_upsert_via_temp_table(
+            cur,
+            "pos_mirror.pos_receipt_driver_payments",
+            columns=dp_cols,
+            pk_columns=("dr_payment_id",),
+            update_columns=dp_upd,
+            rows=rows_pass3,
+        )
+        cur.execute(
+            "SELECT credit, note FROM pos_mirror.pos_receipt_driver_payments WHERE dr_payment_id = 910001;"
+        )
+        val_credit, val_note = cur.fetchone()
+    sync_writer_conn.commit()
+    assert mod3 == 1
+    assert val_credit == Decimal("130.00")
+    assert val_note == "Final"
+
+    # Also test pos_receipt_trip_summary deduplication + idempotent merge
+    trip_cols = (
+        "summary_key",
+        "receipt_id",
+        "dr_payment_id",
+        "driver_id",
+        "driver_lic",
+        "total_trip_count",
+        "cash_trip_count",
+        "cash_total",
+        "mta_tax",
+        "imp_surcharge",
+        "congestion_surcharge",
+        "crz_fee",
+        "airport_fee",
+        "min_pick_time",
+        "max_drop_time",
+    )
+    t_row_a = normalize_pos_receipt_trip_summary_row(
+        (910002, 9001, "5511001", 75, 14, Decimal("210.00"), Decimal("37.50"), Decimal("75.00"), Decimal("180.00"), Decimal("41.00"), Decimal("15.00"), datetime(2026, 12, 15, 6, 0), datetime(2026, 12, 21, 23, 30)),
+        receipt_id=404368,
+    )
+    t_row_dup = normalize_pos_receipt_trip_summary_row(
+        (910002, 9001, "5511001", 75, 14, Decimal("215.00"), Decimal("37.50"), Decimal("75.00"), Decimal("180.00"), Decimal("41.00"), Decimal("15.00"), datetime(2026, 12, 15, 6, 0), datetime(2026, 12, 21, 23, 30)),
+        receipt_id=404368,
+    )
+    assert t_row_a[0] == t_row_dup[0]  # Same deterministic composite summary_key
+    with sync_writer_conn.cursor() as cur:
+        tmod1 = _copy_upsert_via_temp_table(
+            cur,
+            "pos_mirror.pos_receipt_trip_summary",
+            columns=trip_cols,
+            pk_columns=("summary_key",),
+            update_columns=trip_cols[1:],
+            rows=[t_row_a, t_row_dup],
+        )
+        tmod2 = _copy_upsert_via_temp_table(
+            cur,
+            "pos_mirror.pos_receipt_trip_summary",
+            columns=trip_cols,
+            pk_columns=("summary_key",),
+            update_columns=trip_cols[1:],
+            rows=[t_row_dup],
+        )
+    sync_writer_conn.commit()
+    assert tmod1 == 1
+    assert tmod2 == 0
+
