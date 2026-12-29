@@ -534,18 +534,17 @@ FROM dbo.RECEIPT WITH (NOLOCK)
 WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
 """.strip()
 
-# Fetch 1 immediately preceding receipt prior to the window per (TAXIID, DRIVERID)
-# so the oldest statement in the rolling window reconciles its Previous Balance cleanly.
+# Fetch 1 immediately preceding receipt prior to the window per DRIVERID ONLY across all history
+# so cab swaps (different TAXIID) still carry forward the driver's true prior statement balance.
 SQL_STATEMENTS_PRIOR_BOUNDARY = """
-WITH window_pairs AS (
+WITH window_drivers AS (
     SELECT
-        ISNULL(TAXIID, 0) AS taxi_id,
         ISNULL(DRIVERID, 0) AS driver_id,
-        MIN(RECEIPTID) AS first_receipt_id,
-        MIN(RECEIPTDATE) AS first_receipt_date
+        MIN(RECEIPTID) AS first_receipt_id
     FROM dbo.RECEIPT WITH (NOLOCK)
     WHERE RECEIPTDATE >= DATEADD(day, -?, CAST(GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS date))
-    GROUP BY ISNULL(TAXIID, 0), ISNULL(DRIVERID, 0)
+      AND ISNULL(DRIVERID, 0) > 0
+    GROUP BY ISNULL(DRIVERID, 0)
 ),
 prior_ranked AS (
     SELECT
@@ -560,15 +559,13 @@ prior_ranked AS (
         ISNULL(r.ARCH, 0) AS arch,
         r.EMAIL_DATE,
         ROW_NUMBER() OVER (
-            PARTITION BY ISNULL(r.TAXIID, 0), ISNULL(r.DRIVERID, 0)
-            ORDER BY r.RECEIPTDATE DESC, r.RECEIPTID DESC
+            PARTITION BY ISNULL(r.DRIVERID, 0)
+            ORDER BY r.RECEIPTID DESC
         ) AS rn
     FROM dbo.RECEIPT r WITH (NOLOCK)
-    JOIN window_pairs wp
-      ON ISNULL(r.TAXIID, 0) = wp.taxi_id
-     AND ISNULL(r.DRIVERID, 0) = wp.driver_id
-    WHERE r.RECEIPTID < wp.first_receipt_id
-      AND r.RECEIPTDATE <= wp.first_receipt_date
+    JOIN window_drivers wd
+      ON ISNULL(r.DRIVERID, 0) = wd.driver_id
+    WHERE r.RECEIPTID < wd.first_receipt_id
 )
 SELECT
     RECEIPTID,
@@ -693,6 +690,29 @@ GROUP BY
     UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVERLIC AS NVARCHAR(40)), ''))))
 """.strip()
 
+SQL_STATEMENTS_TRIPS_BASE = """
+SELECT
+    TRIPLOGID,
+    DRPAYMENTID,
+    ISNULL(DRIVERID, 0) AS driver_id,
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVERLIC AS NVARCHAR(40)), '')))) AS driver_lic,
+    TRIPNUM,
+    ISNULL(TYPE, 0) AS trip_type,
+    PICKTIME,
+    DROPTIME,
+    ISNULL(FARE, 0) AS fare,
+    ISNULL(TIPS, 0) AS tips,
+    ISNULL(TOLLS, 0) AS tolls,
+    ISNULL(TAX, 0) AS mta_tax,
+    ISNULL(IM_SUR, 0) AS imp_surcharge,
+    ISNULL(HEALTH, 0) AS congestion_surcharge,
+    ISNULL(CongRelief, 0) AS crz_fee,
+    ISNULL(airportFee, 0) AS airport_fee,
+    ISNULL(AMOUNT, 0) AS amount
+FROM dbo.TRIPDATA WITH (NOLOCK)
+WHERE DRPAYMENTID IN ({placeholders})
+""".strip()
+
 SQL_STATEMENTS_EZPASS_BASE = """
 SELECT
     EZPASSTRANID,
@@ -704,7 +724,8 @@ SELECT
     ISNULL(TOLL, 0) AS toll,
     ISNULL(DriverID, 0) AS driver_id,
     ISNULL(TaxiID, 0) AS taxi_id,
-    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVER_LIC AS NVARCHAR(40)), '')))) AS driver_lic
+    UPPER(LTRIM(RTRIM(ISNULL(CAST(DRIVER_LIC AS NVARCHAR(40)), '')))) AS driver_lic,
+    ISNULL(EZPASS_COM, 0) AS ezpass_com
 FROM dbo.EZPASS_TRAN WITH (NOLOCK)
 WHERE DRPAYMENTID IN ({placeholders})
 """.strip()
@@ -721,7 +742,8 @@ SELECT
     UPPER(LTRIM(RTRIM(ISNULL(CAST(t.DRIVER_LIC AS NVARCHAR(40)), '')))) AS driver_lic,
     t.TICKETREASONID,
     LTRIM(RTRIM(ISNULL(CAST(tr.TICKETREASON AS NVARCHAR(150)), ''))) AS ticket_reason,
-    LTRIM(RTRIM(ISNULL(CAST(t.NOTE AS NVARCHAR(500)), ''))) AS note
+    LTRIM(RTRIM(ISNULL(CAST(t.NOTE AS NVARCHAR(500)), ''))) AS note,
+    ISNULL(t.TICKET_COM, 0) AS ticket_com
 FROM dbo.TICKETS t WITH (NOLOCK)
 LEFT JOIN dbo.TICKET_REASON tr WITH (NOLOCK) ON tr.TICKETREASONID = t.TICKETREASONID
 WHERE t.DRPAYMENTID IN ({placeholders})
@@ -754,6 +776,7 @@ ALL_SYNC_QUERIES = {
     "pos_receipt_driver_payments": SQL_STATEMENTS_DRIVER_PAYMENTS_BASE,
     "pos_receipt_cc_trans": SQL_STATEMENTS_CC_TRANS_BASE,
     "pos_receipt_trip_summary": SQL_STATEMENTS_TRIP_SUMMARY_BASE,
+    "pos_receipt_trips": SQL_STATEMENTS_TRIPS_BASE,
     "pos_receipt_ezpass": SQL_STATEMENTS_EZPASS_BASE,
     "pos_receipt_tickets": SQL_STATEMENTS_TICKETS_BASE,
 }
@@ -1102,6 +1125,32 @@ CREATE INDEX IF NOT EXISTS idx_pos_receipt_trip_summary_receipt_id
 CREATE INDEX IF NOT EXISTS idx_pos_receipt_trip_summary_dr_payment_id
     ON pos_mirror.pos_receipt_trip_summary (dr_payment_id);
 
+CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_trips (
+    triplog_id BIGINT PRIMARY KEY,
+    receipt_id BIGINT NOT NULL DEFAULT 0,
+    dr_payment_id BIGINT NOT NULL,
+    driver_id INTEGER NOT NULL DEFAULT 0,
+    driver_lic VARCHAR(40) NOT NULL DEFAULT '',
+    trip_num BIGINT,
+    trip_type SMALLINT NOT NULL DEFAULT 0,
+    drop_time TIMESTAMPTZ,
+    fare NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    tips NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    tolls NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    mta_tax NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    imp_surcharge NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    congestion_surcharge NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    crz_fee NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    airport_fee NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_trips_receipt_drop
+    ON pos_mirror.pos_receipt_trips (receipt_id, drop_time);
+CREATE INDEX IF NOT EXISTS idx_pos_receipt_trips_dr_payment_id
+    ON pos_mirror.pos_receipt_trips (dr_payment_id);
+GRANT SELECT ON pos_mirror.pos_receipt_trips TO web_app;
+
 CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_ezpass (
     ezpass_tran_id BIGINT PRIMARY KEY,
     dr_payment_id BIGINT NOT NULL,
@@ -1111,11 +1160,14 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_ezpass (
     exit_lane VARCHAR(60) NOT NULL DEFAULT '',
     exit_plaza VARCHAR(120) NOT NULL DEFAULT '',
     toll NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    ezpass_com NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     driver_id INTEGER NOT NULL DEFAULT 0,
     taxi_id INTEGER NOT NULL DEFAULT 0,
     driver_lic VARCHAR(40) NOT NULL DEFAULT '',
     synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE pos_mirror.pos_receipt_ezpass
+    ADD COLUMN IF NOT EXISTS ezpass_com NUMERIC(12, 2) NOT NULL DEFAULT 0.00;
 CREATE INDEX IF NOT EXISTS idx_pos_receipt_ezpass_receipt_id
     ON pos_mirror.pos_receipt_ezpass (receipt_id);
 CREATE INDEX IF NOT EXISTS idx_pos_receipt_ezpass_dr_payment_id
@@ -1128,6 +1180,7 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_tickets (
     ticket_date TIMESTAMPTZ,
     ticket_num VARCHAR(60) NOT NULL DEFAULT '',
     amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    ticket_com NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     driver_id INTEGER NOT NULL DEFAULT 0,
     taxi_id INTEGER NOT NULL DEFAULT 0,
     driver_lic VARCHAR(40) NOT NULL DEFAULT '',
@@ -1136,6 +1189,8 @@ CREATE TABLE IF NOT EXISTS pos_mirror.pos_receipt_tickets (
     note VARCHAR(500) NOT NULL DEFAULT '',
     synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE pos_mirror.pos_receipt_tickets
+    ADD COLUMN IF NOT EXISTS ticket_com NUMERIC(12, 2) NOT NULL DEFAULT 0.00;
 CREATE INDEX IF NOT EXISTS idx_pos_receipt_tickets_receipt_id
     ON pos_mirror.pos_receipt_tickets (receipt_id);
 CREATE INDEX IF NOT EXISTS idx_pos_receipt_tickets_dr_payment_id
@@ -2046,6 +2101,125 @@ def normalize_pos_receipt_trip_summary_row(row: Iterable[Any], *, receipt_id: in
     )
 
 
+def normalize_pos_receipt_trip_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple[tuple, datetime | None]:
+    """
+    Normalize a single dbo.TRIPDATA row for pos_mirror.pos_receipt_trips and return
+    (pg_tuple, pick_time_utc) so a single SQL Server fetch populates both
+    pos_receipt_trips and pos_receipt_trip_summary with penny-exact parity.
+    """
+    vals = list(row)
+    triplog_id = _clean_int(vals[0])
+    dr_payment_id = _clean_int(vals[1], default=0) or 0
+    driver_id = _clean_int(vals[2], default=0) or 0
+    driver_lic = (_clean_str(vals[3], 40, default="") or "").strip().upper()
+    trip_num = _clean_int(vals[4])
+    trip_type = _clean_int(vals[5], default=0) or 0
+    pick_time_utc = _to_utc_from_eastern(vals[6])
+    drop_time_utc = _to_utc_from_eastern(vals[7])
+    pg_row = (
+        triplog_id,
+        int(receipt_id or 0),
+        dr_payment_id,
+        driver_id,
+        driver_lic,
+        trip_num,
+        trip_type,
+        drop_time_utc,
+        _money_q2(vals[8]),
+        _money_q2(vals[9]),
+        _money_q2(vals[10]),
+        _money_q2(vals[11]),
+        _money_q2(vals[12]),
+        _money_q2(vals[13]),
+        _money_q2(vals[14]),
+        _money_q2(vals[15]),
+        _money_q2(vals[16]),
+    )
+    return pg_row, pick_time_utc
+
+
+def build_trip_summaries_from_trips(
+    deduped_trip_entries: list[tuple[tuple, datetime | None]],
+) -> list[tuple]:
+    """
+    Aggregate deduplicated pos_receipt_trips rows strictly by the existing
+    (dr_payment_id, driver_id, driver_lic) conflict key into pos_receipt_trip_summary tuples.
+    """
+    zero = Decimal("0.00")
+    buckets: dict[tuple[int, int, str], dict[str, Any]] = {}
+    for pg_row, pick_time_utc in deduped_trip_entries:
+        receipt_id = int(pg_row[1] or 0)
+        dr_payment_id = int(pg_row[2] or 0)
+        driver_id = int(pg_row[3] or 0)
+        driver_lic = pg_row[4]
+        trip_type = int(pg_row[6] or 0)
+        drop_time_utc = pg_row[7]
+        mta_tax = pg_row[11]
+        imp_surcharge = pg_row[12]
+        cong_surcharge = pg_row[13]
+        crz_fee = pg_row[14]
+        airport_fee = pg_row[15]
+        amount = pg_row[16]
+
+        key = (dr_payment_id, driver_id, driver_lic)
+        agg = buckets.get(key)
+        if agg is None:
+            agg = {
+                "receipt_id": receipt_id,
+                "total_trip_count": 0,
+                "cash_trip_count": 0,
+                "cash_total": zero,
+                "mta_tax": zero,
+                "imp_surcharge": zero,
+                "congestion_surcharge": zero,
+                "crz_fee": zero,
+                "airport_fee": zero,
+                "min_pick_time": None,
+                "max_drop_time": None,
+            }
+            buckets[key] = agg
+
+        agg["total_trip_count"] += 1
+        if trip_type == 0:
+            agg["cash_trip_count"] += 1
+            agg["cash_total"] = (agg["cash_total"] + amount).quantize(Decimal("0.01"))
+        agg["mta_tax"] = (agg["mta_tax"] + mta_tax).quantize(Decimal("0.01"))
+        agg["imp_surcharge"] = (agg["imp_surcharge"] + imp_surcharge).quantize(Decimal("0.01"))
+        agg["congestion_surcharge"] = (agg["congestion_surcharge"] + cong_surcharge).quantize(Decimal("0.01"))
+        agg["crz_fee"] = (agg["crz_fee"] + crz_fee).quantize(Decimal("0.01"))
+        agg["airport_fee"] = (agg["airport_fee"] + airport_fee).quantize(Decimal("0.01"))
+        if pick_time_utc is not None and (agg["min_pick_time"] is None or pick_time_utc < agg["min_pick_time"]):
+            agg["min_pick_time"] = pick_time_utc
+        if drop_time_utc is not None and (agg["max_drop_time"] is None or drop_time_utc > agg["max_drop_time"]):
+            agg["max_drop_time"] = drop_time_utc
+
+    summaries: list[tuple] = []
+    for (dr_payment_id, driver_id, driver_lic), agg in buckets.items():
+        summary_key = hashlib.sha256(
+            f"{dr_payment_id}|{driver_id}|{driver_lic}".encode("utf-8")
+        ).hexdigest()
+        summaries.append(
+            (
+                summary_key,
+                agg["receipt_id"],
+                dr_payment_id,
+                driver_id,
+                driver_lic,
+                agg["total_trip_count"],
+                agg["cash_trip_count"],
+                agg["cash_total"],
+                agg["mta_tax"],
+                agg["imp_surcharge"],
+                agg["congestion_surcharge"],
+                agg["crz_fee"],
+                agg["airport_fee"],
+                agg["min_pick_time"],
+                agg["max_drop_time"],
+            )
+        )
+    return summaries
+
+
 def normalize_pos_receipt_ezpass_row(row: Iterable[Any], *, receipt_id: int = 0) -> tuple:
     vals = list(row)
     return (
@@ -2060,6 +2234,7 @@ def normalize_pos_receipt_ezpass_row(row: Iterable[Any], *, receipt_id: int = 0)
         _clean_int(vals[7], default=0) or 0,
         _clean_int(vals[8], default=0) or 0,
         (_clean_str(vals[9], 40, default="") or "").strip().upper(),
+        _money_q2(vals[10]) if len(vals) > 10 else Decimal("0.00"),
     )
 
 
@@ -2078,6 +2253,7 @@ def normalize_pos_receipt_ticket_row(row: Iterable[Any], *, receipt_id: int = 0)
         _clean_int(vals[8]),
         (_clean_str(vals[9], 150, default="") or "").strip(),
         (_clean_str(vals[10], 500, default="") or "").strip(),
+        _money_q2(vals[11]) if len(vals) > 11 else Decimal("0.00"),
     )
 
 
@@ -2199,6 +2375,7 @@ def fetch_statement_data_chunked(
             "pos_receipt_driver_payments": [],
             "pos_receipt_cc_trans": [],
             "pos_receipt_trip_summary": [],
+            "pos_receipt_trips": [],
             "pos_receipt_ezpass": [],
             "pos_receipt_tickets": [],
         }
@@ -2238,6 +2415,7 @@ def fetch_statement_data_chunked(
             "pos_receipt_driver_payments": [],
             "pos_receipt_cc_trans": [],
             "pos_receipt_trip_summary": [],
+            "pos_receipt_trips": [],
             "pos_receipt_ezpass": [],
             "pos_receipt_tickets": [],
         }
@@ -2275,10 +2453,12 @@ def fetch_statement_data_chunked(
     zero_dec = Decimal("0.00")
     activity_dps = [dp for dp in driver_payments if dp[5] != zero_dec or dp[6] != zero_dec]
 
-    cc_drp_ids = [dp[0] for dp in activity_dps if dp[4] in (1093, 69)]
-    trip_drp_ids = [dp[0] for dp in activity_dps if dp[4] == 9]
-    ez_drp_ids = [dp[0] for dp in activity_dps if dp[4] == 5]
-    ticket_drp_ids = [dp[0] for dp in activity_dps if dp[4] == 67]
+    cc_drp_ids = list(dict.fromkeys(dp[0] for dp in activity_dps if dp[4] in (1093, 69)))
+    # Include ALL DRPAYMENTIDs across all 5 statutory tax EXPTYPEs (9, 86, 1092, 1098, 1102)
+    # including clearing/zero rows so zero TRIPDATA trips/cash are ever missed.
+    trip_drp_ids = list(dict.fromkeys(dp[0] for dp in driver_payments if dp[4] in (9, 86, 1092, 1098, 1102)))
+    ez_drp_ids = list(dict.fromkeys(dp[0] for dp in activity_dps if dp[4] == 5))
+    ticket_drp_ids = list(dict.fromkeys(dp[0] for dp in activity_dps if dp[4] == 67))
 
     t0 = time.monotonic()
     if cc_drp_ids:
@@ -2299,18 +2479,25 @@ def fetch_statement_data_chunked(
     t0 = time.monotonic()
     if trip_drp_ids:
         raw_trips = _fetch_by_id_chunks(
-            cur, SQL_STATEMENTS_TRIP_SUMMARY_BASE, trip_drp_ids, chunk_size=chunk_size
+            cur, SQL_STATEMENTS_TRIPS_BASE, trip_drp_ids, chunk_size=chunk_size
         )
-        trip_summaries = [
-            normalize_pos_receipt_trip_summary_row(
-                raw, receipt_id=drp_to_receipt.get(_clean_int(raw[0], default=0) or 0, 0)
+        dedup_trips_by_id: dict[int, tuple[tuple, datetime | None]] = {}
+        for raw in raw_trips:
+            tid = _clean_int(raw[0])
+            drp_id = _clean_int(raw[1], default=0) or 0
+            if tid is None or drp_id <= 0:
+                continue
+            pg_trip, pick_utc = normalize_pos_receipt_trip_row(
+                raw, receipt_id=drp_to_receipt.get(drp_id, 0)
             )
-            for raw in raw_trips
-            if (_clean_int(raw[0], default=0) or 0) > 0
-        ]
+            dedup_trips_by_id[tid] = (pg_trip, pick_utc)
+        dedup_entries = list(dedup_trips_by_id.values())
+        trip_rows = [entry[0] for entry in dedup_entries]
+        trip_summaries = build_trip_summaries_from_trips(dedup_entries)
     else:
+        trip_rows = []
         trip_summaries = []
-    timings.append(f"trips={time.monotonic() - t0:.2f}s({len(trip_summaries)}/{len(trip_drp_ids)}dp)")
+    timings.append(f"trips={time.monotonic() - t0:.2f}s({len(trip_rows)}rows/{len(trip_summaries)}sum/{len(trip_drp_ids)}dp)")
 
     t0 = time.monotonic()
     if ez_drp_ids:
@@ -2358,6 +2545,7 @@ def fetch_statement_data_chunked(
         "pos_receipt_driver_payments": driver_payments,
         "pos_receipt_cc_trans": cc_trans,
         "pos_receipt_trip_summary": trip_summaries,
+        "pos_receipt_trips": trip_rows,
         "pos_receipt_ezpass": ezpass_rows,
         "pos_receipt_tickets": ticket_rows,
     }
@@ -3840,6 +4028,7 @@ def upsert_pos_mirror(
             st_dps = _dedupe_by_first_key(statement_data.get("pos_receipt_driver_payments") or [])
             st_cc = _dedupe_by_first_key(statement_data.get("pos_receipt_cc_trans") or [])
             st_trips = _dedupe_by_first_key(statement_data.get("pos_receipt_trip_summary") or [])
+            st_trip_rows = _dedupe_by_first_key(statement_data.get("pos_receipt_trips") or [])
             st_ez = _dedupe_by_first_key(statement_data.get("pos_receipt_ezpass") or [])
             st_tickets = _dedupe_by_first_key(statement_data.get("pos_receipt_tickets") or [])
 
@@ -3852,6 +4041,7 @@ def upsert_pos_mirror(
                 + len(st_dps)
                 + len(st_cc)
                 + len(st_trips)
+                + len(st_trip_rows)
                 + len(st_ez)
                 + len(st_tickets)
             )
@@ -4180,7 +4370,55 @@ def upsert_pos_mirror(
                     rows=st_trips,
                 )
                 statement_rows_modified += mod
-                pg_copy_timings.append(f"trips={time.monotonic() - t0:.2f}s({mod}/{len(st_trips)})")
+                pg_copy_timings.append(f"trips_sum={time.monotonic() - t0:.2f}s({mod}/{len(st_trips)})")
+
+            if st_trip_rows:
+                t0 = time.monotonic()
+                mod = _copy_upsert_via_temp_table(
+                    cur,
+                    "pos_mirror.pos_receipt_trips",
+                    columns=(
+                        "triplog_id",
+                        "receipt_id",
+                        "dr_payment_id",
+                        "driver_id",
+                        "driver_lic",
+                        "trip_num",
+                        "trip_type",
+                        "drop_time",
+                        "fare",
+                        "tips",
+                        "tolls",
+                        "mta_tax",
+                        "imp_surcharge",
+                        "congestion_surcharge",
+                        "crz_fee",
+                        "airport_fee",
+                        "amount",
+                    ),
+                    pk_columns=("triplog_id",),
+                    update_columns=(
+                        "receipt_id",
+                        "dr_payment_id",
+                        "driver_id",
+                        "driver_lic",
+                        "trip_num",
+                        "trip_type",
+                        "drop_time",
+                        "fare",
+                        "tips",
+                        "tolls",
+                        "mta_tax",
+                        "imp_surcharge",
+                        "congestion_surcharge",
+                        "crz_fee",
+                        "airport_fee",
+                        "amount",
+                    ),
+                    rows=st_trip_rows,
+                )
+                statement_rows_modified += mod
+                pg_copy_timings.append(f"trips={time.monotonic() - t0:.2f}s({mod}/{len(st_trip_rows)})")
 
             if st_ez:
                 t0 = time.monotonic()
@@ -4199,6 +4437,7 @@ def upsert_pos_mirror(
                         "driver_id",
                         "taxi_id",
                         "driver_lic",
+                        "ezpass_com",
                     ),
                     pk_columns=("ezpass_tran_id",),
                     update_columns=(
@@ -4212,6 +4451,7 @@ def upsert_pos_mirror(
                         "driver_id",
                         "taxi_id",
                         "driver_lic",
+                        "ezpass_com",
                     ),
                     rows=st_ez,
                 )
@@ -4236,6 +4476,7 @@ def upsert_pos_mirror(
                         "ticket_reason_id",
                         "ticket_reason",
                         "note",
+                        "ticket_com",
                     ),
                     pk_columns=("ticket_id",),
                     update_columns=(
@@ -4250,6 +4491,7 @@ def upsert_pos_mirror(
                         "ticket_reason_id",
                         "ticket_reason",
                         "note",
+                        "ticket_com",
                     ),
                     rows=st_tickets,
                 )
@@ -4283,6 +4525,7 @@ def upsert_pos_mirror(
                         "pos_receipt_driver_payments",
                         "pos_receipt_cc_trans",
                         "pos_receipt_trip_summary",
+                        "pos_receipt_trips",
                         "pos_receipt_ezpass",
                         "pos_receipt_tickets",
                     ):

@@ -1,6 +1,21 @@
-from django.urls import path
+from django.urls import path, register_converter
 
 from apps.statements import views
+
+
+class SignedIntConverter:
+    """Path converter supporting both positive PosDriver IDs and negative fallback hack IDs."""
+
+    regex = r"-?[0-9]+"
+
+    def to_python(self, value: str) -> int:
+        return int(value)
+
+    def to_url(self, value: int) -> str:
+        return str(int(value))
+
+
+register_converter(SignedIntConverter, "sint")
 
 app_name = "statements"
 
@@ -8,7 +23,7 @@ urlpatterns = [
     path("", views.statements_dashboard, name="dashboard"),
     path("reconcile/", views.statements_reconcile_now, name="reconcile_now"),
     path(
-        "<int:receipt_id>/pdf/<int:driver_id>/<str:role>/",
+        "<int:receipt_id>/pdf/<sint:driver_id>/<str:role>/",
         views.statement_pdf_preview,
         name="pdf_preview",
     ),
@@ -18,7 +33,7 @@ urlpatterns = [
         name="send_test",
     ),
     path(
-        "<int:receipt_id>/send/<int:driver_id>/<str:role>/",
+        "<int:receipt_id>/send/<sint:driver_id>/<str:role>/",
         views.statement_send_delivery,
         name="send_delivery",
     ),

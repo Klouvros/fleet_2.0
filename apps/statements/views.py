@@ -30,7 +30,7 @@ from apps.statements.email_services import (
 from apps.statements.forms import StatementSettingsForm
 from apps.statements.models import StatementDelivery, StatementRecord, StatementSettings
 from apps.statements.pdf_builder import render_statement_pdf, statement_pdf_filename
-from apps.statements.services import build_statement_payload, reconcile_statements
+from apps.statements.services import _norm_hack, build_statement_payload, reconcile_statements
 
 DASHBOARD_PAGE_SIZE = 50
 
@@ -109,8 +109,17 @@ def _get_statement_kpis() -> dict[str, int]:
     return _get_statement_dashboard_meta()["kpis"]
 
 
-def _load_secondary_drivers_for_receipts(receipt_ids: list[int], primary_by_rid: dict[int, int]) -> dict[int, list[dict[str, Any]]]:
-    """Single bulk SQL query resolving Secondary driver preview links for multi-driver receipts on the current page."""
+def _load_secondary_drivers_for_receipts(
+    receipt_ids: list[int],
+    primary_hack_by_rid: dict[int, str],
+    primary_id_by_rid: dict[int, int],
+) -> dict[int, list[dict[str, Any]]]:
+    """
+    Single bulk SQL query resolving all Secondary shift drivers across ALL 4 child tables
+    (pos_receipt_cc_trans, pos_receipt_trip_summary, pos_receipt_ezpass, pos_receipt_tickets)
+    by normalized hack license (`LTRIM(REGEXP_REPLACE(COALESCE(col, ''), '[^0-9]', '', 'g'), '0')`),
+    joined to prioritized PosDriver rows (with deterministic `-int(norm_hack)` fallback).
+    """
     if not receipt_ids:
         return {}
     result: dict[int, list[dict[str, Any]]] = {}
@@ -118,44 +127,75 @@ def _load_secondary_drivers_for_receipts(receipt_ids: list[int], primary_by_rid:
         with connection.cursor() as cur:
             cur.execute(
                 """
-                WITH sec_ids AS (
-                    SELECT DISTINCT receipt_id, driver_id
+                WITH shift_hacks AS (
+                    SELECT DISTINCT
+                        receipt_id,
+                        LTRIM(REGEXP_REPLACE(COALESCE(dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_cc_trans
-                    WHERE receipt_id = ANY(%s) AND driver_id > 0
+                    WHERE receipt_id = ANY(%s)
+                      AND LTRIM(REGEXP_REPLACE(COALESCE(dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
-                    SELECT DISTINCT receipt_id, driver_id
+                    SELECT DISTINCT
+                        receipt_id,
+                        LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_trip_summary
-                    WHERE receipt_id = ANY(%s) AND driver_id > 0
+                    WHERE receipt_id = ANY(%s)
+                      AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
-                    SELECT DISTINCT receipt_id, driver_id
+                    SELECT DISTINCT
+                        receipt_id,
+                        LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_ezpass
-                    WHERE receipt_id = ANY(%s) AND driver_id > 0
+                    WHERE receipt_id = ANY(%s)
+                      AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
-                    SELECT DISTINCT receipt_id, driver_id
+                    SELECT DISTINCT
+                        receipt_id,
+                        LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_tickets
-                    WHERE receipt_id = ANY(%s) AND driver_id > 0
+                    WHERE receipt_id = ANY(%s)
+                      AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
+                ),
+                best_drivers AS (
+                    SELECT DISTINCT ON (LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0'))
+                        LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0') AS norm_hack,
+                        driver_id,
+                        TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) AS full_name,
+                        UPPER(TRIM(COALESCE(hack_license, ''))) AS hack_license
+                    FROM pos_mirror.pos_drivers
+                    WHERE LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0') <> ''
+                    ORDER BY
+                        LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0'),
+                        CASE WHEN status_id = 0 THEN 0 WHEN status_id = 1 THEN 1 ELSE 2 END,
+                        driver_id DESC
                 )
                 SELECT
                     s.receipt_id,
-                    s.driver_id,
-                    TRIM(COALESCE(d.first_name, '') || ' ' || COALESCE(d.last_name, '')) AS full_name,
-                    UPPER(TRIM(COALESCE(d.hack_license, ''))) AS hack_license
-                FROM sec_ids s
-                LEFT JOIN pos_mirror.pos_drivers d ON d.driver_id = s.driver_id
-                ORDER BY s.receipt_id, s.driver_id
+                    s.norm_hack,
+                    bd.driver_id,
+                    bd.full_name,
+                    bd.hack_license
+                FROM shift_hacks s
+                LEFT JOIN best_drivers bd ON bd.norm_hack = s.norm_hack
+                ORDER BY s.receipt_id, COALESCE(bd.full_name, s.norm_hack), s.norm_hack
                 """,
                 [receipt_ids, receipt_ids, receipt_ids, receipt_ids],
             )
-            for rid, drv_id, full_name, hack in cur.fetchall():
+            for rid, norm_hack, drv_id, full_name, raw_hack in cur.fetchall():
                 rid_int = int(rid)
-                drv_int = int(drv_id)
-                if drv_int == primary_by_rid.get(rid_int, 0):
+                nh = (norm_hack or "").strip()
+                if not nh:
+                    continue
+                if primary_hack_by_rid.get(rid_int, "") and nh == primary_hack_by_rid[rid_int]:
+                    continue
+                resolved_id = int(drv_id) if drv_id is not None else -int(nh)
+                if resolved_id == primary_id_by_rid.get(rid_int, 0):
                     continue
                 result.setdefault(rid_int, []).append(
                     {
-                        "driver_id": drv_int,
-                        "driver_name": (full_name or "").strip() or f"Driver #{drv_int}",
-                        "driver_hack": (hack or "").strip(),
+                        "driver_id": resolved_id,
+                        "driver_name": (full_name or "").strip() or f"Driver (Hack {nh})",
+                        "driver_hack": (raw_hack or nh).strip(),
                     }
                 )
     except DatabaseError:
@@ -259,9 +299,10 @@ def statements_dashboard(request):
 
     # Resolve any multi-driver secondary PDF preview buttons in 1 single bulk query (only if needed)
     multi_rids = [rec.receipt_id for rec in page_records if rec.driver_count > 1]
-    primary_by_rid = {rec.receipt_id: int(rec.primary_driver_id) for rec in page_records}
+    primary_hack_by_rid = {rec.receipt_id: _norm_hack(rec.primary_driver_hack) for rec in page_records}
+    primary_id_by_rid = {rec.receipt_id: int(rec.primary_driver_id) for rec in page_records}
     secondary_by_rid = (
-        _load_secondary_drivers_for_receipts(multi_rids, primary_by_rid)
+        _load_secondary_drivers_for_receipts(multi_rids, primary_hack_by_rid, primary_id_by_rid)
         if multi_rids
         else {}
     )
@@ -390,8 +431,11 @@ def statement_send_test(request, receipt_id: int):
         StatementDelivery.RecipientRole.SECONDARY,
     ):
         role = StatementDelivery.RecipientRole.PRIMARY
-    raw_driver_id = request.POST.get("driver_id")
-    driver_id = int(raw_driver_id) if (raw_driver_id and raw_driver_id.isdigit()) else int(stmt.primary_driver_id)
+    raw_driver_id = (request.POST.get("driver_id") or "").strip()
+    try:
+        driver_id = int(raw_driver_id) if raw_driver_id else int(stmt.primary_driver_id)
+    except ValueError:
+        driver_id = int(stmt.primary_driver_id)
 
     cfg = StatementSettings.get_solo()
     to_email = (request.POST.get("to_email") or getattr(request.user, "email", "") or cfg.shadow_recipient_email).strip()

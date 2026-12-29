@@ -1495,6 +1495,7 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
             )
             q3_params.extend([str(driver_id), hack, hack, phone_last10, phone_like])
         if can_statements:
+            norm_hack_digits = re.sub(r"\D", "", hack or "").lstrip("0")
             q3_fields.append(
                 """
                 'statements', COALESCE((
@@ -1527,6 +1528,39 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
                             FROM statements_delivery d
                             JOIN statements_record r ON r.id = d.statement_id
                             WHERE d.driver_id = %s
+                            UNION ALL
+                            SELECT
+                                r.receipt_id,
+                                r.receipt_date,
+                                r.medallion_no,
+                                'SECONDARY' AS role,
+                                r.reconciliation_status,
+                                2 AS role_ord
+                            FROM statements_record r
+                            WHERE %s <> ''
+                              AND r.primary_driver_id <> %s
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM pos_mirror.pos_receipt_cc_trans cc
+                                      WHERE cc.receipt_id = r.receipt_id
+                                        AND LTRIM(REGEXP_REPLACE(COALESCE(cc.dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') = %s
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM pos_mirror.pos_receipt_trip_summary ts
+                                      WHERE ts.receipt_id = r.receipt_id
+                                        AND LTRIM(REGEXP_REPLACE(COALESCE(ts.driver_lic, ''), '[^0-9]', '', 'g'), '0') = %s
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM pos_mirror.pos_receipt_ezpass ez
+                                      WHERE ez.receipt_id = r.receipt_id
+                                        AND LTRIM(REGEXP_REPLACE(COALESCE(ez.driver_lic, ''), '[^0-9]', '', 'g'), '0') = %s
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM pos_mirror.pos_receipt_tickets tk
+                                      WHERE tk.receipt_id = r.receipt_id
+                                        AND LTRIM(REGEXP_REPLACE(COALESCE(tk.driver_lic, ''), '[^0-9]', '', 'g'), '0') = %s
+                                  )
+                              )
                         ) combined
                         ORDER BY receipt_id DESC, role_ord ASC
                         LIMIT 4
@@ -1534,7 +1568,18 @@ def build_driver_drawer_data(user, driver_id: int) -> dict | None:
                 ), '[]'::json)
                 """
             )
-            q3_params.extend([driver_id, driver_id])
+            q3_params.extend(
+                [
+                    driver_id,
+                    driver_id,
+                    norm_hack_digits,
+                    driver_id,
+                    norm_hack_digits,
+                    norm_hack_digits,
+                    norm_hack_digits,
+                    norm_hack_digits,
+                ]
+            )
 
         q3_data: dict = {}
         try:

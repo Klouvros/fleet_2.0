@@ -668,6 +668,34 @@ class PosReceiptTripSummary(models.Model):
         verbose_name_plural = "POS Receipt Trip Summaries"
 
 
+class PosReceiptTrip(models.Model):
+    triplog_id = models.BigIntegerField(primary_key=True)
+    receipt_id = models.BigIntegerField(default=0, db_index=True)
+    dr_payment_id = models.BigIntegerField(db_index=True)
+    driver_id = models.IntegerField(default=0)
+    driver_lic = models.CharField(max_length=40, default="", blank=True)
+    trip_num = models.BigIntegerField(null=True, blank=True)
+    trip_type = models.SmallIntegerField(default=0)
+    drop_time = models.DateTimeField(null=True, blank=True)
+    fare = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tips = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tolls = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    mta_tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    imp_surcharge = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    congestion_surcharge = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    crz_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    airport_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "pos_receipt_trips"
+        ordering = ["drop_time", "trip_num", "triplog_id"]
+        verbose_name = "POS Receipt Trip"
+        verbose_name_plural = "POS Receipt Trips"
+
+
 class PosReceiptEzpass(models.Model):
     ezpass_tran_id = models.BigIntegerField(primary_key=True)
     dr_payment_id = models.BigIntegerField(db_index=True)
@@ -677,6 +705,7 @@ class PosReceiptEzpass(models.Model):
     exit_lane = models.CharField(max_length=60, default="", blank=True)
     exit_plaza = models.CharField(max_length=120, default="", blank=True)
     toll = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    ezpass_com = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     driver_id = models.IntegerField(default=0)
     taxi_id = models.IntegerField(default=0)
     driver_lic = models.CharField(max_length=40, default="", blank=True)
@@ -697,6 +726,7 @@ class PosReceiptTicket(models.Model):
     ticket_date = models.DateTimeField(null=True, blank=True)
     ticket_num = models.CharField(max_length=60, default="", blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    ticket_com = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     driver_id = models.IntegerField(default=0)
     taxi_id = models.IntegerField(default=0)
     driver_lic = models.CharField(max_length=40, default="", blank=True)

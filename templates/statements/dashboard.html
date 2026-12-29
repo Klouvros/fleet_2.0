@@ -254,9 +254,25 @@
                                     2nd: {{ sec.driver_name }}
                                 </a>
                                 {% if sec.delivery %}
-                                    <span class="text-[10px] font-semibold {% if sec.delivery.status == 'SENT' %}text-emerald-700{% elif sec.delivery.status == 'FAILED' %}text-red-700{% else %}text-slate-500{% endif %}">
-                                        {{ sec.delivery.get_status_display }}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-bold
+                                        {% if sec.delivery.status == 'SENT' %}bg-emerald-50 text-emerald-700
+                                        {% elif sec.delivery.status == 'FAILED' %}bg-red-100 text-red-800
+                                        {% elif sec.delivery.status == 'QUEUED' or sec.delivery.status == 'SENDING' %}bg-amber-100 text-amber-800
+                                        {% else %}bg-slate-100 text-slate-600{% endif %}"
+                                        title="{{ sec.delivery.recipient_email }} {{ sec.delivery.last_error }}">
+                                        {{ sec.delivery.get_status_display }}{% if sec.delivery.is_shadow %} (Shadow){% endif %}
                                     </span>
+                                {% endif %}
+                                {% if can_edit %}
+                                <form method="post" action="{% url 'statements:send_test' rec.receipt_id %}" class="inline">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="driver_id" value="{{ sec.driver_id }}">
+                                    <input type="hidden" name="role" value="SECONDARY">
+                                    <input type="hidden" name="to_email" value="{{ staff_email }}">
+                                    <button type="submit" class="text-[10px] font-medium text-slate-600 hover:underline">
+                                        Test
+                                    </button>
+                                </form>
                                 {% endif %}
                                 {% if can_edit and rec.reconciliation_status == 'MATCHED' %}
                                 <form method="post" action="{% url 'statements:send_delivery' rec.receipt_id sec.driver_id 'SECONDARY' %}" class="inline">

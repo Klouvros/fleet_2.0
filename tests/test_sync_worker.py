@@ -77,6 +77,7 @@ def test_sql_queries_enforce_nolock_and_strict_column_allowlists():
         "pos_receipt_loans",
         "pos_receipt_driver_payments",
         "pos_receipt_cc_trans",
+        "pos_receipt_trips",
         "pos_receipt_trip_summary",
         "pos_receipt_ezpass",
         "pos_receipt_tickets",
