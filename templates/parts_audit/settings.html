@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 
-{% block title %}Parts Audit Settings · Fleet 2.0{% endblock %}
+{% block title %}Parts Price Drift Settings · Fleet 2.0{% endblock %}
 
 {% block content %}
 <div class="w-full max-w-3xl space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-            <h1 class="text-lg font-bold text-slate-900">Parts Audit Settings &amp; Monday Digest</h1>
+            <h1 class="text-lg font-bold text-slate-900">Parts Price Drift Settings</h1>
             <p class="text-xs text-slate-500">
-                Autopilot audit thresholds &amp; zero-noise Monday executive email
+                Sustained vendor price hike guardrails &amp; zero-noise Monday executive email
                 {% if updated_at_est %} &middot; Last updated {{ updated_at_est }}{% endif %}
             </p>
         </div>
@@ -17,7 +17,7 @@
                 {% csrf_token %}
                 <button type="submit"
                         class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
-                    Refresh Order Guide &amp; Run Audit Now
+                    Refresh Baselines &amp; Drift Now
                 </button>
             </form>
             <form method="post" action="{% url 'parts_audit_settings:send_test_digest' %}">
@@ -36,63 +36,38 @@
         <form method="post" class="space-y-5 text-xs">
             {% csrf_token %}
             <div>
-                <h2 class="text-sm font-bold text-slate-900 mb-3">Pricing, Auto-Drift &amp; Audit Thresholds</h2>
+                <h2 class="text-sm font-bold text-slate-900 mb-3">Price Drift Detection Guardrails</h2>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Price Breach Threshold (%)</label>
-                        {{ form.price_breach_pct }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.price_breach_pct.help_text }}</p>
-                        {% if form.price_breach_pct.errors %}<p class="text-red-700 font-semibold">{{ form.price_breach_pct.errors|join:", " }}</p>{% endif %}
-                    </div>
-                    <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Wrong Vendor Savings Threshold (%)</label>
-                        {{ form.wrong_vendor_pct }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.wrong_vendor_pct.help_text }}</p>
-                        {% if form.wrong_vendor_pct.errors %}<p class="text-red-700 font-semibold">{{ form.wrong_vendor_pct.errors|join:", " }}</p>{% endif %}
-                    </div>
-                    <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Auto-Baseline Drift Threshold (%)</label>
+                        <label class="block font-semibold text-slate-700 mb-1">Min Price Hike (%)</label>
                         {{ form.auto_drift_pct }}
                         <p class="mt-1 text-[11px] text-slate-500">{{ form.auto_drift_pct.help_text }}</p>
                         {% if form.auto_drift_pct.errors %}<p class="text-red-700 font-semibold">{{ form.auto_drift_pct.errors|join:", " }}</p>{% endif %}
                     </div>
                     <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Auto-Drift Min Dollar Variance ($)</label>
+                        <label class="block font-semibold text-slate-700 mb-1">Min Per-Unit Increase ($)</label>
+                        {{ form.auto_drift_min_unit_diff_usd }}
+                        <p class="mt-1 text-[11px] text-slate-500">{{ form.auto_drift_min_unit_diff_usd.help_text }}</p>
+                        {% if form.auto_drift_min_unit_diff_usd.errors %}<p class="text-red-700 font-semibold">{{ form.auto_drift_min_unit_diff_usd.errors|join:", " }}</p>{% endif %}
+                    </div>
+                    <div>
+                        <label class="block font-semibold text-slate-700 mb-1">Min Recent Total Overpay ($)</label>
                         {{ form.auto_drift_min_variance_usd }}
                         <p class="mt-1 text-[11px] text-slate-500">{{ form.auto_drift_min_variance_usd.help_text }}</p>
                         {% if form.auto_drift_min_variance_usd.errors %}<p class="text-red-700 font-semibold">{{ form.auto_drift_min_variance_usd.errors|join:", " }}</p>{% endif %}
                     </div>
                     <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Stock Dump Threshold ($)</label>
-                        {{ form.stock_dump_threshold_usd }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.stock_dump_threshold_usd.help_text }}</p>
-                        {% if form.stock_dump_threshold_usd.errors %}<p class="text-red-700 font-semibold">{{ form.stock_dump_threshold_usd.errors|join:", " }}</p>{% endif %}
+                        <label class="block font-semibold text-slate-700 mb-1">Recent Comparison Window (Days)</label>
+                        {{ form.drift_window_days }}
+                        <p class="mt-1 text-[11px] text-slate-500">{{ form.drift_window_days.help_text }}</p>
+                        {% if form.drift_window_days.errors %}<p class="text-red-700 font-semibold">{{ form.drift_window_days.errors|join:", " }}</p>{% endif %}
                     </div>
                     <div>
-                        <label class="block font-semibold text-slate-700 mb-1">SKU Outlier Multiplier (×)</label>
-                        {{ form.sku_outlier_multiplier }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.sku_outlier_multiplier.help_text }}</p>
-                        {% if form.sku_outlier_multiplier.errors %}<p class="text-red-700 font-semibold">{{ form.sku_outlier_multiplier.errors|join:", " }}</p>{% endif %}
+                        <label class="block font-semibold text-slate-700 mb-1">Outlier Exclusion Multiplier (&times;)</label>
+                        {{ form.drift_max_multiplier }}
+                        <p class="mt-1 text-[11px] text-slate-500">{{ form.drift_max_multiplier.help_text }}</p>
+                        {% if form.drift_max_multiplier.errors %}<p class="text-red-700 font-semibold">{{ form.drift_max_multiplier.errors|join:", " }}</p>{% endif %}
                     </div>
-                    <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Repeat Order Window (Days)</label>
-                        {{ form.repeat_order_days }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.repeat_order_days.help_text }}</p>
-                        {% if form.repeat_order_days.errors %}<p class="text-red-700 font-semibold">{{ form.repeat_order_days.errors|join:", " }}</p>{% endif %}
-                    </div>
-                    <div>
-                        <label class="block font-semibold text-slate-700 mb-1">Warranty Repeat Window (Days)</label>
-                        {{ form.warranty_repeat_days }}
-                        <p class="mt-1 text-[11px] text-slate-500">{{ form.warranty_repeat_days.help_text }}</p>
-                        {% if form.warranty_repeat_days.errors %}<p class="text-red-700 font-semibold">{{ form.warranty_repeat_days.errors|join:", " }}</p>{% endif %}
-                    </div>
-                </div>
-
-                <div class="mt-4">
-                    <label class="block font-semibold text-slate-700 mb-1">{{ form.excluded_stock_vendor_ids_csv.label }}</label>
-                    {{ form.excluded_stock_vendor_ids_csv }}
-                    <p class="mt-1 text-[11px] text-slate-500">{{ form.excluded_stock_vendor_ids_csv.help_text }}</p>
-                    {% if form.excluded_stock_vendor_ids_csv.errors %}<p class="text-red-700 font-semibold">{{ form.excluded_stock_vendor_ids_csv.errors|join:", " }}</p>{% endif %}
                 </div>
             </div>
 

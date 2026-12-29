@@ -2,75 +2,67 @@
 <html>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; line-height: 1.5; max-width: 680px; margin: 0 auto; padding: 20px;">
     <div style="border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 16px;">
-        <h2 style="margin: 0; font-size: 18px; color: #0f172a;">Parts Pricing, Fitment &amp; Vendor Audit — Weekly Digest</h2>
+        <h2 style="margin: 0; font-size: 18px; color: #0f172a;">Vendor Price Drift — Weekly Digest</h2>
         <div style="font-size: 12px; color: #64748b; margin-top: 2px;">Generated {{ as_of_est }} &middot; Prior 7-Day Window ({{ window_start|date:"M d" }} – {{ as_of_date|date:"M d, Y" }})</div>
     </div>
 
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px;">
         <tr>
+            <td style="padding: 10px; border: 1px solid #e2e8f0; background: #fef2f2; width: 33%;">
+                <div style="font-size: 10px; text-transform: uppercase; color: #991b1b; font-weight: 700;">Active Price Hikes</div>
+                <div style="font-size: 18px; font-weight: 700; color: #b91c1c;">{{ active_hikes_count }}</div>
+                <div style="font-size: 11px; color: #991b1b;">Across {{ vendors_with_hikes }} vendor{{ vendors_with_hikes|pluralize }}</div>
+            </td>
+            <td style="padding: 10px; border: 1px solid #e2e8f0; background: #fffbeb; width: 33%;">
+                <div style="font-size: 10px; text-transform: uppercase; color: #92400e; font-weight: 700;">Total Recent Overpay</div>
+                <div style="font-size: 18px; font-weight: 700; color: #b45309;">${{ total_open_overpay_usd|floatformat:"2g" }}</div>
+                <div style="font-size: 11px; color: #92400e;">Sustained open hikes</div>
+            </td>
             <td style="padding: 10px; border: 1px solid #e2e8f0; background: #f8fafc; width: 33%;">
                 <div style="font-size: 10px; text-transform: uppercase; color: #64748b; font-weight: 700;">7d External Spend</div>
                 <div style="font-size: 18px; font-weight: 700; color: #0f172a;">${{ total_spend_7d|floatformat:"2g" }}</div>
                 <div style="font-size: 11px; color: #475569;">Shop ${{ shop_spend_7d|floatformat:"2g" }} &middot; Driver ${{ driver_spend_7d|floatformat:"2g" }}</div>
             </td>
-            <td style="padding: 10px; border: 1px solid #e2e8f0; background: #fef2f2; width: 33%;">
-                <div style="font-size: 10px; text-transform: uppercase; color: #991b1b; font-weight: 700;">Open Variance</div>
-                <div style="font-size: 18px; font-weight: 700; color: #b91c1c;">${{ total_open_variance_usd|floatformat:"2g" }}</div>
-                <div style="font-size: 11px; color: #991b1b;">{{ new_open_7d_count }} new open (7d)</div>
-            </td>
-            <td style="padding: 10px; border: 1px solid #e2e8f0; background: #fffbeb; width: 33%;">
-                <div style="font-size: 10px; text-transform: uppercase; color: #92400e; font-weight: 700;">Fitment Mismatches</div>
-                <div style="font-size: 18px; font-weight: 700; color: #b45309;">{{ open_fitment_count }}</div>
-                <div style="font-size: 11px; color: #92400e;">High-sev var: ${{ open_high_variance_usd|floatformat:"2g" }}</div>
-            </td>
         </tr>
     </table>
 
-    <h3 style="font-size: 14px; margin: 0 0 8px 0; color: #0f172a;">Top Open Shop-Absorbed Dollar Leaks</h3>
-    {% if top_groups %}
+    <h3 style="font-size: 14px; margin: 0 0 8px 0; color: #0f172a;">Top Active Vendor Price Hikes</h3>
+    {% if top_hikes %}
         <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 18px;">
             <thead>
                 <tr style="background: #f1f5f9; text-align: left;">
-                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0;">Issue Group</th>
-                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0;">Rule</th>
-                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0; text-align: right;">Variance</th>
+                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0;">Part &amp; Vendor</th>
+                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0;">Price Move</th>
+                    <th style="padding: 6px 8px; border: 1px solid #e2e8f0; text-align: right;">Recent Overpay</th>
                 </tr>
             </thead>
             <tbody>
-                {% for grp in top_groups %}
+                {% for h in top_hikes %}
                     <tr>
                         <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">
-                            <strong>{{ grp.vendor_name }}</strong> &middot; {{ grp.inventory_desc }} ({{ grp.line_count }} orders)
+                            <strong>{{ h.inventory_desc }}</strong><br>
+                            <span style="color: #64748b; font-size: 11px;">{{ h.vendor_name }} &middot; {{ h.bearer_label }}</span>
                         </td>
-                        <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">{{ grp.rule_label }}</td>
+                        <td style="padding: 6px 8px; border: 1px solid #e2e8f0; font-family: monospace;">
+                            ${{ h.prior_price|floatformat:2 }} &rarr; <strong>${{ h.recent_price|floatformat:2 }}</strong>
+                            <span style="color: #b91c1c; font-weight: 700;">(+{{ h.pct_hike|floatformat:1 }}%)</span>
+                        </td>
                         <td style="padding: 6px 8px; border: 1px solid #e2e8f0; text-align: right; font-weight: 700; color: #b91c1c;">
-                            ${{ grp.total_variance_usd|floatformat:"2g" }}
+                            +${{ h.total_overpay_usd|floatformat:"2g" }}<br>
+                            <span style="color: #64748b; font-weight: 400; font-size: 11px;">{{ h.buy_count }} {{ h.buy_word }}</span>
                         </td>
                     </tr>
                 {% endfor %}
             </tbody>
         </table>
     {% else %}
-        <p style="font-size: 12px; color: #64748b; margin: 0 0 16px 0;">No open shop-absorbed exception groups.</p>
-    {% endif %}
-
-    {% if recent_drifts %}
-        <h3 style="font-size: 14px; margin: 0 0 8px 0; color: #0f172a;">Newly Detected Vendor Price Hikes (Auto Price Drift)</h3>
-        <ul style="font-size: 12px; padding-left: 18px; margin: 0 0 18px 0; color: #334155;">
-            {% for d in recent_drifts %}
-                <li style="margin-bottom: 4px;">
-                    <strong>{{ d.vendor_name }}</strong> &middot; {{ d.inventory_desc }} —
-                    Paid ${{ d.actual_unit_price|floatformat:2 }} vs baseline ${{ d.expected_price|floatformat:2 }}
-                    (+${{ d.estimated_variance_usd|floatformat:"2g" }})
-                </li>
-            {% endfor %}
-        </ul>
+        <p style="font-size: 12px; color: #64748b; margin: 0 0 16px 0;">No active vendor price hikes.</p>
     {% endif %}
 
     <div style="margin-top: 20px;">
         <a href="{{ dashboard_url }}"
            style="display: inline-block; background: #0f172a; color: #ffffff; text-decoration: none; font-size: 12px; font-weight: 700; padding: 10px 16px; border-radius: 6px;">
-            Open Parts Audit Action Center
+            Review Price Drift in Fleet 2.0
         </a>
     </div>
 </body>

@@ -1,0 +1,60 @@
+{# Collapsed 18-month Price Movement Timeline (HTMX partial — <= 4 SQL queries total). #}
+<div class="bg-slate-50/90 border border-slate-200 rounded-lg p-3">
+    <div class="flex items-center justify-between gap-2 mb-2">
+        <span class="text-[11px] font-bold uppercase tracking-wide text-slate-600">
+            Price Movement Timeline (Last 18 Months &middot; Consecutive Identical Prices Collapsed)
+        </span>
+        <span class="text-[10px] font-mono text-slate-400">SKU #{{ inventory_id }}</span>
+    </div>
+
+    {% if not mirror_available %}
+        <p class="text-xs text-amber-700">Price timeline unavailable while Bekman's POS mirror is offline.</p>
+    {% elif steps %}
+        <div class="overflow-x-auto bg-white rounded-lg border border-slate-200">
+            <table class="min-w-full text-xs">
+                <thead class="bg-slate-50 border-b border-slate-200 text-[10px] uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-3 py-1.5 text-left font-semibold">Period</th>
+                        <th class="px-3 py-1.5 text-right font-semibold">Unit Price</th>
+                        <th class="px-3 py-1.5 text-left font-semibold">Change vs Prior</th>
+                        <th class="px-3 py-1.5 text-right font-semibold">Buys</th>
+                        <th class="px-3 py-1.5 text-left font-semibold">Latest Inv #</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for step in steps %}
+                        <tr class="{% if forloop.first %}bg-slate-50/50{% endif %}">
+                            <td class="px-3 py-1.5 text-slate-700 whitespace-nowrap font-medium">
+                                {{ step.period_label }}
+                            </td>
+                            <td class="px-3 py-1.5 text-right font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                ${{ step.unit_price|floatformat:2 }}
+                            </td>
+                            <td class="px-3 py-1.5 whitespace-nowrap">
+                                {% if step.direction == 'up' %}
+                                    <span class="inline-flex items-center px-1.5 py-0.5 rounded bg-red-50 text-red-700 font-mono text-[11px] font-semibold">
+                                        +${{ step.change_usd|floatformat:2 }} / +{{ step.change_pct|floatformat:1 }}%
+                                    </span>
+                                {% elif step.direction == 'down' %}
+                                    <span class="inline-flex items-center px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-mono text-[11px] font-semibold">
+                                        -${{ step.change_usd|floatformat:2|cut:"-" }} / {{ step.change_pct|floatformat:1 }}%
+                                    </span>
+                                {% else %}
+                                    <span class="text-[11px] text-slate-400">Prior baseline</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 py-1.5 text-right font-mono text-slate-600 whitespace-nowrap">
+                                {{ step.buy_count }}
+                            </td>
+                            <td class="px-3 py-1.5 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                                {{ step.latest_inv_label }}
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <p class="text-xs text-slate-500">No clean external purchases found in the last 18 months.</p>
+    {% endif %}
+</div>

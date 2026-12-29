@@ -68,14 +68,30 @@ class PartsAuditSettings(models.Model):
     auto_drift_pct = models.DecimalField(
         max_digits=5,
         decimal_places=2,
-        default=Decimal("10.00"),
-        help_text="Flag unmapped/unquoted SKUs spiking >= this percentage above their clean trailing median.",
+        default=Decimal("8.00"),
+        help_text="Flag sustained vendor price hikes >= this percentage above prior baseline.",
+    )
+    auto_drift_min_unit_diff_usd = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("5.00"),
+        help_text="Minimum per-unit dollar increase required to flag a vendor price hike.",
     )
     auto_drift_min_variance_usd = models.DecimalField(
         max_digits=10,
         decimal_places=2,
         default=Decimal("15.00"),
-        help_text="Minimum dollar variance required to flag an AUTO_PRICE_DRIFT exception.",
+        help_text="Minimum total recent overpay ($) required to flag a vendor price hike.",
+    )
+    drift_window_days = models.PositiveSmallIntegerField(
+        default=90,
+        help_text="Recent comparison window in days (30–120) compared against the prior 365-day baseline.",
+    )
+    drift_max_multiplier = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("2.20"),
+        help_text="Ignore extreme bundle/wrong-SKU outliers above X× prior baseline median.",
     )
     weekly_digest_enabled = models.BooleanField(
         default=False,
@@ -472,6 +488,14 @@ class PartsSkuBaseline(models.Model):
     inventory_id = models.BigIntegerField(db_index=True)
     inventory_desc = models.CharField(max_length=255, blank=True, default="")
     primary_platform = models.CharField(max_length=16, default="OTHER", db_index=True)
+    observed_platforms = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        help_text="Comma-separated canonical platform codes observed for this vendor+SKU.",
+    )
+    observed_year_min = models.PositiveSmallIntegerField(null=True, blank=True)
+    observed_year_max = models.PositiveSmallIntegerField(null=True, blank=True)
 
     clean_median_price = models.DecimalField(max_digits=10, decimal_places=2)
     p25_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
@@ -479,9 +503,23 @@ class PartsSkuBaseline(models.Model):
     iqr_ratio = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
     is_stable = models.BooleanField(default=False, db_index=True)
     buy_count = models.PositiveIntegerField(default=0)
+    buy_count_12m = models.PositiveIntegerField(default=0)
     spend_180d = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    spend_12m = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    recent_median_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    recent_buy_count = models.PositiveIntegerField(default=0)
+    recent_qty = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    recent_overpay_usd = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    price_change_pct = models.DecimalField(
+        max_digits=7, decimal_places=2, null=True, blank=True
+    )
     last_paid_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     last_order_date = models.DateField(null=True, blank=True)
+    is_hidden = models.BooleanField(default=False, db_index=True)
 
     cross_vendor_best_price = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
@@ -502,7 +540,7 @@ class PartsSkuBaseline(models.Model):
     refreshed_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["-spend_180d", "inventory_id", "vendor_id"]
+        ordering = ["-spend_12m", "-spend_180d", "inventory_id", "vendor_id"]
         constraints = [
             models.UniqueConstraint(
                 fields=["vendor_id", "inventory_id"],
@@ -518,12 +556,20 @@ class PartsSkuBaseline(models.Model):
                 fields=["inventory_id", "clean_median_price"],
                 name="idx_parts_base_inv_median",
             ),
+            models.Index(
+                fields=["is_hidden", "-spend_12m"],
+                name="idx_parts_base_hid_spend12m",
+            ),
+            models.Index(
+                fields=["is_hidden", "primary_platform", "-spend_12m"],
+                name="idx_parts_base_hid_plat_spend",
+            ),
         ]
 
     @property
     def effective_baseline_price(self) -> Decimal:
-        """Honor staff-accepted new price floor when higher than historical clean median."""
-        if self.approved_unit_price is not None and self.approved_unit_price > self.clean_median_price:
+        """Honor explicit staff-accepted price / custom price cap when set."""
+        if self.approved_unit_price is not None and self.approved_unit_price > Decimal("0.00"):
             return self.approved_unit_price
         return self.clean_median_price
 

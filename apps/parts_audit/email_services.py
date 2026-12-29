@@ -21,7 +21,7 @@ from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime,
 from apps.notifications.models import SmtpSettings
 from apps.notifications.services import send_mime_message_via_gmail_api
 from apps.parts_audit.models import PartsAuditException, PartsAuditSettings
-from apps.parts_audit.services import query_grouped_exceptions
+from apps.parts_audit.services import query_price_drift_groups
 
 ZERO = Decimal("0.00")
 
@@ -46,17 +46,16 @@ def parse_digest_recipients(raw: str | None) -> list[str]:
 
 
 def build_parts_audit_digest_context(*, now: datetime | None = None) -> dict[str, Any]:
-    """Build prior-7-day spend, top 5 open grouped leaks, and newly detected vendor price hikes."""
+    """Build focused Monday digest context: active vendor price hikes (top 10) + 7-day external spend."""
     now_et = to_eastern(now or timezone.now())
     today = now_et.date()
     cutoff_7d = today - timedelta(days=7)
 
     shop_spend_7d = ZERO
     driver_spend_7d = ZERO
-    new_open_7d_count = 0
-    open_high_variance_usd = ZERO
-    total_open_variance_usd = ZERO
-    open_fitment_count = 0
+    active_hikes_count = 0
+    total_open_overpay_usd = ZERO
+    vendors_with_hikes = 0
 
     try:
         with connection.cursor() as cur:
@@ -76,53 +75,38 @@ def build_parts_audit_digest_context(*, now: datetime | None = None) -> dict[str
                           AND total > 0 AND effective_date >= %s
                     ) AS driver_7d,
                     (
-                        SELECT COUNT(*)
+                        SELECT COUNT(DISTINCT (vendor_id, inventory_id))
                         FROM parts_audit_partsauditexception
-                        WHERE status = 'OPEN'
-                          AND COALESCE(effective_date, created_at::date) >= %s
-                    ) AS new_open_7d,
+                        WHERE status = 'OPEN' AND rule_code = 'AUTO_PRICE_DRIFT'
+                    ) AS active_hikes,
                     (
                         SELECT COALESCE(SUM(COALESCE(estimated_variance_usd, 0)), 0)
                         FROM parts_audit_partsauditexception
-                        WHERE status = 'OPEN' AND severity = 'HIGH'
-                    ) AS high_var,
+                        WHERE status = 'OPEN' AND rule_code = 'AUTO_PRICE_DRIFT'
+                    ) AS total_overpay,
                     (
-                        SELECT COALESCE(SUM(COALESCE(estimated_variance_usd, 0)), 0)
+                        SELECT COUNT(DISTINCT vendor_id)
                         FROM parts_audit_partsauditexception
-                        WHERE status = 'OPEN'
-                    ) AS all_var,
-                    (
-                        SELECT COUNT(*)
-                        FROM parts_audit_partsauditexception
-                        WHERE status = 'OPEN' AND rule_code = 'VIN_FITMENT_MISMATCH'
-                    ) AS fitment_cnt
+                        WHERE status = 'OPEN' AND rule_code = 'AUTO_PRICE_DRIFT'
+                    ) AS vendor_cnt
                 """,
-                [cutoff_7d, cutoff_7d, cutoff_7d],
+                [cutoff_7d, cutoff_7d],
             )
             row = cur.fetchone()
             shop_spend_7d = Decimal(str(row[0] or 0)).quantize(Decimal("0.01"))
             driver_spend_7d = Decimal(str(row[1] or 0)).quantize(Decimal("0.01"))
-            new_open_7d_count = int(row[2] or 0)
-            open_high_variance_usd = Decimal(str(row[3] or 0)).quantize(Decimal("0.01"))
-            total_open_variance_usd = Decimal(str(row[4] or 0)).quantize(Decimal("0.01"))
-            open_fitment_count = int(row[5] or 0)
+            active_hikes_count = int(row[2] or 0)
+            total_open_overpay_usd = Decimal(str(row[3] or 0)).quantize(Decimal("0.01"))
+            vendors_with_hikes = int(row[4] or 0)
     except DatabaseError:
         pass
 
-    top_groups = query_grouped_exceptions(
-        cost_bearer="shop",
+    top_hikes = query_price_drift_groups(
+        cost_bearer="all",
         status_filter=PartsAuditException.Status.OPEN,
         page=1,
-        per_page=5,
+        per_page=10,
     )["groups"]
-
-    recent_drifts = list(
-        PartsAuditException.objects.filter(
-            status=PartsAuditException.Status.OPEN,
-            rule_code=PartsAuditException.RuleCode.AUTO_PRICE_DRIFT,
-            effective_date__gte=cutoff_7d,
-        ).order_by("-estimated_variance_usd", "-id")[:5]
-    )
 
     public_base = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
     return {
@@ -132,13 +116,11 @@ def build_parts_audit_digest_context(*, now: datetime | None = None) -> dict[str
         "shop_spend_7d": shop_spend_7d,
         "driver_spend_7d": driver_spend_7d,
         "total_spend_7d": (shop_spend_7d + driver_spend_7d).quantize(Decimal("0.01")),
-        "new_open_7d_count": new_open_7d_count,
-        "open_high_variance_usd": open_high_variance_usd,
-        "total_open_variance_usd": total_open_variance_usd,
-        "open_fitment_count": open_fitment_count,
-        "top_groups": top_groups,
-        "recent_drifts": recent_drifts,
-        "dashboard_url": f"{public_base}/ops/parts-audit/",
+        "active_hikes_count": active_hikes_count,
+        "total_open_overpay_usd": total_open_overpay_usd,
+        "vendors_with_hikes": vendors_with_hikes,
+        "top_hikes": top_hikes,
+        "dashboard_url": f"{public_base}/ops/parts-audit/drift/",
     }
 
 
@@ -150,19 +132,17 @@ def run_scheduled_parts_audit_digest(
     actor=None,
 ) -> dict[str, Any]:
     """
-    Send the Monday morning Zero-Noise Parts Audit Executive Digest via Gmail REST API.
+    Send the Monday morning Zero-Noise Vendor Price Drift Digest via Gmail REST API.
     - Guarded by `select_for_update(skip_locked=True)` on `PartsAuditSettings(pk=1)`.
     - `force_test=True` NEVER overwrites `last_weekly_digest_sent_date`.
     - Cleanly skips without raising if `SmtpSettings.master_enabled` is False or unconfigured.
-    - Zero-Noise Rule (scheduled mode): if `new_open_7d_count == 0` and
-      `open_high_variance_usd == $0`, records `last_weekly_digest_sent_date = today`
-      and sends NO email.
+    - Zero-Noise Rule (scheduled mode): if `active_hikes_count == 0`, records
+      `last_weekly_digest_sent_date = today` and sends NO email.
     """
     now_dt = now or timezone.now()
     now_et = to_eastern(now_dt)
     today_et = now_et.date()
 
-    # Check Gmail API master toggle first (clean skip, never raise)
     smtp_cfg = SmtpSettings.get_solo()
     if not smtp_cfg.master_enabled:
         return {"status": "SKIPPED", "message": "Email master switch is disabled in SmtpSettings."}
@@ -195,37 +175,38 @@ def run_scheduled_parts_audit_digest(
 
         ctx = build_parts_audit_digest_context(now=now_dt)
 
-        # Zero-Noise Rule (scheduled runs only)
-        if (
-            not force_test
-            and ctx["new_open_7d_count"] == 0
-            and ctx["open_high_variance_usd"] <= ZERO
-        ):
+        # Zero-Noise Rule (scheduled runs only): 0 active price hikes -> 0 emails sent
+        if not force_test and ctx["active_hikes_count"] == 0:
             if not dry_run:
                 PartsAuditSettings.objects.filter(pk=1).update(
                     last_weekly_digest_sent_date=today_et
                 )
             return {
                 "status": "SKIPPED_ZERO_NOISE",
-                "message": "Zero new open exceptions and $0 high-severity variance — no email sent.",
+                "message": "Zero active vendor price hikes — no email sent.",
             }
 
         subject_prefix = "[TEST] " if force_test else ""
         subject = (
-            f"{subject_prefix}Parts & Vendor Audit Weekly Digest — "
-            f"${ctx['total_open_variance_usd']:,.2f} Open Variance ({today_et.strftime('%b %d, %Y')})"
+            f"{subject_prefix}Vendor Price Drift Digest — "
+            f"{ctx['active_hikes_count']} Active Hike(s), "
+            f"${ctx['total_open_overpay_usd']:,.2f} Recent Overpay ({today_et.strftime('%b %d, %Y')})"
         )
         html_body = render_to_string("parts_audit/emails/weekly_digest.html", ctx)
         text_lines = [
-            f"Parts & Vendor Audit Weekly Digest ({ctx['as_of_est']})",
+            f"Vendor Price Drift Weekly Digest ({ctx['as_of_est']})",
+            f"Active Price Hikes: {ctx['active_hikes_count']} across {ctx['vendors_with_hikes']} vendor(s) | Recent Overpay: ${ctx['total_open_overpay_usd']:,.2f}",
             f"7-Day External Spend: ${ctx['total_spend_7d']:,.2f} (Shop: ${ctx['shop_spend_7d']:,.2f} | Driver: ${ctx['driver_spend_7d']:,.2f})",
-            f"New Open Exceptions (7d): {ctx['new_open_7d_count']} | Open Variance: ${ctx['total_open_variance_usd']:,.2f} | Fitment Mismatches: {ctx['open_fitment_count']}",
             "",
-            "Top Open Leaks:",
+            "Top Active Vendor Price Hikes:",
         ]
-        for grp in ctx["top_groups"]:
-            text_lines.append(f"  - {grp['headline']}")
-        if not ctx["top_groups"]:
+        for h in ctx["top_hikes"]:
+            text_lines.append(
+                f"  - {h['vendor_name']} · {h['inventory_desc']}: "
+                f"${h['prior_price']:.2f} -> ${h['recent_price']:.2f} (+{h['pct_hike']:.1f}%) "
+                f"| +${h['total_overpay_usd']:,.2f} across {h['buy_count']} {h['buy_word']}"
+            )
+        if not ctx["top_hikes"]:
             text_lines.append("  - None")
         text_lines.append(f"\nReview in Fleet 2.0: {ctx['dashboard_url']}")
         plain_body = "\n".join(text_lines)
@@ -255,7 +236,7 @@ def run_scheduled_parts_audit_digest(
             delegated_user=smtp_cfg.from_email,
         )
 
-        # Guardrail #5: force_test NEVER overwrites last_weekly_digest_sent_date
+        # force_test NEVER overwrites last_weekly_digest_sent_date
         if not force_test:
             PartsAuditSettings.objects.filter(pk=1).update(
                 last_weekly_digest_sent_date=today_et
@@ -268,8 +249,8 @@ def run_scheduled_parts_audit_digest(
             action="SEND_PARTS_AUDIT_TEST_DIGEST" if force_test else "SEND_PARTS_AUDIT_WEEKLY_DIGEST",
             diff_json={
                 "recipients": recipients,
-                "new_open_7d_count": ctx["new_open_7d_count"],
-                "total_open_variance_usd": str(ctx["total_open_variance_usd"]),
+                "active_hikes_count": ctx["active_hikes_count"],
+                "total_open_overpay_usd": str(ctx["total_open_overpay_usd"]),
                 "force_test": force_test,
             },
         )

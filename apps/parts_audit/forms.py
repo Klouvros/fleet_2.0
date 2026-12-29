@@ -21,37 +21,24 @@ MAX_WORKBOOK_UPLOAD_BYTES = 15 * 1024 * 1024
 
 
 class PartsAuditSettingsForm(forms.ModelForm):
-    excluded_stock_vendor_ids_csv = forms.CharField(
-        label="Excluded Stock Vendor IDs (comma-separated)",
-        required=False,
-        help_text="Vendor IDs excluded from STOCK_DUMP alerts (e.g., 5 for Durable Tires).",
-        widget=forms.TextInput(attrs={"class": INPUT_CSS, "placeholder": "5"}),
-    )
-
     class Meta:
         model = PartsAuditSettings
         fields = [
-            "price_breach_pct",
-            "wrong_vendor_pct",
             "auto_drift_pct",
+            "auto_drift_min_unit_diff_usd",
             "auto_drift_min_variance_usd",
-            "stock_dump_threshold_usd",
-            "repeat_order_days",
-            "warranty_repeat_days",
-            "sku_outlier_multiplier",
+            "drift_window_days",
+            "drift_max_multiplier",
             "weekly_digest_enabled",
             "weekly_digest_recipients",
             "weekly_digest_hour_et",
         ]
         widgets = {
-            "price_breach_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
-            "wrong_vendor_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
-            "auto_drift_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "0"}),
+            "auto_drift_pct": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.5", "min": "1", "max": "100"}),
+            "auto_drift_min_unit_diff_usd": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "1", "min": "0"}),
             "auto_drift_min_variance_usd": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "1", "min": "0"}),
-            "stock_dump_threshold_usd": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "1", "min": "0"}),
-            "repeat_order_days": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "1", "max": "365"}),
-            "warranty_repeat_days": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "1", "max": "730"}),
-            "sku_outlier_multiplier": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "1.1"}),
+            "drift_window_days": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "30", "max": "120"}),
+            "drift_max_multiplier": forms.NumberInput(attrs={"class": INPUT_CSS, "step": "0.1", "min": "1.2", "max": "10.0"}),
             "weekly_digest_enabled": forms.CheckboxInput(attrs={"class": "rounded border-slate-400"}),
             "weekly_digest_recipients": forms.Textarea(
                 attrs={"class": INPUT_CSS, "rows": 2, "placeholder": "kosta@qmltaxi.com, manager@qmltaxi.com"}
@@ -59,30 +46,17 @@ class PartsAuditSettingsForm(forms.ModelForm):
             "weekly_digest_hour_et": forms.NumberInput(attrs={"class": INPUT_CSS, "min": "0", "max": "23"}),
         }
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.instance and self.instance.pk:
-            ids = self.instance.get_excluded_stock_vendor_id_set()
-            self.fields["excluded_stock_vendor_ids_csv"].initial = ", ".join(
-                str(i) for i in sorted(ids)
-            )
+    def clean_drift_window_days(self) -> int:
+        days = int(self.cleaned_data.get("drift_window_days") or 90)
+        if days < 30 or days > 120:
+            raise forms.ValidationError("Recent comparison window must be between 30 and 120 days.")
+        return days
 
-    def clean_excluded_stock_vendor_ids_csv(self) -> list[int]:
-        raw = (self.cleaned_data.get("excluded_stock_vendor_ids_csv") or "").strip()
-        if not raw:
-            return []
-        result: list[int] = []
-        for token in raw.split(","):
-            t = token.strip()
-            if not t:
-                continue
-            try:
-                val = int(t)
-            except ValueError as exc:
-                raise forms.ValidationError(f"Invalid vendor ID: '{t}'. Use integers only.") from exc
-            if val not in result:
-                result.append(val)
-        return result
+    def clean_drift_max_multiplier(self) -> Decimal:
+        mult = Decimal(self.cleaned_data.get("drift_max_multiplier") or Decimal("2.20"))
+        if mult < Decimal("1.20") or mult > Decimal("10.00"):
+            raise forms.ValidationError("Outlier multiplier must be between 1.2× and 10.0×.")
+        return mult
 
     def clean_weekly_digest_hour_et(self) -> int:
         hr = int(self.cleaned_data.get("weekly_digest_hour_et") or 8)
@@ -98,13 +72,6 @@ class PartsAuditSettingsForm(forms.ModelForm):
         if not valid:
             raise forms.ValidationError("Enter at least one valid email address.")
         return ", ".join(valid)
-
-    def save(self, commit: bool = True):
-        instance = super().save(commit=False)
-        instance.excluded_stock_vendor_ids = self.cleaned_data["excluded_stock_vendor_ids_csv"]
-        if commit:
-            instance.save()
-        return instance
 
 
 class CatalogItemCreateForm(forms.ModelForm):

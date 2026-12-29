@@ -1,0 +1,274 @@
+{% extends "base.html" %}
+
+{% block title %}Parts Price Lookup · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-6xl space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">Parts Price Lookup</h1>
+            <p class="text-xs text-slate-500">
+                Clean vendor pricing auto-learned from external Bekman's purchases &middot; click Price History on any row to see step changes
+            </p>
+        </div>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    {# Search + Platform Filter Bar #}
+    <div class="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm space-y-3">
+        <form method="get" class="flex flex-wrap items-center gap-2">
+            {% if platform_filter %}
+                <input type="hidden" name="platform" value="{{ platform_filter }}">
+            {% endif %}
+            {% if not repeat_only %}
+                <input type="hidden" name="repeat" value="0">
+            {% endif %}
+            {% if show_hidden %}
+                <input type="hidden" name="show_hidden" value="1">
+            {% endif %}
+            <div class="flex-1 min-w-[240px]">
+                <input type="text"
+                       name="q"
+                       value="{{ unified_q }}"
+                       placeholder="Search part name, vendor, Medallion #, or VIN (last 6)..."
+                       class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-900">
+            </div>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+                Search
+            </button>
+            {% if unified_q or platform_filter or not repeat_only or show_hidden %}
+                <a href="{% url 'parts_audit:dashboard' %}"
+                   class="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    Reset
+                </a>
+            {% endif %}
+        </form>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+            <div class="flex flex-wrap items-center gap-1">
+                {% for code, label in platform_pills %}
+                    <a href="?platform={{ code }}&q={{ unified_q|urlencode }}&repeat={% if repeat_only %}1{% else %}0{% endif %}{% if show_hidden %}&show_hidden=1{% endif %}"
+                       class="px-2.5 py-1 rounded-full text-[11px] font-semibold transition {% if platform_filter == code and not resolved_vehicle %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-600 hover:bg-slate-200{% endif %}">
+                        {{ label }}
+                    </a>
+                {% endfor %}
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                <a href="?platform={{ platform_filter }}&q={{ unified_q|urlencode }}&repeat={% if repeat_only %}0{% else %}1{% endif %}{% if show_hidden %}&show_hidden=1{% endif %}"
+                   class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-semibold transition {% if repeat_only %}border-slate-900 bg-slate-900 text-white{% else %}border-slate-300 bg-white text-slate-600 hover:bg-slate-50{% endif %}">
+                    <span>Repeat Parts (2+ Buys)</span>
+                </a>
+                {% if can_edit %}
+                    <a href="?platform={{ platform_filter }}&q={{ unified_q|urlencode }}&repeat={% if repeat_only %}1{% else %}0{% endif %}&show_hidden={% if show_hidden %}0{% else %}1{% endif %}"
+                       class="px-2 py-1 rounded-lg text-[11px] font-semibold transition {% if show_hidden %}bg-amber-100 text-amber-800{% else %}text-slate-500 hover:bg-slate-100{% endif %}">
+                        {% if show_hidden %}Showing Hidden{% else %}Hidden SKUs{% endif %}
+                    </a>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    {# Resolved Vehicle Fitment Banner #}
+    {% if resolved_vehicle %}
+        <div class="bg-sky-50 border border-sky-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded-full bg-sky-700 text-white text-[10px] font-bold uppercase">Vehicle Match</span>
+                {% if resolved_vehicle.medallion_no %}
+                    <button type="button"
+                            onclick="window.openEntityDrawer && window.openEntityDrawer('{{ resolved_vehicle.drawer_url }}')"
+                            class="font-mono font-bold text-sky-900 underline decoration-sky-400 hover:text-sky-700">
+                        Medallion {{ resolved_vehicle.medallion_no }}
+                    </button>
+                {% endif %}
+                <span class="font-semibold text-slate-800">
+                    {% if resolved_vehicle.make_year %}{{ resolved_vehicle.make_year }} {% endif %}{{ resolved_vehicle.platform_label }}
+                </span>
+                {% if resolved_vehicle.vin %}
+                    <span class="font-mono text-[11px] text-slate-500">{{ resolved_vehicle.vin }}</span>
+                {% endif %}
+                {% if resolved_vehicle.wav_accessible %}
+                    <span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">WAV</span>
+                {% endif %}
+            </div>
+            <span class="text-[11px] text-sky-700">Filtered to parts observed on this platform &amp; year</span>
+        </div>
+    {% elif vehicle_not_found %}
+        <div class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2 text-xs text-amber-800">
+            No medallion or VIN matched <span class="font-mono font-semibold">{{ unmatched_vehicle }}</span>.
+        </div>
+    {% endif %}
+
+    {% if fitment_warning %}
+        <div class="bg-red-50 border border-red-200 rounded-xl px-4 py-2.5 text-xs text-red-800 font-semibold">
+            Fitment Warning: {{ fitment_warning }}
+        </div>
+    {% endif %}
+
+    {# Clean 5-Column Price Lookup Table #}
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full text-xs">
+                <thead class="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5 text-left font-semibold">Part</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Vendor</th>
+                        <th class="px-4 py-2.5 text-right font-semibold">Current Price</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Price Movement</th>
+                        <th class="px-4 py-2.5 text-right font-semibold">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for row in lookup_rows %}
+                        <tr class="hover:bg-slate-50/70 transition {% if row.is_hidden %}opacity-60 bg-slate-50{% endif %}">
+                            <td class="px-4 py-3">
+                                <div class="font-semibold text-slate-900">{{ row.inventory_desc }}</div>
+                                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                    <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                                        {{ row.platform_badge }}{% if row.year_badge %} {{ row.year_badge }}{% endif %}
+                                    </span>
+                                    <span>{{ row.buy_count_12m }} buys / 12m</span>
+                                    {% if row.is_hidden %}
+                                        <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">Hidden</span>
+                                    {% endif %}
+                                </div>
+                            </td>
+
+                            <td class="px-4 py-3 text-slate-700 font-medium whitespace-nowrap">
+                                {{ row.vendor_name }}
+                            </td>
+
+                            <td class="px-4 py-3 text-right whitespace-nowrap">
+                                <div class="font-mono font-bold text-slate-900 text-sm">
+                                    ${{ row.current_price|floatformat:2 }}
+                                </div>
+                                <div class="text-[11px] text-slate-500">
+                                    {% if row.last_order_date %}{{ row.last_order_date|date:"M d, Y" }}{% else %}&mdash;{% endif %}
+                                    {% if row.has_cap %}
+                                        &middot; <span class="font-mono font-semibold text-indigo-700">Cap ${{ row.approved_unit_price|floatformat:2 }}</span>
+                                    {% endif %}
+                                </div>
+                            </td>
+
+                            <td class="px-4 py-3 whitespace-nowrap">
+                                {% if row.movement_state == 'up' %}
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-50 border border-red-200 text-red-700 font-mono text-[11px] font-semibold">
+                                        &uarr; ${{ row.ref_price|floatformat:2 }} &rarr; ${{ row.current_price|floatformat:2 }} (+{{ row.movement_pct|floatformat:0 }}%)
+                                    </span>
+                                {% elif row.movement_state == 'down' %}
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-700 font-mono text-[11px] font-semibold">
+                                        &darr; {{ row.movement_pct|floatformat:0 }}%
+                                    </span>
+                                {% elif row.movement_state == 'varies' %}
+                                    <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
+                                        Varies
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                                        Steady
+                                    </span>
+                                {% endif %}
+                            </td>
+
+                            <td class="px-4 py-3 text-right whitespace-nowrap">
+                                <div class="inline-flex items-center justify-end gap-1.5">
+                                    <button type="button"
+                                            data-history-btn="hist-row-{{ row.vendor_id }}-{{ row.inventory_id }}"
+                                            hx-get="{{ row.history_url }}"
+                                            hx-target="#hist-slot-{{ row.vendor_id }}-{{ row.inventory_id }}"
+                                            hx-swap="innerHTML"
+                                            hx-trigger="click once"
+                                            onclick="togglePriceHistoryRow('hist-row-{{ row.vendor_id }}-{{ row.inventory_id }}', this)"
+                                            class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 transition">
+                                        Price History
+                                    </button>
+
+                                    {% if can_edit %}
+                                        <details class="relative inline-block text-left">
+                                            <summary class="list-none cursor-pointer px-2 py-1 rounded-lg text-[11px] font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition">
+                                                Cap
+                                            </summary>
+                                            <div class="absolute right-0 mt-1 w-52 bg-white rounded-xl border border-slate-200 shadow-lg p-3 z-20 space-y-2">
+                                                <form method="post" action="{% url 'parts_audit:baseline_override' row.id %}" class="space-y-2">
+                                                    {% csrf_token %}
+                                                    <input type="hidden" name="action" value="set_price_cap">
+                                                    <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                                    <label class="block text-[10px] font-bold uppercase text-slate-500">Accepted Price Cap ($)</label>
+                                                    <input type="number"
+                                                           name="price_cap"
+                                                           step="0.01"
+                                                           min="0.01"
+                                                           value="{% if row.approved_unit_price %}{{ row.approved_unit_price|floatformat:2 }}{% else %}{{ row.current_price|floatformat:2 }}{% endif %}"
+                                                           class="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs font-mono">
+                                                    <button type="submit"
+                                                            class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800">
+                                                        Save Cap
+                                                    </button>
+                                                </form>
+                                                {% if row.has_cap %}
+                                                    <form method="post" action="{% url 'parts_audit:baseline_override' row.id %}">
+                                                        {% csrf_token %}
+                                                        <input type="hidden" name="action" value="clear_price_cap">
+                                                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                                        <button type="submit"
+                                                                class="w-full px-2 py-1 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-600 hover:bg-slate-50">
+                                                            Clear Cap
+                                                        </button>
+                                                    </form>
+                                                {% endif %}
+                                            </div>
+                                        </details>
+
+                                        <form method="post" action="{% url 'parts_audit:baseline_override' row.id %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="{% if row.is_hidden %}unhide{% else %}hide{% endif %}">
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit"
+                                                    class="px-2 py-1 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition">
+                                                {% if row.is_hidden %}Restore{% else %}Hide{% endif %}
+                                            </button>
+                                        </form>
+                                    {% endif %}
+                                </div>
+                            </td>
+                        </tr>
+                        <tr id="hist-row-{{ row.vendor_id }}-{{ row.inventory_id }}" class="hidden bg-slate-50/40">
+                            <td colspan="5" class="px-4 py-3">
+                                <div id="hist-slot-{{ row.vendor_id }}-{{ row.inventory_id }}" class="text-xs text-slate-500">
+                                    Loading price timeline...
+                                </div>
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="5" class="px-4 py-10 text-center text-slate-500">
+                                No matching parts found. Try clearing filters or turning off Repeat Parts (2+ Buys).
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "includes/_pagination_bar.html" with pg=pagination label="parts" %}
+    </div>
+</div>
+
+<script>
+function togglePriceHistoryRow(rowId, btn) {
+    const tr = document.getElementById(rowId);
+    if (!tr) return;
+    const isHidden = tr.classList.contains('hidden');
+    tr.classList.toggle('hidden', !isHidden);
+    if (btn) {
+        btn.classList.toggle('bg-slate-900', isHidden);
+        btn.classList.toggle('text-white', isHidden);
+        btn.classList.toggle('border-slate-900', isHidden);
+        btn.classList.toggle('bg-white', !isHidden);
+        btn.classList.toggle('text-slate-700', !isHidden);
+        btn.classList.toggle('border-slate-300', !isHidden);
+    }
+}
+</script>
+{% endblock %}

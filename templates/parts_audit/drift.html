@@ -1,0 +1,264 @@
+{% extends "base.html" %}
+
+{% block title %}Vendor Price Drift · Fleet 2.0{% endblock %}
+
+{% block content %}
+<div class="w-full max-w-6xl space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+            <h1 class="text-lg font-bold text-slate-900">Vendor Price Drift</h1>
+            <p class="text-xs text-slate-500">
+                Sustained vendor price increases that remain elevated on the latest clean invoice &middot; typos and temporary spikes filtered out
+            </p>
+        </div>
+    </div>
+
+    {% include "parts_audit/_parts_audit_subnav.html" %}
+
+    {# Copyable Vendor Credit Dispute Modal (opened after clicking Credit) #}
+    {% if dispute_modal %}
+        <div id="dispute-modal" class="bg-indigo-50/90 border-2 border-indigo-300 rounded-xl p-4 shadow-sm space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                    <div class="text-[11px] font-bold uppercase tracking-wide text-indigo-700">Vendor Credit Dispute Summary Ready</div>
+                    <h2 class="text-sm font-bold text-slate-900">
+                        {{ dispute_modal.vendor_name }} &middot; {{ dispute_modal.inventory_desc }}
+                        <span class="font-mono text-indigo-700">(${{ dispute_modal.total_credit_usd|floatformat:"2g" }} across {{ dispute_modal.line_count }} line{{ dispute_modal.line_count|pluralize }})</span>
+                    </h2>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button type="button"
+                            onclick="copyDisputeText(this)"
+                            class="px-3 py-1.5 rounded-lg bg-indigo-700 text-white text-xs font-semibold hover:bg-indigo-800 transition">
+                        Copy Dispute Email
+                    </button>
+                    <a href="{% url 'parts_audit:drift' %}?cost_bearer={{ cost_bearer }}&status={{ status_filter }}"
+                       class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                        Close
+                    </a>
+                </div>
+            </div>
+            <textarea id="dispute-copy-textarea"
+                      readonly
+                      rows="7"
+                      class="w-full rounded-lg border border-indigo-200 bg-white p-2.5 text-[11px] font-mono text-slate-800 focus:outline-none">{{ dispute_modal.copy_text }}</textarea>
+        </div>
+    {% endif %}
+
+    {# 3 Clean KPI Cards #}
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active Price Hikes</div>
+            <div class="mt-1 text-2xl font-bold font-mono text-slate-900">{{ kpis.active_hikes }}</div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Recent Overpay</div>
+            <div class="mt-1 text-2xl font-bold font-mono {% if kpis.total_overpay_usd > 0 %}text-red-700{% else %}text-slate-900{% endif %}">
+                ${{ kpis.total_overpay_usd|floatformat:"2g" }}
+            </div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Vendors With Hikes</div>
+            <div class="mt-1 text-2xl font-bold font-mono text-slate-900">{{ kpis.vendors_with_hikes }}</div>
+        </div>
+    </div>
+
+    {# Simple Filter Bar (All Costs default + Shop-Absorbed Only toggle + Status + Search) #}
+    <div class="bg-white rounded-xl border border-slate-200 p-3 shadow-sm flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+            <a href="?cost_bearer=all&status={{ status_filter }}&q={{ q|urlencode }}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if cost_bearer == 'all' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-600 hover:bg-slate-200{% endif %}">
+                All Costs
+            </a>
+            <a href="?cost_bearer=shop&status={{ status_filter }}&q={{ q|urlencode }}"
+               class="px-3 py-1.5 rounded-lg text-xs font-semibold transition {% if cost_bearer == 'shop' %}bg-slate-900 text-white{% else %}bg-slate-100 text-slate-600 hover:bg-slate-200{% endif %}">
+                Shop-Absorbed Only
+            </a>
+        </div>
+
+        <form method="get" class="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
+            <select name="status"
+                    onchange="this.form.submit()"
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-900 focus:outline-none">
+                {% for val, label in status_choices %}
+                    <option value="{{ val }}" {% if status_filter == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+                <option value="ALL" {% if status_filter == 'ALL' %}selected{% endif %}>All Statuses</option>
+            </select>
+            <input type="text"
+                   name="q"
+                   value="{{ q }}"
+                   placeholder="Filter part or vendor..."
+                   class="w-48 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none">
+            <button type="submit"
+                    class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800">
+                Filter
+            </button>
+        </form>
+    </div>
+
+    {# Airy 4-Column Price Drift Table #}
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="min-w-full text-xs">
+                <thead class="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-4 py-2.5 text-left font-semibold">Part &amp; Vendor</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Price Move</th>
+                        <th class="px-4 py-2.5 text-left font-semibold">Recent Impact</th>
+                        <th class="px-4 py-2.5 text-right font-semibold">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                    {% for grp in groups %}
+                        <tr class="hover:bg-slate-50/70 transition">
+                            <td class="px-4 py-3.5">
+                                <div class="font-semibold text-slate-900">{{ grp.inventory_desc }}</div>
+                                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                    <span class="font-semibold text-slate-700">{{ grp.vendor_name }}</span>
+                                    <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                        {{ grp.platform_badge }}{% if grp.year_badge %} {{ grp.year_badge }}{% endif %}
+                                    </span>
+                                </div>
+                            </td>
+
+                            <td class="px-4 py-3.5 whitespace-nowrap">
+                                <div class="flex items-center gap-1.5 font-mono text-sm">
+                                    <span class="text-slate-500">${{ grp.prior_price|floatformat:2 }}</span>
+                                    <span class="text-slate-400">&rarr;</span>
+                                    <span class="font-bold text-slate-900">${{ grp.recent_price|floatformat:2 }}</span>
+                                    <span class="px-1.5 py-0.5 rounded-full bg-red-50 border border-red-200 text-red-700 text-[11px] font-semibold">
+                                        +{{ grp.pct_hike|floatformat:1 }}%
+                                    </span>
+                                </div>
+                                {% if grp.last_paid_price and grp.last_paid_price != grp.recent_price %}
+                                    <div class="mt-0.5 text-[11px] font-mono text-slate-500">
+                                        Latest: ${{ grp.last_paid_price|floatformat:2 }}
+                                    </div>
+                                {% endif %}
+                            </td>
+
+                            <td class="px-4 py-3.5 whitespace-nowrap">
+                                <div class="font-mono font-bold text-red-700">
+                                    +${{ grp.total_overpay_usd|floatformat:"2g" }}
+                                    <span class="font-sans font-normal text-slate-600 text-xs">
+                                        across {{ grp.buy_count }} {{ grp.buy_word }}
+                                    </span>
+                                </div>
+                                <div class="mt-0.5 flex items-center gap-1.5 text-[11px]">
+                                    <span class="px-1.5 py-0.5 rounded font-semibold {% if grp.bearer_label == 'Shop' %}bg-amber-50 text-amber-800{% elif grp.bearer_label == 'Driver' %}bg-sky-50 text-sky-700{% else %}bg-slate-100 text-slate-700{% endif %}">
+                                        {{ grp.bearer_label }}
+                                    </span>
+                                    {% if grp.latest_date %}
+                                        <span class="text-slate-400">Latest {{ grp.latest_date|date:"M d, Y" }}</span>
+                                    {% endif %}
+                                </div>
+                            </td>
+
+                            <td class="px-4 py-3.5 text-right whitespace-nowrap">
+                                <div class="inline-flex items-center justify-end gap-1.5">
+                                    <button type="button"
+                                            hx-get="{{ grp.history_url }}"
+                                            hx-target="#drift-hist-slot-{{ grp.vendor_id }}-{{ grp.inventory_id }}"
+                                            hx-swap="innerHTML"
+                                            hx-trigger="click once"
+                                            onclick="togglePriceHistoryRow('drift-hist-row-{{ grp.vendor_id }}-{{ grp.inventory_id }}', this)"
+                                            class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 transition">
+                                        Price History
+                                    </button>
+
+                                    {% if can_edit and status_filter == 'OPEN' %}
+                                        <form method="post" action="{% url 'parts_audit:group_triage' %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="accept_new_price">
+                                            <input type="hidden" name="vendor_id" value="{{ grp.vendor_id }}">
+                                            <input type="hidden" name="rule_code" value="{{ grp.rule_code }}">
+                                            <input type="hidden" name="inventory_id" value="{{ grp.inventory_id }}">
+                                            <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit"
+                                                    class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 transition">
+                                                Accept
+                                            </button>
+                                        </form>
+
+                                        <form method="post" action="{% url 'parts_audit:group_triage' %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="ignore_all">
+                                            <input type="hidden" name="vendor_id" value="{{ grp.vendor_id }}">
+                                            <input type="hidden" name="rule_code" value="{{ grp.rule_code }}">
+                                            <input type="hidden" name="inventory_id" value="{{ grp.inventory_id }}">
+                                            <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit"
+                                                    class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-600 hover:bg-slate-100 transition">
+                                                Dismiss
+                                            </button>
+                                        </form>
+
+                                        <form method="post" action="{% url 'parts_audit:group_triage' %}" class="inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="request_credit">
+                                            <input type="hidden" name="vendor_id" value="{{ grp.vendor_id }}">
+                                            <input type="hidden" name="rule_code" value="{{ grp.rule_code }}">
+                                            <input type="hidden" name="inventory_id" value="{{ grp.inventory_id }}">
+                                            <input type="hidden" name="cost_bearer" value="{{ cost_bearer }}">
+                                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                                            <button type="submit"
+                                                    class="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 transition">
+                                                Credit
+                                            </button>
+                                        </form>
+                                    {% endif %}
+                                </div>
+                            </td>
+                        </tr>
+                        <tr id="drift-hist-row-{{ grp.vendor_id }}-{{ grp.inventory_id }}" class="hidden bg-slate-50/40">
+                            <td colspan="4" class="px-4 py-3">
+                                <div id="drift-hist-slot-{{ grp.vendor_id }}-{{ grp.inventory_id }}" class="text-xs text-slate-500">
+                                    Loading price timeline...
+                                </div>
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="4" class="px-4 py-12 text-center text-slate-500">
+                                <div class="font-semibold text-slate-700">No active vendor price hikes</div>
+                                <div class="text-xs text-slate-400 mt-1">All tracked repeat parts are steady within baseline thresholds.</div>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "includes/_pagination_bar.html" with pg=pagination label="price hikes" %}
+    </div>
+</div>
+
+<script>
+function togglePriceHistoryRow(rowId, btn) {
+    const tr = document.getElementById(rowId);
+    if (!tr) return;
+    const isHidden = tr.classList.contains('hidden');
+    tr.classList.toggle('hidden', !isHidden);
+    if (btn) {
+        btn.classList.toggle('bg-slate-900', isHidden);
+        btn.classList.toggle('text-white', isHidden);
+        btn.classList.toggle('border-slate-900', isHidden);
+        btn.classList.toggle('bg-white', !isHidden);
+        btn.classList.toggle('text-slate-700', !isHidden);
+        btn.classList.toggle('border-slate-300', !isHidden);
+    }
+}
+function copyDisputeText(btn) {
+    const ta = document.getElementById('dispute-copy-textarea');
+    if (!ta) return;
+    navigator.clipboard.writeText(ta.value).then(() => {
+        const orig = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = orig; }, 1800);
+    });
+}
+</script>
+{% endblock %}

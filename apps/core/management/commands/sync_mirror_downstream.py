@@ -379,22 +379,23 @@ class Command(BaseCommand):
             errors.append(f"crm_auto_won: {exc}")
             parts.append("crm_auto_won=ERROR")
 
-        # 3e. Purchase-Driven Parts Order Guide Refresh, Autopilot Audit & Credit-Memo Auto-Closer
+        # 3e. Parts Price Lookup Baselines, Reliable Price Drift & Credit-Memo Auto-Closer
         try:
             from apps.parts_audit.services import reconcile_parts_audit_exceptions
 
-            pa_res = reconcile_parts_audit_exceptions(lookback_days=45)
+            pa_res = reconcile_parts_audit_exceptions()
             if pa_res.get("skipped"):
                 parts.append(f"parts_audit=skipped({pa_res.get('reason', 'unavailable')[:40]})")
             else:
                 pa_created = int(pa_res.get("created_count", 0))
                 pa_updated = int(pa_res.get("updated_count", 0))
+                pa_cleared = int(pa_res.get("cleared_count", 0))
                 pa_closed = int(pa_res.get("credit_memos_closed", 0))
-                pa_guide = int(pa_res.get("guide_items_refreshed", 0))
+                pa_base = int(pa_res.get("baselines_refreshed", 0))
                 parts.append(
-                    f"parts_audit=+{pa_created}/~{pa_updated}/cm={pa_closed}/guide={pa_guide}"
+                    f"parts_audit=+{pa_created}/~{pa_updated}/-{pa_cleared}/cm={pa_closed}/skus={pa_base}"
                 )
-                if pa_created > 0 or pa_updated > 0 or pa_closed > 0:
+                if pa_created > 0 or pa_updated > 0 or pa_cleared > 0 or pa_closed > 0:
                     any_changed = True
         except Exception as exc:  # noqa: BLE001
             errors.append(f"parts_audit: {exc}")
