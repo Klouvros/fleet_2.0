@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+
+{% block title %}Two-Factor Authentication &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto py-4 space-y-5">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Two-Factor Authentication (2FA)</h1>
+        <p class="text-sm text-slate-500 mt-1">
+            Protect your Fleet 2.0 account with time-based one-time passwords (TOTP).
+        </p>
+    </div>
+
+    {% if error_message %}
+        <div class="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+            {{ error_message }}
+        </div>
+    {% endif %}
+
+    {% if new_recovery_codes %}
+        <div class="bg-white rounded-xl border border-emerald-200 shadow-sm p-5 space-y-3">
+            <div class="text-sm font-bold text-emerald-900">New Single-Use Recovery Codes (Shown Once)</div>
+            <p class="text-xs text-slate-600">Store these securely. All previous recovery codes have been invalidated.</p>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs font-semibold text-slate-900">
+                {% for code in new_recovery_codes %}
+                    <div class="rounded-md bg-slate-50 border border-slate-200 px-2.5 py-2 text-center select-all">
+                        {{ code }}
+                    </div>
+                {% endfor %}
+            </div>
+        </div>
+    {% endif %}
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+                <div class="text-xs font-semibold uppercase tracking-wider text-slate-500">Current Status</div>
+                <div class="mt-1 flex items-center gap-2 flex-wrap">
+                    {% if totp_device %}
+                        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                            Active ({{ totp_device.name }})
+                        </span>
+                    {% else %}
+                        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                            Not Enrolled
+                        </span>
+                    {% endif %}
+
+                    {% if mfa_required %}
+                        <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                            Required for Your Role
+                        </span>
+                    {% else %}
+                        <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                            Optional
+                        </span>
+                    {% endif %}
+                </div>
+            </div>
+
+            {% if not totp_device %}
+                <a href="{% url 'account_mfa_setup' %}"
+                   class="inline-flex items-center justify-center min-h-[44px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Set Up Authenticator App
+                </a>
+            {% endif %}
+        </div>
+
+        {% if totp_device %}
+            <div class="pt-3 border-t border-slate-100 text-sm text-slate-600">
+                Unused recovery codes remaining: <strong class="text-slate-900">{{ remaining_codes }}</strong>
+            </div>
+
+            <div class="pt-3 border-t border-slate-100 space-y-3">
+                <h2 class="text-sm font-semibold text-slate-900">Regenerate Recovery Codes</h2>
+                <p class="text-xs text-slate-500">
+                    Enter your current 6-digit authenticator code to generate 8 fresh backup codes.
+                </p>
+                <form method="post" class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="regenerate_codes">
+                    <input type="text"
+                           name="otp_token"
+                           inputmode="numeric"
+                           autocomplete="one-time-code"
+                           placeholder="6-digit code"
+                           required
+                           class="sm:w-44 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-center focus:outline-none focus:ring-2 focus:ring-slate-900">
+                    <button type="submit"
+                            class="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
+                        Regenerate 8 Codes
+                    </button>
+                </form>
+            </div>
+
+            {% if not mfa_required %}
+                <div class="pt-4 border-t border-slate-100 space-y-3">
+                    <h2 class="text-sm font-semibold text-red-700">Disable Optional 2FA</h2>
+                    <p class="text-xs text-slate-500">
+                        Enter your current 6-digit authenticator code to remove 2FA from this account.
+                    </p>
+                    <form method="post"
+                          onsubmit="return confirm('Disable two-factor authentication on your account?');"
+                          class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="disable_mfa">
+                        <input type="text"
+                               name="otp_token"
+                               inputmode="numeric"
+                               autocomplete="one-time-code"
+                               placeholder="6-digit code"
+                               required
+                               class="sm:w-44 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-center focus:outline-none focus:ring-2 focus:ring-red-600">
+                        <button type="submit"
+                                class="px-4 py-2 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 text-sm font-medium transition">
+                            Disable 2FA
+                        </button>
+                    </form>
+                </div>
+            {% else %}
+                <div class="pt-4 border-t border-slate-100 text-xs text-slate-500">
+                    Two-factor authentication is mandatory for Admin and Finance Gate accounts. If you get a new phone, ask another Admin to reset your 2FA inside <strong>Staff &amp; Access</strong>.
+                </div>
+            {% endif %}
+        {% endif %}
+    </section>
+</div>
+{% endblock %}

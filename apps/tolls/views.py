@@ -17,6 +17,7 @@ from apps.core.models import AuditLog
 from apps.core.modules import can_manage_toll_settings
 from apps.core.pagination import paginate_items
 from apps.core.permissions import require_module_access
+from apps.core.security import log_sensitive_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_csv_datetime
 from apps.tolls.forms import TollSettingsForm
@@ -211,10 +212,16 @@ def export_csv(request):
         qs, request, QUEUE_SORT_MAP, default_sort="tran_date", default_dir="desc"
     )
 
-    resp = HttpResponse(content_type="text/csv")
-    resp["Content-Disposition"] = (
-        f'attachment; filename="toll_transactions_{tab}_{eastern_today().isoformat()}.csv"'
+    filename = f"toll_transactions_{tab}_{eastern_today().isoformat()}.csv"
+    log_sensitive_access(
+        request,
+        module="tolls",
+        action="FINANCE_EXPORT",
+        record_id="export_tolls_csv",
+        extra={"tab": tab, "filename": filename},
     )
+    resp = HttpResponse(content_type="text/csv")
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(resp)
     writer.writerow(
         [

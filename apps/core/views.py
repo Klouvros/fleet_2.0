@@ -1157,6 +1157,16 @@ def staff_directory(request):
         .order_by("-is_active", "-is_superuser", "username")
     )
 
+    from django_otp.plugins.otp_totp.models import TOTPDevice
+    from apps.core.security import user_requires_mfa
+
+    mfa_enabled_user_ids = set(
+        TOTPDevice.objects.filter(
+            confirmed=True,
+            user_id__in=[u.pk for u in all_staff],
+        ).values_list("user_id", flat=True)
+    )
+
     ops_keys = get_operations_module_keys()
     fin_keys = get_finance_module_keys()
 
@@ -1207,6 +1217,8 @@ def staff_directory(request):
                 "role": role_label,
                 "is_superuser": staff_user.is_superuser,
                 "has_finance_access": finance_authorized,
+                "mfa_required": user_requires_mfa(staff_user),
+                "mfa_enabled": staff_user.pk in mfa_enabled_user_ids,
                 "edit_count": edit_count,
                 "readonly_count": readonly_count,
                 "total_module_count": edit_count + readonly_count,
@@ -1503,6 +1515,18 @@ def staff_edit(request, user_id: int):
             else old_fin_map
         )
 
+    from django_otp.plugins.otp_static.models import StaticDevice
+    from apps.core.security import user_has_confirmed_totp, user_requires_mfa
+
+    target_mfa_enabled = user_has_confirmed_totp(target_user)
+    target_mfa_required = user_requires_mfa(target_user)
+    static_dev = (
+        StaticDevice.objects.filter(user=target_user, confirmed=True)
+        .order_by("id")
+        .first()
+    )
+    target_recovery_codes_left = static_dev.token_set.count() if static_dev else 0
+
     return render(
         request,
         "core/staff_edit.html",
@@ -1515,6 +1539,9 @@ def staff_edit(request, user_id: int):
             "has_finance_access_checked": new_finance_access,
             "actor_is_superuser": actor_is_superuser,
             "is_self": target_user.pk == request.user.pk,
+            "target_mfa_enabled": target_mfa_enabled,
+            "target_mfa_required": target_mfa_required,
+            "target_recovery_codes_left": target_recovery_codes_left,
         },
     )
 

@@ -25,6 +25,7 @@ from apps.core.models import AuditLog
 from apps.core.modules import user_has_finance_access
 from apps.core.pagination import paginate_items
 from apps.core.permissions import admin_required, staff_required, user_is_ops_admin
+from apps.core.security import log_sensitive_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.models import CsuiteSettings
@@ -1006,13 +1007,19 @@ def export_wc_batch_xlsx(request):
     )
     xlsx_bytes = build_wc_batch_invoice_xlsx(wc["batch_board"])
     today_str = eastern_today().isoformat()
+    filename = f"QML_WC_Batch_Invoice_{today_str}.xlsx"
+    log_sensitive_access(
+        request,
+        module="insurance_finance",
+        action="FINANCE_EXPORT",
+        record_id="export_wc_batch_xlsx",
+        extra={"filename": filename},
+    )
     response = HttpResponse(
         xlsx_bytes,
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-    response["Content-Disposition"] = (
-        f'attachment; filename="QML_WC_Batch_Invoice_{today_str}.xlsx"'
-    )
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
 
 
@@ -1123,8 +1130,16 @@ def export_liability_csv(request):
         lease_type_filter=lease_type_filter, flag_filter=flag_filter, query=query
     )
     today_str = eastern_today().isoformat()
+    filename = f"insurance_liability_policies_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="insurance_finance",
+        action="FINANCE_EXPORT",
+        record_id="export_liability_csv",
+        extra={"filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="insurance_liability_policies_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -1184,8 +1199,16 @@ def export_flagged_liability_csv(request):
         query=query,
     )
     today_str = eastern_today().isoformat()
+    filename = f"insurance_flagged_no_reason_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="insurance_finance",
+        action="FINANCE_EXPORT",
+        record_id="export_flagged_liability_csv",
+        extra={"filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="insurance_flagged_no_reason_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -1310,8 +1333,16 @@ def export_wc_csv(request):
         query=(request.GET.get("q") or "").strip(),
     )
     today_str = eastern_today().isoformat()
+    filename = f"insurance_wc_{sub}_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="insurance_finance",
+        action="FINANCE_EXPORT",
+        record_id="export_wc_csv",
+        extra={"sub": sub, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="insurance_wc_{sub}_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     if sub == "allocation":
         writer.writerow(["Medallion", "Owner", "Lease Type", "Active Drivers", "WC Policy", "Insured Name", "Price / Medallion / Yr", "Status", "Notes"])

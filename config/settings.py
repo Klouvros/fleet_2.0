@@ -65,6 +65,10 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "axes",
+    "django_otp",
+    "django_otp.plugins.otp_totp",
+    "django_otp.plugins.otp_static",
     "apps.core.apps.CoreConfig",
     "apps.pos_mirror.apps.PosMirrorConfig",
     "apps.contracts.apps.ContractsConfig",
@@ -91,6 +95,11 @@ INSTALLED_APPS = [
 # Custom User model MUST be configured before the first migration
 AUTH_USER_MODEL = "core.User"
 
+AUTHENTICATION_BACKENDS = [
+    "axes.backends.AxesStandaloneBackend",
+    "django.contrib.auth.backends.ModelBackend",
+]
+
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -98,9 +107,12 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django_otp.middleware.OTPMiddleware",
     "apps.core.middleware.OpsStaffAccessMiddleware",
+    "apps.core.middleware.PrivilegedMfaEnforcementMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "axes.middleware.AxesMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -265,8 +277,35 @@ SESSION_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 
-# Required for split-screen same-origin PDF iframe preview
+# Required for split-screen same-origin PDF/email iframe previews
+# (templates/contracts/detail.html, templates/contracts/upload.html, templates/crm/inventory_report.html)
 X_FRAME_OPTIONS = "SAMEORIGIN"
+
+# Login brute-force protection (django-axes 8.3.1, cache-backed across all Gunicorn workers)
+# Disabled by default during pytest so legacy tests using Django Client.login(request=None)
+# do not raise AxesBackendRequestParameterRequired; explicitly enabled in security tests.
+AXES_ENABLED = not IS_TESTING
+AXES_HANDLER = "axes.handlers.cache.AxesCacheHandler"
+AXES_FAILURE_LIMIT = 8
+AXES_COOLOFF_TIME = 0.5  # 30 minutes
+AXES_LOCKOUT_PARAMETERS = [["username", "ip_address"]]
+AXES_RESET_ON_SUCCESS = True
+AXES_IPWARE_PROXY_COUNT = 1
+AXES_IPWARE_META_PRECEDENCE_ORDER = ["HTTP_X_FORWARDED_FOR", "REMOTE_ADDR"]
+AXES_CLIENT_IP_CALLABLE = "apps.core.security.get_client_ip"
+AXES_LOCKOUT_TEMPLATE = "registration/lockout.html"
+AXES_HTTP_RESPONSE_CODE = 429
+
+# Mandatory TOTP MFA (django-otp 1.8.1) for privileged roles (Admin, Superuser, Finance Gate, /admin/)
+OTP_TOTP_ISSUER = "Fleet 2.0 (QML)"
+OTP_TOTP_THROTTLE_FACTOR = 1
+OTP_STATIC_THROTTLE_FACTOR = 1
+FLEET2_ENFORCE_PRIVILEGED_MFA = (
+    False
+    if IS_TESTING
+    else os.getenv("DJANGO_ENFORCE_PRIVILEGED_MFA", "True").strip().lower()
+    in ("true", "1", "yes")
+)
 
 # Production security hardening when DJANGO_DEBUG=False
 if not DEBUG:
@@ -277,7 +316,52 @@ if not DEBUG:
     CSRF_COOKIE_SECURE = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_HSTS_SECONDS = 31536000
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+    # Confirmed all qmlfleet2.com hosts run exclusively on HTTPS (ops.qmlfleet2.com via Caddy)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+
+# Intentional production deploy-check silences:
+# - security.W008: Caddy terminates TLS and enforces HTTP->HTTPS redirect at the edge; keeping
+#   SECURE_SSL_REDIRECT=False preserves local 127.0.0.1:8000 /healthz/ HTTP 200 checks.
+# - security.W019: X_FRAME_OPTIONS="SAMEORIGIN" is intentionally required for same-origin
+#   PDF & email <iframe> previews (contracts/detail.html, contracts/upload.html, crm/inventory_report.html).
+# - security.W021: Intentional no HSTS browser preload submission (SECURE_HSTS_PRELOAD left False).
+# - axes.W001: Single-node 2 GB Droplet shares FileBasedCache (/tmp/fleet2_django_cache) across all 3
+#   Gunicorn workers (and LocMemCache in pytest) to avoid Redis RAM overhead and Postgres write churn.
+SILENCED_SYSTEM_CHECKS = [
+    "security.W008",
+    "security.W019",
+    "security.W021",
+    "axes.W001",
+]
+
+# Structured security & axes logging to stdout/stderr (captured by systemd journald)
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "security": {
+            "format": "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "security",
+        },
+    },
+    "loggers": {
+        "fleet2.security": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": IS_TESTING,
+        },
+        "axes": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+    },
+}
 
 # Email / SMTP & Notification Settings
 SETTINGS_ENCRYPTION_KEY = os.getenv("SETTINGS_ENCRYPTION_KEY", "")

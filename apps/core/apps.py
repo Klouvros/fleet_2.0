@@ -9,5 +9,7 @@ class CoreConfig(AppConfig):
 
     def ready(self) -> None:
         from apps.core.cache_signals import register_cache_invalidation_signals
+        from apps.core.security import register_security_signals
 
         register_cache_invalidation_signals()
+        register_security_signals()

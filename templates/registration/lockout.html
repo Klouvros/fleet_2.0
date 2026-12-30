@@ -1,0 +1,38 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <title>Account Temporarily Locked &middot; Fleet 2.0</title>
+    <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
+</head>
+<body class="bg-slate-100 min-h-screen flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-white rounded-xl shadow-sm border border-red-200 p-6 sm:p-8 space-y-4">
+        <div class="flex items-center gap-3">
+            <div class="h-11 w-11 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-center shrink-0">
+                <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                </svg>
+            </div>
+            <div>
+                <h1 class="text-xl font-bold text-slate-900">Sign-In Temporarily Locked</h1>
+                <p class="text-xs text-slate-500 mt-0.5">Fleet 2.0 Security Protection</p>
+            </div>
+        </div>
+
+        <div class="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800 leading-relaxed">
+            Too many failed sign-in attempts for this account from your connection.
+            Please wait <strong>30 minutes</strong> before trying again, or contact a Fleet 2.0 Admin if you need a password reset.
+        </div>
+
+        <div class="pt-1">
+            <a href="{% url 'login' %}"
+               class="inline-flex w-full items-center justify-center min-h-[44px] rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50 transition">
+                Back to Sign In
+            </a>
+        </div>
+    </div>
+</body>
+</html>

@@ -1116,8 +1116,8 @@ def test_public_apply_form_attribution_honeypot_rate_limit_and_ops_lock(client):
     assert r_bot.status_code == 200
     assert not CrmLead.objects.filter(phone="+19175558899").exists()
 
-    # IP rate limit (max 10/hr -> 11th returns 429)
-    for i in range(10):
+    # IP rate limit (max 5/hr -> 6th returns 429)
+    for i in range(5):
         resp_i = client.post(
             "/apply/",
             {
@@ -1127,12 +1127,12 @@ def test_public_apply_form_attribution_honeypot_rate_limit_and_ops_lock(client):
             REMOTE_ADDR="203.0.113.77",
         )
         assert resp_i.status_code == 200
-    resp_11 = client.post(
+    resp_6 = client.post(
         "/apply/",
-        {"full_name": "Rate Driver 11", "phone": "9175559999"},
+        {"full_name": "Rate Driver 6", "phone": "9175559999"},
         REMOTE_ADDR="203.0.113.77",
     )
-    assert resp_11.status_code == 429
+    assert resp_6.status_code == 429
     assert not CrmLead.objects.filter(phone="+19175559999").exists()
 
 

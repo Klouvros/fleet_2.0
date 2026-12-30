@@ -93,6 +93,7 @@
                         <th class="px-5 py-3">Email</th>
                         <th class="px-5 py-3">Role</th>
                         <th class="px-5 py-3">Modules</th>
+                        <th class="px-5 py-3">2FA</th>
                         <th class="px-5 py-3">Status</th>
                         <th class="px-5 py-3">Last Login</th>
                         <th class="px-5 py-3 text-right">Actions</th>
@@ -157,6 +158,21 @@
                                     {% endif %}
                                 </div>
                             </td>
+                            <td class="px-5 py-3.5 whitespace-nowrap">
+                                {% if row.mfa_enabled %}
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        {% if row.mfa_required %}Enforced{% else %}Optional{% endif %} &middot; On
+                                    </span>
+                                {% elif row.mfa_required %}
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                        Required &middot; Pending
+                                    </span>
+                                {% else %}
+                                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-500 border border-slate-200">
+                                        Optional &middot; Off
+                                    </span>
+                                {% endif %}
+                            </td>
                             <td class="px-5 py-3.5">
                                 {% if staff.is_active %}
                                     <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -188,6 +204,18 @@
                                        class="inline-flex items-center px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 transition">
                                         Reset Password
                                     </a>
+                                    {% if row.mfa_enabled %}
+                                    <form method="post"
+                                          action="{% url 'staff_reset_mfa' staff.id %}"
+                                          onsubmit="return confirm('Reset 2FA authenticator & recovery codes for {{ staff.username|escapejs }}?');"
+                                          class="inline">
+                                        {% csrf_token %}
+                                        <button type="submit"
+                                                class="inline-flex items-center px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 text-xs font-medium text-amber-800 hover:bg-amber-100 transition">
+                                            Reset 2FA
+                                        </button>
+                                    </form>
+                                    {% endif %}
                                     <form method="post"
                                           action="{% url 'staff_toggle_active' staff.id %}"
                                           onsubmit="return confirm('{% if staff.is_active %}Disable{% else %}Reactivate{% endif %} staff account {{ staff.username|escapejs }}?');"
@@ -217,7 +245,7 @@
                         {% endwith %}
                     {% empty %}
                         <tr>
-                            <td colspan="7" class="px-5 py-8 text-center text-slate-500">
+                            <td colspan="8" class="px-5 py-8 text-center text-slate-500">
                                 No staff accounts found{% if query %} matching "{{ query }}"{% endif %}.
                             </td>
                         </tr>

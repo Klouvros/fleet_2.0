@@ -1,7 +1,7 @@
 from django.urls import include, path
 from django.views.generic import RedirectView
 
-from apps.core import views
+from apps.core import mfa_views, views
 from apps.hack_ups import views as hack_up_views
 from apps.inspections import views as inspections_views
 from apps.insurance import views as insurance_views
@@ -20,8 +20,12 @@ urlpatterns = [
     path("staff/create/", views.staff_create, name="staff_create"),
     path("staff/<int:user_id>/edit/", views.staff_edit, name="staff_edit"),
     path("staff/<int:user_id>/reset-password/", views.staff_reset_password, name="staff_reset_password"),
+    path("staff/<int:user_id>/reset-mfa/", mfa_views.staff_reset_mfa, name="staff_reset_mfa"),
     path("staff/<int:user_id>/toggle-active/", views.staff_toggle_active, name="staff_toggle_active"),
     path("account/password/", views.account_password_change, name="account_password_change"),
+    path("account/mfa/", mfa_views.account_mfa_status, name="account_mfa_status"),
+    path("account/mfa/setup/", mfa_views.account_mfa_setup, name="account_mfa_setup"),
+    path("account/mfa/verify/", mfa_views.account_mfa_verify, name="account_mfa_verify"),
     path("settings/", views.settings_hub, name="settings_hub"),
     path("settings/users/", RedirectView.as_view(pattern_name="staff_directory", permanent=False), name="settings_users_redirect"),
     path("settings/dashboard/", views.dashboard_settings_view, name="dashboard_settings"),

@@ -25,6 +25,7 @@ from apps.core.permissions import (
     require_module_access,
     require_tif_settings_access,
 )
+from apps.core.security import log_sensitive_access
 from apps.core.time_utils import eastern_today
 from apps.tif.forms import (
     TifEnrollmentForm,
@@ -1206,8 +1207,16 @@ def export_tracker_csv(request):
         pill=pill,
     )
 
+    filename = f"tif_tracker_{selected_year}_{today_ny.isoformat()}.csv"
+    log_sensitive_access(
+        request,
+        module="tif",
+        action="FINANCE_EXPORT",
+        record_id="export_tracker_csv",
+        extra={"year": selected_year, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv; charset=utf-8")
-    response["Content-Disposition"] = f'attachment; filename="tif_tracker_{selected_year}_{today_ny.isoformat()}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     response["X-Content-Type-Options"] = "nosniff"
 
     writer = csv.writer(response)
@@ -1282,8 +1291,16 @@ def export_payments_csv(request):
     if pay_type in (TifPayment.PaymentType.HACK_UP, TifPayment.PaymentType.OPERATIONAL):
         qs = qs.filter(payment_type=pay_type)
 
+    filename = f"tif_payments_{today_ny.isoformat()}.csv"
+    log_sensitive_access(
+        request,
+        module="tif",
+        action="FINANCE_EXPORT",
+        record_id="export_payments_csv",
+        extra={"filename": filename},
+    )
     response = HttpResponse(content_type="text/csv; charset=utf-8")
-    response["Content-Disposition"] = f'attachment; filename="tif_payments_{today_ny.isoformat()}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     response["X-Content-Type-Options"] = "nosniff"
 
     writer = csv.writer(response)

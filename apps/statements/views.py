@@ -21,6 +21,7 @@ from apps.core.cache_utils import (
 )
 from apps.core.models import AuditLog
 from apps.core.permissions import admin_required, require_module_access
+from apps.core.security import log_sensitive_access
 from apps.core.sorting import apply_table_sort
 from apps.statements.email_services import (
     run_scheduled_statement_dispatch,
@@ -413,6 +414,24 @@ def statement_pdf_preview(request, receipt_id: int, driver_id: int, role: str):
     pdf_bytes = render_statement_pdf(payload, role=norm_role)
     filename = statement_pdf_filename(payload, norm_role)
     disposition = "attachment" if request.GET.get("download") == "1" else "inline"
+
+    log_sensitive_access(
+        request,
+        module="statements",
+        action=(
+            "STATEMENT_PDF_DOWNLOAD"
+            if disposition == "attachment"
+            else "STATEMENT_PDF_PREVIEW"
+        ),
+        record_id=str(receipt_id),
+        extra={
+            "receipt_id": receipt_id,
+            "driver_id": driver_id,
+            "role": norm_role,
+            "disposition": disposition,
+            "filename": filename,
+        },
+    )
 
     resp = HttpResponse(pdf_bytes, content_type="application/pdf")
     resp["Content-Disposition"] = f'{disposition}; filename="{filename}"'

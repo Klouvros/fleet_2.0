@@ -31,6 +31,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 from apps.core.cache_utils import CACHE_NS_CRM, cached_call, invalidate_crm_cache
 from apps.core.models import AuditLog, User as CoreUser
 from apps.core.permissions import admin_required
+from apps.core.security import get_client_ip
 from apps.core.time_utils import EASTERN_TZ, eastern_today, format_est_datetime
 from apps.crm.calendar_services import build_google_calendar_url
 from apps.crm.lead_services import (
@@ -1624,7 +1625,7 @@ def lead_channel_qr_card(request):
 # 6. Public Mobile-First Driver Lead Form (/apply/, outside /ops/)
 # ============================================================================
 
-PUBLIC_APPLY_RL_MAX = 10
+PUBLIC_APPLY_RL_MAX = 5
 PUBLIC_APPLY_RL_WINDOW_SECONDS = 3600
 
 PUBLIC_LEASE_CHOICES = (
@@ -1637,17 +1638,14 @@ PUBLIC_LEASE_CHOICES = (
 
 
 def _get_client_ip(request) -> str:
-    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()
-    return (request.META.get("REMOTE_ADDR") or "unknown").strip()
+    return get_client_ip(request)
 
 
 @require_http_methods(["GET", "POST"])
 def public_lead_apply(request):
     """
     Unauthenticated, mobile-first QML Driver Leasing inquiry form mounted at /apply/.
-    Protected by Django CSRF, hidden honeypot field, and cache-based IP rate limiting (10/hr).
+    Protected by Django CSRF, hidden honeypot field, and cache-based proxy-aware IP rate limiting (5/hr).
     """
     raw_src = (request.POST.get("src") or request.GET.get("src") or "").strip()[:40]
     raw_campaign = (request.POST.get("campaign") or request.GET.get("campaign") or "").strip()[:80]

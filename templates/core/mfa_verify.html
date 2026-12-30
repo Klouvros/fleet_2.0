@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block title %}Two-Factor Verification &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto py-6">
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-5">
+        <div>
+            <h1 class="text-xl font-bold text-slate-900">Two-Factor Verification</h1>
+            <p class="text-sm text-slate-600 mt-1">
+                {% if use_recovery %}
+                    Enter one of your single-use recovery codes (e.g. <span class="font-mono">ABCD-EFGH</span>).
+                {% else %}
+                    Enter the 6-digit code from your authenticator app to verify this session.
+                {% endif %}
+            </p>
+        </div>
+
+        {% if error_message %}
+            <div class="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+                {{ error_message }}
+            </div>
+        {% endif %}
+
+        <form method="post" class="space-y-4">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ next_url }}">
+            <input type="hidden" name="mode" value="{% if use_recovery %}recovery{% else %}totp{% endif %}">
+
+            <div>
+                <label for="id_otp_token" class="block text-sm font-medium text-slate-700 mb-1">
+                    {% if use_recovery %}Recovery Code{% else %}6-Digit Authenticator Code{% endif %}
+                </label>
+                <input type="text"
+                       id="id_otp_token"
+                       name="otp_token"
+                       {% if not use_recovery %}inputmode="numeric" autocomplete="one-time-code" placeholder="123456"{% else %}autocomplete="off" placeholder="ABCD-EFGH"{% endif %}
+                       autofocus
+                       required
+                       class="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base font-mono tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-slate-900">
+            </div>
+
+            <button type="submit"
+                    class="w-full min-h-[44px] bg-slate-900 hover:bg-slate-800 text-white font-semibold py-2.5 px-4 rounded-lg text-sm transition">
+                Verify Session
+            </button>
+        </form>
+
+        <div class="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            {% if use_recovery %}
+                <a href="{% url 'account_mfa_verify' %}?next={{ next_url|urlencode }}"
+                   class="text-slate-700 font-medium hover:underline">
+                    Use 6-digit authenticator code instead
+                </a>
+            {% elif has_recovery_codes %}
+                <a href="{% url 'account_mfa_verify' %}?mode=recovery&next={{ next_url|urlencode }}"
+                   class="text-slate-700 font-medium hover:underline">
+                    Use a single-use recovery code
+                </a>
+            {% else %}
+                <span>Lost your authenticator? Ask an Admin to reset 2FA in Staff &amp; Access.</span>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}

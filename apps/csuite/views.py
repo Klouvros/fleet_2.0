@@ -19,6 +19,7 @@ from apps.core.cache_utils import invalidate_csuite_cache, invalidate_tif_cache
 from apps.core.models import AuditLog
 from apps.core.pagination import paginate_items
 from apps.core.permissions import require_module_access, require_superuser
+from apps.core.security import log_sensitive_access
 from apps.core.sorting import apply_table_sort
 from apps.core.time_utils import eastern_today, format_est_datetime
 from apps.csuite.curb_payments import sync_csuite_curb_payments
@@ -1255,8 +1256,16 @@ def ownership_delete(request, pk: int):
 def export_budget_csv(request):
     snapshot = compute_csuite_snapshot()
     today_str = eastern_today().isoformat()
+    filename = f"csuite_run_rate_pnl_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_budget_csv",
+        extra={"filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_run_rate_pnl_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         ["Account", "Description", "Category", "Calc Mode", "Per Car", "Monthly", "Annual", "% of Gross", "Note"]
@@ -1286,8 +1295,16 @@ def export_loans_csv(request):
         sub = "medallion"
     snapshot = compute_csuite_snapshot()
     today_str = eastern_today().isoformat()
+    filename = f"csuite_{sub}_loans_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_loans_csv",
+        extra={"sub": sub, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_{sub}_loans_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
 
     if sub == "medallion":
@@ -1401,8 +1418,16 @@ def export_ownership_csv(request):
         sub = "cap_table"
     snapshot = compute_csuite_snapshot()
     today_str = eastern_today().isoformat()
+    filename = f"csuite_{sub}_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_ownership_csv",
+        extra={"sub": sub, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_{sub}_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
 
     if sub == "cap_table":
@@ -1657,8 +1682,16 @@ def export_weekly_pnl_csv(request):
     req_year = int(raw_year) if raw_year.isdigit() else None
     series = build_weekly_series(year=req_year)
     today_str = eastern_today().isoformat()
+    filename = f"csuite_weekly_pnl_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_weekly_pnl_csv",
+        extra={"year": req_year, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_weekly_pnl_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -1730,8 +1763,16 @@ def export_weekly_pnl_csv(request):
 @require_GET
 def export_curb_settlements_csv(request):
     today_str = eastern_today().isoformat()
+    filename = f"csuite_curb_settlements_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_curb_settlements_csv",
+        extra={"filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_curb_settlements_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -1783,8 +1824,16 @@ def export_medallion_pnl_csv(request):
         query=query,
     )
     wk_str = data["week_end"].isoformat()
+    filename = f"csuite_medallion_pnl_{wk_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_medallion_pnl_csv",
+        extra={"week_end": wk_str, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_medallion_pnl_{wk_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -1894,8 +1943,16 @@ def export_medallions_csv(request):
     query = (request.GET.get("q") or "").strip()
     matrix = build_medallion_reconciliation_matrix(filter_mode=filter_mode, query=query)
     today_str = eastern_today().isoformat()
+    filename = f"csuite_fleet_medallions_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_medallions_csv",
+        extra={"filter": filter_mode, "filename": filename},
+    )
     response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="csuite_fleet_medallions_{today_str}.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [
@@ -2118,10 +2175,16 @@ def export_profit_flow_csv(request):
         period = "annual"
     pf = compute_profit_flow_breakdown(period=period)
     today_str = eastern_today().isoformat()
-    response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = (
-        f'attachment; filename="csuite_profit_flow_{period}_{today_str}.csv"'
+    filename = f"csuite_profit_flow_{period}_{today_str}.csv"
+    log_sensitive_access(
+        request,
+        module="csuite",
+        action="FINANCE_EXPORT",
+        record_id="export_profit_flow_csv",
+        extra={"period": period, "filename": filename},
     )
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     writer = csv.writer(response)
     writer.writerow(
         [

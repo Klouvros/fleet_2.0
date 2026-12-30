@@ -120,5 +120,34 @@
             </div>
         </form>
     </section>
+
+    <section class="w-full max-w-3xl bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+                <h2 class="text-sm font-bold text-slate-900">Two-Factor Authentication (2FA)</h2>
+                <p class="text-xs text-slate-500 mt-0.5">
+                    {% if target_mfa_enabled %}
+                        Authenticator enrolled ({{ target_recovery_codes_left }} unused recovery code{{ target_recovery_codes_left|pluralize }}).
+                    {% elif target_mfa_required %}
+                        Mandatory for this account&rsquo;s role &mdash; user will be prompted to enroll on next visit.
+                    {% else %}
+                        Optional for this account (not currently enrolled).
+                    {% endif %}
+                </p>
+            </div>
+            {% if target_mfa_enabled %}
+                <form method="post"
+                      action="{% url 'staff_reset_mfa' target_user.id %}"
+                      onsubmit="return confirm('Reset 2FA authenticator & recovery codes for {{ target_user.username|escapejs }}?');">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="{% url 'staff_edit' target_user.id %}">
+                    <button type="submit"
+                            class="px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition">
+                        Reset 2FA / Recovery Codes
+                    </button>
+                </form>
+            {% endif %}
+        </div>
+    </section>
 </div>
 {% endblock %}
