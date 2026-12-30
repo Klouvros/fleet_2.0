@@ -19,6 +19,7 @@ from apps.core.models import AuditLog, User
 from apps.core.permissions import admin_required, staff_required
 from apps.core.security import (
     format_totp_secret_b32,
+    format_totp_secret_raw,
     generate_recovery_codes_for_user,
     generate_totp_qr_svg,
     get_client_ip,
@@ -148,6 +149,7 @@ def account_mfa_setup(request):
             "enrolled_now": False,
             "qr_svg": generate_totp_qr_svg(device.config_url),
             "secret_key_display": format_totp_secret_b32(device),
+            "secret_key_raw": format_totp_secret_raw(device),
             "issuer": getattr(settings, "OTP_TOTP_ISSUER", "Fleet 2.0 (QML)"),
             "next_url": next_url,
             "error_message": error_message,

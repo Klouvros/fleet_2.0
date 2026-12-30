@@ -21,7 +21,7 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from apps.core.models import AuditLog, StaffModuleAccess, User
 from apps.core.modules import ACCESS_EDIT, ACCESS_READ_ONLY
-from apps.core.security import get_client_ip
+from apps.core.security import generate_totp_qr_svg, get_client_ip
 from apps.crm.models import CrmLead
 
 pytestmark = pytest.mark.django_db
@@ -203,9 +203,20 @@ def test_mfa_mandatory_enrollment_verification_overwrite_block_and_recovery_thro
     assert r_setup_get.status_code == 200
     setup_html = r_setup_get.content.decode("utf-8")
     assert "<svg" in setup_html
+    assert 'viewBox="' in setup_html
+    assert 'id="copy-mfa-secret-btn"' in setup_html
     assert "no-store" in r_setup_get["Cache-Control"]
 
     device = TOTPDevice.objects.get(user=fin_user, confirmed=False)
+    qr_svg = generate_totp_qr_svg(device.config_url)
+    svg_open_tag = qr_svg.split(">", 1)[0]
+    assert "viewBox=" in svg_open_tag
+    assert 'width="' not in svg_open_tag
+    assert 'height="' not in svg_open_tag
+    assert 'class="w-52 h-52 mx-auto"' in svg_open_tag
+    raw_secret = r_setup_get.context["secret_key_raw"]
+    assert " " not in raw_secret
+    assert f'data-secret-raw="{raw_secret}"' in setup_html
     r_setup_post = c.post(
         reverse("account_mfa_setup"),
         {"otp_token": _current_totp_str(device), "next": "/ops/finance/csuite/"},

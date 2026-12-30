@@ -121,17 +121,29 @@ def user_has_confirmed_totp(user) -> bool:
     return TOTPDevice.objects.filter(user=user, confirmed=True).exists()
 
 
+def format_totp_secret_raw(device: TOTPDevice) -> str:
+    """Return unspaced Base32 secret key suitable for direct clipboard paste into authenticator apps."""
+    return base64.b32encode(device.bin_key).decode("ascii").rstrip("=")
+
+
 def format_totp_secret_b32(device: TOTPDevice) -> str:
     """Return human-readable grouped Base32 secret key for manual authenticator entry."""
-    raw_b32 = base64.b32encode(device.bin_key).decode("ascii").rstrip("=")
+    raw_b32 = format_totp_secret_raw(device)
     return " ".join(raw_b32[i : i + 4] for i in range(0, len(raw_b32), 4))
 
 
 def generate_totp_qr_svg(config_url: str) -> str:
-    """Render an inline SVG QR code in pure Python via segno (zero external network calls)."""
+    """Render an inline SVG QR code in pure Python via segno with viewBox and 4-module quiet zone."""
     qr = segno.make(config_url, error="m")
     buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgclass="w-48 h-48 mx-auto")
+    qr.save(
+        buf,
+        kind="svg",
+        omitsize=True,
+        border=4,
+        xmldecl=False,
+        svgclass="w-52 h-52 mx-auto",
+    )
     return buf.getvalue().decode("utf-8")
 
 
