@@ -20,7 +20,9 @@ from apps.insurance.models import (
     DEFAULT_BEKMANS_SURCHARGE_KEYWORDS,
     DdcComplianceItem,
     DriverWatchListEntry,
+    HerefordImportRun,
     InsuranceSettings,
+    KNOWN_INACTIVE_HEREFORD_STATUSES,
     LiabilityPolicy,
     MedallionInsuranceLink,
     MedallionSurcharge,
@@ -29,8 +31,11 @@ from apps.insurance.models import (
     WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
+    extract_hereford_base_policy,
+    get_hereford_status_badge,
     normalize_derived_policy,
     normalize_hack_license,
+    normalize_hereford_status,
     normalize_lease_type,
     normalize_medallion_excel,
     note_indicates_claim,
@@ -794,6 +799,344 @@ def _load_bekmans_insurance_maps() -> dict:
 
 
 # ============================================================================
+# 2B. Shared Hereford Tiered Status Precedence & Active Policy Re-Evaluator
+# ============================================================================
+
+def load_active_pos_liability_policy_maps() -> dict:
+    """
+    Shared 1-query bulk loader of active Bekman's pos_mirror medallion INSPOLICY links.
+    Builds strictly unambiguous 1-to-1 exact-policy and base-policy -> medallion maps
+    (never matches on insured_name and never guesses on multi-medallion policy collisions).
+    Used identically by import_hereford_policy_list_report() and recompute_hereford_active_policies().
+    """
+    pos_rows = list(
+        PosMedallion.objects.exclude(ins_policy__isnull=True)
+        .exclude(ins_policy="")
+        .values_list("medallion_no", "ins_policy", "status_id", "status")
+    )
+    exact_cands: dict[str, set[str]] = {}
+    base_cands: dict[str, set[str]] = {}
+    for med_raw, ins_pol_raw, status_id, status_txt in pos_rows:
+        is_pos_active = (status_id == 0) or ((status_txt or "").strip().upper() == "ACTIVE")
+        if not is_pos_active:
+            continue
+        med = (med_raw or "").strip().upper()[:20]
+        pol_clean = (ins_pol_raw or "").strip().upper()
+        if not med or not pol_clean:
+            continue
+        exact_cands.setdefault(pol_clean, set()).add(med)
+        base_pol = extract_hereford_base_policy(pol_clean)
+        if base_pol:
+            base_cands.setdefault(base_pol, set()).add(med)
+
+    med_by_exact: dict[str, str] = {
+        k: next(iter(v)) for k, v in exact_cands.items() if len(v) == 1
+    }
+    med_by_base: dict[str, str] = {
+        k: next(iter(v)) for k, v in base_cands.items() if len(v) == 1
+    }
+    return {
+        "med_by_exact": med_by_exact,
+        "med_by_base": med_by_base,
+    }
+
+
+def resolve_hereford_linked_medallion(
+    policy_number: str | None,
+    base_policy: str | None,
+    pos_maps: dict,
+) -> str:
+    """Resolve an active Bekman's medallion strictly from policy_number or base_policy."""
+    pno = (policy_number or "").strip().upper()
+    bpol = (base_policy or "").strip().upper() or extract_hereford_base_policy(pno)
+    return pos_maps["med_by_exact"].get(pno) or pos_maps["med_by_base"].get(bpol) or ""
+
+
+def select_hereford_winning_policies(
+    candidates: list[dict],
+    *,
+    rank_map: dict[str, int],
+) -> dict:
+    """
+    Deterministically select winning active Hereford policies using tiered status precedence.
+    Each candidate dict requires:
+      policy_number, base_policy, linked_medallion, status, effective_date, annual_premium
+    Guarantees:
+      1. Strictly ONE winning policy per derived_policy/base_policy ranked by
+         (tier_rank, effective_date or date.min, policy_number).
+      2. Strictly ONE winning policy per linked_medallion across all derived_policy values
+         (logging any cross-policy medallion collisions).
+      3. Unmatched policies (linked_medallion == "") NEVER win active status, but are
+         deduplicated per base_policy for accurate unmatched_in_force_count metrics.
+      4. Tracks any unrecognized status outside configured Tiers 1-3 and Expired/Cancelled.
+    """
+    matched_by_base: dict[str, tuple[tuple[int, date, str], dict]] = {}
+    unmatched_by_base: dict[str, tuple[tuple[int, date, str], dict]] = {}
+    unrecognized_raw: dict[str, str] = {}
+
+    for cand in candidates:
+        pno = (cand["policy_number"] or "").strip().upper()
+        bpol = (cand["base_policy"] or "").strip().upper() or extract_hereford_base_policy(pno)
+        raw_status = (cand.get("status") or "").strip()
+        norm_status = normalize_hereford_status(raw_status)
+        if not norm_status:
+            continue
+
+        tier_rank = rank_map.get(norm_status, 0)
+        if tier_rank <= 0:
+            if norm_status not in KNOWN_INACTIVE_HEREFORD_STATUSES:
+                unrecognized_raw.setdefault(norm_status, raw_status)
+            continue
+
+        rank_key = (tier_rank, cand.get("effective_date") or date.min, pno)
+        cand_enriched = {
+            **cand,
+            "policy_number": pno,
+            "base_policy": bpol,
+            "tier_rank": tier_rank,
+        }
+        linked_med = (cand.get("linked_medallion") or "").strip().upper()
+        if linked_med:
+            prev = matched_by_base.get(bpol)
+            if prev is None or rank_key > prev[0]:
+                matched_by_base[bpol] = (rank_key, cand_enriched)
+        else:
+            prev_u = unmatched_by_base.get(bpol)
+            if prev_u is None or rank_key > prev_u[0]:
+                unmatched_by_base[bpol] = (rank_key, cand_enriched)
+
+    # Second pass: enforce strictly ONE winning active Hereford policy per linked medallion
+    winning_by_med: dict[str, tuple[tuple[int, date, str], dict]] = {}
+    medallion_collisions: list[dict] = []
+    for _bpol in sorted(matched_by_base.keys()):
+        rank_key, cand = matched_by_base[_bpol]
+        med = cand["linked_medallion"]
+        prev = winning_by_med.get(med)
+        if prev is None:
+            winning_by_med[med] = (rank_key, cand)
+            continue
+        prev_key, prev_cand = prev
+        if rank_key > prev_key:
+            medallion_collisions.append(
+                {
+                    "medallion_no": med,
+                    "winner_policy": cand["policy_number"],
+                    "winner_status": cand["status"],
+                    "winner_tier_rank": cand["tier_rank"],
+                    "displaced_policy": prev_cand["policy_number"],
+                    "displaced_status": prev_cand["status"],
+                    "displaced_tier_rank": prev_cand["tier_rank"],
+                }
+            )
+            winning_by_med[med] = (rank_key, cand)
+        else:
+            medallion_collisions.append(
+                {
+                    "medallion_no": med,
+                    "winner_policy": prev_cand["policy_number"],
+                    "winner_status": prev_cand["status"],
+                    "winner_tier_rank": prev_cand["tier_rank"],
+                    "displaced_policy": cand["policy_number"],
+                    "displaced_status": cand["status"],
+                    "displaced_tier_rank": cand["tier_rank"],
+                }
+            )
+
+    winning_policies: dict[str, dict] = {
+        cand["policy_number"]: cand for _rk, cand in winning_by_med.values()
+    }
+    winning_bases: set[str] = {cand["base_policy"] for cand in winning_policies.values()}
+    winning_medallions: set[str] = set(winning_by_med.keys())
+    unmatched_winning_by_base: dict[str, dict] = {
+        bpol: cand for bpol, (_rk, cand) in unmatched_by_base.items()
+    }
+    unrecognized_statuses = sorted(unrecognized_raw.values(), key=lambda s: s.lower())
+
+    return {
+        "winning_policies": winning_policies,
+        "winning_bases": winning_bases,
+        "winning_medallions": winning_medallions,
+        "unmatched_winning_by_base": unmatched_winning_by_base,
+        "medallion_collisions": medallion_collisions,
+        "unrecognized_statuses": unrecognized_statuses,
+    }
+
+
+def recompute_hereford_active_policies(
+    *,
+    cfg: InsuranceSettings | None = None,
+    actor=None,
+    dry_run: bool = False,
+    write_audit: bool = True,
+) -> dict:
+    """
+    Re-evaluate `is_active` across all non-blank-status Hereford LiabilityPolicy rows
+    using the current InsuranceSettings tier precedence rules and live active pos_mirror links.
+
+    Uses <= 4 bulk queries (zero N+1):
+      1. InsuranceSettings.get_solo() (skipped if cfg provided)
+      2. load_active_pos_liability_policy_maps() (1 PosMedallion values_list query)
+      3. LiabilityPolicy.objects.all() (1 bulk fetch)
+      4. LiabilityPolicy.objects.bulk_update() (1 bulk write when changed & not dry_run)
+
+    Guarantees:
+      - Never touches non-Hereford blank-status (`status=""`) active rows UNLESS their
+        derived_policy or medallion_no now has a winning Hereford policy.
+      - Keeps unmatched (`linked_med == ""`) Hereford rows `is_active=False`.
+      - Enforces at most ONE active LiabilityPolicy per derived_policy AND per medallion_no.
+    """
+    settings_obj = cfg or InsuranceSettings.get_solo()
+    rank_map = settings_obj.get_hereford_tier_rank_map()
+
+    try:
+        pos_maps = load_active_pos_liability_policy_maps()
+    except DatabaseError:
+        return {
+            "skipped": True,
+            "reason": "pos_mirror unavailable",
+            "dry_run": dry_run,
+            "evaluated_hereford": 0,
+            "active_hereford": 0,
+            "activated": 0,
+            "deactivated": 0,
+            "legacy_deactivated": 0,
+            "preserved_blank_status": 0,
+            "unchanged": 0,
+            "medallion_collisions": [],
+            "unrecognized_statuses": [],
+        }
+
+    all_policies = list(LiabilityPolicy.objects.all())
+    hereford_rows: list[LiabilityPolicy] = []
+    blank_status_rows: list[LiabilityPolicy] = []
+    candidates: list[dict] = []
+    linked_med_by_pno: dict[str, str] = {}
+
+    for pol in all_policies:
+        if (pol.status or "").strip():
+            hereford_rows.append(pol)
+            pno = pol.policy_number.upper()
+            bpol = pol.derived_policy.upper() or extract_hereford_base_policy(pno)
+            linked_med = resolve_hereford_linked_medallion(pno, bpol, pos_maps)
+            linked_med_by_pno[pno] = linked_med
+            candidates.append(
+                {
+                    "policy_number": pno,
+                    "base_policy": bpol,
+                    "linked_medallion": linked_med,
+                    "status": pol.status,
+                    "effective_date": pol.effective_date,
+                    "annual_premium": pol.annual_premium,
+                }
+            )
+        else:
+            blank_status_rows.append(pol)
+
+    selection = select_hereford_winning_policies(candidates, rank_map=rank_map)
+    winning_policies = selection["winning_policies"]
+    winning_bases = selection["winning_bases"]
+    winning_medallions = selection["winning_medallions"]
+
+    now_ts = timezone.now()
+    to_update: list[LiabilityPolicy] = []
+    activated_list: list[str] = []
+    deactivated_list: list[str] = []
+    legacy_deactivated_list: list[str] = []
+    preserved_blank_active = 0
+    unchanged = 0
+
+    for pol in hereford_rows:
+        pno = pol.policy_number.upper()
+        should_be_active = pno in winning_policies
+        linked_med = linked_med_by_pno.get(pno, "")
+        was_active = bool(pol.is_active)
+        if was_active != should_be_active or pol.medallion_no != linked_med:
+            if not was_active and should_be_active:
+                activated_list.append(pno)
+            elif was_active and not should_be_active:
+                deactivated_list.append(pno)
+            pol.is_active = should_be_active
+            pol.medallion_no = linked_med
+            pol.updated_at = now_ts
+            to_update.append(pol)
+        else:
+            unchanged += 1
+
+    for pol in blank_status_rows:
+        if not pol.is_active:
+            unchanged += 1
+            continue
+        bpol = pol.derived_policy.upper()
+        med_u = (pol.medallion_no or "").strip().upper()
+        superseded = (bpol in winning_bases) or (bool(med_u) and med_u in winning_medallions)
+        if superseded:
+            legacy_deactivated_list.append(pol.policy_number.upper())
+            pol.is_active = False
+            pol.updated_at = now_ts
+            to_update.append(pol)
+        else:
+            preserved_blank_active += 1
+            unchanged += 1
+
+    if not dry_run:
+        with transaction.atomic():
+            if to_update:
+                LiabilityPolicy.objects.bulk_update(
+                    to_update,
+                    fields=["medallion_no", "is_active", "updated_at"],
+                    batch_size=2000,
+                )
+            if write_audit and (to_update or selection["medallion_collisions"]):
+                AuditLog.objects.create(
+                    actor=actor,
+                    module="insurance_finance",
+                    record_id="hereford_active_recompute",
+                    action="HEREFORD_ACTIVE_POLICIES_RECOMPUTED",
+                    diff_json={
+                        "evaluated_hereford": len(hereford_rows),
+                        "active_hereford": len(winning_policies),
+                        "activated": len(activated_list),
+                        "deactivated": len(deactivated_list),
+                        "legacy_deactivated": len(legacy_deactivated_list),
+                        "preserved_blank_status": preserved_blank_active,
+                        "activated_sample": activated_list[:25],
+                        "deactivated_sample": deactivated_list[:25],
+                        "legacy_deactivated_sample": legacy_deactivated_list[:25],
+                        "medallion_collisions": selection["medallion_collisions"][:25],
+                        "unrecognized_statuses": selection["unrecognized_statuses"],
+                    },
+                )
+            transaction.on_commit(invalidate_insurance_cache)
+
+    return {
+        "skipped": False,
+        "dry_run": dry_run,
+        "evaluated_hereford": len(hereford_rows),
+        "active_hereford": len(winning_policies),
+        "activated": len(activated_list),
+        "deactivated": len(deactivated_list),
+        "legacy_deactivated": len(legacy_deactivated_list),
+        "preserved_blank_status": preserved_blank_active,
+        "unchanged": unchanged,
+        "activated_policies": activated_list,
+        "deactivated_policies": deactivated_list,
+        "legacy_deactivated_policies": legacy_deactivated_list,
+        "medallion_collisions": selection["medallion_collisions"],
+        "unrecognized_statuses": selection["unrecognized_statuses"],
+    }
+
+
+def get_latest_hereford_import_run() -> HerefordImportRun | None:
+    """Cached single-row lookup of the latest HerefordImportRun (0 warm queries on dashboards)."""
+    return cached_call(
+        CACHE_NS_INSURANCE,
+        "latest_hereford_import_run",
+        lambda: HerefordImportRun.objects.first(),
+        timeout=600,
+    )
+
+
+# ============================================================================
 # 3. Liability Financials Summary (Finance-Gated)
 # ============================================================================
 
@@ -873,6 +1216,9 @@ def _compute_liability_summary_uncached(
 
     rows: list[dict] = []
     total_annual = ZERO
+    priced_total_annual = ZERO
+    priced_active_count = 0
+    pending_premium_count = 0
     total_carrier_surcharge_annual = ZERO
     total_unrecovered_surcharge_annual = ZERO
     total_no_reason_surcharge_annual = ZERO
@@ -882,6 +1228,7 @@ def _compute_liability_summary_uncached(
     no_reason_count = 0
     covered_meds: set[str] = set()
     covered_derived: set[str] = set()
+    rank_map = settings_obj.get_hereford_tier_rank_map()
 
     for pol in active_policies:
         derived = pol.derived_policy.upper()
@@ -900,11 +1247,20 @@ def _compute_liability_summary_uncached(
             lease_type_override=resolved_lt,
             has_longevity=has_longevity,
         )
-        premium = _q2(pol.annual_premium)
-        carrier_surcharge_annual = _q2(premium - regular_rate)
-        carrier_surcharge_weekly = (
-            _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
-        )
+        is_premium_pending = pol.annual_premium is None
+        if is_premium_pending:
+            premium = ZERO
+            pending_premium_count += 1
+            carrier_surcharge_annual = ZERO
+            carrier_surcharge_weekly = ZERO
+        else:
+            premium = _q2(pol.annual_premium)
+            priced_active_count += 1
+            priced_total_annual += premium
+            carrier_surcharge_annual = _q2(premium - regular_rate)
+            carrier_surcharge_weekly = (
+                _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
+            )
 
         lnk = link_by_med.get(resolved_med) if resolved_med else None
         surcharge_exempt = bool(lnk and lnk.surcharge_exempt)
@@ -912,10 +1268,12 @@ def _compute_liability_summary_uncached(
         billed_wk = _q2(billed_weekly_by_med.get(resolved_med, ZERO)) if resolved_med else ZERO
         billed_yr = _q2(billed_wk * FIFTY_TWO)
         gap_annual = _q2(carrier_surcharge_annual - billed_yr) if carrier_surcharge_annual > ZERO else ZERO
-        is_surcharged = carrier_surcharge_annual > Decimal("100.00")
-        is_surcharged_any = carrier_surcharge_annual > ZERO
+        is_surcharged = bool(not is_premium_pending and carrier_surcharge_annual > Decimal("100.00"))
+        is_surcharged_any = bool(not is_premium_pending and carrier_surcharge_annual > ZERO)
         is_under_billed = bool(
-            not surcharge_exempt and carrier_surcharge_annual > billed_yr + Decimal("52.00")
+            not is_premium_pending
+            and not surcharge_exempt
+            and carrier_surcharge_annual > billed_yr + Decimal("52.00")
         )
         active_reasons = reasons_by_med.get(resolved_med, []) if resolved_med else []
         has_reason = bool(active_reasons)
@@ -936,6 +1294,9 @@ def _compute_liability_summary_uncached(
             no_reason_count += 1
             total_no_reason_surcharge_annual += carrier_surcharge_annual
 
+        status_badge = get_hereford_status_badge(pol.status)
+        status_tier_rank = rank_map.get(normalize_hereford_status(pol.status), 0)
+
         rows.append(
             {
                 "obj": pol,
@@ -944,6 +1305,10 @@ def _compute_liability_summary_uncached(
                 "policy_number": pol.policy_number,
                 "medallion_no": resolved_med,
                 "insured_name": pol.insured_name,
+                "status": pol.status,
+                "status_tier_rank": status_tier_rank,
+                "status_badge": status_badge,
+                "is_premium_pending": is_premium_pending,
                 "lease_type": resolved_lt,
                 "effective_date": pol.effective_date,
                 "hire_date": hire_date_et,
@@ -975,20 +1340,22 @@ def _compute_liability_summary_uncached(
 
     active_count = len(active_policies)
     total_annual = _q2(total_annual)
+    priced_total_annual = _q2(priced_total_annual)
     net_factor = settings_obj.net_factor
-    if active_count > 0:
-        raw_avg_annual = total_annual / Decimal(active_count)
+    total_annual_net = _q2(total_annual * net_factor)
+    # Exclude unpriced (annual_premium=None) policies from BOTH numerator and denominator
+    # of avg_annual_premium & C-Suite monthly_net_per_car so pending rating locks do not distort fleet averages.
+    if priced_active_count > 0:
+        raw_avg_annual = priced_total_annual / Decimal(priced_active_count)
         avg_annual_premium = _q2(raw_avg_annual)
         avg_monthly_gross = _q2(raw_avg_annual / TWELVE)
         avg_annual_net = _q2(raw_avg_annual * net_factor)
         monthly_net_per_car = _q4((raw_avg_annual * net_factor) / TWELVE)
-        total_annual_net = _q2(total_annual * net_factor)
     else:
         avg_annual_premium = ZERO
         avg_monthly_gross = ZERO
         avg_annual_net = ZERO
         monthly_net_per_car = Decimal("0.0000")
-        total_annual_net = ZERO
 
     # Identify active fleet medallions missing a Liability policy
     fleet_meds = sorted(maps["active_pos_meds"].keys() or maps["link_by_med"].keys())
@@ -1077,6 +1444,8 @@ def _compute_liability_summary_uncached(
 
     return {
         "active_count": active_count,
+        "priced_active_count": priced_active_count,
+        "pending_premium_count": pending_premium_count,
         "total_annual_premium": total_annual,
         "total_annual_net": total_annual_net,
         "avg_annual_premium": avg_annual_premium,
@@ -1888,12 +2257,18 @@ def _build_surcharge_medallion_board_base(
                 lease_type_override=eff_lt,
                 has_longevity=has_longevity,
             )
+            is_premium_pending = liab_pol.annual_premium is None
             annual_premium = (
-                _q2(liab_pol.annual_premium) if liab_pol.annual_premium is not None else ZERO
+                _q2(liab_pol.annual_premium) if not is_premium_pending else None
             )
-            carrier_surcharge_annual = max(ZERO, _q2(annual_premium - regular_rate))
+            carrier_surcharge_annual = (
+                max(ZERO, _q2(annual_premium - regular_rate))
+                if not is_premium_pending and annual_premium is not None
+                else ZERO
+            )
             effective_date = liab_pol.effective_date
             is_rate_overridden = liab_pol.regular_rate_override is not None
+            liability_status_badge = get_hereford_status_badge(liab_pol.status)
             insured_name = (liab_pol.insured_name or "").strip() or (
                 (pm.owner_name or "").strip() if pm else ""
             )
@@ -1905,10 +2280,12 @@ def _build_surcharge_medallion_board_base(
                 fallback_as_of=today,
             )
             regular_rate = None
+            is_premium_pending = False
             annual_premium = None
             carrier_surcharge_annual = ZERO
             effective_date = None
             is_rate_overridden = False
+            liability_status_badge = None
             insured_name = (pm.owner_name or "").strip() if pm else ""
         carrier_surcharge_weekly = (
             _q2(carrier_surcharge_annual / FIFTY_TWO) if carrier_surcharge_annual > ZERO else ZERO
@@ -2009,6 +2386,8 @@ def _build_surcharge_medallion_board_base(
                 "longevity_anchor": longevity_anchor,
                 "is_rate_overridden": is_rate_overridden,
                 "annual_premium": annual_premium,
+                "is_premium_pending": is_premium_pending,
+                "liability_status_badge": liability_status_badge,
                 "regular_rate": regular_rate,
                 "liability_policy_no": liab_policy_no,
                 "derived_liability_policy": derived_liab_pol,
@@ -2152,6 +2531,8 @@ def get_medallion_drawer_context(medallion_no: str) -> dict:
             "longevity_anchor": eastern_today(),
             "is_rate_overridden": False,
             "annual_premium": None,
+            "is_premium_pending": False,
+            "liability_status_badge": None,
             "regular_rate": None,
             "liability_policy_no": lnk.liability_policy_no if lnk else "",
             "derived_liability_policy": lnk.liability_policy_no if lnk else "",

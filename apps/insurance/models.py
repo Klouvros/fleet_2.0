@@ -23,6 +23,92 @@ DEFAULT_SURCHARGE_REASON_OPTIONS = (
     "No Workers' Comp, Other"
 )
 
+DEFAULT_HEREFORD_TIER1_STATUSES: tuple[str, ...] = (
+    "In Force",
+    "In Force (Non-Renewed)",
+    "In Force (Pending Cancellation)",
+)
+DEFAULT_HEREFORD_TIER2_STATUSES: tuple[str, ...] = (
+    "Ready for Booking",
+    "Underwriter approval required",
+)
+DEFAULT_HEREFORD_TIER3_STATUSES: tuple[str, ...] = (
+    "LOCKED - RATING IN PROGRESS",
+    "Rating - Suspended",
+)
+KNOWN_INACTIVE_HEREFORD_STATUSES: frozenset[str] = frozenset(
+    {"expired", "cancelled", "canceled"}
+)
+
+
+def default_hereford_tier1_statuses() -> list[str]:
+    return list(DEFAULT_HEREFORD_TIER1_STATUSES)
+
+
+def default_hereford_tier2_statuses() -> list[str]:
+    return list(DEFAULT_HEREFORD_TIER2_STATUSES)
+
+
+def default_hereford_tier3_statuses() -> list[str]:
+    return list(DEFAULT_HEREFORD_TIER3_STATUSES)
+
+
+def normalize_hereford_status(status: str | None) -> str:
+    """
+    Normalize a Hereford PolicyListReport status string for case-insensitive matching.
+    Collapses whitespace, hyphens, and underscores to single spaces so variants like
+    'In-Force' vs 'In Force' and 'Rating-Suspended' vs 'Rating - Suspended' match identically.
+    """
+    raw = (status or "").strip().lower()
+    if not raw:
+        return ""
+    return re.sub(r"[\s_-]+", " ", raw).strip()
+
+
+def clean_hereford_status_list(raw_values) -> list[str]:
+    """Normalize a list/iterable/string of Hereford status names, preserving order and deduping."""
+    if raw_values is None:
+        return []
+    if isinstance(raw_values, str):
+        items = re.split(r"[\r\n]+", raw_values)
+    elif isinstance(raw_values, (list, tuple, set)):
+        items = list(raw_values)
+    else:
+        items = [str(raw_values)]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        text = re.sub(r"\s+", " ", str(entry or "").strip())
+        norm = normalize_hereford_status(text)
+        if text and norm not in seen:
+            seen.add(norm)
+            cleaned.append(text[:50])
+    return cleaned
+
+
+def get_hereford_status_badge(status: str | None) -> dict | None:
+    """
+    Return compact pill metadata `{label, tone, raw}` for non-standard active Hereford statuses.
+    Returns None for standard 'In Force' or blank non-Hereford carrier rows.
+    """
+    raw = (status or "").strip()
+    norm = normalize_hereford_status(raw)
+    if not norm or norm == "in force":
+        return None
+    if norm == "in force (non renewed)":
+        return {"label": "Non-Renewed", "tone": "amber", "raw": raw}
+    if norm == "in force (pending cancellation)":
+        return {"label": "Pending Cancellation", "tone": "rose", "raw": raw}
+    if norm == "ready for booking":
+        return {"label": "Ready for Booking", "tone": "sky", "raw": raw}
+    if norm == "underwriter approval required":
+        return {"label": "UW Approval", "tone": "indigo", "raw": raw}
+    if norm == "locked rating in progress":
+        return {"label": "Rating In Progress", "tone": "violet", "raw": raw}
+    if norm == "rating suspended":
+        return {"label": "Rating Suspended", "tone": "amber", "raw": raw}
+    return {"label": raw[:32], "tone": "slate", "raw": raw}
+
 
 _CLAIM_NOTE_NEGATED_RE = re.compile(
     r"\b(?:no|non|not\s+a|without)\s*-?\s*claims?\b",
@@ -154,6 +240,18 @@ class InsuranceSettings(models.Model):
     wc_batch_target_override = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
+    hereford_tier1_statuses = models.JSONField(
+        default=default_hereford_tier1_statuses,
+        blank=True,
+    )
+    hereford_tier2_statuses = models.JSONField(
+        default=default_hereford_tier2_statuses,
+        blank=True,
+    )
+    hereford_tier3_statuses = models.JSONField(
+        default=default_hereford_tier3_statuses,
+        blank=True,
+    )
 
     last_liability_upload_at = models.DateTimeField(null=True, blank=True)
     last_wc_upload_at = models.DateTimeField(null=True, blank=True)
@@ -240,6 +338,56 @@ class InsuranceSettings(models.Model):
             for token in re.split(r"[,;\s]+", raw)
             if token and token.strip()
         }
+
+    def get_hereford_tier_statuses(self, tier: int) -> list[str]:
+        """
+        Return configured status list for Hereford precedence tier 1, 2, or 3.
+        Explicitly empty lists `[]` are honored (disabling that tier); only None falls back to defaults.
+        """
+        if tier == 1:
+            raw = self.hereford_tier1_statuses
+            default_vals = DEFAULT_HEREFORD_TIER1_STATUSES
+        elif tier == 2:
+            raw = self.hereford_tier2_statuses
+            default_vals = DEFAULT_HEREFORD_TIER2_STATUSES
+        elif tier == 3:
+            raw = self.hereford_tier3_statuses
+            default_vals = DEFAULT_HEREFORD_TIER3_STATUSES
+        else:
+            return []
+        if raw is None:
+            return list(default_vals)
+        return clean_hereford_status_list(raw)
+
+    def get_hereford_tier_rank_map(self) -> dict[str, int]:
+        """
+        Map normalized Hereford status strings to precedence rank:
+          Tier 1 -> rank 3 (Confirmed Active)
+          Tier 2 -> rank 2 (Fallback Active if no Tier 1 on same derived_policy/medallion)
+          Tier 3 -> rank 1 (In-Progress / Pending Rating if no Tier 1/2)
+        Higher tier wins if the same status is entered in multiple tiers.
+        """
+        rank_map: dict[str, int] = {}
+        for tier_num, rank in ((3, 1), (2, 2), (1, 3)):
+            for status_name in self.get_hereford_tier_statuses(tier_num):
+                norm = normalize_hereford_status(status_name)
+                if norm:
+                    rank_map[norm] = rank
+        return rank_map
+
+    def get_hereford_status_tier_rank(self, status: str | None) -> int:
+        norm = normalize_hereford_status(status)
+        if not norm:
+            return 0
+        return self.get_hereford_tier_rank_map().get(norm, 0)
+
+    def is_hereford_status_recognized(self, status: str | None) -> bool:
+        norm = normalize_hereford_status(status)
+        if not norm:
+            return True
+        if norm in KNOWN_INACTIVE_HEREFORD_STATUSES:
+            return True
+        return norm in self.get_hereford_tier_rank_map()
 
     def __str__(self) -> str:
         return "Insurance Settings"
@@ -340,6 +488,7 @@ class HerefordImportRun(models.Model):
     )
     matched_medallions_count = models.PositiveIntegerField(default=0)
     unmatched_in_force_count = models.PositiveIntegerField(default=0)
+    unrecognized_statuses = models.JSONField(default=list, blank=True)
     source = models.CharField(max_length=32, default="API_BEARER")
 
     class Meta:

@@ -1,5 +1,6 @@
 from datetime import datetime, time as dt_time, timezone as dt_timezone
 from decimal import Decimal
+import json
 
 from django import forms
 
@@ -13,6 +14,7 @@ from apps.insurance.models import (
     MedallionSurcharge,
     NotApprovedDriver,
     WorkersCompPolicy,
+    clean_hereford_status_list,
 )
 
 INPUT_CSS = (
@@ -32,7 +34,63 @@ class _StyledModelForm(forms.ModelForm):
                 field.widget.attrs.setdefault("class", INPUT_CSS)
 
 
+class HerefordStatusListField(forms.CharField):
+    """Textarea field storing a list[str] as newline-delimited statuses (also accepts pasted JSON arrays)."""
+
+    def prepare_value(self, value):
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(v) for v in value if str(v).strip())
+        return str(value)
+
+    def to_python(self, value) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple)):
+            return clean_hereford_status_list(value)
+        text = str(value).strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return clean_hereford_status_list(parsed)
+            except (ValueError, TypeError):
+                pass
+        return clean_hereford_status_list(text)
+
+
 class InsuranceSettingsForm(_StyledModelForm):
+    hereford_tier1_statuses = HerefordStatusListField(
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 3,
+                "placeholder": "One status per line, e.g.\nIn Force\nIn Force (Non-Renewed)\nIn Force (Pending Cancellation)",
+            }
+        ),
+    )
+    hereford_tier2_statuses = HerefordStatusListField(
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 3,
+                "placeholder": "One status per line, e.g.\nReady for Booking\nUnderwriter approval required",
+            }
+        ),
+    )
+    hereford_tier3_statuses = HerefordStatusListField(
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 3,
+                "placeholder": "One status per line, e.g.\nLOCKED - RATING IN PROGRESS\nRating - Suspended",
+            }
+        ),
+    )
+
     class Meta:
         model = InsuranceSettings
         fields = [
@@ -52,6 +110,9 @@ class InsuranceSettingsForm(_StyledModelForm):
             "wc_excluded_managing_cos",
             "wc_annual_payment_splits",
             "wc_batch_target_override",
+            "hereford_tier1_statuses",
+            "hereford_tier2_statuses",
+            "hereford_tier3_statuses",
         ]
         widgets = {
             "bekmans_surcharge_keywords": forms.Textarea(
@@ -79,6 +140,9 @@ class InsuranceSettingsForm(_StyledModelForm):
         "wc_excluded_managing_cos",
         "wc_annual_payment_splits",
         "wc_batch_target_override",
+        "hereford_tier1_statuses",
+        "hereford_tier2_statuses",
+        "hereford_tier3_statuses",
     )
 
     def __init__(self, *args, **kwargs):
@@ -91,6 +155,21 @@ class InsuranceSettingsForm(_StyledModelForm):
         if val in (None, "") and field_name not in self.data:
             return getattr(self.instance, field_name)
         return val
+
+    def clean_hereford_tier1_statuses(self):
+        if "hereford_tier1_statuses" not in self.data:
+            return self.instance.get_hereford_tier_statuses(1)
+        return self.cleaned_data.get("hereford_tier1_statuses") or []
+
+    def clean_hereford_tier2_statuses(self):
+        if "hereford_tier2_statuses" not in self.data:
+            return self.instance.get_hereford_tier_statuses(2)
+        return self.cleaned_data.get("hereford_tier2_statuses") or []
+
+    def clean_hereford_tier3_statuses(self):
+        if "hereford_tier3_statuses" not in self.data:
+            return self.instance.get_hereford_tier_statuses(3)
+        return self.cleaned_data.get("hereford_tier3_statuses") or []
 
     def clean_base_rate_mod_under_2yr(self):
         val = self._preserve_if_omitted("base_rate_mod_under_2yr")
@@ -122,26 +201,6 @@ class InsuranceSettingsForm(_StyledModelForm):
         val = (self.cleaned_data.get("surcharge_reason_options") or "").strip()
         if not val and "surcharge_reason_options" not in self.data:
             return self.instance.surcharge_reason_options
-        return val
-
-    def clean_wc_excluded_managing_cos(self):
-        val = (self.cleaned_data.get("wc_excluded_managing_cos") or "").strip().upper()
-        if not val and "wc_excluded_managing_cos" not in self.data:
-            return self.instance.wc_excluded_managing_cos
-        return val
-
-    def clean_wc_annual_payment_splits(self):
-        val = self._preserve_if_omitted("wc_annual_payment_splits")
-        if val is None:
-            return self.instance.wc_annual_payment_splits or 24
-        if val < 1 or val > 52:
-            raise forms.ValidationError("Annual payment splits must be between 1 and 52.")
-        return val
-
-    def clean_wc_batch_target_override(self):
-        val = self._preserve_if_omitted("wc_batch_target_override")
-        if val is not None and val <= Decimal("0.00"):
-            raise forms.ValidationError("Batch target override must be greater than $0.00.")
         return val
 
     def clean_broker_commission_pct(self):
@@ -187,26 +246,6 @@ class InsuranceBekmansKeywordsForm(_StyledModelForm):
         val = (self.cleaned_data.get("surcharge_reason_options") or "").strip()
         if not val and "surcharge_reason_options" not in self.data:
             return self.instance.surcharge_reason_options
-        return val
-
-    def clean_wc_excluded_managing_cos(self):
-        val = (self.cleaned_data.get("wc_excluded_managing_cos") or "").strip().upper()
-        if not val and "wc_excluded_managing_cos" not in self.data:
-            return self.instance.wc_excluded_managing_cos
-        return val
-
-    def clean_wc_annual_payment_splits(self):
-        val = self._preserve_if_omitted("wc_annual_payment_splits")
-        if val is None:
-            return self.instance.wc_annual_payment_splits or 24
-        if val < 1 or val > 52:
-            raise forms.ValidationError("Annual payment splits must be between 1 and 52.")
-        return val
-
-    def clean_wc_batch_target_override(self):
-        val = self._preserve_if_omitted("wc_batch_target_override")
-        if val is not None and val <= Decimal("0.00"):
-            raise forms.ValidationError("Batch target override must be greater than $0.00.")
         return val
 
 

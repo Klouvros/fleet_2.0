@@ -62,9 +62,15 @@
                 {% for row in flagged_pg.items %}
                     <tr class="hover:bg-rose-50/30 bg-rose-50/15">
                         <td class="px-4 py-2.5 align-top">
-                            <div class="flex items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
                                 <span class="font-mono font-bold text-slate-900">{{ row.medallion_no|default:"—" }}</span>
                                 <span class="text-xs font-mono text-slate-500">{{ row.derived_policy }}</span>
+                                {% if row.status_badge %}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if row.status_badge.tone == 'rose' %}bg-rose-100 text-rose-800 border border-rose-200{% elif row.status_badge.tone == 'amber' %}bg-amber-100 text-amber-900 border border-amber-200{% elif row.status_badge.tone == 'sky' %}bg-sky-100 text-sky-900 border border-sky-200{% elif row.status_badge.tone == 'indigo' %}bg-indigo-100 text-indigo-800 border border-indigo-200{% elif row.status_badge.tone == 'violet' %}bg-violet-100 text-violet-800 border border-violet-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}"
+                                          title="Hereford status: {{ row.status_badge.raw }}">
+                                        {{ row.status_badge.label }}
+                                    </span>
+                                {% endif %}
                             </div>
                             {% if row.policy_number != row.derived_policy %}
                                 <div class="text-[11px] font-mono text-slate-400">{{ row.policy_number }}</div>

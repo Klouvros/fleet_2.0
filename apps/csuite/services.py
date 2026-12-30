@@ -1969,11 +1969,13 @@ def _build_medallion_reconciliation_matrix_base(
     has_loaded_liab = False
     has_loaded_wc = False
     evaluate_wc_fn = None
+    get_hereford_badge_fn = None
     try:
         from apps.insurance.models import (
             LiabilityPolicy,
             MedallionInsuranceLink,
             WorkersCompPolicy,
+            get_hereford_status_badge as get_hereford_badge_fn,
             normalize_derived_policy,
             normalize_lease_type,
         )
@@ -2226,6 +2228,14 @@ def _build_medallion_reconciliation_matrix_base(
                 "contract": contract,
                 "is_contract_exempt": is_contract_exempt,
                 "liability_policy": resolved_liab_pol,
+                "liability_status_badge": (
+                    get_hereford_badge_fn(resolved_liab_pol.status)
+                    if (resolved_liab_pol is not None and get_hereford_badge_fn is not None)
+                    else None
+                ),
+                "liability_premium_pending": bool(
+                    resolved_liab_pol is not None and resolved_liab_pol.annual_premium is None
+                ),
                 "wc_policy": resolved_wc_pol,
                 "wc_exempt_ok": wc_exempt_ok,
                 "wc_exemption_violation": wc_exemption_violation,

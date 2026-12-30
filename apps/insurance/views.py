@@ -62,6 +62,9 @@ from apps.insurance.models import (
     WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
+    default_hereford_tier1_statuses,
+    default_hereford_tier2_statuses,
+    default_hereford_tier3_statuses,
     normalize_hack_license,
     normalize_medallion_excel,
 )
@@ -87,9 +90,11 @@ from apps.insurance.services import (
     evaluate_wc_compliance,
     get_bekmans_accidents_sync_status,
     get_insurance_purge_counts,
+    get_latest_hereford_import_run,
     get_medallion_drawer_context,
     parse_bekmans_surcharge_note,
     purge_insurance_data,
+    recompute_hereford_active_policies,
     sync_accidents_from_bekmans,
 )
 from apps.insurance.wc_batches import (
@@ -269,9 +274,8 @@ def finance_dashboard(request):
         ),
         "is_superuser": bool(request.user.is_superuser),
         "can_view_ops_surcharges": user_can_view_insurance_ops(request.user),
+        "latest_hereford_run": get_latest_hereford_import_run(),
     }
-    if tab == "summary":
-        context["latest_hereford_run"] = HerefordImportRun.objects.first()
     if tab == "settings":
         context["settings_form"] = InsuranceSettingsForm(instance=cfg)
 
@@ -504,47 +508,130 @@ def purge_insurance_data_view(request):
     return redirect("insurance:upload_statements")
 
 
+def _snapshot_insurance_settings(cfg: InsuranceSettings) -> dict:
+    return {
+        "base_rate_mod": str(cfg.base_rate_mod),
+        "base_rate_dov": str(cfg.base_rate_dov),
+        "base_rate_manager": str(cfg.base_rate_manager),
+        "base_rate_wkly": str(cfg.base_rate_wkly),
+        "base_rate_default": str(cfg.base_rate_default),
+        "base_rate_mod_under_2yr": str(cfg.base_rate_mod_under_2yr),
+        "base_rate_dov_under_2yr": str(cfg.base_rate_dov_under_2yr),
+        "base_rate_manager_under_2yr": str(cfg.base_rate_manager_under_2yr),
+        "base_rate_wkly_under_2yr": str(cfg.base_rate_wkly_under_2yr),
+        "base_rate_default_under_2yr": str(cfg.base_rate_default_under_2yr),
+        "broker_commission_pct": str(cfg.broker_commission_pct),
+        "bekmans_surcharge_keywords": cfg.bekmans_surcharge_keywords,
+        "surcharge_reason_options": cfg.surcharge_reason_options,
+        "wc_excluded_managing_cos": cfg.wc_excluded_managing_cos,
+        "wc_annual_payment_splits": cfg.wc_annual_payment_splits,
+        "wc_batch_target_override": (
+            str(cfg.wc_batch_target_override)
+            if cfg.wc_batch_target_override is not None
+            else None
+        ),
+        "hereford_tier1_statuses": cfg.get_hereford_tier_statuses(1),
+        "hereford_tier2_statuses": cfg.get_hereford_tier_statuses(2),
+        "hereford_tier3_statuses": cfg.get_hereford_tier_statuses(3),
+    }
+
+
+def _diff_insurance_settings(before: dict, after: dict) -> dict:
+    changes: dict = {}
+    for key, after_val in after.items():
+        before_val = before.get(key)
+        if before_val != after_val:
+            changes[key] = {"before": before_val, "after": after_val}
+    return {
+        "before": before,
+        "after": after,
+        "changes": changes,
+    }
+
+
+def _hereford_tiers_changed(before: dict, after: dict) -> bool:
+    return any(
+        before.get(k) != after.get(k)
+        for k in (
+            "hereford_tier1_statuses",
+            "hereford_tier2_statuses",
+            "hereford_tier3_statuses",
+        )
+    )
+
+
+def _reset_hereford_statuses_to_defaults(cfg: InsuranceSettings, actor) -> dict:
+    before = _snapshot_insurance_settings(cfg)
+    cfg.hereford_tier1_statuses = default_hereford_tier1_statuses()
+    cfg.hereford_tier2_statuses = default_hereford_tier2_statuses()
+    cfg.hereford_tier3_statuses = default_hereford_tier3_statuses()
+    cfg.updated_by = actor
+    with transaction.atomic():
+        cfg.save(
+            update_fields=[
+                "hereford_tier1_statuses",
+                "hereford_tier2_statuses",
+                "hereford_tier3_statuses",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+        after = _snapshot_insurance_settings(cfg)
+        AuditLog.objects.create(
+            actor=actor,
+            module="insurance_finance",
+            record_id="insurance_settings",
+            action="INSURANCE_HEREFORD_STATUSES_RESET",
+            diff_json=_diff_insurance_settings(before, after),
+        )
+    recompute_res = recompute_hereford_active_policies(cfg=cfg, actor=actor)
+    invalidate_insurance_cache()
+    invalidate_csuite_cache()
+    return recompute_res
+
+
 @insurance_finance_edit_required
 @require_POST
 def save_insurance_settings(request):
     cfg = InsuranceSettings.get_solo()
+    action = (request.POST.get("action") or "save").strip().lower()
+    if action == "reset_hereford_defaults":
+        res = _reset_hereford_statuses_to_defaults(cfg, request.user)
+        messages.success(
+            request,
+            "Reset Hereford status tiers to default and re-evaluated policies "
+            f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
+        )
+        return redirect(reverse("insurance:finance_dashboard") + "?tab=settings")
+
+    before = _snapshot_insurance_settings(cfg)
     form = InsuranceSettingsForm(request.POST, instance=cfg)
     if form.is_valid():
         with transaction.atomic():
             obj = form.save(commit=False)
             obj.updated_by = request.user
             obj.save()
+            after = _snapshot_insurance_settings(obj)
             AuditLog.objects.create(
                 actor=request.user,
                 module="insurance_finance",
                 record_id="insurance_settings",
                 action="INSURANCE_SETTINGS_UPDATED",
-                diff_json={
-                    "base_rate_mod": str(obj.base_rate_mod),
-                    "base_rate_dov": str(obj.base_rate_dov),
-                    "base_rate_manager": str(obj.base_rate_manager),
-                    "base_rate_wkly": str(obj.base_rate_wkly),
-                    "base_rate_default": str(obj.base_rate_default),
-                    "base_rate_mod_under_2yr": str(obj.base_rate_mod_under_2yr),
-                    "base_rate_dov_under_2yr": str(obj.base_rate_dov_under_2yr),
-                    "base_rate_manager_under_2yr": str(obj.base_rate_manager_under_2yr),
-                    "base_rate_wkly_under_2yr": str(obj.base_rate_wkly_under_2yr),
-                    "base_rate_default_under_2yr": str(obj.base_rate_default_under_2yr),
-                    "broker_commission_pct": str(obj.broker_commission_pct),
-                    "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
-                    "surcharge_reason_options": obj.surcharge_reason_options,
-                    "wc_excluded_managing_cos": obj.wc_excluded_managing_cos,
-                    "wc_annual_payment_splits": obj.wc_annual_payment_splits,
-                    "wc_batch_target_override": (
-                        str(obj.wc_batch_target_override)
-                        if obj.wc_batch_target_override is not None
-                        else None
-                    ),
-                },
+                diff_json=_diff_insurance_settings(before, after),
+            )
+        recompute_msg = ""
+        if _hereford_tiers_changed(before, after):
+            res = recompute_hereford_active_policies(cfg=obj, actor=request.user)
+            recompute_msg = (
+                f" Re-evaluated Hereford policies (+{res['activated']} activated, "
+                f"{res['deactivated']} deactivated)."
             )
         invalidate_insurance_cache()
         invalidate_csuite_cache()
-        messages.success(request, "Saved Insurance settings & Bekman's keywords.")
+        messages.success(
+            request,
+            f"Saved Insurance settings, Hereford status rules & Bekman's keywords.{recompute_msg}",
+        )
     else:
         first_err = next(iter(form.errors.values()))[0]
         messages.error(request, f"Could not save settings: {first_err}")
@@ -1146,6 +1233,7 @@ def export_liability_csv(request):
             "Derived Policy",
             "Policy Number",
             "Medallion",
+            "Policy Status",
             "Insured Name",
             "Lease Type",
             "Medallion Hire Date",
@@ -1165,17 +1253,19 @@ def export_liability_csv(request):
     for r in liab["rows"]:
         reasons_str = "; ".join(sr.summary_text for sr in r.get("active_reasons", []))
         longevity_lbl = "Override" if r.get("is_rate_overridden") else ("2+ Yr Discount" if r.get("has_longevity") else "< 2 Yr Rate")
+        prem_str = "Pending" if r.get("is_premium_pending") else f"{r['annual_premium']:.2f}"
         writer.writerow(
             [
                 _sanitize_csv(r["derived_policy"]),
                 _sanitize_csv(r["policy_number"]),
                 _sanitize_csv(r["medallion_no"]),
+                _sanitize_csv(r.get("status") or ""),
                 _sanitize_csv(r["insured_name"]),
                 _sanitize_csv(r["lease_type"]),
                 r["hire_date"].isoformat() if r.get("hire_date") else "",
                 longevity_lbl,
                 r["effective_date"].isoformat() if r["effective_date"] else "",
-                f"{r['annual_premium']:.2f}",
+                prem_str,
                 f"{r['regular_rate']:.2f}",
                 f"{r['carrier_surcharge_annual']:.2f}",
                 f"{r['carrier_surcharge_weekly']:.2f}",
@@ -1242,7 +1332,7 @@ def export_flagged_liability_csv(request):
                 longevity_lbl,
                 r["effective_date"].isoformat() if r["effective_date"] else "",
                 _sanitize_csv(drv_str),
-                f"{r['annual_premium']:.2f}",
+                "Pending" if r.get("is_premium_pending") else f"{r['annual_premium']:.2f}",
                 f"{r['regular_rate']:.2f}",
                 f"{r['carrier_surcharge_annual']:.2f}",
                 f"{r['carrier_surcharge_weekly']:.2f}",
@@ -2765,36 +2855,44 @@ def insurance_admin_settings_view(request):
                 return HttpResponseForbidden(
                     "Finance Gate access with Insurance Financials Edit permission is required to modify rates."
                 )
+            action = (request.POST.get("action") or "save").strip().lower()
+            if action == "reset_hereford_defaults":
+                res = _reset_hereford_statuses_to_defaults(cfg, request.user)
+                messages.success(
+                    request,
+                    "Reset Hereford status tiers to default and re-evaluated policies "
+                    f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
+                )
+                return redirect("insurance_admin_settings")
+
+            before = _snapshot_insurance_settings(cfg)
             finance_form = InsuranceSettingsForm(request.POST, instance=cfg)
             if finance_form.is_valid():
                 with transaction.atomic():
                     obj = finance_form.save(commit=False)
                     obj.updated_by = request.user
                     obj.save()
+                    after = _snapshot_insurance_settings(obj)
                     AuditLog.objects.create(
                         actor=request.user,
                         module="insurance_finance",
                         record_id="insurance_settings",
                         action="INSURANCE_SETTINGS_UPDATED",
-                        diff_json={
-                            "base_rate_mod": str(obj.base_rate_mod),
-                            "base_rate_dov": str(obj.base_rate_dov),
-                            "base_rate_manager": str(obj.base_rate_manager),
-                            "base_rate_wkly": str(obj.base_rate_wkly),
-                            "base_rate_default": str(obj.base_rate_default),
-                            "base_rate_mod_under_2yr": str(obj.base_rate_mod_under_2yr),
-                            "base_rate_dov_under_2yr": str(obj.base_rate_dov_under_2yr),
-                            "base_rate_manager_under_2yr": str(obj.base_rate_manager_under_2yr),
-                            "base_rate_wkly_under_2yr": str(obj.base_rate_wkly_under_2yr),
-                            "base_rate_default_under_2yr": str(obj.base_rate_default_under_2yr),
-                            "broker_commission_pct": str(obj.broker_commission_pct),
-                            "bekmans_surcharge_keywords": obj.bekmans_surcharge_keywords,
-                            "surcharge_reason_options": obj.surcharge_reason_options,
-                        },
+                        diff_json=_diff_insurance_settings(before, after),
+                    )
+                recompute_msg = ""
+                if _hereford_tiers_changed(before, after):
+                    res = recompute_hereford_active_policies(cfg=obj, actor=request.user)
+                    recompute_msg = (
+                        f" Re-evaluated Hereford policies (+{res['activated']} activated, "
+                        f"{res['deactivated']} deactivated)."
                     )
                 invalidate_insurance_cache()
                 invalidate_csuite_cache()
-                messages.success(request, "Saved Finance base rates, commission, and surcharge settings.")
+                messages.success(
+                    request,
+                    f"Saved Finance base rates, commission, WC defaults & Hereford status rules.{recompute_msg}",
+                )
                 return redirect("insurance_admin_settings")
         else:
             keywords_form = InsuranceBekmansKeywordsForm(request.POST, instance=cfg)

@@ -170,7 +170,21 @@
 
                         <td class="px-4 py-2.5 align-top text-xs">
                             {% if row.liability_policy %}
-                                <div class="font-mono text-slate-800">L: {{ row.liability_policy.derived_policy }}</div>
+                                <div class="flex flex-wrap items-center gap-1">
+                                    <span class="font-mono text-slate-800">L: {{ row.liability_policy.derived_policy }}</span>
+                                    {% if row.liability_status_badge %}
+                                        <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if row.liability_status_badge.tone == 'rose' %}bg-rose-100 text-rose-800{% elif row.liability_status_badge.tone == 'amber' %}bg-amber-100 text-amber-900{% elif row.liability_status_badge.tone == 'sky' %}bg-sky-100 text-sky-900{% elif row.liability_status_badge.tone == 'indigo' %}bg-indigo-100 text-indigo-800{% elif row.liability_status_badge.tone == 'violet' %}bg-violet-100 text-violet-800{% else %}bg-slate-100 text-slate-700{% endif %}"
+                                              title="Hereford status: {{ row.liability_status_badge.raw }}">
+                                            {{ row.liability_status_badge.label }}
+                                        </span>
+                                    {% endif %}
+                                    {% if row.liability_premium_pending %}
+                                        <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-violet-100 text-violet-800"
+                                              title="Annual premium pending Hereford rating">
+                                            Pending Premium / Rating
+                                        </span>
+                                    {% endif %}
+                                </div>
                             {% elif row.missing_liability_policy %}
                                 <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Missing Liab</span>
                             {% else %}

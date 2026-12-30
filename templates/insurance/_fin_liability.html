@@ -94,9 +94,15 @@
                 {% for row in liab.rows %}
                     <tr class="hover:bg-slate-50 {% if row.is_under_billed %}bg-amber-50/40{% endif %}">
                         <td class="px-4 py-2.5">
-                            <div class="flex items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
                                 <span class="font-mono font-bold text-slate-900">{{ row.medallion_no|default:"—" }}</span>
                                 <span class="text-xs font-mono text-slate-500">{{ row.derived_policy }}</span>
+                                {% if row.status_badge %}
+                                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold {% if row.status_badge.tone == 'rose' %}bg-rose-100 text-rose-800 border border-rose-200{% elif row.status_badge.tone == 'amber' %}bg-amber-100 text-amber-900 border border-amber-200{% elif row.status_badge.tone == 'sky' %}bg-sky-100 text-sky-900 border border-sky-200{% elif row.status_badge.tone == 'indigo' %}bg-indigo-100 text-indigo-800 border border-indigo-200{% elif row.status_badge.tone == 'violet' %}bg-violet-100 text-violet-800 border border-violet-200{% else %}bg-slate-100 text-slate-700 border border-slate-200{% endif %}"
+                                          title="Hereford status: {{ row.status_badge.raw }}">
+                                        {{ row.status_badge.label }}
+                                    </span>
+                                {% endif %}
                             </div>
                             {% if row.policy_number != row.derived_policy %}
                                 <div class="text-[11px] font-mono text-slate-400">{{ row.policy_number }}</div>
@@ -106,7 +112,16 @@
                         <td class="px-4 py-2.5 text-xs">
                             <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">{{ row.lease_type|default:"DEFAULT" }}</span>
                         </td>
-                        <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">${{ row.annual_premium|floatformat:"2g" }}</td>
+                        <td class="px-4 py-2.5 text-right font-mono text-xs font-semibold text-slate-900">
+                            {% if row.is_premium_pending %}
+                                <span class="font-sans inline-flex items-center px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-200 text-[10px] font-semibold"
+                                      title="Annual premium is blank while Hereford rating is in progress; counted as $0.00 in totals and excluded from fleet per-car average.">
+                                    Pending Premium / Rating
+                                </span>
+                            {% else %}
+                                ${{ row.annual_premium|floatformat:"2g" }}
+                            {% endif %}
+                        </td>
                         <td class="px-4 py-2.5 text-right font-mono text-xs text-slate-500">
                             <div>${{ row.regular_rate|floatformat:"2g" }}</div>
                             {% if row.is_rate_overridden %}

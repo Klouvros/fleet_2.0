@@ -36,6 +36,11 @@ from apps.insurance.models import (
     normalize_medallion_excel,
     note_indicates_claim,
 )
+from apps.insurance.services import (
+    load_active_pos_liability_policy_maps,
+    resolve_hereford_linked_medallion,
+    select_hereford_winning_policies,
+)
 from apps.pos_mirror.models import PosMedallion
 from apps.insurance.wc_batches import (
     DEFAULT_ELENITSA_WEEKLY_AMOUNT,
@@ -2177,8 +2182,24 @@ def _to_nullable_decimal(raw) -> Decimal | None:
         return None
 
 
-def _is_hereford_in_force(status: str | None) -> bool:
-    return re.sub(r"[\s_-]+", "", (status or "").strip().lower()) == "inforce"
+_PRESERVED_PREMIUM_MARKER = "Preserved last known premium"
+
+
+def _append_preserved_premium_note(
+    existing_note: str | None,
+    preserved_premium: Decimal,
+    status: str,
+    as_of: date,
+) -> str:
+    """Append an idempotent preserved-premium audit marker to LiabilityPolicy.notes (<= 255 chars)."""
+    base = (existing_note or "").strip()
+    if _PRESERVED_PREMIUM_MARKER in base:
+        return base[:255]
+    tag = f"{_PRESERVED_PREMIUM_MARKER} (${preserved_premium:,.2f}) on {as_of.isoformat()} ({status or 'blank'})"
+    if not base:
+        return tag[:255]
+    combined = f"{base} | {tag}"
+    return combined[:255]
 
 
 def _parse_hereford_policy_list_stream(row_iter) -> tuple[dict[str, dict], int]:
@@ -2337,67 +2358,15 @@ def import_hereford_policy_list_report(
         finally:
             wrapper.detach()
 
-    # Query 1: Bulk-fetch active pos_mirror medallion INSPOLICY links (strictly policy-based)
-    pos_rows = list(
-        PosMedallion.objects.exclude(ins_policy__isnull=True)
-        .exclude(ins_policy="")
-        .values_list("medallion_no", "ins_policy", "status_id", "status")
-    )
-    exact_cands: dict[str, set[str]] = {}
-    base_cands: dict[str, set[str]] = {}
-    for med_raw, ins_pol_raw, status_id, status_txt in pos_rows:
-        is_pos_active = (status_id == 0) or ((status_txt or "").strip().upper() == "ACTIVE")
-        if not is_pos_active:
-            continue
-        med = (med_raw or "").strip().upper()[:20]
-        pol_clean = (ins_pol_raw or "").strip().upper()
-        if not med or not pol_clean:
-            continue
-        exact_cands.setdefault(pol_clean, set()).add(med)
-        base_pol = extract_hereford_base_policy(pol_clean)
-        if base_pol:
-            base_cands.setdefault(base_pol, set()).add(med)
+    # Query 1: Fetch InsuranceSettings tier configuration (1 lightweight query; no savepoints)
+    existing_cfg = InsuranceSettings.objects.filter(pk=1).first()
+    cfg_for_tiers = existing_cfg or InsuranceSettings()
+    rank_map = cfg_for_tiers.get_hereford_tier_rank_map()
 
-    # Strictly unambiguous 1-to-1 policy -> medallion maps (never guess on collisions or InsuredName)
-    med_by_exact: dict[str, str] = {
-        k: next(iter(v)) for k, v in exact_cands.items() if len(v) == 1
-    }
-    med_by_base: dict[str, str] = {
-        k: next(iter(v)) for k, v in base_cands.items() if len(v) == 1
-    }
+    # Query 2: Shared active pos_mirror medallion INSPOLICY link maps (strictly policy-based)
+    pos_maps = load_active_pos_liability_policy_maps()
 
-    # Resolve medallion links, In-Force metrics, and winning active term per base_policy
-    in_force_count = 0
-    total_in_force_premium = ZERO
-    matched_in_force_meds: set[str] = set()
-    unmatched_in_force_count = 0
-    winning_active_by_base: dict[str, tuple[date, str]] = {}
-
-    for pno, item in parsed_by_policy.items():
-        bpol = item["base_policy"]
-        linked_med = med_by_exact.get(pno) or med_by_base.get(bpol) or ""
-        item["linked_medallion"] = linked_med
-        is_in_force = _is_hereford_in_force(item["status"])
-        item["is_in_force"] = is_in_force
-
-        if is_in_force:
-            in_force_count += 1
-            if item["annual_premium"] is not None:
-                total_in_force_premium += item["annual_premium"]
-            if linked_med:
-                matched_in_force_meds.add(linked_med)
-                cand_key = (item["effective_date"] or date.min, pno)
-                prev_win = winning_active_by_base.get(bpol)
-                if prev_win is None or cand_key > prev_win:
-                    winning_active_by_base[bpol] = cand_key
-            else:
-                unmatched_in_force_count += 1
-
-    total_in_force_premium = _q2(total_in_force_premium)
-    matched_medallions_count = len(matched_in_force_meds)
-    winning_active_policies = {win_pno for _dt, win_pno in winning_active_by_base.values()}
-
-    # Query 2: Bulk-fetch existing LiabilityPolicy rows keyed by policy_number
+    # Query 3: Bulk-fetch existing LiabilityPolicy rows keyed by policy_number
     existing_all = list(LiabilityPolicy.objects.all())
     existing_by_pol: dict[str, LiabilityPolicy] = {
         p.policy_number.upper(): p for p in existing_all
@@ -2405,13 +2374,133 @@ def import_hereford_policy_list_report(
 
     today = eastern_today()
     now_ts = timezone.now()
+
+    # Resolve medallion links & preserve last known non-null premium on temporary rating locks
+    touched_bases: set[str] = set()
+    touched_meds: set[str] = set()
+    preserved_premium_logs: list[dict] = []
+    incoming_candidates: list[dict] = []
+
+    for pno, item in parsed_by_policy.items():
+        bpol = item["base_policy"]
+        linked_med = resolve_hereford_linked_medallion(pno, bpol, pos_maps)
+        item["linked_medallion"] = linked_med
+        touched_bases.add(bpol)
+        if linked_med:
+            touched_meds.add(linked_med)
+
+        existing_obj = existing_by_pol.get(pno)
+        existing_prem = (
+            _q2(existing_obj.annual_premium)
+            if (existing_obj is not None and existing_obj.annual_premium is not None)
+            else None
+        )
+        if item["annual_premium"] is None and existing_prem is not None:
+            effective_prem = existing_prem
+            item["preserved_premium"] = True
+            preserved_premium_logs.append(
+                {
+                    "policy_number": pno,
+                    "medallion_no": linked_med,
+                    "status": item["status"],
+                    "preserved_premium": f"{existing_prem:.2f}",
+                }
+            )
+        else:
+            effective_prem = item["annual_premium"]
+            item["preserved_premium"] = False
+        item["effective_annual_premium"] = effective_prem
+
+        incoming_candidates.append(
+            {
+                "policy_number": pno,
+                "base_policy": bpol,
+                "linked_medallion": linked_med,
+                "status": item["status"],
+                "effective_date": item["effective_date"],
+                "annual_premium": effective_prem,
+            }
+        )
+
+    # Merge existing DB Hereford rows (non-blank status) sharing any touched base_policy or medallion
+    # so a partial upload can never clobber a higher-tier active policy or double-activate a medallion.
+    touched_existing_hereford: list[LiabilityPolicy] = []
+    merged_candidates: list[dict] = list(incoming_candidates)
+    for existing_obj in existing_all:
+        pno_upper = existing_obj.policy_number.upper()
+        if pno_upper in parsed_by_policy:
+            continue
+        if not (existing_obj.status or "").strip():
+            continue
+        ex_base = existing_obj.derived_policy.upper() or extract_hereford_base_policy(pno_upper)
+        ex_linked_med = resolve_hereford_linked_medallion(pno_upper, ex_base, pos_maps)
+        if ex_base in touched_bases or (ex_linked_med and ex_linked_med in touched_meds):
+            touched_existing_hereford.append(existing_obj)
+            merged_candidates.append(
+                {
+                    "policy_number": pno_upper,
+                    "base_policy": ex_base,
+                    "linked_medallion": ex_linked_med,
+                    "status": existing_obj.status,
+                    "effective_date": existing_obj.effective_date,
+                    "annual_premium": (
+                        _q2(existing_obj.annual_premium)
+                        if existing_obj.annual_premium is not None
+                        else None
+                    ),
+                }
+            )
+
+    selection = select_hereford_winning_policies(merged_candidates, rank_map=rank_map)
+    winning_policies = selection["winning_policies"]
+    winning_bases = selection["winning_bases"]
+    winning_medallions = selection["winning_medallions"]
+    medallion_collisions = selection["medallion_collisions"]
+
+    # Track unrecognized statuses specifically present in the uploaded file
+    incoming_selection_only = (
+        select_hereford_winning_policies(incoming_candidates, rank_map=rank_map)
+        if touched_existing_hereford
+        else selection
+    )
+    unrecognized_statuses = incoming_selection_only["unrecognized_statuses"]
+
+    # Compute accurate HerefordImportRun metrics strictly over deduplicated winning active policies
+    winning_upload_policies = {
+        pno: cand for pno, cand in winning_policies.items() if pno in parsed_by_policy
+    }
+    in_force_count = len(winning_upload_policies)
+    total_in_force_premium = _q2(
+        sum(
+            (
+                cand["annual_premium"]
+                for cand in winning_upload_policies.values()
+                if cand["annual_premium"] is not None
+            ),
+            ZERO,
+        )
+    )
+    matched_medallions_count = len(
+        {
+            cand["linked_medallion"]
+            for cand in winning_upload_policies.values()
+            if cand["linked_medallion"]
+        }
+    )
+    unmatched_in_force_count = sum(
+        1
+        for cand in selection["unmatched_winning_by_base"].values()
+        if cand["policy_number"] in parsed_by_policy
+    )
+
     to_create: list[LiabilityPolicy] = []
     to_update: list[LiabilityPolicy] = []
     created_count = 0
     updated_count = 0
 
     for pno, item in parsed_by_policy.items():
-        should_be_active = pno in winning_active_policies
+        should_be_active = pno in winning_policies
+        effective_prem = item["effective_annual_premium"]
         existing_obj = existing_by_pol.get(pno)
         if existing_obj is None:
             to_create.append(
@@ -2424,7 +2513,7 @@ def import_hereford_policy_list_report(
                     insured_type=item["insured_type"],
                     insured_name=item["insured_name"],
                     effective_date=item["effective_date"],
-                    annual_premium=item["annual_premium"],
+                    annual_premium=effective_prem,
                     statement_as_of=today,
                     is_active=should_be_active,
                     updated_at=now_ts,
@@ -2437,6 +2526,13 @@ def import_hereford_policy_list_report(
                 if existing_obj.annual_premium is not None
                 else None
             )
+            new_notes = (
+                _append_preserved_premium_note(
+                    existing_obj.notes, effective_prem, item["status"], today
+                )
+                if (item["preserved_premium"] and effective_prem is not None)
+                else existing_obj.notes
+            )
             changed = (
                 existing_obj.derived_policy != item["base_policy"]
                 or existing_obj.medallion_no != item["linked_medallion"]
@@ -2445,8 +2541,9 @@ def import_hereford_policy_list_report(
                 or existing_obj.insured_type != item["insured_type"]
                 or existing_obj.insured_name != item["insured_name"]
                 or existing_obj.effective_date != item["effective_date"]
-                or existing_prem != item["annual_premium"]
+                or existing_prem != effective_prem
                 or bool(existing_obj.is_active) != should_be_active
+                or (existing_obj.notes or "") != (new_notes or "")
             )
             if changed:
                 existing_obj.derived_policy = item["base_policy"]
@@ -2456,24 +2553,39 @@ def import_hereford_policy_list_report(
                 existing_obj.insured_type = item["insured_type"]
                 existing_obj.insured_name = item["insured_name"]
                 existing_obj.effective_date = item["effective_date"]
-                existing_obj.annual_premium = item["annual_premium"]
+                existing_obj.annual_premium = effective_prem
                 existing_obj.statement_as_of = today
                 existing_obj.is_active = should_be_active
+                existing_obj.notes = new_notes
                 existing_obj.updated_at = now_ts
                 to_update.append(existing_obj)
                 updated_count += 1
 
-    # Deactivate legacy non-suffixed / superseded active rows for base policies now covered by a winning term
+    # Sync is_active on touched existing DB Hereford rows not present in this file
+    for existing_obj in touched_existing_hereford:
+        pno_upper = existing_obj.policy_number.upper()
+        should_be_active = pno_upper in winning_policies
+        if bool(existing_obj.is_active) != should_be_active:
+            existing_obj.is_active = should_be_active
+            existing_obj.updated_at = now_ts
+            to_update.append(existing_obj)
+
+    # Deactivate legacy blank-status active rows superseded by a winning Hereford policy
+    # (matching EITHER derived_policy OR linked medallion_no — never touching unrelated blank-status carriers)
+    legacy_deactivated_list: list[str] = []
     for existing_obj in existing_all:
         pno_upper = existing_obj.policy_number.upper()
-        if (
-            pno_upper not in parsed_by_policy
-            and existing_obj.is_active
-            and existing_obj.derived_policy.upper() in winning_active_by_base
-        ):
+        if pno_upper in parsed_by_policy or not existing_obj.is_active:
+            continue
+        if (existing_obj.status or "").strip():
+            continue
+        ex_base = existing_obj.derived_policy.upper()
+        ex_med = (existing_obj.medallion_no or "").strip().upper()
+        if ex_base in winning_bases or (ex_med and ex_med in winning_medallions):
             existing_obj.is_active = False
             existing_obj.updated_at = now_ts
             to_update.append(existing_obj)
+            legacy_deactivated_list.append(pno_upper)
 
     update_fields = [
         "derived_policy",
@@ -2486,21 +2598,23 @@ def import_hereford_policy_list_report(
         "annual_premium",
         "statement_as_of",
         "is_active",
+        "notes",
         "updated_at",
     ]
 
     with transaction.atomic():
-        # Queries 3 & 4: Bulk upsert (bypasses per-row post_save signal spam)
+        # Queries 4 & 5: Bulk upsert (bypasses per-row post_save signal spam)
         if to_create:
             LiabilityPolicy.objects.bulk_create(to_create, batch_size=2000)
         if to_update:
             LiabilityPolicy.objects.bulk_update(to_update, fields=update_fields, batch_size=2000)
 
-        updated_cfg = InsuranceSettings.objects.filter(pk=1).update(
-            last_liability_upload_at=now_ts,
-            updated_at=now_ts,
-        )
-        if not updated_cfg:
+        if existing_cfg is not None:
+            InsuranceSettings.objects.filter(pk=1).update(
+                last_liability_upload_at=now_ts,
+                updated_at=now_ts,
+            )
+        else:
             InsuranceSettings.objects.create(pk=1, last_liability_upload_at=now_ts)
 
         HerefordImportRun.objects.create(
@@ -2512,6 +2626,7 @@ def import_hereford_policy_list_report(
             total_in_force_premium=total_in_force_premium,
             matched_medallions_count=matched_medallions_count,
             unmatched_in_force_count=unmatched_in_force_count,
+            unrecognized_statuses=unrecognized_statuses,
             source=source,
         )
 
@@ -2529,6 +2644,10 @@ def import_hereford_policy_list_report(
                 "in_force_premium": f"{total_in_force_premium:.2f}",
                 "matched_medallions": matched_medallions_count,
                 "unmatched_in_force": unmatched_in_force_count,
+                "unrecognized_statuses": unrecognized_statuses,
+                "preserved_premium_policies": preserved_premium_logs[:25],
+                "medallion_collisions": medallion_collisions[:25],
+                "legacy_deactivated": legacy_deactivated_list[:25],
             },
         )
         transaction.on_commit(invalidate_insurance_cache)
@@ -2542,4 +2661,5 @@ def import_hereford_policy_list_report(
         "in_force_premium": f"{total_in_force_premium:.2f}",
         "matched_medallions": matched_medallions_count,
         "unmatched_in_force": unmatched_in_force_count,
+        "unrecognized_statuses": unrecognized_statuses,
     }

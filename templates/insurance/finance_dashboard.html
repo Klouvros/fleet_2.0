@@ -62,6 +62,23 @@
         </nav>
     </div>
 
+    {% if latest_hereford_run and latest_hereford_run.unrecognized_statuses %}
+        <div class="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+            <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold uppercase tracking-wider">Unrecognized Hereford Status</span>
+                <span>
+                    Latest Hereford import saw unrecognized status{{ latest_hereford_run.unrecognized_statuses|pluralize:" ,es" }}:
+                    <span class="font-mono font-semibold">{{ latest_hereford_run.unrecognized_statuses|join:", " }}</span>.
+                    Review and assign to Tier 1–3 if these policies should remain active.
+                </span>
+            </div>
+            <a href="{% url 'insurance:finance_dashboard' %}?tab=settings"
+               class="font-semibold text-amber-900 underline hover:text-amber-700 whitespace-nowrap">
+                Configure Status Tiers &rarr;
+            </a>
+        </div>
+    {% endif %}
+
     {% if active_tab == 'summary' %}
         {% include "insurance/_fin_summary.html" %}
     {% elif active_tab == 'liability' %}

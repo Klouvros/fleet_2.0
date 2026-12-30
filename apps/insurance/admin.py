@@ -58,6 +58,7 @@ class HerefordImportRunAdmin(admin.ModelAdmin):
         "total_in_force_premium",
         "matched_medallions_count",
         "unmatched_in_force_count",
+        "unrecognized_statuses",
         "source",
     )
     list_filter = ("source",)
