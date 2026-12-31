@@ -1,15 +1,48 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"
+      data-theme="{{ theme_ctx.active_theme }}"
+      data-mode="{{ theme_ctx.active_mode }}"
+      data-resolved-mode="{{ theme_ctx.resolved_mode }}"
+      data-org-theme="{{ theme_ctx.org_default_theme }}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <meta name="theme-color" content="#0f172a">
+    <meta name="theme-color" content="{{ theme_ctx.meta_theme_color }}">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-title" content="Fleet 2.0">
     <meta name="csrf-token" content="{{ csrf_token }}">
+    <script>
+        (function () {
+            try {
+                var el = document.documentElement;
+                if (window.localStorage.getItem("fleet2_sidebar_collapsed") === "1") {
+                    el.classList.add("sidebar-collapsed");
+                }
+                var mode = el.getAttribute("data-mode") || "light";
+                var resolved = mode === "dark" ? "dark" : "light";
+                if (mode === "system" && window.matchMedia) {
+                    resolved = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+                }
+                el.setAttribute("data-resolved-mode", resolved);
+                var colors = {
+                    fleet_blue: ["#0f172a", "#090d16"],
+                    nyc_taxi: ["#1c1917", "#0c0a09"],
+                    emerald_ops: ["#062c22", "#041b15"],
+                    steel_slate: ["#18181b", "#09090b"],
+                    crimson_dispatch: ["#290d14", "#16070b"],
+                    ocean_teal: ["#0d2b2e", "#07181a"]
+                };
+                var pair = colors[el.getAttribute("data-theme") || "fleet_blue"] || colors.fleet_blue;
+                var meta = document.querySelector('meta[name="theme-color"]');
+                if (meta) {
+                    meta.setAttribute("content", resolved === "dark" ? pair[1] : pair[0]);
+                }
+            } catch (e) {}
+        })();
+    </script>
     <link rel="manifest" href="{% url 'pwa_manifest' %}">
     <link rel="apple-touch-icon" sizes="180x180" href="{% static 'icons/apple-touch-icon.png' %}">
     <title>{% block title %}Fleet 2.0 Ops{% endblock %}</title>
@@ -58,15 +91,6 @@
             }
         }
     </style>
-    <script>
-        (function () {
-            try {
-                if (window.localStorage.getItem("fleet2_sidebar_collapsed") === "1") {
-                    document.documentElement.classList.add("sidebar-collapsed");
-                }
-            } catch (e) {}
-        })();
-    </script>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen flex"
       hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
@@ -114,7 +138,7 @@
                     <span class="sidebar-label leading-snug truncate">Dashboard</span>
                 </span>
                 {% if path == '/ops/' %}
-                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed f2-sidebar-dot h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endif %}
@@ -138,7 +162,7 @@
                     <span class="sidebar-label leading-snug">{{ ops_mod.label }}</span>
                 </span>
                 {% if ops_mod.active_prefix and ops_mod.active_prefix in path %}
-                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed f2-sidebar-dot h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endfor %}
@@ -164,7 +188,7 @@
                         <span class="sidebar-label leading-snug">{{ fin_mod.label }}</span>
                     </span>
                     {% if fin_url and fin_url in path %}
-                        <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                        <span class="sidebar-hide-collapsed f2-sidebar-dot h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                     {% endif %}
                 </a>
                 {% endfor %}
@@ -186,7 +210,7 @@
                     <span class="sidebar-label leading-snug">Settings</span>
                 </span>
                 {% if '/ops/settings/' in path or '/ops/staff/' in path %}
-                    <span class="sidebar-hide-collapsed h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+                    <span class="sidebar-hide-collapsed f2-sidebar-dot h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
                 {% endif %}
             </a>
             {% endif %}
@@ -195,6 +219,58 @@
 
         <!-- Account Footer Links (Icons + Tooltips when collapsed) -->
         <div class="sidebar-footer-area shrink-0 px-2.5 py-3 pb-safe border-t border-slate-800 space-y-1.5 text-sm">
+            {% if not theme_ctx.is_locked_light %}
+            <!-- Mobile Inline Theme & Dark Mode Switcher (Inside Hamburger Drawer) -->
+            <div class="md:hidden px-2.5 py-2.5 mb-1.5 rounded-lg bg-black/25 border border-white/10 space-y-2.5 f2-theme-no-print"
+                 data-mobile-theme-switcher="true">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">Appearance</span>
+                    <button type="button"
+                            data-theme-reset-btn="true"
+                            class="text-[11px] font-semibold text-slate-300 hover:text-white underline">
+                        Org Default
+                    </button>
+                </div>
+                <div class="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-black/30">
+                    <button type="button"
+                            data-theme-mode-btn="light"
+                            aria-pressed="{% if theme_ctx.active_mode == 'light' %}true{% else %}false{% endif %}"
+                            class="min-h-[36px] rounded-md text-xs font-semibold text-slate-200 transition {% if theme_ctx.active_mode == 'light' %}f2-mode-seg-active{% endif %}">
+                        Light
+                    </button>
+                    <button type="button"
+                            data-theme-mode-btn="dark"
+                            aria-pressed="{% if theme_ctx.active_mode == 'dark' %}true{% else %}false{% endif %}"
+                            class="min-h-[36px] rounded-md text-xs font-semibold text-slate-200 transition {% if theme_ctx.active_mode == 'dark' %}f2-mode-seg-active{% endif %}">
+                        Dark
+                    </button>
+                    <button type="button"
+                            data-theme-mode-btn="system"
+                            aria-pressed="{% if theme_ctx.active_mode == 'system' %}true{% else %}false{% endif %}"
+                            class="min-h-[36px] rounded-md text-xs font-semibold text-slate-200 transition {% if theme_ctx.active_mode == 'system' %}f2-mode-seg-active{% endif %}">
+                        System
+                    </button>
+                </div>
+                <div class="grid grid-cols-6 gap-1.5">
+                    {% for preset in theme_ctx.themes %}
+                    <button type="button"
+                            data-theme-swatch-btn="{{ preset.key }}"
+                            aria-label="{{ preset.label }}"
+                            aria-pressed="{% if theme_ctx.active_theme == preset.key %}true{% else %}false{% endif %}"
+                            title="{{ preset.label }}"
+                            class="h-9 rounded-lg border border-white/20 flex items-center justify-center transition {% if theme_ctx.active_theme == preset.key %}f2-swatch-active{% endif %}"
+                            style="background-color: {{ preset.swatch_hex }};">
+                        <svg data-swatch-check="true"
+                             class="h-4 w-4 text-white drop-shadow {% if theme_ctx.active_theme != preset.key %}hidden{% endif %}"
+                             fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                    </button>
+                    {% endfor %}
+                </div>
+            </div>
+            {% endif %}
+
             <div class="md:hidden px-3 py-1.5 border-b border-slate-800/80 mb-1">
                 <div class="font-semibold text-white text-xs truncate">{{ request.user.username }}</div>
                 <div class="text-[11px] text-slate-400 truncate">{{ request.user.primary_role_group }}</div>
@@ -237,7 +313,7 @@
     <!-- Main Area -->
     <div class="flex-1 flex flex-col min-w-0">
         <!-- Slim Utility Header Bar (Sticky on Mobile with Safe Area, Static on Desktop) -->
-        <header class="sticky top-0 z-20 md:static bg-white/95 md:bg-white backdrop-blur md:backdrop-blur-none border-b border-slate-200 px-2.5 sm:px-4 lg:px-5 py-1.5 md:py-2 flex items-center justify-between gap-2 md:gap-3 pt-safe-header">
+        <header id="app-top-header" class="sticky top-0 z-20 md:static bg-white/95 md:bg-white backdrop-blur md:backdrop-blur-none border-b border-slate-200 px-2.5 sm:px-4 lg:px-5 py-1.5 md:py-2 flex items-center justify-between gap-2 md:gap-3 pt-safe-header">
             <div class="flex items-center gap-2 min-w-0">
                 <!-- Mobile Drawer Toggle (44x44px comfortable touch target) -->
                 <button type="button"
@@ -330,6 +406,13 @@
                 {% endif %}
                 {% endif %}
 
+                {% if not theme_ctx.is_locked_light %}
+                <!-- Desktop Theme & Dark Mode Switcher Popover -->
+                <div class="hidden md:block">
+                    {% include "includes/_theme_picker.html" with picker_id="theme-picker-panel" root_id="theme-picker-root" %}
+                </div>
+                {% endif %}
+
                 <div class="hidden md:block text-right">
                     <div class="font-medium text-slate-900 leading-tight">{{ request.user.username }}</div>
                     <div class="text-xs text-slate-500 leading-tight">{{ request.user.primary_role_group }}</div>
@@ -387,7 +470,7 @@
             <a href="{% url 'ops_dashboard' %}"
                data-mobile-nav-slot="home"
                class="flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-semibold transition {% if path == '/ops/' %}text-slate-950{% else %}text-slate-500 hover:text-slate-900{% endif %}">
-                <svg class="h-5 w-5 shrink-0 {% if path == '/ops/' %}text-emerald-600{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <svg class="h-5 w-5 shrink-0 {% if path == '/ops/' %}text-emerald-600 f2-mobile-active-icon{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
                 </svg>
                 <span class="truncate max-w-full">Home</span>
@@ -411,7 +494,7 @@
             <a href="{{ mobile_item_url }}"
                data-mobile-nav-module="{{ item.key }}"
                class="flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-semibold transition {% if item.active_prefix and item.active_prefix in path %}text-slate-950{% else %}text-slate-500 hover:text-slate-900{% endif %}">
-                <svg class="h-5 w-5 shrink-0 {% if item.active_prefix and item.active_prefix in path %}text-emerald-600{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <svg class="h-5 w-5 shrink-0 {% if item.active_prefix and item.active_prefix in path %}text-emerald-600 f2-mobile-active-icon{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="{{ item.icon_path }}" />
                 </svg>
                 <span class="truncate max-w-full">{{ item.label }}</span>
@@ -534,6 +617,7 @@
     {% if can_use_global_search %}
         {% include "includes/_omni_search_and_drawer.html" %}
     {% endif %}
+    <script src="{% static 'js/theme.js' %}" defer></script>
     <script src="{% static 'js/autofield.js' %}" defer></script>
     <script src="{% static 'js/table_sort.js' %}" defer></script>
     <script>

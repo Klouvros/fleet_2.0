@@ -1,0 +1,92 @@
+{# Reusable Accessible Theme & Dark Mode Picker Popover (0 DB writes, cookie + localStorage) #}
+<div id="{{ root_id|default:'theme-picker-root' }}" class="relative f2-theme-no-print">
+    <button type="button"
+            data-theme-popover-trigger="true"
+            aria-controls="{{ picker_id|default:'theme-picker-panel' }}"
+            aria-expanded="false"
+            aria-haspopup="dialog"
+            aria-label="Theme and appearance settings"
+            title="Theme &amp; Dark Mode"
+            class="{% if compact %}inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-semibold transition{% else %}inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold transition{% endif %}">
+        <span class="h-3 w-3 rounded-full border border-black/15 shrink-0"
+              style="background-color: var(--f2-accent-btn-bg);"></span>
+        <svg data-theme-icon-sun="true" class="h-3.5 w-3.5 shrink-0 {% if theme_ctx.resolved_mode == 'dark' %}hidden{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
+        </svg>
+        <svg data-theme-icon-moon="true" class="h-3.5 w-3.5 shrink-0 {% if theme_ctx.resolved_mode != 'dark' %}hidden{% endif %}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+        </svg>
+        <span class="{% if compact %}hidden sm:inline{% else %}hidden lg:inline{% endif %}">Theme</span>
+    </button>
+
+    <div id="{{ picker_id|default:'theme-picker-panel' }}"
+         data-theme-popover-panel="true"
+         role="dialog"
+         aria-label="Appearance settings"
+         class="hidden absolute right-0 mt-2 w-72 rounded-xl border border-slate-200 bg-white shadow-xl p-3.5 z-50 space-y-3.5 text-left">
+        <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <div>
+                <div class="text-xs font-bold text-slate-900">Appearance</div>
+                <div class="text-[11px] text-slate-500">Saved on this browser only</div>
+            </div>
+            <button type="button"
+                    data-theme-reset-btn="true"
+                    class="text-[11px] font-semibold f2-accent-text hover:underline whitespace-nowrap">
+                Reset to Org Default
+            </button>
+        </div>
+
+        <!-- 3-Way Mode Segmented Control -->
+        <div class="space-y-1.5">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Mode</div>
+            <div class="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200">
+                <button type="button"
+                        data-theme-mode-btn="light"
+                        aria-pressed="{% if theme_ctx.active_mode == 'light' %}true{% else %}false{% endif %}"
+                        class="px-2 py-1.5 rounded-md text-xs font-semibold text-slate-700 transition {% if theme_ctx.active_mode == 'light' %}f2-mode-seg-active{% endif %}">
+                    Light
+                </button>
+                <button type="button"
+                        data-theme-mode-btn="dark"
+                        aria-pressed="{% if theme_ctx.active_mode == 'dark' %}true{% else %}false{% endif %}"
+                        class="px-2 py-1.5 rounded-md text-xs font-semibold text-slate-700 transition {% if theme_ctx.active_mode == 'dark' %}f2-mode-seg-active{% endif %}">
+                    Dark
+                </button>
+                <button type="button"
+                        data-theme-mode-btn="system"
+                        aria-pressed="{% if theme_ctx.active_mode == 'system' %}true{% else %}false{% endif %}"
+                        class="px-2 py-1.5 rounded-md text-xs font-semibold text-slate-700 transition {% if theme_ctx.active_mode == 'system' %}f2-mode-seg-active{% endif %}">
+                    System
+                </button>
+            </div>
+        </div>
+
+        <!-- 6 Color Preset Swatches -->
+        <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                <span>Color Theme</span>
+                <span class="normal-case font-medium text-slate-400">Org: {{ theme_ctx.org_default_label }}</span>
+            </div>
+            <div class="grid grid-cols-2 gap-1.5">
+                {% for preset in theme_ctx.themes %}
+                <button type="button"
+                        data-theme-swatch-btn="{{ preset.key }}"
+                        aria-pressed="{% if theme_ctx.active_theme == preset.key %}true{% else %}false{% endif %}"
+                        title="{{ preset.label }} — {{ preset.description }}"
+                        class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-800 transition {% if theme_ctx.active_theme == preset.key %}f2-swatch-active{% endif %}">
+                    <span class="flex items-center gap-2 min-w-0">
+                        <span class="h-3.5 w-3.5 rounded-full shrink-0 border border-black/15"
+                              style="background-color: {{ preset.swatch_hex }};"></span>
+                        <span class="truncate">{{ preset.label }}</span>
+                    </span>
+                    <svg data-swatch-check="true"
+                         class="h-3.5 w-3.5 shrink-0 f2-accent-text {% if theme_ctx.active_theme != preset.key %}hidden{% endif %}"
+                         fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                </button>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+</div>

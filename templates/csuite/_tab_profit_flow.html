@@ -342,22 +342,22 @@
 
                     <!-- Left Pool Node -->
                     {% with n=sk.left_node %}
-                        <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="8" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.5"></rect>
+                        <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="8" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.5" class="pf-sankey-node-box"></rect>
                         <rect x="{{ n.x }}" y="{{ n.y }}" width="5" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
-                        <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label }}</text>
-                        <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="13" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a">${{ n.amount_display|floatformat:"0g" }}</text>
+                        <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}" class="pf-sankey-node-title">{{ n.label }}</text>
+                        <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="13" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a" class="pf-sankey-node-value">${{ n.amount_display|floatformat:"0g" }}</text>
                     {% endwith %}
 
                     <!-- Middle Channel Nodes -->
                     {% for n in sk.middle_nodes %}
                         <g>
-                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2"></rect>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2" class="pf-sankey-node-box"></rect>
                             <rect x="{{ n.x }}" y="{{ n.y }}" width="4" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
                             {% if n.h >= 38 %}
-                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label|truncatechars:26 }}</text>
-                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="600" font-family="ui-monospace, monospace" fill="#1e293b">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
+                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}" class="pf-sankey-node-title">{{ n.label|truncatechars:26 }}</text>
+                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="600" font-family="ui-monospace, monospace" fill="#1e293b" class="pf-sankey-node-value">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
                             {% else %}
-                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}">{{ n.label|truncatechars:18 }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
+                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}" class="pf-sankey-node-value">{{ n.label|truncatechars:18 }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
                             {% endif %}
                             <title>{{ n.label }}: ${{ n.amount_display|floatformat:"2g" }} ({{ n.pct|floatformat:1 }}%)</title>
                         </g>
@@ -366,13 +366,13 @@
                     <!-- Right Destination Nodes -->
                     {% for n in sk.right_nodes %}
                         <g>
-                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2"></rect>
+                            <rect x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="6" fill="{{ n.bg }}" stroke="{{ n.color }}" stroke-width="1.2" class="pf-sankey-node-box"></rect>
                             <rect x="{{ n.x }}" y="{{ n.y }}" width="4" height="{{ n.h }}" rx="2" fill="{{ n.color }}"></rect>
                             {% if n.h >= 38 %}
-                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}">{{ n.label }}</text>
-                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
+                                <text x="{{ n.label_x }}" y="{{ n.title_y }}" font-size="11" font-weight="700" fill="{{ n.text_color }}" class="pf-sankey-node-title">{{ n.label }}</text>
+                                <text x="{{ n.label_x }}" y="{{ n.value_y }}" font-size="11" font-weight="700" font-family="ui-monospace, monospace" fill="#0f172a" class="pf-sankey-node-value">${{ n.amount_display|floatformat:"0g" }} ({{ n.pct|floatformat:1 }}%)</text>
                             {% else %}
-                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}">{{ n.label }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
+                                <text x="{{ n.label_x_compact }}" y="{{ n.single_y }}" font-size="10" font-weight="700" fill="{{ n.text_color }}" class="pf-sankey-node-value">{{ n.label }} &middot; ${{ n.amount_display|floatformat:"0g" }}</text>
                             {% endif %}
                             <title>{{ n.label }}: ${{ n.amount_display|floatformat:"2g" }} ({{ n.pct|floatformat:1 }}%)</title>
                         </g>

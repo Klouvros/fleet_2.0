@@ -78,6 +78,10 @@
                 + Log New Lead
             </button>
             {% endif %}
+
+            {% if not theme_ctx.is_locked_light %}
+                {% include "includes/_theme_picker.html" with picker_id="call-mode-theme-picker-panel" root_id="call-mode-theme-picker-root" compact=True %}
+            {% endif %}
         </div>
     </div>
 

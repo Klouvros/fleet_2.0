@@ -1995,6 +1995,8 @@ def tenant_settings_view(request):
             actor_is_superuser=actor_is_superuser,
         )
 
+    from apps.core.themes import THEMES
+
     return render(
         request,
         "core/settings_tenant.html",
@@ -2005,6 +2007,7 @@ def tenant_settings_view(request):
             "superuser_fields": TenantConfig.SUPERUSER_ONLY_FIELDS,
             "admin_fields": TenantConfig.ADMIN_EDITABLE_FIELDS,
             "tenant_cached": TenantConfig.get_cached_values(),
+            "theme_presets": THEMES,
         },
     )
 

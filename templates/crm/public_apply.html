@@ -1,14 +1,18 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"
+      data-theme="{{ theme_ctx.org_default_theme }}"
+      data-mode="light"
+      data-resolved-mode="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="{{ theme_ctx.org_meta_theme_color }}">
     <title>Drive With {{ short_name|default:"QML" }} &middot; NYC Yellow Cab Leasing</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
 </head>
 <body class="bg-slate-100 text-slate-900 min-h-screen flex flex-col justify-between">
-    <header class="bg-slate-900 text-white px-4 py-4 shadow-sm">
+    <header class="bg-slate-900 f2-brand-header text-white px-4 py-4 shadow-sm">
         <div class="max-w-md mx-auto flex items-center justify-between gap-2">
             <div>
                 <div class="text-xs font-bold uppercase tracking-wider text-amber-400">{{ company_name|default:"Queens Medallion Leasing" }}</div>
@@ -115,7 +119,7 @@
                     </div>
 
                     <button type="submit"
-                            class="w-full py-3 rounded-xl bg-slate-900 text-white text-sm font-bold hover:bg-slate-800 transition shadow-sm">
+                            class="w-full py-3 rounded-xl bg-slate-900 f2-accent-btn text-white text-sm font-bold hover:bg-slate-800 transition shadow-sm">
                         Request Call Back &amp; Lease Options
                     </button>
                 </form>

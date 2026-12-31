@@ -1,9 +1,13 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"
+      data-theme="{{ theme_ctx.org_default_theme }}"
+      data-mode="light"
+      data-resolved-mode="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="{{ theme_ctx.org_meta_theme_color }}">
     <title>Print QR Card &middot; {{ channel_label }} &middot; QML Leasing</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
     <style>
@@ -33,13 +37,13 @@
                     Download SVG
                 </a>
                 <button type="button" onclick="window.print()"
-                        class="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800">
+                        class="px-4 py-1.5 rounded-lg bg-slate-900 f2-accent-btn text-white text-xs font-bold hover:bg-slate-800">
                     Print QR Card
                 </button>
             </div>
         </div>
 
-        <div class="qr-print-card bg-white rounded-2xl border-2 border-slate-900 shadow-lg p-8 text-center space-y-5">
+        <div class="qr-print-card bg-white rounded-2xl border-2 border-slate-900 f2-accent-border shadow-lg p-8 text-center space-y-5">
             <div class="space-y-1">
                 <div class="text-xs font-bold uppercase tracking-widest text-amber-600">Queens Medallion Leasing</div>
                 <h1 class="text-2xl font-extrabold text-slate-900">Drive a Clean NYC Yellow Cab</h1>
@@ -48,7 +52,7 @@
                 </p>
             </div>
 
-            <div class="inline-block rounded-2xl border border-slate-200 bg-white p-4">
+            <div class="f2-qr-safe inline-block rounded-2xl border border-slate-200 bg-white p-4">
                 <div class="qr-svg-wrap">{{ qr_svg_markup|safe }}</div>
             </div>
 

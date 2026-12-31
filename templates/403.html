@@ -1,6 +1,9 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"
+      data-theme="{{ theme_ctx.org_default_theme }}"
+      data-mode="light"
+      data-resolved-mode="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -23,7 +26,7 @@
             <form method="post" action="{% url 'logout' %}">
                 {% csrf_token %}
                 <button type="submit"
-                        class="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition">
+                        class="px-4 py-2 rounded-lg bg-slate-900 f2-accent-btn text-white text-sm font-medium hover:bg-slate-800 transition">
                     Sign Out
                 </button>
             </form>

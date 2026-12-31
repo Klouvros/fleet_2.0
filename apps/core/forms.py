@@ -23,6 +23,7 @@ from apps.core.modules import (
     get_valid_module_keys,
 )
 from apps.core.permissions import ADMIN_GROUP_NAME
+from apps.core.themes import DEFAULT_THEME_KEY, THEME_CHOICES, THEME_KEYS
 
 STAFF_ROLE_ADMIN = "Admin"
 STAFF_ROLE_OPERATIONS = "Operations"
@@ -439,6 +440,11 @@ class TenantConfigForm(forms.ModelForm):
             }
         ),
     )
+    default_theme = forms.ChoiceField(
+        choices=THEME_CHOICES,
+        required=False,
+        widget=forms.RadioSelect,
+    )
 
     class Meta:
         model = TenantConfig
@@ -506,6 +512,16 @@ class TenantConfigForm(forms.ModelForm):
             self.cleaned_data.get("logo_path") or "",
             require_exists=True,
         )
+
+    def clean_default_theme(self):
+        raw = (self.cleaned_data.get("default_theme") or "").strip().lower()
+        if not raw:
+            if self.instance and self.instance.pk and self.instance.default_theme in THEME_KEYS:
+                return self.instance.default_theme
+            return DEFAULT_THEME_KEY
+        if raw not in THEME_KEYS:
+            raise forms.ValidationError("Select a valid Fleet 2.0 color theme.")
+        return raw
 
     def clean(self):
         cleaned = super().clean()

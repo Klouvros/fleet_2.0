@@ -2,6 +2,9 @@
 #let company_name = data.at("company_name", default: "Queens Medallion Leasing")
 #let short_name = data.at("short_name", default: "QML")
 #let logo_typst_path = data.at("logo_typst_path", default: "")
+#let raw_accent_hex = data.at("accent_hex", default: "#0F172A")
+#let accent_hex = if raw_accent_hex != none and raw_accent_hex != "" { raw_accent_hex } else { "#0F172A" }
+#let accent_color = rgb(accent_hex)
 
 // Tailwind Slate + Emerald / Amber / Red palette
 #let slate900 = rgb("#0F172A")
@@ -102,6 +105,10 @@
 )
 
 // Header
+#if accent_hex != "#0F172A" [
+  #rect(width: 100%, height: 2.5pt, fill: accent_color, radius: 1pt)
+  #v(5pt)
+]
 #grid(
   columns: (1fr, auto),
   gutter: 12pt,
@@ -113,10 +120,10 @@
         gutter: 8pt,
         align: left + horizon,
         [#image(logo_typst_path, height: 22pt)],
-        [#text(size: 14pt, weight: "bold", fill: slate900)[#company_name]],
+        [#text(size: 14pt, weight: "bold", fill: accent_color)[#company_name]],
       )
     ] else [
-      #text(size: 14pt, weight: "bold", fill: slate900)[#company_name]
+      #text(size: 14pt, weight: "bold", fill: accent_color)[#company_name]
     ]
     #v(2pt)
     #text(size: 8.5pt, fill: slate600)[Weekly Driver Credit Card Earnings Statement · Secondary Driver Copy]

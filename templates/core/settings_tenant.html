@@ -116,6 +116,50 @@
                     </p>
                     {% for err in form.logo_path.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
                 </div>
+
+                <!-- Org Default Brand Theme Visual Swatch Picker -->
+                <div class="sm:col-span-2 pt-2 border-t border-slate-100">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div>
+                            <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600">
+                                Org Default Brand Theme
+                            </label>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                Inherited automatically by <code class="font-mono">/login/</code>, <code class="font-mono">/apply/</code>, Garage Kiosk, QR cards, Weekly Statement PDF accents, and first-time staff sessions.
+                            </p>
+                        </div>
+                        <span class="text-[11px] font-medium text-slate-500">
+                            Active Org Default: <strong class="text-slate-900">{{ tenant_cached.default_theme }}</strong>
+                        </span>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5" role="radiogroup" aria-label="Org Default Brand Theme">
+                        {% with selected_theme=form.default_theme.value|default:config.default_theme %}
+                        {% for preset in theme_presets %}
+                        <label class="relative flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition hover:bg-slate-50 {% if selected_theme == preset.key %}border-slate-900 bg-slate-50 ring-2 ring-slate-900/15{% else %}border-slate-200 bg-white{% endif %}">
+                            <input type="radio"
+                                   name="default_theme"
+                                   value="{{ preset.key }}"
+                                   {% if selected_theme == preset.key %}checked{% endif %}
+                                   class="mt-1 h-4 w-4 text-slate-900 border-slate-300 focus:ring-slate-900 shrink-0">
+                            <span class="min-w-0 flex-1">
+                                <span class="flex items-center gap-2">
+                                    <span class="inline-flex items-center rounded-md overflow-hidden border border-black/15 shrink-0" aria-hidden="true">
+                                        <span class="h-4 w-3" style="background-color: {{ preset.sidebar_hex }};"></span>
+                                        <span class="h-4 w-3" style="background-color: {{ preset.swatch_hex }};"></span>
+                                    </span>
+                                    <span class="text-sm font-semibold text-slate-900 truncate">{{ preset.label }}</span>
+                                    {% if preset.key == "fleet_blue" %}
+                                        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">Default</span>
+                                    {% endif %}
+                                </span>
+                                <span class="block text-[11px] text-slate-500 mt-0.5">{{ preset.description }}</span>
+                            </span>
+                        </label>
+                        {% endfor %}
+                        {% endwith %}
+                    </div>
+                    {% for err in form.default_theme.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
             </div>
         </section>
 

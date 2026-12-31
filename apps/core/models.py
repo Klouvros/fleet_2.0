@@ -1,10 +1,18 @@
 from pathlib import Path
+import json
 import re
 
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import connection, models
+
+from apps.core.themes import (
+    DEFAULT_THEME_KEY,
+    THEME_CHOICES,
+    get_theme_spec,
+    normalize_theme_key,
+)
 
 
 class User(AbstractUser):
@@ -151,68 +159,49 @@ class DashboardSettings(models.Model):
         return obj
 
     @classmethod
+    def _build_payload_from_row(cls, row: dict | None) -> dict:
+        if row is not None:
+            raw_order = row.get("sidebar_module_order")
+            if isinstance(raw_order, str):
+                try:
+                    raw_order = json.loads(raw_order)
+                except Exception:
+                    raw_order = []
+            clean_order = (
+                [str(k).strip() for k in raw_order if str(k).strip()]
+                if isinstance(raw_order, list)
+                else []
+            )
+            return {
+                "bekmans_stale_minutes": int(row["bekmans_stale_minutes"] or 15),
+                "tlc_inspection_warn_days": int(row["tlc_inspection_warn_days"] or 14),
+                "mile_run_warn_days": int(row["mile_run_warn_days"] or 14),
+                "state_inspection_warn_days": int(row["state_inspection_warn_days"] or 30),
+                "show_finance_scorecards": bool(row["show_finance_scorecards"]),
+                "show_operations_scorecards": bool(row["show_operations_scorecards"]),
+                "announcement_banner": row["announcement_banner"] or "",
+                "sidebar_module_order": clean_order,
+            }
+        return {
+            "bekmans_stale_minutes": 15,
+            "tlc_inspection_warn_days": 14,
+            "mile_run_warn_days": 14,
+            "state_inspection_warn_days": 30,
+            "show_finance_scorecards": True,
+            "show_operations_scorecards": True,
+            "announcement_banner": "",
+            "sidebar_module_order": [],
+        }
+
+    @classmethod
     def get_cached_values(cls) -> dict:
         from django.core.cache import cache
 
         cached = cache.get(DASHBOARD_SETTINGS_CACHE_KEY)
         if cached is not None:
             return cached
-        try:
-            row = (
-                cls.objects.filter(pk=1)
-                .values(
-                    "bekmans_stale_minutes",
-                    "tlc_inspection_warn_days",
-                    "mile_run_warn_days",
-                    "state_inspection_warn_days",
-                    "show_finance_scorecards",
-                    "show_operations_scorecards",
-                    "announcement_banner",
-                    "sidebar_module_order",
-                )
-                .first()
-            )
-            if row is not None:
-                raw_order = row.get("sidebar_module_order")
-                clean_order = (
-                    [str(k).strip() for k in raw_order if str(k).strip()]
-                    if isinstance(raw_order, list)
-                    else []
-                )
-                payload = {
-                    "bekmans_stale_minutes": int(row["bekmans_stale_minutes"] or 15),
-                    "tlc_inspection_warn_days": int(row["tlc_inspection_warn_days"] or 14),
-                    "mile_run_warn_days": int(row["mile_run_warn_days"] or 14),
-                    "state_inspection_warn_days": int(row["state_inspection_warn_days"] or 30),
-                    "show_finance_scorecards": bool(row["show_finance_scorecards"]),
-                    "show_operations_scorecards": bool(row["show_operations_scorecards"]),
-                    "announcement_banner": row["announcement_banner"] or "",
-                    "sidebar_module_order": clean_order,
-                }
-            else:
-                payload = {
-                    "bekmans_stale_minutes": 15,
-                    "tlc_inspection_warn_days": 14,
-                    "mile_run_warn_days": 14,
-                    "state_inspection_warn_days": 30,
-                    "show_finance_scorecards": True,
-                    "show_operations_scorecards": True,
-                    "announcement_banner": "",
-                    "sidebar_module_order": [],
-                }
-        except Exception:
-            payload = {
-                "bekmans_stale_minutes": 15,
-                "tlc_inspection_warn_days": 14,
-                "mile_run_warn_days": 14,
-                "state_inspection_warn_days": 30,
-                "show_finance_scorecards": True,
-                "show_operations_scorecards": True,
-                "announcement_banner": "",
-                "sidebar_module_order": [],
-            }
-        cache.set(DASHBOARD_SETTINGS_CACHE_KEY, payload, timeout=300)
-        return payload
+        dash_payload, _ = _prime_core_singletons_cache(prime_tenant=True)
+        return dash_payload
 
     def save(self, *args, **kwargs):
         self.pk = 1
@@ -397,6 +386,7 @@ class TenantConfig(models.Model):
         "emergency_alert_email",
         "emergency_sms_prefix",
         "logo_path",
+        "default_theme",
     )
     ALL_CONFIG_FIELDS: tuple[str, ...] = SUPERUSER_ONLY_FIELDS + ADMIN_EDITABLE_FIELDS
 
@@ -414,6 +404,7 @@ class TenantConfig(models.Model):
         "otp_totp_issuer": "Fleet 2.0 (QML)",
         "emergency_sms_prefix": "QML",
         "logo_path": "",
+        "default_theme": DEFAULT_THEME_KEY,
     }
 
     # Full Admin editable operational branding & contacts
@@ -439,6 +430,12 @@ class TenantConfig(models.Model):
         blank=True,
         default="",
         help_text="Optional relative image path under static/ (e.g. icons/icon-192.png) for Typst PDFs and print headers.",
+    )
+    default_theme = models.CharField(
+        max_length=32,
+        choices=THEME_CHOICES,
+        default=DEFAULT_THEME_KEY,
+        help_text="Org-wide default color theme inherited by login, /apply/, kiosk, QR cards, and first-time staff sessions.",
     )
 
     # Superuser-only infrastructure & identity fields
@@ -528,6 +525,11 @@ class TenantConfig(models.Model):
         logo_typst_path = f"/static/{safe_logo}" if safe_logo else ""
         logo_static_url = f"/static/{safe_logo}" if safe_logo else ""
 
+        default_theme = normalize_theme_key(
+            raw.get("default_theme"), fallback=DEFAULT_THEME_KEY
+        )
+        theme_spec = get_theme_spec(default_theme)
+
         return {
             "company_name": company_name,
             "short_name": short_name,
@@ -548,6 +550,8 @@ class TenantConfig(models.Model):
             "logo_path": safe_logo,
             "logo_typst_path": logo_typst_path,
             "logo_static_url": logo_static_url,
+            "default_theme": default_theme,
+            "pdf_accent_hex": theme_spec["pdf_accent_hex"],
         }
 
     @classmethod
@@ -570,14 +574,107 @@ class TenantConfig(models.Model):
         self.public_base_url = normalize_public_base_url(self.public_base_url)
         self.emergency_sms_prefix = validate_emergency_sms_prefix(self.emergency_sms_prefix)
         self.logo_path = validate_safe_logo_path(self.logo_path, require_exists=True)
+        self.default_theme = normalize_theme_key(self.default_theme, fallback=DEFAULT_THEME_KEY)
 
     def save(self, *args, **kwargs):
         self.pk = 1
         self.public_base_url = normalize_public_base_url(self.public_base_url)
         self.emergency_sms_prefix = (self.emergency_sms_prefix or self.DEFAULT_VALUES["emergency_sms_prefix"]).strip()
         self.logo_path = (self.logo_path or "").strip()
+        self.default_theme = normalize_theme_key(self.default_theme, fallback=DEFAULT_THEME_KEY)
         super().save(*args, **kwargs)
         self.clear_cache()
 
     def __str__(self) -> str:
         return f"Tenant Configuration ({self.short_name})"
+
+
+def _prime_core_singletons_cache(*, prime_tenant: bool = True) -> tuple[dict, dict | None]:
+    """
+    Fetch both core_dashboardsettings (pk=1) and core_tenantconfig (pk=1) in a SINGLE
+    1-row LEFT JOIN SQL query on cold cache so rendering base.html with TenantConfig
+    default_theme adds strictly ZERO extra SQL queries on both cold and warm caches.
+    """
+    from django.core.cache import cache
+
+    dash_payload = DashboardSettings._build_payload_from_row(None)
+    tenant_payload = None
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    d.id,
+                    d.bekmans_stale_minutes,
+                    d.tlc_inspection_warn_days,
+                    d.mile_run_warn_days,
+                    d.state_inspection_warn_days,
+                    d.show_finance_scorecards,
+                    d.show_operations_scorecards,
+                    d.announcement_banner,
+                    d.sidebar_module_order,
+                    t.id,
+                    t.short_name,
+                    t.public_base_url,
+                    t.default_system_email,
+                    t.default_driver_email,
+                    t.otp_totp_issuer,
+                    t.company_name,
+                    t.support_phone,
+                    t.leasing_phone,
+                    t.office_address_full,
+                    t.office_address_short,
+                    t.emergency_alert_email,
+                    t.emergency_sms_prefix,
+                    t.logo_path,
+                    t.default_theme
+                FROM (SELECT 1 AS pk) AS _k
+                LEFT OUTER JOIN core_dashboardsettings AS d ON d.id = _k.pk
+                LEFT OUTER JOIN core_tenantconfig AS t ON t.id = _k.pk
+                """
+            )
+            row = cursor.fetchone()
+        if row is not None:
+            if row[0] is not None:
+                dash_payload = DashboardSettings._build_payload_from_row(
+                    {
+                        "bekmans_stale_minutes": row[1],
+                        "tlc_inspection_warn_days": row[2],
+                        "mile_run_warn_days": row[3],
+                        "state_inspection_warn_days": row[4],
+                        "show_finance_scorecards": row[5],
+                        "show_operations_scorecards": row[6],
+                        "announcement_banner": row[7],
+                        "sidebar_module_order": row[8],
+                    }
+                )
+            if prime_tenant:
+                if row[9] is not None:
+                    tenant_raw = {
+                        "short_name": row[10],
+                        "public_base_url": row[11],
+                        "default_system_email": row[12],
+                        "default_driver_email": row[13],
+                        "otp_totp_issuer": row[14],
+                        "company_name": row[15],
+                        "support_phone": row[16],
+                        "leasing_phone": row[17],
+                        "office_address_full": row[18],
+                        "office_address_short": row[19],
+                        "emergency_alert_email": row[20],
+                        "emergency_sms_prefix": row[21],
+                        "logo_path": row[22],
+                        "default_theme": row[23],
+                    }
+                else:
+                    tenant_raw = TenantConfig.DEFAULT_VALUES
+                tenant_payload = TenantConfig._build_payload(tenant_raw)
+    except Exception:
+        dash_payload = DashboardSettings._build_payload_from_row(None)
+        if prime_tenant:
+            tenant_payload = TenantConfig._build_payload(TenantConfig.DEFAULT_VALUES)
+
+    cache.set(DASHBOARD_SETTINGS_CACHE_KEY, dash_payload, timeout=300)
+    if prime_tenant and tenant_payload is not None and cache.get(TENANT_CONFIG_CACHE_KEY) is None:
+        cache.set(TENANT_CONFIG_CACHE_KEY, tenant_payload, timeout=300)
+    return dash_payload, tenant_payload

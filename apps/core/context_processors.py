@@ -22,6 +22,7 @@ from apps.core.modules import (
     user_can_use_global_search,
     user_has_finance_access,
 )
+from apps.core.themes import DEFAULT_THEME_KEY, resolve_request_theme
 from apps.core.time_utils import format_est_datetime
 from apps.pos_mirror.models import PosSyncHeartbeat
 
@@ -167,6 +168,13 @@ def staff_access_context(request):
             "show_operations_scorecards": True,
             "announcement_banner": "",
         }
+    def _resolve_lazy_theme():
+        try:
+            org_theme = TenantConfig.get_cached_values().get("default_theme", DEFAULT_THEME_KEY)
+        except (OperationalError, ProgrammingError):
+            org_theme = DEFAULT_THEME_KEY
+        return resolve_request_theme(request, org_default_theme=org_theme)
+
     base_ctx = {
         "dashboard_settings": dash_settings,
         "allowed_modules": set(),
@@ -188,6 +196,7 @@ def staff_access_context(request):
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
         "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
         "tenant_config": SimpleLazyObject(TenantConfig.get_cached_values),
+        "theme_ctx": SimpleLazyObject(_resolve_lazy_theme),
     }
     if not user or not getattr(user, "is_authenticated", False):
         return base_ctx

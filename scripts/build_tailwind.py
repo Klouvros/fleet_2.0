@@ -14,6 +14,7 @@ import platform
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -21,6 +22,7 @@ TAILWIND_VERSION = "v3.4.17"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TOOLS_DIR = ROOT_DIR / ".tools"
 INPUT_CSS = ROOT_DIR / "static" / "css" / "tailwind.input.css"
+THEMES_CSS = ROOT_DIR / "static" / "css" / "themes.css"
 OUTPUT_CSS = ROOT_DIR / "static" / "css" / "tailwind.min.css"
 CONFIG_JS = ROOT_DIR / "tailwind.config.js"
 
@@ -74,18 +76,40 @@ def build_css() -> None:
 
     binary = ensure_tailwind_binary()
     OUTPUT_CSS.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        str(binary),
-        "-c",
-        str(CONFIG_JS),
-        "-i",
-        str(INPUT_CSS),
-        "-o",
-        str(OUTPUT_CSS),
-        "--minify",
-    ]
-    print(f"[tailwind] Running: {' '.join(cmd)}")
-    subprocess.run(cmd, cwd=str(ROOT_DIR), check=True)
+
+    # Combine tailwind.input.css + themes.css into a single minified bundle (zero extra HTTP request)
+    combined_css = INPUT_CSS.read_text(encoding="utf-8")
+    if THEMES_CSS.exists():
+        combined_css += "\n\n" + THEMES_CSS.read_text(encoding="utf-8")
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".css",
+        dir=str(INPUT_CSS.parent),
+        encoding="utf-8",
+        delete=False,
+    ) as tmp_in:
+        tmp_in.write(combined_css)
+        tmp_input_path = Path(tmp_in.name)
+
+    try:
+        cmd = [
+            str(binary),
+            "-c",
+            str(CONFIG_JS),
+            "-i",
+            str(tmp_input_path),
+            "-o",
+            str(OUTPUT_CSS),
+            "--minify",
+        ]
+        print(f"[tailwind] Running: {' '.join(cmd)}")
+        subprocess.run(cmd, cwd=str(ROOT_DIR), check=True)
+    finally:
+        try:
+            tmp_input_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     size_kb = OUTPUT_CSS.stat().st_size / 1024.0
     print(f"[OK] Built {OUTPUT_CSS.relative_to(ROOT_DIR)} ({size_kb:.1f} KB)")
 

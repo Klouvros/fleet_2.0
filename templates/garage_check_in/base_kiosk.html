@@ -1,9 +1,13 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"
+      data-theme="{{ theme_ctx.org_default_theme }}"
+      data-mode="light"
+      data-resolved-mode="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="{{ theme_ctx.org_meta_theme_color }}">
     <meta name="csrf-token" content="{{ csrf_token }}">
     <title>{% block title %}Garage Check-In &middot; Fleet 2.0{% endblock %}</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
@@ -12,7 +16,7 @@
 <body class="bg-slate-100 text-slate-900 min-h-screen flex flex-col"
       hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
     <!-- Dedicated Full-Screen Garage Header (No Sidebar, No External Module Links) -->
-    <header class="bg-slate-900 text-white px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+    <header class="bg-slate-900 f2-brand-header text-white px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
         <div class="flex items-center gap-3">
             <div class="h-8 w-8 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center font-bold text-xs tracking-tight">
                 GC
