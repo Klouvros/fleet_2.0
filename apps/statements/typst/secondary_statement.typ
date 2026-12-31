@@ -257,44 +257,6 @@
 #v(3pt)
 #text(size: 6.6pt, style: "italic", fill: slate500)[#data.summary.unassigned_note]
 
-// Unified Single-Driver Trip & Statutory Fee Breakdown Summary
-#if data.trip_fee_row.has_activity [
-  #section_title("Your Trip & Statutory Fee Breakdown", right_text: "Total Fees: " + data.trip_fee_row.total_fees_display)
-  #let th(lbl) = box(text(size: 6.5pt, weight: "bold", fill: slate500)[#lbl])
-  #let td_num(val, weight: "regular", fill: slate900) = box(text(size: 7.4pt, weight: weight, fill: fill)[#val])
-  #table(
-    columns: (auto, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr),
-    stroke: (x: none, y: 0.4pt + slate200),
-    inset: (x: 3pt, y: 3.5pt),
-    align: (right, right, right, right, right, right, right, right, right),
-    table.header(
-      repeat: true,
-      th("TRIPS"),
-      th("CC AMT"),
-      th("CASH*"),
-      th("MTA"),
-      th("IMP"),
-      th("CONG"),
-      th("CRZ"),
-      th("AIR"),
-      th("TOTAL FEES"),
-    ),
-    td_num(str(data.trip_fee_row.trips), weight: "semibold"),
-    td_num(data.trip_fee_row.cc_amt_display, weight: "semibold"),
-    td_num(data.trip_fee_row.cash_display, fill: slate600),
-    td_num(data.trip_fee_row.mta_display),
-    td_num(data.trip_fee_row.imp_display),
-    td_num(data.trip_fee_row.cong_display),
-    td_num(data.trip_fee_row.crz_display),
-    td_num(data.trip_fee_row.air_display),
-    td_num(data.trip_fee_row.total_fees_display, weight: "bold"),
-  )
-  #v(2pt)
-  #text(size: 6.4pt, style: "italic", fill: slate500)[
-    \*#data.summary.cash_note. Statutory fees: MTA = MTA State Surcharge, IMP = Taxi Improvement Fund (TIF), CONG = NYS Congestion Surcharge, CRZ = Congestion Relief Zone (CBDT), AIR = Airport Access Fee.
-  ]
-]
-
 // Matched E-ZPass Tolls (Always renders exit_lane · exit_plaza)
 #if data.ezpass.len() > 0 [
   #section_title("Your Matched E-ZPass Tolls", right_text: data.summary.ezpass_bridge_display)
@@ -347,65 +309,177 @@
   )
 ]
 
-// Full-Width 11-Column Trip & Fee Detail Table (Strictly Driver's Own Trips, Sorted by Drop-Off Time)
-#if data.trip_detail_rows.len() > 0 [
-  #section_title("Your Trip & Fee Detail (" + str(data.trip_detail_totals.count) + " Entries · Sorted by Drop-Off)", right_text: "CC: " + data.trip_detail_totals.cc_amt_display + " · Fees: " + data.trip_detail_totals.fees_display)
-  #let rows = data.trip_detail_rows
-  #let totals = data.trip_detail_totals
-  #let th(lbl) = box(text(size: 6.1pt, weight: "bold", fill: slate500)[#lbl])
-  #let td_num(val, weight: "regular", fill: slate900) = box(text(size: 6.7pt, weight: weight, fill: fill)[#val])
+// ============================================================================
+// Section 1 — Your Settled Credit Card Payouts (Strictly Driver's Own Settled CC)
+// ============================================================================
+#let source_color(src) = if src.starts-with("Curb") { emerald700 } else if src == "CC Adj" { amber700 } else if src == "E-Hail" { slate700 } else { slate600 }
+
+#let render_cc_payouts_table(rows, total_display, total_label: "Your Settled CC Payouts") = {
+  let n = rows.len()
+  if n <= 24 {
+    let th(lbl) = box(text(size: 6.5pt, weight: "bold", fill: slate500)[#lbl])
+    table(
+      columns: (auto, 1fr, auto, auto),
+      stroke: (x: none, y: 0.35pt + slate200),
+      inset: (x: 4pt, y: 2.8pt),
+      align: (left, left, left, right),
+      fill: (_, y) => if y > 0 and y <= n and calc.even(y) { slate50 } else { none },
+      table.header(
+        repeat: true,
+        th("DATE / TIME"),
+        th("TRIP #"),
+        th("SOURCE"),
+        th("CC PAYOUT"),
+      ),
+      ..rows.map(r => (
+        box(text(size: 7.2pt, fill: slate600)[#r.date_display]),
+        box(text(size: 7.2pt, fill: slate900)[#r.trip_num]),
+        box(text(size: 6.9pt, weight: "semibold", fill: source_color(r.source))[#r.source]),
+        box(text(size: 7.3pt, weight: "semibold", fill: slate900)[#r.amount_display]),
+      )).flatten(),
+      table.cell(colspan: 3, fill: slate100)[#text(size: 7.3pt, weight: "bold", fill: slate900)[#total_label (#n)]],
+      table.cell(fill: slate100)[#box(text(size: 7.4pt, weight: "bold", fill: slate900)[#total_display])],
+    )
+  } else {
+    let paired = ()
+    let chunk_size = 60
+    let offset = 0
+    while offset < n {
+      let end = calc.min(offset + chunk_size, n)
+      let chunk = rows.slice(offset, end)
+      let cn = chunk.len()
+      let half = calc.ceil(cn / 2)
+      for i in range(half) {
+        let left_item = chunk.at(i)
+        let right_item = if i + half < cn { chunk.at(i + half) } else { none }
+        paired.push((left_item, right_item))
+      }
+      offset = end
+    }
+    let p_len = paired.len()
+    let th(lbl) = box(text(size: 5.9pt, weight: "bold", fill: slate500)[#lbl])
+    let body_cells = ()
+    for idx in range(p_len) {
+      let pair = paired.at(idx)
+      let l = pair.at(0)
+      let r = pair.at(1)
+      let row_bg = if calc.odd(idx) { slate50 } else { none }
+      body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.3pt, fill: slate600)[#l.date_display])])
+      body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.4pt, fill: slate900)[#l.trip_num])])
+      body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.1pt, weight: "semibold", fill: source_color(l.source))[#l.source])])
+      body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.5pt, weight: "semibold", fill: slate900)[#l.amount_display])])
+      body_cells.push(table.cell(stroke: none, fill: none)[])
+      if r != none {
+        body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.3pt, fill: slate600)[#r.date_display])])
+        body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.4pt, fill: slate900)[#r.trip_num])])
+        body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.1pt, weight: "semibold", fill: source_color(r.source))[#r.source])])
+        body_cells.push(table.cell(fill: row_bg)[#box(text(size: 6.5pt, weight: "semibold", fill: slate900)[#r.amount_display])])
+      } else {
+        body_cells.push(table.cell(stroke: none, fill: none)[])
+        body_cells.push(table.cell(stroke: none, fill: none)[])
+        body_cells.push(table.cell(stroke: none, fill: none)[])
+        body_cells.push(table.cell(stroke: none, fill: none)[])
+      }
+    }
+    table(
+      columns: (auto, 1fr, auto, auto, 10pt, auto, 1fr, auto, auto),
+      stroke: (x, y) => if x == 4 { none } else { (top: none, left: none, right: none, bottom: 0.3pt + slate200) },
+      inset: (x: 2.2pt, y: 2.1pt),
+      align: (left, left, left, right, center, left, left, left, right),
+      table.header(
+        repeat: true,
+        th("DATE / TIME"),
+        th("TRIP #"),
+        th("SOURCE"),
+        th("CC PAYOUT"),
+        table.cell(stroke: none)[],
+        th("DATE / TIME"),
+        th("TRIP #"),
+        th("SOURCE"),
+        th("CC PAYOUT"),
+      ),
+      ..body_cells,
+      table.cell(colspan: 8, fill: slate100, stroke: (top: 0.6pt + slate200, bottom: 0.6pt + slate200))[
+        #text(size: 7pt, weight: "bold", fill: slate900)[#total_label (#n)]
+      ],
+      table.cell(fill: slate100, stroke: (top: 0.6pt + slate200, bottom: 0.6pt + slate200))[
+        #box(text(size: 7.1pt, weight: "bold", fill: slate900)[#total_display])
+      ],
+    )
+  }
+}
+
+#let cc_trips_list = data.at("cc_trips", default: ())
+#section_title(
+  "Section 1 · Settled Credit Card Payouts" + if cc_trips_list.len() > 0 { " (" + str(data.summary.cc_header_count) + ")" } else { "" },
+  right_text: "Total: " + data.summary.cc_earnings_total_display,
+)
+#if cc_trips_list.len() == 0 [
+  #block(
+    width: 100%,
+    fill: slate50,
+    stroke: 0.5pt + slate200,
+    radius: 4pt,
+    inset: (x: 8pt, y: 5pt),
+    text(size: 7.5pt, style: "italic", fill: slate600)[
+      No credit card payouts settled on this statement.
+    ]
+  )
+] else [
+  #render_cc_payouts_table(cc_trips_list, data.summary.cc_earnings_total_display, total_label: "Your Settled CC Payouts")
+]
+
+// ============================================================================
+// Section 2 — Statutory Taxes & Surcharges Summary (Strictly Your Own Trips)
+// ============================================================================
+#let stx_raw = data.at("statutory_tax_summary", default: none)
+#if stx_raw != none and stx_raw.at("has_activity", default: false) [
+  #let stx = stx_raw
+  #section_title(
+    "Section 2 · Statutory Taxes & Surcharges Summary",
+    right_text: "Total: " + stx.total_display,
+  )
+  #let th(lbl) = box(text(size: 6.6pt, weight: "bold", fill: slate500)[#lbl])
   #table(
-    columns: (auto, 1fr, auto, auto, auto, auto, auto, auto, auto, auto, auto),
-    stroke: (x: none, y: 0.3pt + slate200),
-    inset: (x: 2pt, y: 2.2pt),
-    align: (left, left, left, right, right, right, right, right, right, right, right),
-    fill: (_, y) => if y > 0 and y <= rows.len() and calc.even(y) { slate50 } else { none },
+    columns: (1fr, auto, auto),
+    stroke: (x: none, y: 0.4pt + slate200),
+    inset: (x: 5pt, y: 3.4pt),
+    align: (left, right, right),
     table.header(
       repeat: true,
-      th("DROP-OFF"),
-      th("TRIP #"),
-      th("TYPE"),
-      th("CC AMT"),
-      th("CASH*"),
-      th("MTA"),
-      th("IMP"),
-      th("CONG"),
-      th("CRZ"),
-      th("AIR"),
-      th("FEES"),
+      th("STATUTORY TAX / SURCHARGE (NY TAX LAW ARTS. 28/28-A)"),
+      th("NET TRIPS"),
+      th("AMOUNT"),
     ),
-    ..rows.map(r => (
-      box(text(size: 6.5pt, fill: slate600)[#r.drop_time_display]),
-      box(text(size: 6.6pt, fill: slate900)[#r.trip_num]),
-      box(text(
-        size: 6.2pt,
-        weight: "semibold",
-        fill: if r.type.starts-with("Curb") { emerald700 }
-              else if r.type == "CC (Pend)" or r.type == "CC Adj" { amber700 }
-              else if r.type == "Cash" { slate600 }
-              else { slate700 }
-      )[#r.type]),
-      td_num(r.cc_amt_display, weight: if r.cc_amt_display == "—" { "regular" } else { "semibold" }, fill: if r.cc_amt_display == "—" { slate500 } else { slate900 }),
-      td_num(r.cash_display, fill: if r.cash_display == "—" { slate500 } else { slate600 }),
-      td_num(r.mta_display, fill: if r.mta_display == "—" { slate500 } else { slate700 }),
-      td_num(r.imp_display, fill: if r.imp_display == "—" { slate500 } else { slate700 }),
-      td_num(r.cong_display, fill: if r.cong_display == "—" { slate500 } else { slate700 }),
-      td_num(r.crz_display, fill: if r.crz_display == "—" { slate500 } else { slate700 }),
-      td_num(r.air_display, fill: if r.air_display == "—" { slate500 } else { slate700 }),
-      td_num(r.fees_display, weight: if r.fees_display == "—" { "regular" } else { "semibold" }, fill: if r.fees_display == "—" { slate500 } else { slate900 }),
+    ..stx.rows.map(r => (
+      text(
+        size: 7.5pt,
+        weight: "medium",
+        style: if r.is_adjustment { "italic" } else { "normal" },
+        fill: if r.is_adjustment { amber700 } else { slate900 },
+      )[#r.label],
+      box(text(size: 7.4pt, fill: slate600)[#r.net_trips_display]),
+      box(text(size: 7.5pt, weight: "semibold", fill: if r.is_adjustment { amber700 } else { slate900 })[#r.amount_display]),
     )).flatten(),
-    table.cell(colspan: 3, fill: slate100)[#text(size: 6.8pt, weight: "bold", fill: slate900)[Your Total (#totals.count)]],
-    table.cell(fill: slate100)[#td_num(totals.cc_amt_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.cash_display, weight: "bold", fill: slate700)],
-    table.cell(fill: slate100)[#td_num(totals.mta_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.imp_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.cong_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.crz_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.air_display, weight: "bold")],
-    table.cell(fill: slate100)[#td_num(totals.fees_display, weight: "bold")],
+    table.cell(colspan: 2, fill: slate100)[
+      #text(size: 7.5pt, weight: "bold", fill: slate900)[Total Statutory Taxes & Surcharges]
+    ],
+    table.cell(fill: slate100)[
+      #box(text(size: 7.6pt, weight: "bold", fill: slate900)[#stx.total_display])
+    ],
   )
-  #v(2.5pt)
-  #text(size: 6.3pt, style: "italic", fill: slate500)[
-    \*#data.summary.cash_note. Credit card trips appear in CC Amt on the statement in which they settle#if data.trip_detail_has_pending_cc [ (unsettled rows show CC (Pend) with their statutory fees)].
-  ]
+  #v(3pt)
+  #block(
+    width: 100%,
+    fill: slate50,
+    stroke: 0.45pt + slate200,
+    radius: 4pt,
+    inset: (x: 7pt, y: 4.5pt),
+    [
+      #if stx.activity_note != "" [
+        #text(size: 6.7pt, weight: "medium", fill: slate700)[#stx.activity_note] \
+      ]
+      #text(size: 6.4pt, style: "italic", fill: slate500)[#stx.timing_note]
+    ]
+  )
 ]

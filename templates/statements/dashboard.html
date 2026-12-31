@@ -175,14 +175,22 @@
                         </td>
                         <td class="px-3 py-3 whitespace-nowrap text-slate-700 text-xs">
                             {{ rec.receipt_date|date:"M j, Y" }}
-                            {% if rec.period_start and rec.period_end %}
-                                <div class="text-[11px] text-slate-400">{{ rec.period_start|date:"M j" }}–{{ rec.period_end|date:"M j" }}</div>
+                            {% if item.period_display %}
+                                <div class="text-[11px] {% if item.anomaly.future_meter_clock %}text-amber-700 font-semibold{% else %}text-slate-400{% endif %}">{{ item.period_display }}</div>
                             {% endif %}
                         </td>
                         <td class="px-3 py-3 whitespace-nowrap font-mono font-bold text-slate-900">
                             {{ rec.medallion_no|default:"—" }}
                             {% if rec.driver_count > 1 %}
                                 <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-sans font-semibold">{{ rec.driver_count }} drv</span>
+                            {% endif %}
+                            {% if item.anomaly.no_medallion %}
+                                <div class="mt-1">
+                                    <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-red-100 text-red-800 border border-red-200"
+                                          title="taxi_id=0 / no linked medallion — Excluded from 3:00 PM ET auto-dispatch">
+                                        No Medallion
+                                    </span>
+                                </div>
                             {% endif %}
                         </td>
                         <td class="px-3 py-3 text-slate-900">
@@ -225,6 +233,17 @@
                                     Held (${{ rec.reconciliation_diff }})
                                 </span>
                             {% endif %}
+                            {% if item.anomaly.future_meter_clock %}
+                                <div class="mt-1">
+                                    <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300"
+                                          title="{{ item.anomaly.summary }} — Excluded from 3:00 PM ET auto-dispatch">
+                                        Future Meter Clock
+                                    </span>
+                                </div>
+                            {% endif %}
+                            {% if item.anomaly.has_anomaly and rec.reconciliation_status == 'MATCHED' %}
+                                <div class="mt-0.5 text-[10px] font-medium text-amber-700">Auto-Send Held</div>
+                            {% endif %}
                         </td>
                         <td class="px-3 py-3 text-xs space-y-1.5">
                             <div class="flex flex-wrap items-center gap-1.5">
@@ -233,6 +252,14 @@
                                    class="inline-flex items-center px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 font-semibold text-[11px]">
                                     Primary PDF
                                 </a>
+                                <button type="button"
+                                        hx-get="{% url 'statements:audit_detail' rec.receipt_id %}"
+                                        hx-target="#statement-audit-drawer-body"
+                                        hx-swap="innerHTML"
+                                        onclick="window.openStatementAuditDrawer()"
+                                        class="inline-flex items-center px-2 py-1 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold text-[11px]">
+                                    Trips
+                                </button>
                                 {% if pdeliv %}
                                     <span class="px-1.5 py-0.5 rounded text-[10px] font-bold
                                         {% if pdeliv.status == 'SENT' %}bg-emerald-50 text-emerald-700
@@ -344,5 +371,49 @@
         </div>
         {% endif %}
     </div>
+
+    <!-- Slide-Over Staff Trip Audit Drawer (Full-width mobile PWA / sm:max-w-2xl desktop) -->
+    <div id="statement-audit-drawer-root" class="fixed inset-0 z-50 hidden" aria-hidden="true">
+        <div id="statement-audit-drawer-backdrop"
+             onclick="window.closeStatementAuditDrawer()"
+             class="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] transition-opacity"></div>
+        <div class="fixed inset-y-0 right-0 flex w-full sm:w-auto max-w-full pl-0 sm:pl-8">
+            <aside id="statement-audit-drawer-panel"
+                   class="relative w-full sm:w-screen sm:max-w-2xl bg-white shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden">
+                <div id="statement-audit-drawer-body" class="flex-1 overflow-y-auto p-4 sm:p-5 pb-safe">
+                    <div class="py-12 text-center text-xs text-slate-400">Loading trip audit details&hellip;</div>
+                </div>
+            </aside>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            const root = document.getElementById("statement-audit-drawer-root");
+            const body = document.getElementById("statement-audit-drawer-body");
+            window.openStatementAuditDrawer = function () {
+                if (!root) return;
+                root.classList.remove("hidden");
+                root.setAttribute("aria-hidden", "false");
+                document.body.classList.add("overflow-hidden");
+            };
+            window.closeStatementAuditDrawer = function () {
+                if (!root) return;
+                root.classList.add("hidden");
+                root.setAttribute("aria-hidden", "true");
+                document.body.classList.remove("overflow-hidden");
+            };
+            document.addEventListener("keydown", function (ev) {
+                if (ev.key === "Escape" && root && !root.classList.contains("hidden")) {
+                    window.closeStatementAuditDrawer();
+                }
+            });
+            if (body) {
+                body.addEventListener("htmx:beforeRequest", function () {
+                    window.openStatementAuditDrawer();
+                });
+            }
+        })();
+    </script>
 </div>
 {% endblock %}

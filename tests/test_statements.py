@@ -685,14 +685,35 @@ def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_c
     assert rows_855[0]["type"] == "Curb"
     assert rows_855[0]["cc_amt_display"] == "$39.76"
     assert rows_855[0]["fees_display"] == "$4.75"
-    # Unsettled CC (Pend) row shows CC (Pend) and '—' in CC Amt (Guardrail #3)
+    # Unsettled positive card trip is NEVER labeled 'CC (Pend)' (classified 'Card (Meter)' for staff audit only)
     pend_rows = [r for r in payload["trip_detail_rows"] if r["trip_num"] == "899999"]
     assert len(pend_rows) == 1
-    assert pend_rows[0]["type"] == "CC (Pend)"
+    assert pend_rows[0]["type"] == "Card (Meter)"
     assert pend_rows[0]["cc_amt_display"] == "—"
-    assert payload["trip_detail_has_pending_cc"] is True
+    assert "CC (Pend)" not in json.dumps(payload)
     # Sorted chronologically ascending by drop_time (first row is earliest cash trip 900100)
     assert payload["trip_detail_rows"][0]["trip_num"] == "900100"
+
+    # Section 1 & Section 2 exact $0.00 reconciliation
+    sec1_sum = sum((Decimal(t["amount"]) for t in payload["cc_trips"]), Decimal("0.00"))
+    assert sec1_sum == Decimal("1747.25")
+    stx = payload["statutory_tax_summary"]
+    assert stx["has_activity"] is True
+    assert stx["has_adjustment"] is False
+    assert stx["total_display"] == "$348.50"
+    assert sum((Decimal(r["amount"]) for r in stx["rows"]), Decimal("0.00")) == Decimal("348.50")
+    stx_by_key = {r["key"]: r for r in stx["rows"]}
+    assert stx_by_key["mta_tax"]["net_trips"] == 74
+    assert stx_by_key["mta_tax"]["amount_display"] == "$37.00"
+    assert stx_by_key["imp_surcharge"]["net_trips"] == 75
+    assert stx_by_key["imp_surcharge"]["amount_display"] == "$75.00"
+    assert stx_by_key["congestion_surcharge"]["net_trips"] == 73
+    assert stx_by_key["congestion_surcharge"]["amount_display"] == "$182.50"
+    assert stx_by_key["crz_fee"]["net_trips"] == 62
+    assert stx_by_key["crz_fee"]["amount_display"] == "$54.00"
+    assert stx_by_key["airport_fee"]["net_trips"] == 0
+    assert stx_by_key["airport_fee"]["amount_display"] == "$0.00"
+    assert "75 net trips (62 card, 13 cash; $307.40 cash kept by driver" in stx["activity_note"]
 
     pdf_bytes = render_statement_pdf(payload, role="PRIMARY")
     assert pdf_bytes.startswith(b"%PDF-")
@@ -702,14 +723,21 @@ def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_c
     assert "Curb Credits & Adjustments" not in pdf_text
     assert "DRIVER TLC EXP" not in pdf_text
     assert "DRIVER DMV EXP" not in pdf_text
+    assert "CC (Pend)" not in pdf_text
+    assert "TRIP & FEE DETAIL" not in pdf_text
     assert "--$" not in pdf_text
     assert "-$0.00" not in pdf_text
     for expected in (
         "TLC INSPECTION",
         "MILE RUN DUE",
         "NY STATE INSP",
-        "TRIP & FEE DETAIL",
-        "CC (Pend)",
+        "SECTION 1 · SETTLED CREDIT CARD PAYOUTS",
+        "SECTION 2 · STATUTORY TAXES & SURCHARGES SUMMARY",
+        "MTA State Tax ($0.50)",
+        "TLC Improvement Surcharge ($1.00)",
+        "NYS Congestion Surcharge ($2.50)",
+        "Manhattan CBDT / CRZ Fee ($0.75)",
+        "Airport Access Fee ($2.00)",
         "855394511",
         "$1,747.25",
         "$307.40",
@@ -718,6 +746,7 @@ def test_statement_404368_exact_reconciliation_curb_credit_and_pdf(sync_writer_c
         "$182.50",
         "$54.00",
         "$348.50",
+        "Late-week credit card payouts appear in Section 1",
         "(718) 784-9292",
         "(917) 310-0331",
     ):
@@ -1049,11 +1078,15 @@ def test_statement_403661_multidriver_manager_unknown_toll_ticket_fee_dispatch_a
     p_text = _extract_pdf_streams_text(p_pdf)
     assert "DRIVER TLC EXP" not in p_text
     assert "DRIVER DMV EXP" not in p_text
+    assert "CC (Pend)" not in p_text
+    assert "TRIP & FEE DETAIL" not in p_text
+    assert sum((Decimal(r["amount"]) for r in p_payload["statutory_tax_summary"]["rows"]), Decimal("0.00")) == Decimal("1269.79")
     for expected in (
         "TLC INSPECTION",
         "MILE RUN DUE",
         "NY STATE INSP",
-        "TRIP & FEE DETAIL",
+        "SECTION 1 · SETTLED CREDIT CARD PAYOUTS",
+        "SECTION 2 · STATUTORY TAXES & SURCHARGES SUMMARY",
         "UNKNOWN",
         "PANYNJ · LT",
         "-$51.24",
@@ -1062,8 +1095,10 @@ def test_statement_403661_multidriver_manager_unknown_toll_ticket_fee_dispatch_a
         "$347.15",
         "$1,670.20",
         "$3,897.18",
-        "Curb+Tip",
-        "$4,687.29",
+        "Curb Tips",
+        "Medallion Total Settled CC Payouts (5)",
+        "$7,235.56",
+        "$1,269.79",
     ):
         assert expected in p_text, f"Missing expected token in #403661 Primary PDF: {expected}"
     assert _extract_pdf_max_bottom_pt(p_pdf) <= 785.0
@@ -1081,11 +1116,20 @@ def test_statement_403661_multidriver_manager_unknown_toll_ticket_fee_dispatch_a
         assert sp["summary"]["net_driver_cc_earnings_display"] == expected_net
         assert sp["trip_detail_totals"]["cc_amt_display"] == exp_cc
         assert sp["trip_detail_totals"]["fees_display"] == exp_fees
+        # Section 1 & Section 2 strictly scoped to this secondary driver to $0.00
+        assert sum((Decimal(t["amount"]) for t in sp["cc_trips"]), Decimal("0.00")) == Decimal(sp["summary"]["cc_earnings_total"])
+        assert sp["statutory_tax_summary"]["total_display"] == exp_fees
+        assert sum((Decimal(r["amount"]) for r in sp["statutory_tax_summary"]["rows"]), Decimal("0.00")) == Decimal(sp["summary"]["taxes_total"])
+        assert sp["statutory_tax_summary"]["has_adjustment"] is False
         sp_json = json.dumps(sp)
+        assert "CC (Pend)" not in sp_json
         sec_pdf = render_statement_pdf(sp, role="SECONDARY")
         assert sec_pdf.startswith(b"%PDF-")
         sec_text = _extract_pdf_streams_text(sec_pdf)
         assert expected_net in sec_text
+        assert "CC (Pend)" not in sec_text
+        assert "SECTION 1 · SETTLED CREDIT CARD PAYOUTS" in sec_text
+        assert "SECTION 2 · STATUTORY TAXES & SURCHARGES SUMMARY" in sec_text
         assert "DRIVER TLC EXP" not in sec_text
         assert "DRIVER DMV EXP" not in sec_text
         assert "YOUR TLC LICENSE" not in sec_text
@@ -1358,6 +1402,7 @@ def test_statement_404566_reimbursement_sign_loan_info_only_expired_and_savings_
         "$340.00 / wk",
         "SAVINGS ACCOUNT SUMMARY",
         "$500.00",
+        "No credit card payouts settled on this statement.",
     ):
         assert expected in pdf_text, f"Expected token missing from #404566 PDF: {expected}"
 
@@ -2355,4 +2400,585 @@ def test_copy_upsert_via_temp_table_dedup_and_idempotent_merge(sync_writer_conn)
     assert pt_mod2 == 0
     assert tmod1 == 1
     assert tmod2 == 0
+
+
+@pytest.mark.django_db
+def test_statement_404558_fee_reversal_zero_cc_cross_year_and_safety_holds(client, sync_writer_conn):
+    """
+    Live forensic #404558 scenario + Guardrails #1/#2/#3:
+      - Standalone/fee-only receipt: taxi_id=0 (No Medallion), $0.00 CC, email_date=None.
+      - 69 meter rows for Secondary driver (55 card rows dated Jan 1-18, 2027 -> Future Meter Clock,
+        13 cash rows, plus 1 negative fee reversal Trip #40 = -$1.50 -> classified 'Fee Rev', NEVER 'CC (Pend)' or 'Cash').
+      - Section 2 nets reversals accurately (68 - 1 = 67 net trips = $33.50 MTA, $67.00 IMP) & reconciles to $0.00.
+      - Section 1 renders 1-line empty notice ("No credit card payouts settled on this statement.") on Primary & Secondary.
+      - Cross-year 'YY formatting ("Jan 18 '27") appears in PDF, dashboard UI, and staff audit drawer.
+      - Auto-dispatch holds BOTH Primary AND Secondary on #404558 (at enqueue AND transmit time), while a normal
+        receipt with email_date=None (and late-night Dec 29 22:30 ET = Dec 30 UTC trip) still auto-dispatches cleanly.
+      - Authorized EDIT staff can manually send flagged Secondary/Primary; READ_ONLY gets 403.
+      - Staff trip-audit drawer (/ops/statements/404558/audit/) passes <=10 SQL queries, RBAC, search, and pagination.
+    """
+    _configure_email_settings()
+    _clear_statement_mirror_tables(sync_writer_conn)
+    _seed_exptypes(sync_writer_conn)
+
+    r_day = date(2026, 12, 28)
+    r_dt = datetime(2026, 12, 28, 12, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+    # Normal receipt's late-night trip at Dec 29 22:30 ET (Dec 30 03:30 UTC) -> MUST NOT trigger Future Meter Clock!
+    normal_late_night_utc = datetime(2026, 12, 29, 22, 30, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, plate, vin, make_year, maker, model,
+                wav_accessible, status_id, status, owner_id, owner_name, synced_at
+            ) VALUES (
+                7701, '5K21', 'Y205K21', 'VIN5K21', '2025', 'TOYOTA', 'CAMRY',
+                FALSE, 0, 'ACTIVE', 100, 'QML FLEET CORP', NOW()
+            );
+            """
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, nickname, hack_license,
+                medallion_no, status_id, balance, email, cell_phone, lease_type_txt, synced_at
+            ) VALUES (%s, %s, %s, '', %s, %s, %s, 0.00, %s, %s, %s, NOW());
+            """,
+            [
+                (9001, "Kofi", "Mensah", "5511001", "5K21", 0, "kofi@example.com", "9175550111", "WKLY"),
+                (9002, "Amadou", "Diallo", "5522991", "5K21", 1, "amadou@example.com", "9175550222", "SHIFT"),
+                (9011, "Ousmane", "Savane", "489154", "5K21", 0, "ousmane@example.com", "9175550333", "WKLY"),
+            ],
+        )
+
+        # Receipt #404558: taxi_id=0 (No Medallion), email_date=NULL, $0.00 CC, $342.75 billed taxes
+        # Receipt #404559: normal receipt (taxi_id=7701, driver 9011), email_date=NULL, $200.00 CC, $4.75 tax -> MUST auto-dispatch!
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id, batch,
+                balance, payment, loan_balance, arch, email_date, is_boundary_only, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0, FALSE, NULL, FALSE, NOW());
+            """,
+            [
+                (404558, r_dt, r_day, 9001, 0, "", Decimal("-342.75"), Decimal("0.00")),
+                (404559, r_dt, r_day, 9011, 7701, "B1", Decimal("0.00"), Decimal("-195.25")),
+            ],
+        )
+
+        # #404558: 68 positive trips (55 card dated Jan 1-18, 2027 + 13 cash dated Dec 22-27, 2026)
+        # + 1 negative fee reversal Trip #40 (-$0.50 MTA, -$1.00 IMP = -$1.50 total) = 69 rows, 67 net trips!
+        # Totals across 69 rows:
+        #   MTA:  68*0.50 - 0.50 = 33.50 (67 net)
+        #   IMP:  68*1.00 - 1.00 = 67.00 (67 net)
+        #   CONG: 68*2.50        = 170.00 (68 net)
+        #   CRZ:  67*0.75        = 50.25 (67 net)
+        #   AIR:  11*2.00        = 22.00 (11 net)
+        #   TOTAL TAXES          = 342.75
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype,
+                credit, debit, payment, note, synced_at
+            ) VALUES (%s, %s, 9001, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (558001, 404558, r_dt, 9, Decimal("0.00"), Decimal("33.50"), Decimal("0.00"), "MTA"),
+                (558002, 404558, r_dt, 86, Decimal("0.00"), Decimal("67.00"), Decimal("0.00"), "IMP"),
+                (558003, 404558, r_dt, 1092, Decimal("0.00"), Decimal("170.00"), Decimal("0.00"), "CONG"),
+                (558004, 404558, r_dt, 1098, Decimal("0.00"), Decimal("50.25"), Decimal("0.00"), "CRZ"),
+                (558005, 404558, r_dt, 1102, Decimal("0.00"), Decimal("22.00"), Decimal("0.00"), "AIR"),
+                # #404559 (normal)
+                (559001, 404559, r_dt, 1093, Decimal("200.00"), Decimal("0.00"), Decimal("0.00"), "CC"),
+                (559002, 404559, r_dt, 9, Decimal("0.00"), Decimal("0.50"), Decimal("0.00"), "MTA"),
+                (559003, 404559, r_dt, 86, Decimal("0.00"), Decimal("1.00"), Decimal("0.00"), "IMP"),
+                (559004, 404559, r_dt, 1092, Decimal("0.00"), Decimal("2.50"), Decimal("0.00"), "CONG"),
+                (559005, 404559, r_dt, 1098, Decimal("0.00"), Decimal("0.75"), Decimal("0.00"), "CRZ"),
+            ],
+        )
+
+        # #404559 settled CC row (normal receipt)
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipt_cc_trans (
+                cc_dr_tran_id, dr_payment_id, receipt_id, tr_date, cr_number, cab_num, note,
+                amount, dr_paid_amount, tolls, driver_id, taxi_id, cctype_id, dr_prof_lic,
+                trip_num, app_code, ehail, ehail_name, tax, comm, synced_at
+            ) VALUES (
+                659001, 559001, 404559, %s, '4111****9901', '5K21', 'Meter CC',
+                200.00, 200.00, 0.00, 9011, 7701, 1, '489154',
+                '700001', 'OK', FALSE, '', 0.00, 0.00, NOW()
+            );
+            """,
+            (normal_late_night_utc,),
+        )
+
+        # #404558 trip summary + 69 per-trip rows (attributed to Secondary driver hack 5522991)
+        min_2027_utc = datetime(2027, 1, 1, 8, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+        max_2027_utc = datetime(2027, 1, 18, 14, 10, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_trip_summary (
+                summary_key, receipt_id, dr_payment_id, driver_id, driver_lic,
+                total_trip_count, cash_trip_count, cash_total,
+                mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee,
+                min_pick_time, max_drop_time, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            [
+                (
+                    "404558_sec_5522991", 404558, 558001, 9002, "5522991",
+                    67, 13, Decimal("195.00"),
+                    Decimal("33.50"), Decimal("67.00"), Decimal("170.00"), Decimal("50.25"), Decimal("22.00"),
+                    min_2027_utc, max_2027_utc,
+                ),
+                (
+                    "404559_pri_489154", 404559, 559002, 9011, "489154",
+                    1, 0, Decimal("0.00"),
+                    Decimal("0.50"), Decimal("1.00"), Decimal("2.50"), Decimal("0.75"), Decimal("0.00"),
+                    normal_late_night_utc, normal_late_night_utc,
+                ),
+            ],
+        )
+
+        trip_rows_seed = []
+        # 55 future-dated card rows (Jan 1 .. Jan 18, 2027)
+        for i in range(55):
+            day_offset = i % 18  # 0..17 -> Jan 1..18, 2027
+            dt_et = datetime(2027, 1, 1 + day_offset, 14, 10, tzinfo=EASTERN_TZ)
+            dt_utc = dt_et.astimezone(dt_timezone.utc)
+            air_fee = Decimal("2.00") if i < 11 else Decimal("0.00")
+            crz_fee = Decimal("0.75") if i < 54 else Decimal("0.00")
+            trip_rows_seed.append(
+                (
+                    958000 + i, 404558, 558001, 9002, "5522991", 100 + i, 1, dt_utc,
+                    Decimal("20.00"), Decimal("3.00"), Decimal("0.00"),
+                    Decimal("0.50"), Decimal("1.00"), Decimal("2.50"), crz_fee, air_fee, Decimal("28.00"),
+                )
+            )
+        # 13 cash rows (Dec 22-27, 2026)
+        for j in range(13):
+            dt_utc = datetime(2026, 12, 22 + (j % 6), 11, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+            trip_rows_seed.append(
+                (
+                    958100 + j, 404558, 558001, 9002, "5522991", 200 + j, 0, dt_utc,
+                    Decimal("10.25"), Decimal("0.00"), Decimal("0.00"),
+                    Decimal("0.50"), Decimal("1.00"), Decimal("2.50"), Decimal("0.75"), Decimal("0.00"), Decimal("15.00"),
+                )
+            )
+        # 1 negative fee reversal Trip #40 (trip_type=1, -$0.50 MTA, -$1.00 IMP = -$1.50 total)
+        rev_dt_utc = datetime(2026, 12, 26, 16, 45, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+        trip_rows_seed.append(
+            (
+                958200, 404558, 558001, 9002, "5522991", 40, 1, rev_dt_utc,
+                Decimal("0.00"), Decimal("0.00"), Decimal("0.00"),
+                Decimal("-0.50"), Decimal("-1.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("-1.50"),
+            )
+        )
+        # 1 normal trip on #404559 at Dec 29 22:30 ET (Dec 30 03:30 UTC -> NOT future in ET!)
+        trip_rows_seed.append(
+            (
+                959001, 404559, 559002, 9011, "489154", 700001, 1, normal_late_night_utc,
+                Decimal("180.00"), Decimal("15.25"), Decimal("0.00"),
+                Decimal("0.50"), Decimal("1.00"), Decimal("2.50"), Decimal("0.75"), Decimal("0.00"), Decimal("200.00"),
+            )
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_trips (
+                triplog_id, receipt_id, dr_payment_id, driver_id, driver_lic,
+                trip_num, trip_type, drop_time, fare, tips, tolls,
+                mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee, amount, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            trip_rows_seed,
+        )
+    sync_writer_conn.commit()
+
+    res = reconcile_statements(send_mismatch_alerts=False)
+    assert res["matched"] == 2
+    assert res["held"] == 0
+
+    # 1. Primary & Secondary payloads: zero 'CC (Pend)', Trip #40 == 'Fee Rev', net counts 68-1=67, cross-year 'YY
+    for role_name, drv_id in (("PRIMARY", 9001), ("SECONDARY", 9002)):
+        pl = build_statement_payload(404558, driver_id=drv_id, role=role_name)
+        assert pl is not None
+        assert "CC (Pend)" not in json.dumps(pl)
+        assert pl["cc_trips"] == []
+
+        # Negative reversal Trip #40 is strictly 'Fee Rev' (never CC (Pend) or Cash)
+        row_40 = next(r for r in pl["trip_detail_rows"] if r["trip_num"] == "40")
+        assert row_40["type"] == "Fee Rev"
+        assert row_40["fees_display"] == "-$1.50"
+
+        # Cross-year 'YY formatting on Jan 18, 2027 trip
+        assert any("Jan 18 '27" in r["drop_time_display"] for r in pl["trip_detail_rows"])
+
+        stx = pl["statutory_tax_summary"]
+        assert stx["total_display"] == "$342.75"
+        assert sum((Decimal(r["amount"]) for r in stx["rows"]), Decimal("0.00")) == Decimal("342.75")
+        by_k = {r["key"]: r for r in stx["rows"]}
+        assert by_k["mta_tax"]["net_trips"] == 67
+        assert by_k["mta_tax"]["amount_display"] == "$33.50"
+        assert by_k["imp_surcharge"]["net_trips"] == 67
+        assert by_k["imp_surcharge"]["amount_display"] == "$67.00"
+        assert stx["reversal_count"] == 1
+        assert stx["reversal_total_display"] == "-$1.50"
+        assert "67 net trips (54 card, 13 cash; $195.00 cash kept by driver" in stx["activity_note"]
+        assert "Includes 1 fee reversal totaling -$1.50." in stx["activity_note"]
+
+        pdf_bytes = render_statement_pdf(pl, role=role_name)
+        assert pdf_bytes.startswith(b"%PDF-")
+        assert _extract_pdf_max_bottom_pt(pdf_bytes) <= 785.0
+        pdf_text = _extract_pdf_streams_text(pdf_bytes)
+        assert "CC (Pend)" not in pdf_text
+        assert "No credit card payouts settled on this statement." in pdf_text
+        assert "$33.50" in pdf_text
+        assert "$342.75" in pdf_text
+        assert "Includes 1 fee reversal totaling -$1.50." in pdf_text
+
+    # 2. Auto-dispatch holds BOTH Primary AND Secondary on #404558 while normal email_date=None #404559 sends!
+    cfg = StatementSettings.get_solo()
+    cfg.shadow_mode_enabled = False
+    cfg.auto_send_enabled = True
+    cfg.auto_send_hour_et = 15
+    cfg.auto_send_cutoff_date = date(2026, 12, 20)
+    cfg.send_secondary_statements = True
+    cfg.save()
+
+    at_315pm_et = datetime(2026, 12, 28, 15, 15, tzinfo=EASTERN_TZ)
+    mock_session = MagicMock()
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {"id": "gmail-msg-404559"}
+    mock_session.post.return_value = mock_resp
+
+    with patch("apps.statements.email_services.create_gmail_api_session", return_value=mock_session):
+        dispatch_res = run_scheduled_statement_dispatch(now=at_315pm_et)
+        assert dispatch_res["status"] == "SENT"
+        assert dispatch_res["sent"] == 1
+        assert dispatch_res["held_safety"] == 1
+        assert mock_session.post.call_count == 1
+
+    # #404559 (email_date=None, normal ET drop_time) auto-dispatched cleanly
+    assert StatementDelivery.objects.filter(
+        statement__receipt_id=404559,
+        recipient_role="PRIMARY",
+        status=StatementDelivery.Status.SENT,
+    ).exists()
+    # #404558 has ZERO deliveries created (BOTH Primary & Secondary held at enqueue time!)
+    assert StatementDelivery.objects.filter(statement__receipt_id=404558).count() == 0
+
+    # Guardrail #1 (Transmit-time hold): even if a Secondary delivery was pre-queued on #404558,
+    # run_scheduled_statement_dispatch MUST hold it and NEVER send!
+    stmt_404558 = StatementRecord.objects.get(receipt_id=404558)
+    pre_sec = StatementDelivery.objects.create(
+        statement=stmt_404558,
+        driver_id=9002,
+        driver_name="Amadou Diallo",
+        driver_hack="5522991",
+        recipient_role=StatementDelivery.RecipientRole.SECONDARY,
+        recipient_email="amadou@example.com",
+        status=StatementDelivery.Status.QUEUED,
+    )
+    with patch("apps.statements.email_services.create_gmail_api_session") as mock_create_2:
+        tx_res = run_scheduled_statement_dispatch(now=at_315pm_et + timedelta(minutes=5))
+        assert tx_res["status"] == "NO_WORK"
+        assert tx_res["sent"] == 0
+        assert tx_res["held_safety"] >= 1
+        mock_create_2.assert_not_called()
+    pre_sec.refresh_from_db()
+    assert pre_sec.status == StatementDelivery.Status.HELD_MISMATCH
+    assert "Auto-dispatch safety hold" in pre_sec.last_error
+
+    # 3. Dashboard warning pills, cross-year 'YY period, Audit Drawer RBAC & <=10 SQL queries, Manual EDIT send
+    ro_user = _create_staff_user("stmt_558_ro", modules={"statements": StaffModuleAccess.AccessLevel.READ_ONLY})
+    edit_user = _create_staff_user("stmt_558_edit", modules={"statements": StaffModuleAccess.AccessLevel.EDIT})
+    kiosk_user = _create_staff_user("stmt_558_kiosk", modules={"garage_check_in": StaffModuleAccess.AccessLevel.EDIT})
+    setter_user = _create_staff_user("stmt_558_setter", modules={"crm_leads_setter": StaffModuleAccess.AccessLevel.EDIT})
+
+    dash_url = reverse("statements:dashboard")
+    audit_url = reverse("statements:audit_detail", args=[404558])
+    sec_send_url = reverse("statements:send_delivery", args=[404558, 9002, "SECONDARY"])
+
+    # Sandboxed kiosk/setter blocked from audit drawer
+    for sb_u in (kiosk_user, setter_user):
+        client.force_login(sb_u)
+        assert client.get(audit_url).status_code == 403
+
+    # READ_ONLY sees warning pills + cross-year period on dashboard & can open audit drawer (<=10 SQL queries), 403 on send
+    client.force_login(ro_user)
+    with CaptureQueriesContext(connection) as dash_q:
+        dash_resp = client.get(dash_url)
+    assert dash_resp.status_code == 200
+    assert len(dash_q) <= 10, f"Dashboard exceeded <=10 query ceiling: {len(dash_q)}"
+    dash_html = dash_resp.content.decode("utf-8")
+    assert "Future Meter Clock" in dash_html
+    assert "No Medallion" in dash_html
+    assert "Auto-Send Held" in dash_html
+    assert "Jan 18 &#x27;27" in dash_html or "Jan 18 '27" in dash_html
+
+    with CaptureQueriesContext(connection) as audit_q:
+        audit_resp = client.get(audit_url, HTTP_HX_REQUEST="true")
+    assert audit_resp.status_code == 200
+    assert len(audit_q) <= 10, f"Audit drawer exceeded <=10 query ceiling: {len(audit_q)}"
+    audit_html = audit_resp.content.decode("utf-8")
+    assert "Future Meter Clock" in audit_html
+    assert "No Medallion" in audit_html
+    assert "Fee Rev" in audit_html
+    assert "Jan 18 &#x27;27" in audit_html or "Jan 18 '27" in audit_html
+    assert "CC (Pend)" not in audit_html
+
+    # Audit drawer search (?q=40) & pagination (?page=2)
+    search_resp = client.get(f"{audit_url}?q=40", HTTP_HX_REQUEST="true")
+    assert search_resp.status_code == 200
+    assert b"Fee Rev" in search_resp.content
+    page2_resp = client.get(f"{audit_url}?page=2", HTTP_HX_REQUEST="true")
+    assert page2_resp.status_code == 200
+    assert b"Page 2 of 2" in page2_resp.content
+    assert client.post(sec_send_url).status_code == 403
+
+    # EDIT staff CAN manually send the flagged Secondary statement (recorded in AuditLog with safety_warnings)
+    client.force_login(edit_user)
+    with patch("apps.statements.email_services._send_built_message", return_value="gmail-manual-sec-558"):
+        send_resp = client.post(sec_send_url)
+        assert send_resp.status_code == 302
+    pre_sec.refresh_from_db()
+    assert pre_sec.status == StatementDelivery.Status.SENT
+    log_entry = AuditLog.objects.filter(
+        module="statements",
+        record_id="404558",
+        action="STATEMENT_SENT_MANUAL",
+    ).latest("id")
+    assert any("Future Meter Clock" in w for w in log_entry.diff_json.get("safety_warnings", []))
+    assert any("No Medallion" in w for w in log_entry.diff_json.get("safety_warnings", []))
+
+
+@pytest.mark.django_db
+def test_option_b_high_volume_2col_grid_odd_rows_cross_year_and_fee_adj(sync_writer_conn):
+    """
+    Guardrail #2 & High-Volume Compilation:
+      - Primary with 65 (odd > 50) settled CC rows spanning 2026->2027 ('YY dates), Curb, Curb Tips, E-Hail, CC, and CC Adj.
+      - Secondary with 53 (odd > 50) own settled CC rows; Section 2 strictly scoped to Secondary (zero medallion adj leakage).
+      - Primary has deliberate $0.50 billing delta between pos_receipt_trips and DRIVERPAYMENT taxes -> renders Statutory Fee Adjustment.
+      - Both Primary & Secondary compile cleanly via real Typst with 2-col paired grid and max_bottom <= 785.0pt.
+    """
+    _clear_statement_mirror_tables(sync_writer_conn)
+    _seed_exptypes(sync_writer_conn)
+
+    r_day = date(2027, 1, 4)
+    r_dt = datetime(2027, 1, 4, 12, 0, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+
+    with sync_writer_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_medallions (
+                taxi_id, medallion_no, plate, vin, make_year, maker, model,
+                wav_accessible, status_id, status, owner_id, owner_name, synced_at
+            ) VALUES (
+                7701, '5K21', 'Y205K21', 'VIN5K21', '2025', 'TOYOTA', 'CAMRY',
+                FALSE, 0, 'ACTIVE', 100, 'QML FLEET CORP', NOW()
+            );
+            """
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_drivers (
+                driver_id, first_name, last_name, nickname, hack_license,
+                medallion_no, status_id, balance, email, cell_phone, lease_type_txt, synced_at
+            ) VALUES (%s, %s, %s, '', %s, '5K21', %s, 0.00, %s, '9175550100', 'WKLY', NOW());
+            """,
+            [
+                (9001, "Primary", "Driver", "5511001", 0, "pri@example.com"),
+                (9002, "Secondary", "Driver", "5522991", 1, "sec@example.com"),
+            ],
+        )
+
+        # Primary has 11 CC rows ($10 ea = $110) + 1 CC Adj ($15) = $125; Secondary has 53 CC rows ($20 ea = $1,060)
+        # Total CC = $1,185.00 across 65 total settled entries (odd!)
+        # Meter trips: Primary 2 trips ($4.75 ea = $9.50), Secondary 2 trips ($4.75 ea = $9.50) -> trips tax sum = $19.00
+        # Billed DRIVERPAYMENT tax = $19.50 (+$0.50 Statutory Fee Adjustment on Primary ONLY!)
+        # Net payout = 1185.00 - 19.50 = 1165.50 (payment = -1165.50, balance = 0.00)
+        cur.execute(
+            """
+            INSERT INTO pos_mirror.pos_receipts (
+                receipt_id, receipt_date, receipt_day, driver_id, taxi_id, batch,
+                balance, payment, loan_balance, arch, is_boundary_only, synced_at
+            ) VALUES (404999, %s, %s, 9001, 7701, 'B9', 0.00, -1165.50, 0.00, FALSE, FALSE, NOW());
+            """,
+            (r_dt, r_day),
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_driver_payments (
+                dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype,
+                credit, debit, payment, note, synced_at
+            ) VALUES (%s, 404999, 9001, %s, %s, %s, %s, 0.00, %s, NOW());
+            """,
+            [
+                (599001, r_dt, 1093, Decimal("1170.00"), Decimal("0.00"), "CC Batch"),
+                (599002, r_dt, 1093, Decimal("15.00"), Decimal("0.00"), "Manual CC Credit"),
+                (599003, r_dt, 9, Decimal("0.00"), Decimal("2.50"), "MTA (+$0.50 adj)"),
+                (599004, r_dt, 86, Decimal("0.00"), Decimal("4.00"), "IMP"),
+                (599005, r_dt, 1092, Decimal("0.00"), Decimal("10.00"), "CONG"),
+                (599006, r_dt, 1098, Decimal("0.00"), Decimal("3.00"), "CRZ"),
+            ],
+        )
+
+        cc_rows = []
+        # 11 Primary CC rows (mix of Dec 29 '26 cross-year, E-Hail, Curb Tips, Curb, CC)
+        for i in range(11):
+            dt_et = (
+                datetime(2026, 12, 29, 23, 45 - i, tzinfo=EASTERN_TZ)
+                if i < 4
+                else datetime(2027, 1, 2, 14, 10 + i, tzinfo=EASTERN_TZ)
+            )
+            dt_utc = dt_et.astimezone(dt_timezone.utc)
+            if i == 0:
+                cctype_id, app_code, ehail, ehail_name, note = 10, "cur001", True, "Curb", "Tips"
+            elif i == 1:
+                cctype_id, app_code, ehail, ehail_name, note = 1, "OK", True, "Arro", "E-Hail Ride"
+            elif i == 2:
+                cctype_id, app_code, ehail, ehail_name, note = 10, "cur002", False, "", "Curb Ride"
+            else:
+                cctype_id, app_code, ehail, ehail_name, note = 1, "OK", False, "", "Meter CC"
+            cc_rows.append(
+                (
+                    699000 + i, 599001, 404999, dt_utc, f"4111****{1000+i}", "5K21", note,
+                    Decimal("10.00"), Decimal("10.00"), Decimal("0.00"), 9001, 7701,
+                    cctype_id, "5511001", str(910000 + i), app_code, ehail, ehail_name, Decimal("0.00"), Decimal("0.00"),
+                )
+            )
+        # 53 Secondary CC rows (odd > 50, includes Dec 30 '26 cross-year + Curb Tips)
+        for j in range(53):
+            dt_et = (
+                datetime(2026, 12, 30, 22, 15, tzinfo=EASTERN_TZ)
+                if j < 5
+                else datetime(2027, 1, 3, 9, j % 59, tzinfo=EASTERN_TZ)
+            )
+            dt_utc = dt_et.astimezone(dt_timezone.utc)
+            is_tip_row = (j == 0)
+            cc_rows.append(
+                (
+                    699100 + j, 599001, 404999, dt_utc, f"4111****{2000+j}", "5K21",
+                    "Curb Tips" if is_tip_row else "Curb Ride",
+                    Decimal("20.00"), Decimal("20.00"), Decimal("0.00"), 9002, 7701,
+                    10, f"cur{j:03d}", "5522991", str(920000 + j), f"cur{j:03d}", False, "", Decimal("0.00"), Decimal("0.00"),
+                )
+            )
+        # Fix tuple shape for Secondary CC rows (20 columns matching INSERT)
+        cc_rows_fixed = []
+        for idx, row in enumerate(cc_rows):
+            if idx < 11:
+                cc_rows_fixed.append(row)
+            else:
+                j = idx - 11
+                dt_et = (
+                    datetime(2026, 12, 30, 22, 15, tzinfo=EASTERN_TZ)
+                    if j < 5
+                    else datetime(2027, 1, 3, 9, j % 59, tzinfo=EASTERN_TZ)
+                )
+                dt_utc = dt_et.astimezone(dt_timezone.utc)
+                is_tip_row = (j == 0)
+                cc_rows_fixed.append(
+                    (
+                        699100 + j, 599001, 404999, dt_utc, f"4111****{2000+j}", "5K21",
+                        "Curb Tips" if is_tip_row else "Curb Ride",
+                        Decimal("20.00"), Decimal("20.00"), Decimal("0.00"), 9002, 7701,
+                        10, "5522991", str(920000 + j), f"cur{j:03d}", False, "", Decimal("0.00"), Decimal("0.00"),
+                    )
+                )
+
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_cc_trans (
+                cc_dr_tran_id, dr_payment_id, receipt_id, tr_date, cr_number, cab_num, note,
+                amount, dr_paid_amount, tolls, driver_id, taxi_id, cctype_id, dr_prof_lic,
+                trip_num, app_code, ehail, ehail_name, tax, comm, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+            """,
+            cc_rows_fixed,
+        )
+
+        # Trip summaries & 4 per-trip rows (2 Primary = $9.50, 2 Secondary = $9.50)
+        d1_utc = datetime(2026, 12, 29, 23, 45, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+        d2_utc = datetime(2027, 1, 3, 9, 5, tzinfo=EASTERN_TZ).astimezone(dt_timezone.utc)
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_trip_summary (
+                summary_key, receipt_id, dr_payment_id, driver_id, driver_lic,
+                total_trip_count, cash_trip_count, cash_total,
+                mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee,
+                min_pick_time, max_drop_time, synced_at
+            ) VALUES (%s, 404999, 599003, %s, %s, 2, 0, 0.00, 1.00, 2.00, 5.00, 1.50, 0.00, %s, %s, NOW());
+            """,
+            [
+                ("404999_pri", 9001, "5511001", d1_utc, d2_utc),
+                ("404999_sec", 9002, "5522991", d1_utc, d2_utc),
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO pos_mirror.pos_receipt_trips (
+                triplog_id, receipt_id, dr_payment_id, driver_id, driver_lic,
+                trip_num, trip_type, drop_time, fare, tips, tolls,
+                mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee, amount, synced_at
+            ) VALUES (%s, 404999, 599003, %s, %s, %s, 1, %s, 15.00, 0.00, 0.00, 0.50, 1.00, 2.50, 0.75, 0.00, 19.75, NOW());
+            """,
+            [
+                (999001, 9001, "5511001", 910000, d1_utc),
+                (999002, 9001, "5511001", 910001, d2_utc),
+                (999003, 9002, "5522991", 920000, d1_utc),
+                (999004, 9002, "5522991", 920001, d2_utc),
+            ],
+        )
+    sync_writer_conn.commit()
+
+    res = reconcile_statements(send_mismatch_alerts=False)
+    assert res["matched"] == 1
+
+    # Primary: 65 settled CC rows, cross-year Dec 29 '26, all 5 Source tags, +$0.50 Statutory Fee Adjustment
+    p_pl = build_statement_payload(404999, driver_id=9001, role="PRIMARY")
+    assert p_pl is not None
+    assert "CC (Pend)" not in json.dumps(p_pl)
+    assert len(p_pl["cc_trips"]) == 65
+    assert sum((Decimal(t["amount"]) for t in p_pl["cc_trips"]), Decimal("0.00")) == Decimal("1185.00")
+    sources_seen = {t["source"] for t in p_pl["cc_trips"]}
+    assert {"Curb", "Curb Tips", "E-Hail", "CC", "CC Adj"}.issubset(sources_seen)
+    assert any("Dec 29 '26" in t["date_display"] for t in p_pl["cc_trips"])
+    assert p_pl["statutory_tax_summary"]["has_adjustment"] is True
+    assert p_pl["statutory_tax_summary"]["adjustment_amount"] == "0.50"
+    assert sum((Decimal(r["amount"]) for r in p_pl["statutory_tax_summary"]["rows"]), Decimal("0.00")) == Decimal("19.50")
+
+    p_pdf = render_statement_pdf(p_pl, role="PRIMARY")
+    assert p_pdf.startswith(b"%PDF-")
+    assert _extract_pdf_max_bottom_pt(p_pdf) <= 785.0
+    p_text = _extract_pdf_streams_text(p_pdf)
+    assert "CC (Pend)" not in p_text
+    for tok in ("Curb Tips", "E-Hail", "CC Adj", "Dec 29 '26", "Statutory Fee Adjustment", "$1,185.00", "$19.50"):
+        assert tok in p_text, f"Missing token in high-volume Primary PDF: {tok}"
+
+    # Secondary: 53 settled CC rows (odd > 50, 2-col paired grid), strictly own Section 2 ($9.50, NO medallion $0.50 adj!)
+    s_pl = build_statement_payload(404999, driver_id=9002, role="SECONDARY")
+    assert s_pl is not None
+    assert "CC (Pend)" not in json.dumps(s_pl)
+    assert len(s_pl["cc_trips"]) == 53
+    assert sum((Decimal(t["amount"]) for t in s_pl["cc_trips"]), Decimal("0.00")) == Decimal("1060.00")
+    assert any("Dec 30 '26" in t["date_display"] for t in s_pl["cc_trips"])
+    assert s_pl["statutory_tax_summary"]["has_adjustment"] is False
+    assert s_pl["statutory_tax_summary"]["total_display"] == "$9.50"
+    assert sum((Decimal(r["amount"]) for r in s_pl["statutory_tax_summary"]["rows"]), Decimal("0.00")) == Decimal("9.50")
+
+    s_pdf = render_statement_pdf(s_pl, role="SECONDARY")
+    assert s_pdf.startswith(b"%PDF-")
+    assert _extract_pdf_max_bottom_pt(s_pdf) <= 785.0
+    s_text = _extract_pdf_streams_text(s_pdf)
+    assert "CC (Pend)" not in s_text
+    assert "Statutory Fee Adjustment" not in s_text
+    assert "Dec 30 '26" in s_text
+    assert "Curb Tips" in s_text
+    assert "$1,060.00" in s_text
+    assert "$9.50" in s_text
+
 

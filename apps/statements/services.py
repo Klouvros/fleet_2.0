@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -69,6 +71,15 @@ TAX_SUMMARY_FIELDS: tuple[tuple[str, str], ...] = (
     ("congestion_surcharge", "NYS Congestion Surcharge"),
     ("crz_fee", "Congestion Relief Zone (CBDT)"),
     ("airport_fee", "Airport Access Fee"),
+)
+
+# Section 2 Statutory Tax Breakdown spec (NY Tax Law Arts. 28/28-A)
+STATUTORY_TAX_SPEC: tuple[tuple[str, str, Decimal], ...] = (
+    ("mta_tax", "MTA State Tax ($0.50)", Decimal("0.50")),
+    ("imp_surcharge", "TLC Improvement Surcharge ($1.00)", Decimal("1.00")),
+    ("congestion_surcharge", "NYS Congestion Surcharge ($2.50)", Decimal("2.50")),
+    ("crz_fee", "Manhattan CBDT / CRZ Fee ($0.75)", Decimal("0.75")),
+    ("airport_fee", "Airport Access Fee ($2.00)", Decimal("2.00")),
 )
 
 # Common Bekman's tax/surcharge EXPTYPE keywords -> standardized NYC TLC names
@@ -207,20 +218,21 @@ def _format_clean_date(val: date | datetime | None) -> str:
     return f"{d.strftime('%b')} {d.day}, {d.year}"
 
 
-def _format_short_datetime(val: datetime | None) -> str:
-    """Format Eastern date + 12h time compactly (e.g. 'Dec 22 · 2:15 PM')."""
+def _format_short_datetime(val: datetime | None, *, ref_year: int | None = None) -> str:
+    """Format Eastern date + 12h time compactly (e.g. 'Dec 22 · 2:15 PM', or 'Jan 18 \'27 · 2:15 PM' across years)."""
     if val is None:
         return "—"
     et = to_eastern(val) if val.tzinfo else val.replace(tzinfo=EASTERN_TZ)
     if et is None or et.year < 1950 or et.year > 2099:
         return "—"
+    yr_suffix = f" '{et.year % 100:02d}" if (ref_year is not None and et.year != ref_year) else ""
     if et.hour == 0 and et.minute == 0 and et.second == 0:
-        return f"{et.strftime('%b')} {et.day}"
+        return f"{et.strftime('%b')} {et.day}{yr_suffix}"
     hour12 = et.hour % 12 or 12
-    return f"{et.strftime('%b')} {et.day} · {hour12}:{et.strftime('%M %p')}"
+    return f"{et.strftime('%b')} {et.day}{yr_suffix} · {hour12}:{et.strftime('%M %p')}"
 
 
-def _format_short_date(val: date | datetime | None) -> str:
+def _format_short_date(val: date | datetime | None, *, ref_year: int | None = None) -> str:
     if val is None:
         return "—"
     if isinstance(val, datetime):
@@ -230,7 +242,26 @@ def _format_short_date(val: date | datetime | None) -> str:
         d = val
     if d.year < 1950 or d.year > 2099:
         return "—"
-    return f"{d.strftime('%b')} {d.day}"
+    yr_suffix = f" '{d.year % 100:02d}" if (ref_year is not None and d.year != ref_year) else ""
+    return f"{d.strftime('%b')} {d.day}{yr_suffix}"
+
+
+def format_period_range(
+    period_start: date | None,
+    period_end: date | None,
+    *,
+    ref_year: int | None = None,
+) -> str:
+    """Compact period range for UI tables, appending 'YY whenever a bound differs from ref_year (or across bounds)."""
+    if not period_start or not period_end:
+        return ""
+    effective_ref = ref_year if ref_year is not None else period_start.year
+    cross_year = (period_start.year != effective_ref) or (period_end.year != effective_ref) or (period_start.year != period_end.year)
+    if cross_year:
+        s_str = f"{period_start.strftime('%b')} {period_start.day} '{period_start.year % 100:02d}"
+        e_str = f"{period_end.strftime('%b')} {period_end.day} '{period_end.year % 100:02d}"
+        return f"{s_str}–{e_str}"
+    return f"{period_start.strftime('%b')} {period_start.day}–{period_end.strftime('%b')} {period_end.day}"
 
 
 def parse_email_list(raw: str | None) -> list[str]:
@@ -284,7 +315,7 @@ def is_clearing_payment_row(dp: PosReceiptDriverPayment) -> bool:
 
 
 def is_curb_source(cc: PosReceiptCcTran | None) -> bool:
-    """Tag a CC_DR_TRAN trip as Curb (Way2Ride / cur000 / cctype 10) vs regular Meter."""
+    """Tag a CC_DR_TRAN trip as Curb (Way2Ride / cur000 / cctype 10) vs regular CC / E-Hail."""
     if cc is None:
         return False
     if cc.cctype_id == 10:
@@ -293,12 +324,24 @@ def is_curb_source(cc: PosReceiptCcTran | None) -> bool:
         return True
     if (cc.cr_number or "").strip().lower().startswith("x"):
         return True
-    if getattr(cc, "ehail", False):
-        return True
     ehail_low = (cc.ehail_name or "").strip().lower()
     if "curb" in ehail_low or "way2ride" in ehail_low:
         return True
     return False
+
+
+def classify_cc_source(cc: PosReceiptCcTran | None) -> str:
+    """Classify a settled CC_DR_TRAN row strictly into: Curb, Curb Tips, E-Hail, or CC."""
+    if cc is None:
+        return "CC Adj"
+    note_low = (cc.note or "").strip().lower()
+    ehail_low = (cc.ehail_name or "").strip().lower()
+    is_tip = "tip" in note_low
+    if is_curb_source(cc):
+        return "Curb Tips" if is_tip else "Curb"
+    if getattr(cc, "ehail", False) or bool(ehail_low):
+        return "E-Hail"
+    return "CC"
 
 
 def is_curb_credit_or_adjustment(cc: PosReceiptCcTran | None) -> bool:
@@ -811,11 +854,14 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
 
     cc_trip_items: list[dict[str, Any]] = []
     curb_credit_items: list[dict[str, Any]] = []
+    receipt_year = receipt.receipt_day.year if receipt.receipt_day else None
 
     for dp in cc_dp_rows:
         matched_ccs = cc_by_drp.get(int(dp.dr_payment_id), [])
         if not matched_ccs:
             amt = _q2(_q2(dp.credit) - _q2(dp.debit))
+            if amt == ZERO:
+                continue
             eff_drv = primary_driver_id
             curb_credit_items.append(
                 {
@@ -824,7 +870,7 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     "driver_id": eff_drv,
                     "norm_hack": primary_hack,
                     "date": dp.dr_payment_date,
-                    "date_display": _format_short_datetime(dp.dr_payment_date),
+                    "date_display": _format_short_datetime(dp.dr_payment_date, ref_year=receipt_year),
                     "trip_num": f"DP-{dp.dr_payment_id}",
                     "ref_num": f"DP-{dp.dr_payment_id}",
                     "note": (dp.note or "CC Adjustment").strip(),
@@ -839,14 +885,10 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         for cc in matched_ccs:
             eff_drv, eff_hack = _resolve_cc_attribution(cc.dr_prof_lic)
             amt = _cc_effective_amount(cc)
-            trip_ref = (cc.trip_num or cc.cr_number or str(cc.cc_dr_tran_id)).strip()
+            raw_tnum = (cc.trip_num or "").strip()
+            trip_ref = raw_tnum if (raw_tnum and raw_tnum != "0") else ((cc.cr_number or "").strip() or str(cc.cc_dr_tran_id))
             note_text = (cc.note or "").strip()
-            is_tip = "tips" in note_text.lower()
-            is_curb = is_curb_source(cc)
-            if is_tip:
-                source_label = "Curb · Tip" if is_curb else "Meter · Tip"
-            else:
-                source_label = "Curb" if is_curb else "Meter"
+            source_label = classify_cc_source(cc)
             cc_trip_items.append(
                 {
                     "dr_payment_id": dp.dr_payment_id,
@@ -854,7 +896,7 @@ def _analyze_receipt_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     "driver_id": eff_drv,
                     "norm_hack": eff_hack,
                     "date": cc.tr_date or dp.dr_payment_date,
-                    "date_display": _format_short_datetime(cc.tr_date or dp.dr_payment_date),
+                    "date_display": _format_short_datetime(cc.tr_date or dp.dr_payment_date, ref_year=receipt_year),
                     "trip_num": trip_ref,
                     "card_ref": (cc.cr_number or "").strip(),
                     "ehail_name": (cc.ehail_name or "").strip(),
@@ -1364,9 +1406,210 @@ def _sum_trip_detail_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _resolve_trip_driver_id(
+    raw_driver_lic: str | None,
+    *,
+    primary_driver_id: int,
+    shift_driver_by_hack: dict[str, dict[str, Any]],
+    shift_hacks_from_trips: set[str],
+) -> tuple[int, str]:
+    """Attribute a pos_receipt_trips / pos_receipt_trip_summary row to a driver_id & norm_hack."""
+    h = _norm_hack(raw_driver_lic)
+    if h and h in shift_driver_by_hack:
+        return int(shift_driver_by_hack[h]["driver_id"]), h
+    if len(shift_hacks_from_trips) == 1:
+        sole_h = next(iter(shift_hacks_from_trips))
+        return int(shift_driver_by_hack[sole_h]["driver_id"]), sole_h
+    if len(shift_hacks_from_trips) == 0:
+        return primary_driver_id, ""
+    return 0, ""
+
+
+def _estimate_net_trips_from_amount(amount: Decimal, unit_rate: Decimal) -> int | None:
+    """When only aggregate tax amounts exist (no pos_receipt_trips), derive exact integer trip count if divisible."""
+    dec = _q2(amount)
+    if dec == ZERO:
+        return 0
+    if unit_rate <= ZERO:
+        return None
+    quotient = dec / unit_rate
+    if quotient == quotient.to_integral_value():
+        return int(quotient)
+    return None
+
+
+def _build_statutory_tax_summary(
+    *,
+    scoped_trip_rows: list[Any],
+    scoped_trip_summaries: list[Any],
+    billed_taxes_total: Decimal,
+    short_name: str,
+    dp_buckets_total: dict[str, Decimal] | None = None,
+) -> dict[str, Any]:
+    """
+    Build Section 2 — Statutory Taxes & Surcharges Summary (NY Tax Law Arts. 28/28-A).
+    - Counts net trips accurately across reversals (+1 for positive tax row, -1 for negative reversal).
+    - Reconciles penny-for-penny with `billed_taxes_total` (`SUM(rows) == billed_taxes_total` to $0.00),
+      appending `Statutory Fee Adjustment` ONLY if a non-zero delta exists.
+    - Generates the concise 2-line driver note (meter activity + reversal callout if any + timing disclosure).
+    """
+    billed_target = _q2(billed_taxes_total)
+    rows: list[dict[str, Any]] = []
+
+    net_trips = 0
+    net_card_trips = 0
+    net_cash_trips = 0
+    cash_total = ZERO
+    reversal_count = 0
+    reversal_total = ZERO
+
+    if scoped_trip_rows:
+        counts: dict[str, int] = {f: 0 for f, _l, _r in STATUTORY_TAX_SPEC}
+        amounts: dict[str, Decimal] = {f: ZERO for f, _l, _r in STATUTORY_TAX_SPEC}
+
+        for tr in scoped_trip_rows:
+            row_fees = ZERO
+            for field_name, _label, _rate in STATUTORY_TAX_SPEC:
+                val = _q2(getattr(tr, field_name, ZERO))
+                if val > ZERO:
+                    counts[field_name] += 1
+                    amounts[field_name] = _q2(amounts[field_name] + val)
+                elif val < ZERO:
+                    counts[field_name] -= 1
+                    amounts[field_name] = _q2(amounts[field_name] + val)
+                row_fees = _q2(row_fees + val)
+
+            is_cash = int(getattr(tr, "trip_type", 0) or 0) == 0
+            if row_fees < ZERO:
+                reversal_count += 1
+                reversal_total = _q2(reversal_total + row_fees)
+                net_trips -= 1
+                if is_cash:
+                    net_cash_trips -= 1
+                else:
+                    net_card_trips -= 1
+            else:
+                net_trips += 1
+                if is_cash:
+                    net_cash_trips += 1
+                else:
+                    net_card_trips += 1
+            if is_cash:
+                cash_total = _q2(cash_total + _q2(getattr(tr, "amount", ZERO)))
+
+        for field_name, label, _rate in STATUTORY_TAX_SPEC:
+            amt = amounts[field_name]
+            cnt = counts[field_name]
+            rows.append(
+                {
+                    "key": field_name,
+                    "label": label,
+                    "net_trips": cnt,
+                    "net_trips_display": str(cnt),
+                    "amount": str(amt),
+                    "amount_display": _fmt_currency(amt),
+                    "is_adjustment": False,
+                }
+            )
+    else:
+        amounts = {f: ZERO for f, _l, _r in STATUTORY_TAX_SPEC}
+        if scoped_trip_summaries:
+            for ts in scoped_trip_summaries:
+                t_cnt = int(getattr(ts, "total_trip_count", 0) or 0)
+                c_cnt = int(getattr(ts, "cash_trip_count", 0) or 0)
+                net_trips += t_cnt
+                net_cash_trips += c_cnt
+                net_card_trips += max(0, t_cnt - c_cnt)
+                cash_total = _q2(cash_total + _q2(getattr(ts, "cash_total", ZERO)))
+                for field_name, _label, _rate in STATUTORY_TAX_SPEC:
+                    amounts[field_name] = _q2(amounts[field_name] + _q2(getattr(ts, field_name, ZERO)))
+        elif dp_buckets_total:
+            for field_name, _label, _rate in STATUTORY_TAX_SPEC:
+                amounts[field_name] = _q2(dp_buckets_total.get(field_name, ZERO))
+
+        for field_name, label, unit_rate in STATUTORY_TAX_SPEC:
+            amt = amounts[field_name]
+            est_cnt = _estimate_net_trips_from_amount(amt, unit_rate)
+            rows.append(
+                {
+                    "key": field_name,
+                    "label": label,
+                    "net_trips": est_cnt,
+                    "net_trips_display": str(est_cnt) if est_cnt is not None else "—",
+                    "amount": str(amt),
+                    "amount_display": _fmt_currency(amt),
+                    "is_adjustment": False,
+                }
+            )
+
+    raw_sum = _q2(sum((_q2(r["amount"]) for r in rows), ZERO))
+    adj_delta = _q2(billed_target - raw_sum)
+    if adj_delta != ZERO:
+        rows.append(
+            {
+                "key": "adjustment",
+                "label": "Statutory Fee Adjustment",
+                "net_trips": None,
+                "net_trips_display": "—",
+                "amount": str(adj_delta),
+                "amount_display": _fmt_currency(adj_delta),
+                "is_adjustment": True,
+            }
+        )
+
+    final_total = _q2(raw_sum + adj_delta)
+    total_disp, total_tone = _fmt_bridge_charge(final_total)
+
+    activity_note = ""
+    if net_trips != 0 or cash_total != ZERO or reversal_count > 0:
+        trip_word = "trip" if abs(net_trips) == 1 else "trips"
+        activity_note = (
+            f"Meter activity: {net_trips} net {trip_word} "
+            f"({net_card_trips} card, {net_cash_trips} cash; "
+            f"{_fmt_currency(cash_total)} cash kept by driver — informational, not settled by {short_name})."
+        )
+        if reversal_count > 0:
+            rev_word = "reversal" if reversal_count == 1 else "reversals"
+            activity_note += f" Includes {reversal_count} fee {rev_word} totaling {_fmt_currency(reversal_total)}."
+
+    timing_note = (
+        "Statutory meter taxes are billed once per trip when recorded. "
+        "Late-week credit card payouts appear in Section 1 on the statement in which Curb settles them."
+    )
+
+    has_activity = bool(
+        final_total != ZERO
+        or net_trips != 0
+        or cash_total != ZERO
+        or reversal_count > 0
+        or any(_q2(r["amount"]) != ZERO for r in rows)
+    )
+
+    return {
+        "rows": rows,
+        "has_adjustment": adj_delta != ZERO,
+        "adjustment_amount": str(adj_delta),
+        "total": str(final_total),
+        "total_display": _fmt_currency(final_total),
+        "total_bridge_display": total_disp,
+        "total_bridge_tone": total_tone,
+        "net_trips": net_trips,
+        "net_card_trips": net_card_trips,
+        "net_cash_trips": net_cash_trips,
+        "cash_total": str(cash_total),
+        "cash_total_display": _fmt_currency(cash_total),
+        "reversal_count": reversal_count,
+        "reversal_total": str(reversal_total),
+        "reversal_total_display": _fmt_currency(reversal_total),
+        "activity_note": activity_note,
+        "timing_note": timing_note,
+        "has_activity": has_activity,
+    }
+
+
 def _build_trip_detail_rows(
     *,
-    trip_rows: list[PosReceiptTrip],
+    trip_rows: list[Any],
     cc_trip_items: list[dict[str, Any]],
     curb_credit_items: list[dict[str, Any]],
     primary_driver_id: int,
@@ -1376,41 +1619,28 @@ def _build_trip_detail_rows(
     ordered_driver_ids: list[int],
     omit_primary_manager: bool,
     billed_taxes_total: Decimal,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], bool]:
+    ref_year: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """
     Merge per-trip `pos_receipt_trips` (TRIPDATA) with settled `cc_trans` (CC_DR_TRAN)
-    sorted chronologically by Drop-Off Time ascending so:
-      - `SUM(CC AMT)` == `Total CC Earnings` to $0.00
-      - `SUM(CASH*)` == `Cash*` to $0.00
-      - `SUM(MTA/IMP/CONG/CRZ/AIR/FEES)` == `Taxes & Statutory Surcharges` to $0.00
-    Guardrail #1: Uses each `cc_item`'s already-resolved effective `norm_hack`
-    (including single-driver `"" -> sole_shift_hack` fallback for DRPROFLIC='0' Curb trips)
-    BEFORE matching on `(norm_hack, int_trip_num)`.
-    Guardrail #3: Labels unsettled `trip_type == 1` TRIPDATA rows as `CC (Pend)` with `—` in CC Amt.
-    Gracefully falls back to `cc_trans`-only rows when `pos_receipt_trips` is empty.
+    for internal staff auditability (Fleet 2.0 Web UI drawer — NOT rendered on driver PDFs):
+      - Negative statutory fee rows (`fees < 0`) are strictly classified as `Fee Rev` (never `CC (Pend)` or `Cash`).
+      - Unmatched positive meter card rows (`trip_type != 0`) are classified as `Card (Meter)` (never `CC (Pend)`).
+      - Cross-year timestamps include `'YY` suffix relative to `ref_year`.
     """
     # 1. Resolve driver attribution & index pos_receipt_trips by (norm_hack, int_trip_num)
-    trip_meta: list[tuple[PosReceiptTrip, int, str, int | None]] = []
+    trip_meta: list[tuple[Any, int, str, int | None]] = []
     trip_by_hack_num: dict[tuple[str, int], int] = {}
     trip_by_num_single: dict[int, int] = {}
     single_driver_mode = len(shift_hacks_from_trips) <= 1
 
     for tr in trip_rows:
-        h = _norm_hack(tr.driver_lic)
-        if h and h in shift_driver_by_hack:
-            did = int(shift_driver_by_hack[h]["driver_id"])
-            eff_h = h
-        elif single_driver_mode:
-            if len(shift_hacks_from_trips) == 1:
-                sole_h = next(iter(shift_hacks_from_trips))
-                did = int(shift_driver_by_hack[sole_h]["driver_id"])
-                eff_h = sole_h
-            else:
-                did = primary_driver_id
-                eff_h = ""
-        else:
-            did = 0
-            eff_h = ""
+        did, eff_h = _resolve_trip_driver_id(
+            tr.driver_lic,
+            primary_driver_id=primary_driver_id,
+            shift_driver_by_hack=shift_driver_by_hack,
+            shift_hacks_from_trips=shift_hacks_from_trips,
+        )
         tnum = _parse_positive_trip_num(tr.trip_num)
         tid = int(tr.triplog_id)
         trip_meta.append((tr, did, eff_h, tnum))
@@ -1420,7 +1650,7 @@ def _build_trip_detail_rows(
             if single_driver_mode and tnum not in trip_by_num_single:
                 trip_by_num_single[tnum] = tid
 
-    # 2. Match settled cc_trans onto pos_receipt_trips using pre-resolved norm_hack (Guardrail #1)
+    # 2. Match settled cc_trans onto pos_receipt_trips using pre-resolved norm_hack
     matched_ccs_by_triplog: dict[int, list[dict[str, Any]]] = defaultdict(list)
     unmatched_cc_items: list[dict[str, Any]] = []
 
@@ -1437,38 +1667,14 @@ def _build_trip_detail_rows(
         else:
             unmatched_cc_items.append(cc_item)
 
-    # 3. Build unified detail rows
+    # 3. Build unified detail rows for staff audit drawer
     detail_entries: list[tuple[tuple[float, int, int], dict[str, Any]]] = []
-    has_pending_cc = False
 
     for tr, did, eff_h, tnum in trip_meta:
         tid = int(tr.triplog_id)
         matched = matched_ccs_by_triplog.get(tid, [])
         cc_amt = _q2(sum((_q2(c["amount"]) for c in matched), ZERO))
         cash_amt = _q2(tr.amount) if int(tr.trip_type or 0) == 0 else ZERO
-
-        if matched:
-            has_curb = any("Curb" in (c.get("source") or "") for c in matched)
-            has_tip = any("Tip" in (c.get("source") or "") for c in matched)
-            has_non_tip = any("Tip" not in (c.get("source") or "") for c in matched)
-            if has_curb and has_tip and has_non_tip:
-                type_label = "Curb+Tip"
-            elif has_curb and has_tip:
-                type_label = "Curb Tip"
-            elif has_tip and has_non_tip:
-                type_label = "Meter+Tip"
-            elif has_tip:
-                type_label = "Tip"
-            elif has_curb:
-                type_label = "Curb"
-            else:
-                type_label = "Meter"
-        else:
-            if int(tr.trip_type or 0) == 0:
-                type_label = "Cash"
-            else:
-                type_label = "CC (Pend)"
-                has_pending_cc = True
 
         mta = _q2(tr.mta_tax)
         imp = _q2(tr.imp_surcharge)
@@ -1477,6 +1683,26 @@ def _build_trip_detail_rows(
         air = _q2(tr.airport_fee)
         fees = _q2(mta + imp + cong + crz + air)
 
+        if fees < ZERO:
+            type_label = "Fee Rev"
+        elif matched:
+            sources = {c.get("source") or "CC" for c in matched}
+            if "Curb" in sources and "Curb Tips" in sources:
+                type_label = "Curb+Tip"
+            elif "Curb Tips" in sources:
+                type_label = "Curb Tips"
+            elif "Curb" in sources:
+                type_label = "Curb"
+            elif "E-Hail" in sources:
+                type_label = "E-Hail"
+            else:
+                type_label = "CC"
+        else:
+            if int(tr.trip_type or 0) == 0:
+                type_label = "Cash"
+            else:
+                type_label = "Card (Meter)"
+
         dt_val = tr.drop_time
         ts_val = dt_val.timestamp() if isinstance(dt_val, datetime) else 0.0
         d_info = shift_driver_by_id.get(did)
@@ -1484,7 +1710,7 @@ def _build_trip_detail_rows(
             "driver_id": did,
             "driver_name": d_info["name"] if d_info else "UNKNOWN",
             "norm_hack": eff_h,
-            "drop_time_display": _format_short_datetime(dt_val),
+            "drop_time_display": _format_short_datetime(dt_val, ref_year=ref_year),
             "trip_num": str(tnum) if tnum is not None else "—",
             "type": type_label,
             "cc_amt": str(cc_amt),
@@ -1504,19 +1730,12 @@ def _build_trip_detail_rows(
             "fees": str(fees),
             "fees_display": _fmt_detail_cell(fees),
             "is_adjustment": False,
+            "is_reversal": fees < ZERO,
         }
         detail_entries.append(((ts_val, tnum or 0, tid), row_dict))
 
     for cc_item in unmatched_cc_items:
-        src = cc_item.get("source") or "Meter"
-        if "Curb" in src and "Tip" in src:
-            type_label = "Curb Tip"
-        elif "Curb" in src:
-            type_label = "Curb"
-        elif "Tip" in src:
-            type_label = "Meter Tip"
-        else:
-            type_label = "Meter"
+        type_label = cc_item.get("source") or "CC"
 
         did = int(cc_item.get("driver_id") or 0)
         d_info = shift_driver_by_id.get(did)
@@ -1531,7 +1750,7 @@ def _build_trip_detail_rows(
             "driver_id": did,
             "driver_name": d_info["name"] if d_info else "UNKNOWN",
             "norm_hack": cc_item.get("norm_hack") or "",
-            "drop_time_display": _format_short_datetime(dt_val),
+            "drop_time_display": _format_short_datetime(dt_val, ref_year=ref_year),
             "trip_num": tnum_disp,
             "type": type_label,
             "cc_amt": str(cc_amt),
@@ -1551,6 +1770,7 @@ def _build_trip_detail_rows(
             "fees": "0.00",
             "fees_display": "—",
             "is_adjustment": False,
+            "is_reversal": False,
         }
         detail_entries.append(((ts_val, tnum or 0, 10**12 + cid), row_dict))
 
@@ -1565,7 +1785,7 @@ def _build_trip_detail_rows(
             "driver_id": did,
             "driver_name": d_info["name"] if d_info else "UNKNOWN",
             "norm_hack": adj.get("norm_hack") or "",
-            "drop_time_display": _format_short_datetime(dt_val),
+            "drop_time_display": _format_short_datetime(dt_val, ref_year=ref_year),
             "trip_num": adj.get("trip_num") or "—",
             "type": "CC Adj",
             "cc_amt": str(cc_amt),
@@ -1585,6 +1805,7 @@ def _build_trip_detail_rows(
             "fees": "0.00",
             "fees_display": "—",
             "is_adjustment": False,
+            "is_reversal": False,
         }
         detail_entries.append(((ts_val, 0, 2 * 10**12 + drp_id), row_dict))
 
@@ -1592,7 +1813,7 @@ def _build_trip_detail_rows(
     all_rows = [pair[1] for pair in detail_entries]
 
     # When pos_receipt_trips IS populated and billed taxes differ by a rounding adjustment,
-    # append a Fee Adjustment row on Primary so the detail table Medallion Total matches Bridge Taxes to $0.00.
+    # append a Fee Adjustment row so staff audit table total matches Bridge Taxes to $0.00.
     if trip_rows and billed_taxes_total != ZERO:
         sum_row_fees = _q2(sum((_q2(r["fees"]) for r in all_rows), ZERO))
         fee_delta = _q2(billed_taxes_total - sum_row_fees)
@@ -1622,6 +1843,7 @@ def _build_trip_detail_rows(
                     "fees": str(fee_delta),
                     "fees_display": _fmt_currency(fee_delta),
                     "is_adjustment": True,
+                    "is_reversal": False,
                 }
             )
 
@@ -1656,7 +1878,7 @@ def _build_trip_detail_rows(
             )
 
     overall_totals = _sum_trip_detail_rows(all_rows)
-    return all_rows, detail_groups, overall_totals, has_pending_cc
+    return all_rows, detail_groups, overall_totals
 
 
 def _build_primary_savings_summary(
@@ -1854,6 +2076,8 @@ def build_statement_payload(
         else _format_clean_date(receipt.receipt_day)
     )
 
+    receipt_year = receipt.receipt_day.year if receipt.receipt_day else None
+
     # Pre-attribute E-ZPass & Tickets strictly by normalized hack license (blank/0 -> UNKNOWN, driver_id=0)
     attributed_ezpass: list[dict[str, Any]] = []
     matched_ezpass_by_drv: dict[int, Decimal] = defaultdict(lambda: ZERO)
@@ -1878,7 +2102,7 @@ def build_statement_payload(
                 "driver_name": "UNKNOWN" if is_unknown else info["name"],
                 "is_unknown": is_unknown,
                 "is_unassigned": is_unknown,
-                "date_display": _format_short_datetime(ez.tran_date),
+                "date_display": _format_short_datetime(ez.tran_date, ref_year=receipt_year),
                 "location": _format_ezpass_location(ez.exit_lane, ez.exit_plaza),
                 "plaza": _format_ezpass_location(ez.exit_lane, ez.exit_plaza),
                 "lane": (ez.exit_lane or "").strip(),
@@ -1972,7 +2196,7 @@ def build_statement_payload(
         matched_tickets_by_drv=matched_tickets_by_drv,
     )
 
-    trip_detail_rows, trip_detail_groups, trip_detail_totals, trip_detail_has_pending_cc = _build_trip_detail_rows(
+    trip_detail_rows, trip_detail_groups, trip_detail_totals = _build_trip_detail_rows(
         trip_rows=trip_rows,
         cc_trip_items=analysis["cc_trip_items"],
         curb_credit_items=analysis["curb_credit_items"],
@@ -1983,6 +2207,7 @@ def build_statement_payload(
         ordered_driver_ids=ordered_driver_ids,
         omit_primary_manager=omit_primary_manager,
         billed_taxes_total=dp_billed_taxes_total,
+        ref_year=receipt_year,
     )
 
     # =========================================================================
@@ -2092,7 +2317,30 @@ def build_statement_payload(
             if not r["is_adjustment"] and int(r["driver_id"]) == target_driver_id
         ]
         sec_detail_totals = _sum_trip_detail_rows(sec_detail_rows)
-        sec_detail_has_pending_cc = any(r["type"] == "CC (Pend)" for r in sec_detail_rows)
+
+        # Strictly scope Section 2 statutory taxes to target_driver_id (never pulling other drivers or medallion-level adj)
+        sec_scoped_trips = [
+            tr
+            for tr in trip_rows
+            if _resolve_trip_driver_id(
+                tr.driver_lic,
+                primary_driver_id=primary_driver_id,
+                shift_driver_by_hack=shift_driver_by_hack,
+                shift_hacks_from_trips=analysis["shift_hacks_from_trips"],
+            )[0]
+            == target_driver_id
+        ]
+        sec_scoped_summaries = [
+            ts
+            for ts in trip_summaries
+            if _resolve_trip_driver_id(
+                ts.driver_lic,
+                primary_driver_id=primary_driver_id,
+                shift_driver_by_hack=shift_driver_by_hack,
+                shift_hacks_from_trips=analysis["shift_hacks_from_trips"],
+            )[0]
+            == target_driver_id
+        ]
 
         unified_sec_trips = [
             {
@@ -2135,6 +2383,14 @@ def build_statement_payload(
         company_name = tenant_vals["company_name"]
         short_name = tenant_vals["short_name"]
         support_contact = tenant_vals["support_contact"]
+
+        sec_statutory_tax_summary = _build_statutory_tax_summary(
+            scoped_trip_rows=sec_scoped_trips,
+            scoped_trip_summaries=sec_scoped_summaries,
+            billed_taxes_total=own_taxes_total,
+            short_name=short_name,
+            dp_buckets_total=None,
+        )
 
         return {
             "role": "SECONDARY",
@@ -2230,9 +2486,9 @@ def build_statement_payload(
             "ezpass": own_ezpass,
             "tickets": own_tickets,
             "cc_trips": unified_sec_trips,
+            "statutory_tax_summary": sec_statutory_tax_summary,
             "trip_detail_rows": sec_detail_rows,
             "trip_detail_totals": sec_detail_totals,
-            "trip_detail_has_pending_cc": sec_detail_has_pending_cc,
             "generated_est": format_est_datetime(timezone.now()),
         }
 
@@ -2385,7 +2641,7 @@ def build_statement_payload(
             "exptype": exp_id,
             "label": exp_name,
             "note": (dp.note or "").strip(),
-            "date_display": _format_short_date(dp.dr_payment_date),
+            "date_display": _format_short_date(dp.dr_payment_date, ref_year=receipt_year),
             "amount": str(amt),
             "amount_display": amt_disp,
             "amount_tone": amt_tone,
@@ -2589,6 +2845,24 @@ def build_statement_payload(
                 }
             )
 
+    # Section 2 — Primary Statutory Taxes & Surcharges Summary (reconciled to dp_taxes_total to $0.00)
+    primary_dp_buckets: dict[str, Decimal] = {f: ZERO for f, _l, _r in STATUTORY_TAX_SPEC}
+    for dp in tax_dps:
+        amt = _q2(_q2(dp.debit) - _q2(dp.credit))
+        if amt == ZERO:
+            continue
+        bucket = _map_tax_bucket(int(dp.exptype), exptypes, dp.note or "")
+        if bucket and bucket in primary_dp_buckets:
+            primary_dp_buckets[bucket] = _q2(primary_dp_buckets[bucket] + amt)
+
+    primary_statutory_tax_summary = _build_statutory_tax_summary(
+        scoped_trip_rows=trip_rows,
+        scoped_trip_summaries=trip_summaries,
+        billed_taxes_total=total_taxes_amount,
+        short_name=short_name,
+        dp_buckets_total=primary_dp_buckets,
+    )
+
     total_charges_label = (
         "Net Credits & Reimbursements"
         if analysis["total_charges"] < ZERO
@@ -2706,10 +2980,10 @@ def build_statement_payload(
         "tickets_total_display": tickets_b_disp,
         "cc_trips": unified_cc_trips,
         "cc_trips_by_driver": cc_trips_by_driver,
+        "statutory_tax_summary": primary_statutory_tax_summary,
         "trip_detail_rows": trip_detail_rows,
         "trip_detail_groups": trip_detail_groups,
         "trip_detail_totals": trip_detail_totals,
-        "trip_detail_has_pending_cc": trip_detail_has_pending_cc,
         "secondary_driver_ids": analysis["secondary_driver_ids"],
         "generated_est": format_est_datetime(timezone.now()),
     }
@@ -3036,3 +3310,478 @@ def list_statement_participants(receipt_id: int) -> list[dict[str, Any]]:
             }
         )
     return participants
+
+
+def build_anomaly_dict(
+    *,
+    receipt_date: date | None,
+    taxi_id: int | None,
+    medallion_no: str | None,
+    future_trip_count: int = 0,
+    max_future_date: date | None = None,
+) -> dict[str, Any]:
+    """Build standardized safety-hold anomaly metadata for a statement receipt."""
+    ref_year = receipt_date.year if receipt_date else None
+    no_medallion = (taxi_id is None or int(taxi_id or 0) <= 0) or not (medallion_no or "").strip()
+    future_meter_clock = int(future_trip_count or 0) > 0
+    max_future_disp = (
+        _format_short_date(max_future_date, ref_year=ref_year)
+        if max_future_date is not None
+        else ""
+    )
+
+    reasons: list[str] = []
+    if future_meter_clock:
+        cutoff_disp = (
+            _format_short_date(receipt_date + timedelta(days=1), ref_year=ref_year)
+            if receipt_date
+            else ""
+        )
+        detail = f"{future_trip_count} trip{'s' if future_trip_count != 1 else ''}"
+        if max_future_disp:
+            detail += f" up to {max_future_disp}"
+        if cutoff_disp:
+            detail += f" (> {cutoff_disp})"
+        reasons.append(f"Future Meter Clock ({detail})")
+    if no_medallion:
+        reasons.append("No Medallion (taxi_id=0 / unlinked)")
+
+    return {
+        "has_anomaly": bool(future_meter_clock or no_medallion),
+        "future_meter_clock": future_meter_clock,
+        "future_trip_count": int(future_trip_count or 0),
+        "max_future_date": max_future_date,
+        "max_future_date_display": max_future_disp,
+        "no_medallion": no_medallion,
+        "reasons": reasons,
+        "summary": "; ".join(reasons),
+    }
+
+
+def detect_statement_anomalies(statements: list[Any]) -> dict[int, dict[str, Any]]:
+    """
+    Bulk-detect auto-dispatch safety anomalies across a list of StatementRecords in 1 SQL query:
+      1. Future Meter Clock: any pos_receipt_trips.drop_time (in America/New_York) > receipt_date + 1 day
+      2. No Medallion: taxi_id <= 0 / None OR blank medallion_no
+    Never checks or blocks on PosReceipt.email_date.
+    """
+    if not statements:
+        return {}
+
+    rids: list[int] = []
+    rdates: list[date] = []
+    meta_by_rid: dict[int, tuple[date | None, int | None, str]] = {}
+
+    for st in statements:
+        if isinstance(st, dict):
+            rid = int(st["receipt_id"])
+            rdate = st.get("receipt_date")
+            tid = st.get("taxi_id")
+            med = (st.get("medallion_no") or "").strip()
+        else:
+            rid = int(st.receipt_id)
+            rdate = st.receipt_date
+            tid = st.taxi_id
+            med = (st.medallion_no or "").strip()
+        if rid in meta_by_rid:
+            continue
+        meta_by_rid[rid] = (rdate, tid, med)
+        if rdate is not None:
+            rids.append(rid)
+            rdates.append(rdate)
+
+    future_by_rid: dict[int, tuple[int, date | None]] = {}
+    if rids:
+        try:
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH targets(receipt_id, receipt_date) AS (
+                        SELECT * FROM UNNEST(%s::bigint[], %s::date[])
+                    )
+                    SELECT
+                        t.receipt_id,
+                        COUNT(*) AS future_trip_count,
+                        MAX((tr.drop_time AT TIME ZONE 'America/New_York')::date) AS max_future_date
+                    FROM targets t
+                    JOIN pos_mirror.pos_receipt_trips tr ON tr.receipt_id = t.receipt_id
+                    WHERE tr.drop_time IS NOT NULL
+                      AND (tr.drop_time AT TIME ZONE 'America/New_York')::date > (t.receipt_date + 1)
+                    GROUP BY t.receipt_id
+                    """,
+                    [rids, rdates],
+                )
+                for rid_val, f_cnt, f_max in cur.fetchall():
+                    future_by_rid[int(rid_val)] = (int(f_cnt or 0), f_max)
+        except DatabaseError:
+            future_by_rid = {}
+
+    out: dict[int, dict[str, Any]] = {}
+    for rid, (rdate, tid, med) in meta_by_rid.items():
+        f_cnt, f_max = future_by_rid.get(rid, (0, None))
+        out[rid] = build_anomaly_dict(
+            receipt_date=rdate,
+            taxi_id=tid,
+            medallion_no=med,
+            future_trip_count=f_cnt,
+            max_future_date=f_max,
+        )
+    return out
+
+
+def _parse_iso_dt_utc(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw
+    try:
+        text = str(raw).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _parse_iso_date_val(raw: Any) -> date | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, date) and not isinstance(raw, datetime):
+        return raw
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
+
+
+def build_statement_audit_context(
+    receipt_id: int,
+    *,
+    q: str = "",
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any] | None:
+    """
+    Lean 2-SQL-query staff trip-level audit builder for `/ops/statements/<receipt_id>/audit/`.
+    Provides paginated meter + CC trip detail (with `Fee Rev`, cross-year `'YY` dates),
+    Section 2 Statutory Tax Summary, and active safety anomaly badges strictly within <= 10 queries.
+    """
+    from django.core.paginator import Paginator
+
+    stmt = StatementRecord.objects.filter(receipt_id=receipt_id).first()
+    if stmt is None:
+        return None
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            WITH
+            rec AS (
+                SELECT receipt_id, receipt_day, driver_id, taxi_id, balance, payment
+                FROM pos_mirror.pos_receipts
+                WHERE receipt_id = %s
+                LIMIT 1
+            ),
+            dps AS (
+                SELECT dr_payment_id, receipt_id, driver_id, dr_payment_date, exptype, credit, debit, payment, note
+                FROM pos_mirror.pos_receipt_driver_payments
+                WHERE receipt_id = %s
+                  AND (credit <> 0 OR debit <> 0)
+                ORDER BY dr_payment_id
+            ),
+            ccs AS (
+                SELECT cc_dr_tran_id, dr_payment_id, receipt_id, tr_date, cr_number, note,
+                       amount, dr_paid_amount, tolls, driver_id, taxi_id, cctype_id,
+                       dr_prof_lic, trip_num, app_code, ehail, ehail_name, tax, comm
+                FROM pos_mirror.pos_receipt_cc_trans
+                WHERE receipt_id = %s
+                ORDER BY tr_date, cc_dr_tran_id
+            ),
+            trips AS (
+                SELECT triplog_id, receipt_id, dr_payment_id, driver_id, driver_lic,
+                       trip_num, trip_type, drop_time, fare, tips, tolls,
+                       mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee, amount
+                FROM pos_mirror.pos_receipt_trips
+                WHERE receipt_id = %s
+                ORDER BY drop_time, trip_num, triplog_id
+            ),
+            tsums AS (
+                SELECT summary_key, receipt_id, dr_payment_id, driver_id, driver_lic,
+                       total_trip_count, cash_trip_count, cash_total,
+                       mta_tax, imp_surcharge, congestion_surcharge, crz_fee, airport_fee,
+                       min_pick_time, max_drop_time
+                FROM pos_mirror.pos_receipt_trip_summary
+                WHERE receipt_id = %s
+                ORDER BY dr_payment_id, driver_id
+            ),
+            involved_hacks AS (
+                SELECT DISTINCT LTRIM(REGEXP_REPLACE(COALESCE(dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') AS nh FROM ccs
+                UNION
+                SELECT DISTINCT LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS nh FROM trips
+                UNION
+                SELECT DISTINCT LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS nh FROM tsums
+            ),
+            drvs AS (
+                SELECT driver_id, first_name, last_name, nickname, hack_license, email,
+                       cell_phone, home_phone, status_id, medallion_no
+                FROM pos_mirror.pos_drivers
+                WHERE driver_id = %s
+                   OR LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0') IN (
+                       SELECT nh FROM involved_hacks WHERE nh <> ''
+                   )
+            ),
+            exps AS (
+                SELECT expense_type_id, expense_type, receipt, ord, ord_med_lease
+                FROM pos_mirror.pos_exptypes
+            ),
+            fut AS (
+                SELECT
+                    COUNT(*) AS future_trip_count,
+                    MAX((drop_time AT TIME ZONE 'America/New_York')::date) AS max_future_date
+                FROM trips
+                WHERE drop_time IS NOT NULL
+                  AND (drop_time AT TIME ZONE 'America/New_York')::date > (%s::date + 1)
+            )
+            SELECT json_build_object(
+                'receipt', (SELECT row_to_json(rec) FROM rec),
+                'dps', COALESCE((SELECT json_agg(dps) FROM dps), '[]'::json),
+                'ccs', COALESCE((SELECT json_agg(ccs) FROM ccs), '[]'::json),
+                'trips', COALESCE((SELECT json_agg(trips) FROM trips), '[]'::json),
+                'tsums', COALESCE((SELECT json_agg(tsums) FROM tsums), '[]'::json),
+                'drivers', COALESCE((SELECT json_agg(drvs) FROM drvs), '[]'::json),
+                'exptypes', COALESCE((SELECT json_agg(exps) FROM exps), '[]'::json),
+                'future', (SELECT row_to_json(fut) FROM fut)
+            )
+            """,
+            [
+                receipt_id,
+                receipt_id,
+                receipt_id,
+                receipt_id,
+                receipt_id,
+                int(stmt.primary_driver_id or 0),
+                stmt.receipt_date,
+            ],
+        )
+        raw_blob = cur.fetchone()[0]
+
+    blob = json.loads(raw_blob) if isinstance(raw_blob, str) else (raw_blob or {})
+    rec_raw = blob.get("receipt") or {}
+    receipt_day = _parse_iso_date_val(rec_raw.get("receipt_day")) or stmt.receipt_date
+    receipt_ns = SimpleNamespace(
+        receipt_id=int(rec_raw.get("receipt_id") or stmt.receipt_id),
+        receipt_day=receipt_day,
+        driver_id=int(rec_raw.get("driver_id") or stmt.primary_driver_id or 0),
+        taxi_id=int(rec_raw.get("taxi_id") or stmt.taxi_id or 0),
+        balance=_q2(rec_raw.get("balance") if rec_raw.get("balance") is not None else stmt.ending_balance),
+        payment=_q2(rec_raw.get("payment") if rec_raw.get("payment") is not None else stmt.payment_amount),
+    )
+
+    exptypes = {
+        int(e["expense_type_id"]): SimpleNamespace(
+            expense_type_id=int(e["expense_type_id"]),
+            expense_type=e.get("expense_type") or "",
+            receipt=e.get("receipt"),
+            ord=e.get("ord"),
+            ord_med_lease=e.get("ord_med_lease"),
+        )
+        for e in (blob.get("exptypes") or [])
+    }
+
+    dps = [
+        SimpleNamespace(
+            dr_payment_id=int(d["dr_payment_id"]),
+            receipt_id=int(d["receipt_id"]),
+            driver_id=int(d.get("driver_id") or 0),
+            dr_payment_date=_parse_iso_dt_utc(d.get("dr_payment_date")),
+            exptype=int(d.get("exptype") or 0),
+            credit=_q2(d.get("credit")),
+            debit=_q2(d.get("debit")),
+            payment=_q2(d.get("payment")),
+            note=d.get("note") or "",
+        )
+        for d in (blob.get("dps") or [])
+    ]
+
+    cc_trans = [
+        SimpleNamespace(
+            cc_dr_tran_id=int(c["cc_dr_tran_id"]),
+            dr_payment_id=int(c["dr_payment_id"]),
+            receipt_id=int(c.get("receipt_id") or receipt_id),
+            tr_date=_parse_iso_dt_utc(c.get("tr_date")),
+            cr_number=c.get("cr_number") or "",
+            note=c.get("note") or "",
+            amount=_q2(c.get("amount")),
+            dr_paid_amount=_q2(c.get("dr_paid_amount")),
+            tolls=_q2(c.get("tolls")),
+            driver_id=int(c.get("driver_id") or 0),
+            taxi_id=int(c.get("taxi_id") or 0),
+            cctype_id=c.get("cctype_id"),
+            dr_prof_lic=c.get("dr_prof_lic") or "",
+            trip_num=c.get("trip_num") or "",
+            app_code=c.get("app_code") or "",
+            ehail=bool(c.get("ehail")),
+            ehail_name=c.get("ehail_name") or "",
+            tax=_q2(c.get("tax")),
+            comm=_q2(c.get("comm")),
+        )
+        for c in (blob.get("ccs") or [])
+    ]
+
+    trip_rows = [
+        SimpleNamespace(
+            triplog_id=int(t["triplog_id"]),
+            receipt_id=int(t.get("receipt_id") or receipt_id),
+            dr_payment_id=int(t.get("dr_payment_id") or 0),
+            driver_id=int(t.get("driver_id") or 0),
+            driver_lic=t.get("driver_lic") or "",
+            trip_num=t.get("trip_num"),
+            trip_type=int(t.get("trip_type") or 0),
+            drop_time=_parse_iso_dt_utc(t.get("drop_time")),
+            fare=_q2(t.get("fare")),
+            tips=_q2(t.get("tips")),
+            tolls=_q2(t.get("tolls")),
+            mta_tax=_q2(t.get("mta_tax")),
+            imp_surcharge=_q2(t.get("imp_surcharge")),
+            congestion_surcharge=_q2(t.get("congestion_surcharge")),
+            crz_fee=_q2(t.get("crz_fee")),
+            airport_fee=_q2(t.get("airport_fee")),
+            amount=_q2(t.get("amount")),
+        )
+        for t in (blob.get("trips") or [])
+    ]
+
+    trip_summaries = [
+        SimpleNamespace(
+            summary_key=ts.get("summary_key") or "",
+            receipt_id=int(ts.get("receipt_id") or receipt_id),
+            dr_payment_id=int(ts.get("dr_payment_id") or 0),
+            driver_id=int(ts.get("driver_id") or 0),
+            driver_lic=ts.get("driver_lic") or "",
+            total_trip_count=int(ts.get("total_trip_count") or 0),
+            cash_trip_count=int(ts.get("cash_trip_count") or 0),
+            cash_total=_q2(ts.get("cash_total")),
+            mta_tax=_q2(ts.get("mta_tax")),
+            imp_surcharge=_q2(ts.get("imp_surcharge")),
+            congestion_surcharge=_q2(ts.get("congestion_surcharge")),
+            crz_fee=_q2(ts.get("crz_fee")),
+            airport_fee=_q2(ts.get("airport_fee")),
+            min_pick_time=_parse_iso_dt_utc(ts.get("min_pick_time")),
+            max_drop_time=_parse_iso_dt_utc(ts.get("max_drop_time")),
+        )
+        for ts in (blob.get("tsums") or [])
+    ]
+
+    drivers_by_id: dict[int, Any] = {}
+    drivers_by_hack: dict[str, Any] = {}
+    for dr in blob.get("drivers") or []:
+        full = " ".join(p.strip() for p in (dr.get("first_name") or "", dr.get("last_name") or "") if p and p.strip())
+        d_ns = SimpleNamespace(
+            driver_id=int(dr["driver_id"]),
+            full_name=full,
+            nickname=dr.get("nickname") or "",
+            hack_license=dr.get("hack_license") or "",
+            email=dr.get("email") or "",
+            cell_phone=dr.get("cell_phone") or "",
+            home_phone=dr.get("home_phone") or "",
+            status_id=int(dr["status_id"]) if dr.get("status_id") is not None else 9,
+            medallion_no=dr.get("medallion_no") or "",
+        )
+        drivers_by_id[d_ns.driver_id] = d_ns
+        h = _norm_hack(d_ns.hack_license)
+        if h:
+            prev = drivers_by_hack.get(h)
+            if prev is None or _driver_priority_key(d_ns) < _driver_priority_key(prev):
+                drivers_by_hack[h] = d_ns
+
+    bundle = {
+        "receipt": receipt_ns,
+        "exptypes": exptypes,
+        "driver_payments": dps,
+        "cc_trans": cc_trans,
+        "trip_summaries": trip_summaries,
+        "ezpass": [],
+        "tickets": [],
+        "drivers_by_id": drivers_by_id,
+        "drivers_by_hack": drivers_by_hack,
+        "previous_balance": _q2(stmt.previous_balance),
+    }
+    analysis = _analyze_receipt_bundle(bundle)
+    primary_driver_id = analysis["primary_driver_id"]
+    ordered_driver_ids = ([primary_driver_id] if primary_driver_id else []) + analysis["secondary_driver_ids"]
+
+    tax_dps = [dp for dp in analysis["non_cc_activity_rows"] if _is_tax_exptype(int(dp.exptype), exptypes)]
+    dp_billed_taxes_total = _q2(sum((_q2(dp.debit) - _q2(dp.credit) for dp in tax_dps), ZERO))
+    dp_buckets: dict[str, Decimal] = {f: ZERO for f, _l, _r in STATUTORY_TAX_SPEC}
+    for dp in tax_dps:
+        amt = _q2(_q2(dp.debit) - _q2(dp.credit))
+        if amt == ZERO:
+            continue
+        bucket = _map_tax_bucket(int(dp.exptype), exptypes, dp.note or "")
+        if bucket and bucket in dp_buckets:
+            dp_buckets[bucket] = _q2(dp_buckets[bucket] + amt)
+
+    ref_year = receipt_day.year if receipt_day else None
+    all_rows, _groups, overall_totals = _build_trip_detail_rows(
+        trip_rows=trip_rows,
+        cc_trip_items=analysis["cc_trip_items"],
+        curb_credit_items=analysis["curb_credit_items"],
+        primary_driver_id=primary_driver_id,
+        shift_driver_by_hack=analysis["shift_driver_by_hack"],
+        shift_driver_by_id=analysis["shift_driver_by_id"],
+        shift_hacks_from_trips=analysis["shift_hacks_from_trips"],
+        ordered_driver_ids=ordered_driver_ids,
+        omit_primary_manager=False,
+        billed_taxes_total=dp_billed_taxes_total,
+        ref_year=ref_year,
+    )
+
+    from apps.core.models import TenantConfig
+
+    short_name = TenantConfig.get_cached_values()["short_name"]
+    statutory_tax_summary = _build_statutory_tax_summary(
+        scoped_trip_rows=trip_rows,
+        scoped_trip_summaries=trip_summaries,
+        billed_taxes_total=dp_billed_taxes_total,
+        short_name=short_name,
+        dp_buckets_total=dp_buckets,
+    )
+
+    fut_raw = blob.get("future") or {}
+    anomaly = build_anomaly_dict(
+        receipt_date=stmt.receipt_date,
+        taxi_id=stmt.taxi_id,
+        medallion_no=stmt.medallion_no,
+        future_trip_count=int(fut_raw.get("future_trip_count") or 0),
+        max_future_date=_parse_iso_date_val(fut_raw.get("max_future_date")),
+    )
+
+    q_clean = (q or "").strip()
+    if q_clean:
+        q_low = q_clean.lower()
+        filtered_rows = [
+            r
+            for r in all_rows
+            if q_low in (r.get("trip_num") or "").lower()
+            or q_low in (r.get("driver_name") or "").lower()
+            or q_low in (r.get("norm_hack") or "").lower()
+            or q_low in (r.get("type") or "").lower()
+            or q_low in (r.get("drop_time_display") or "").lower()
+        ]
+    else:
+        filtered_rows = all_rows
+
+    paginator = Paginator(filtered_rows, page_size)
+    page_obj = paginator.get_page(page)
+
+    return {
+        "statement": stmt,
+        "period_display": format_period_range(stmt.period_start, stmt.period_end, ref_year=ref_year),
+        "anomaly": anomaly,
+        "statutory_tax_summary": statutory_tax_summary,
+        "totals": overall_totals,
+        "total_rows_count": len(all_rows),
+        "filtered_rows_count": len(filtered_rows),
+        "page_obj": page_obj,
+        "q": q_clean,
+    }

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+
+{% block title %}Statement #{{ statement.receipt_id }} Trip Audit &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto">
+    {% include "statements/_audit_drawer.html" %}
+</div>
+{% endblock %}

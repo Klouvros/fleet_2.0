@@ -1,0 +1,242 @@
+<div class="space-y-4">
+    <!-- Sticky Header -->
+    <div class="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+        <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+                <h2 class="text-base sm:text-lg font-bold font-mono text-slate-900">
+                    Statement #{{ statement.receipt_id }}
+                </h2>
+                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-xs font-semibold">
+                    {{ statement.medallion_no|default:"No Medallion" }}
+                </span>
+                {% if statement.reconciliation_status == 'MATCHED' %}
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Matched
+                    </span>
+                {% else %}
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800 border border-red-200">
+                        Held (${{ statement.reconciliation_diff }})
+                    </span>
+                {% endif %}
+            </div>
+            <div class="text-xs text-slate-600 mt-1">
+                {{ statement.primary_driver_name|default:"—" }}
+                {% if statement.primary_driver_hack %}<span class="font-mono text-slate-500">({{ statement.primary_driver_hack }})</span>{% endif %}
+                &middot; {{ statement.receipt_date|date:"M j, Y" }}
+                {% if period_display %}&middot; <span class="{% if anomaly.future_meter_clock %}text-amber-700 font-semibold{% else %}text-slate-500{% endif %}">{{ period_display }}</span>{% endif %}
+            </div>
+        </div>
+        {% if is_htmx %}
+        <button type="button" onclick="window.closeStatementAuditDrawer()"
+                aria-label="Close trip audit drawer"
+                class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 px-3 sm:px-2.5 py-1.5 sm:py-1 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0">
+            Close
+        </button>
+        {% else %}
+        <a href="{% url 'statements:dashboard' %}"
+           class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0">
+            &larr; Statements
+        </a>
+        {% endif %}
+    </div>
+
+    <!-- Safety Warning Pills -->
+    {% if anomaly.has_anomaly %}
+    <div class="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+            {% if anomaly.future_meter_clock %}
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                    Future Meter Clock
+                </span>
+            {% endif %}
+            {% if anomaly.no_medallion %}
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800 border border-red-200">
+                    No Medallion
+                </span>
+            {% endif %}
+            <span class="text-[11px] font-semibold text-amber-900">Auto-Dispatch Held (Manual Staff Send Only)</span>
+        </div>
+        <p class="text-xs text-amber-900">{{ anomaly.summary }}</p>
+    </div>
+    {% endif %}
+
+    <!-- Compact KPI Summary Strip -->
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Settled CC</div>
+            <div class="font-mono font-bold text-slate-900 mt-0.5">{{ totals.cc_amt_display }}</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Cash* (Info)</div>
+            <div class="font-mono font-semibold text-slate-700 mt-0.5">{{ totals.cash_display }}</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Statutory Fees</div>
+            <div class="font-mono font-bold text-slate-900 mt-0.5">{{ statutory_tax_summary.total_display }}</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Meter Entries</div>
+            <div class="font-mono font-bold text-slate-900 mt-0.5">{{ total_rows_count }}</div>
+        </div>
+    </div>
+
+    <!-- Section 2 Statutory Tax Summary (Staff View) -->
+    {% if statutory_tax_summary.has_activity %}
+    <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-700">Statutory Taxes &amp; Surcharges</span>
+            <span class="font-mono text-xs font-bold text-slate-900">{{ statutory_tax_summary.total_display }}</span>
+        </div>
+        <table class="min-w-full divide-y divide-slate-100 text-xs">
+            <thead class="bg-slate-50/70 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                    <th class="px-3 py-1.5 text-left">Tax / Surcharge</th>
+                    <th class="px-3 py-1.5 text-right">Net Trips</th>
+                    <th class="px-3 py-1.5 text-right">Amount</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+                {% for r in statutory_tax_summary.rows %}
+                <tr>
+                    <td class="px-3 py-1.5 {% if r.is_adjustment %}italic text-amber-800 font-medium{% else %}text-slate-800{% endif %}">
+                        {{ r.label }}
+                    </td>
+                    <td class="px-3 py-1.5 text-right font-mono text-slate-600">{{ r.net_trips_display }}</td>
+                    <td class="px-3 py-1.5 text-right font-mono font-semibold {% if r.is_adjustment %}text-amber-800{% else %}text-slate-900{% endif %}">
+                        {{ r.amount_display }}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% if statutory_tax_summary.activity_note %}
+        <div class="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-600">
+            {{ statutory_tax_summary.activity_note }}
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- Search & Filter Form for Staff Trip Lookup -->
+    <form method="get"
+          action="{% url 'statements:audit_detail' statement.receipt_id %}"
+          {% if is_htmx %}
+          hx-get="{% url 'statements:audit_detail' statement.receipt_id %}"
+          hx-target="#statement-audit-drawer-body"
+          hx-swap="innerHTML"
+          {% endif %}
+          class="flex items-center gap-2">
+        <input type="text"
+               name="q"
+               value="{{ q }}"
+               placeholder="Search trip #, driver, type (e.g. Fee Rev, Curb, Cash)..."
+               class="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm sm:text-xs text-slate-900 focus:border-slate-900 focus:outline-none">
+        <button type="submit"
+                class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition shrink-0">
+            Search
+        </button>
+        {% if q %}
+        <a href="{% url 'statements:audit_detail' statement.receipt_id %}"
+           {% if is_htmx %}
+           hx-get="{% url 'statements:audit_detail' statement.receipt_id %}"
+           hx-target="#statement-audit-drawer-body"
+           hx-swap="innerHTML"
+           {% endif %}
+           class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 shrink-0">
+            Clear
+        </a>
+        {% endif %}
+    </form>
+
+    <!-- Paginated Meter & CC Trip Audit Table -->
+    <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
+            <span class="font-bold uppercase tracking-wider text-slate-700">
+                Staff Trip-Level Audit ({{ filtered_rows_count }}{% if q %} of {{ total_rows_count }}{% endif %})
+            </span>
+            <span class="text-[11px] text-slate-500">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                        <th class="px-2.5 py-2 text-left whitespace-nowrap">Drop-Off</th>
+                        <th class="px-2.5 py-2 text-left whitespace-nowrap">Trip #</th>
+                        <th class="px-2.5 py-2 text-left whitespace-nowrap">Type</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">CC Amt</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">Cash*</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">MTA</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">IMP</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">CONG</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">CRZ</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">AIR</th>
+                        <th class="px-2.5 py-2 text-right whitespace-nowrap">Fees</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                    {% for r in page_obj.object_list %}
+                    <tr class="hover:bg-slate-50/80">
+                        <td class="px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px] text-slate-600">{{ r.drop_time_display }}</td>
+                        <td class="px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px] font-semibold text-slate-900">{{ r.trip_num }}</td>
+                        <td class="px-2.5 py-1.5 whitespace-nowrap">
+                            {% if r.type == 'Fee Rev' %}
+                                <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-800 text-[10px] font-bold">Fee Rev</span>
+                            {% elif r.type == 'Curb' or r.type == 'Curb Tips' or r.type == 'Curb+Tip' %}
+                                <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">{{ r.type }}</span>
+                            {% elif r.type == 'CC Adj' or r.type == 'Fee Adj' %}
+                                <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">{{ r.type }}</span>
+                            {% else %}
+                                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">{{ r.type }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] font-semibold text-slate-900 whitespace-nowrap">{{ r.cc_amt_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.cash_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.mta_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.imp_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.cong_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.crz_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">{{ r.air_display }}</td>
+                        <td class="px-2.5 py-1.5 text-right font-mono text-[11px] font-semibold {% if r.is_reversal %}text-red-700{% else %}text-slate-900{% endif %} whitespace-nowrap">{{ r.fees_display }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="11" class="px-4 py-8 text-center text-slate-500">
+                            No meter or credit card trip rows match this search.
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if page_obj.paginator.num_pages > 1 %}
+        <div class="px-3 py-2 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 text-xs text-slate-600">
+            <span>Showing {{ page_obj.start_index }}–{{ page_obj.end_index }} of {{ page_obj.paginator.count }}</span>
+            <div class="flex items-center gap-1.5">
+                {% if page_obj.has_previous %}
+                <a href="{% url 'statements:audit_detail' statement.receipt_id %}?page={{ page_obj.previous_page_number }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+                   {% if is_htmx %}
+                   hx-get="{% url 'statements:audit_detail' statement.receipt_id %}?page={{ page_obj.previous_page_number }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+                   hx-target="#statement-audit-drawer-body"
+                   hx-swap="innerHTML"
+                   {% endif %}
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
+                    &larr; Prev
+                </a>
+                {% endif %}
+                {% if page_obj.has_next %}
+                <a href="{% url 'statements:audit_detail' statement.receipt_id %}?page={{ page_obj.next_page_number }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+                   {% if is_htmx %}
+                   hx-get="{% url 'statements:audit_detail' statement.receipt_id %}?page={{ page_obj.next_page_number }}{% if q %}&q={{ q|urlencode }}{% endif %}"
+                   hx-target="#statement-audit-drawer-body"
+                   hx-swap="innerHTML"
+                   {% endif %}
+                   class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-medium text-slate-700">
+                    Next &rarr;
+                </a>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</div>

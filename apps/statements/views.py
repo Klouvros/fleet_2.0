@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Any
 from urllib.parse import urlencode
@@ -31,7 +32,14 @@ from apps.statements.email_services import (
 from apps.statements.forms import StatementSettingsForm
 from apps.statements.models import StatementDelivery, StatementRecord, StatementSettings
 from apps.statements.pdf_builder import render_statement_pdf, statement_pdf_filename
-from apps.statements.services import _norm_hack, build_statement_payload, reconcile_statements
+from apps.statements.services import (
+    _norm_hack,
+    build_anomaly_dict,
+    build_statement_audit_context,
+    build_statement_payload,
+    format_period_range,
+    reconcile_statements,
+)
 
 DASHBOARD_PAGE_SIZE = 50
 
@@ -110,51 +118,72 @@ def _get_statement_kpis() -> dict[str, int]:
     return _get_statement_dashboard_meta()["kpis"]
 
 
-def _load_secondary_drivers_for_receipts(
-    receipt_ids: list[int],
+def _load_dashboard_page_enrichment(
+    page_records: list[StatementRecord],
+    multi_rids: list[int],
     primary_hack_by_rid: dict[int, str],
     primary_id_by_rid: dict[int, int],
-) -> dict[int, list[dict[str, Any]]]:
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, tuple[int, date | None]]]:
     """
-    Single bulk SQL query resolving all Secondary shift drivers across ALL 4 child tables
-    (pos_receipt_cc_trans, pos_receipt_trip_summary, pos_receipt_ezpass, pos_receipt_tickets)
-    by normalized hack license (`LTRIM(REGEXP_REPLACE(COALESCE(col, ''), '[^0-9]', '', 'g'), '0')`),
-    joined to prioritized PosDriver rows (with deterministic `-int(norm_hack)` fallback).
+    Single bulk SQL query enriching the visible dashboard page with BOTH:
+      1. `future_clock_by_rid`: Eastern-Time `Future Meter Clock` counts & max dates from `pos_receipt_trips`
+      2. `secondary_by_rid`: Hack-resolved Secondary shift drivers across all 4 child tables (for `multi_rids`)
+    Keeps GET /ops/statements/ strictly within the <= 10 cold-cache SQL query ceiling.
     """
-    if not receipt_ids:
-        return {}
-    result: dict[int, list[dict[str, Any]]] = {}
+    if not page_records:
+        return {}, {}
+
+    page_rids = [int(rec.receipt_id) for rec in page_records]
+    page_dates = [rec.receipt_date for rec in page_records]
+    sec_result: dict[int, list[dict[str, Any]]] = {}
+    fut_result: dict[int, tuple[int, date | None]] = {}
+
     try:
         with connection.cursor() as cur:
             cur.execute(
                 """
-                WITH shift_hacks AS (
+                WITH
+                targets(receipt_id, receipt_date) AS (
+                    SELECT * FROM UNNEST(%s::bigint[], %s::date[])
+                ),
+                fut AS (
+                    SELECT
+                        t.receipt_id,
+                        COUNT(*) AS future_trip_count,
+                        MAX((tr.drop_time AT TIME ZONE 'America/New_York')::date) AS max_future_date
+                    FROM targets t
+                    JOIN pos_mirror.pos_receipt_trips tr ON tr.receipt_id = t.receipt_id
+                    WHERE tr.drop_time IS NOT NULL
+                      AND (tr.drop_time AT TIME ZONE 'America/New_York')::date > (t.receipt_date + 1)
+                    GROUP BY t.receipt_id
+                ),
+                shift_hacks AS (
                     SELECT DISTINCT
                         receipt_id,
                         LTRIM(REGEXP_REPLACE(COALESCE(dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_cc_trans
-                    WHERE receipt_id = ANY(%s)
+                    WHERE receipt_id = ANY(%s::bigint[])
                       AND LTRIM(REGEXP_REPLACE(COALESCE(dr_prof_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
                     SELECT DISTINCT
                         receipt_id,
                         LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_trip_summary
-                    WHERE receipt_id = ANY(%s)
+                    WHERE receipt_id = ANY(%s::bigint[])
                       AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
                     SELECT DISTINCT
                         receipt_id,
                         LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_ezpass
-                    WHERE receipt_id = ANY(%s)
+                    WHERE receipt_id = ANY(%s::bigint[])
                       AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                     UNION
                     SELECT DISTINCT
                         receipt_id,
                         LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') AS norm_hack
                     FROM pos_mirror.pos_receipt_tickets
-                    WHERE receipt_id = ANY(%s)
+                    WHERE receipt_id = ANY(%s::bigint[])
                       AND LTRIM(REGEXP_REPLACE(COALESCE(driver_lic, ''), '[^0-9]', '', 'g'), '0') <> ''
                 ),
                 best_drivers AS (
@@ -169,39 +198,54 @@ def _load_secondary_drivers_for_receipts(
                         LTRIM(REGEXP_REPLACE(COALESCE(hack_license, ''), '[^0-9]', '', 'g'), '0'),
                         CASE WHEN status_id = 0 THEN 0 WHEN status_id = 1 THEN 1 ELSE 2 END,
                         driver_id DESC
+                ),
+                sec_rows AS (
+                    SELECT
+                        s.receipt_id,
+                        s.norm_hack,
+                        bd.driver_id,
+                        bd.full_name,
+                        bd.hack_license
+                    FROM shift_hacks s
+                    LEFT JOIN best_drivers bd ON bd.norm_hack = s.norm_hack
+                    ORDER BY s.receipt_id, COALESCE(bd.full_name, s.norm_hack), s.norm_hack
                 )
-                SELECT
-                    s.receipt_id,
-                    s.norm_hack,
-                    bd.driver_id,
-                    bd.full_name,
-                    bd.hack_license
-                FROM shift_hacks s
-                LEFT JOIN best_drivers bd ON bd.norm_hack = s.norm_hack
-                ORDER BY s.receipt_id, COALESCE(bd.full_name, s.norm_hack), s.norm_hack
+                SELECT json_build_object(
+                    'future', COALESCE((SELECT json_agg(fut) FROM fut), '[]'::json),
+                    'secondaries', COALESCE((SELECT json_agg(sec_rows) FROM sec_rows), '[]'::json)
+                )
                 """,
-                [receipt_ids, receipt_ids, receipt_ids, receipt_ids],
+                [page_rids, page_dates, multi_rids, multi_rids, multi_rids, multi_rids],
             )
-            for rid, norm_hack, drv_id, full_name, raw_hack in cur.fetchall():
-                rid_int = int(rid)
-                nh = (norm_hack or "").strip()
-                if not nh:
-                    continue
-                if primary_hack_by_rid.get(rid_int, "") and nh == primary_hack_by_rid[rid_int]:
-                    continue
-                resolved_id = int(drv_id) if drv_id is not None else -int(nh)
-                if resolved_id == primary_id_by_rid.get(rid_int, 0):
-                    continue
-                result.setdefault(rid_int, []).append(
-                    {
-                        "driver_id": resolved_id,
-                        "driver_name": (full_name or "").strip() or f"Driver (Hack {nh})",
-                        "driver_hack": (raw_hack or nh).strip(),
-                    }
-                )
+            raw_blob = cur.fetchone()[0]
+        blob = json.loads(raw_blob) if isinstance(raw_blob, str) else (raw_blob or {})
+        for f_row in blob.get("future") or []:
+            rid_int = int(f_row["receipt_id"])
+            f_cnt = int(f_row.get("future_trip_count") or 0)
+            f_max = _parse_iso_date(f_row.get("max_future_date"))
+            fut_result[rid_int] = (f_cnt, f_max)
+
+        for s_row in blob.get("secondaries") or []:
+            rid_int = int(s_row["receipt_id"])
+            nh = (s_row.get("norm_hack") or "").strip()
+            if not nh:
+                continue
+            if primary_hack_by_rid.get(rid_int, "") and nh == primary_hack_by_rid[rid_int]:
+                continue
+            drv_id = s_row.get("driver_id")
+            resolved_id = int(drv_id) if drv_id is not None else -int(nh)
+            if resolved_id == primary_id_by_rid.get(rid_int, 0):
+                continue
+            sec_result.setdefault(rid_int, []).append(
+                {
+                    "driver_id": resolved_id,
+                    "driver_name": (s_row.get("full_name") or "").strip() or f"Driver (Hack {nh})",
+                    "driver_hack": (s_row.get("hack_license") or nh).strip(),
+                }
+            )
     except DatabaseError:
-        return {}
-    return result
+        return {}, {}
+    return sec_result, fut_result
 
 
 @require_module_access("statements")
@@ -298,14 +342,14 @@ def statements_dashboard(request):
         page_obj = paginator.get_page(page_num)
         page_records = list(page_obj.object_list)
 
-    # Resolve any multi-driver secondary PDF preview buttons in 1 single bulk query (only if needed)
+    # Resolve page safety anomalies (Future Meter Clock) + multi-driver secondaries in 1 single bulk SQL query
     multi_rids = [rec.receipt_id for rec in page_records if rec.driver_count > 1]
     primary_hack_by_rid = {rec.receipt_id: _norm_hack(rec.primary_driver_hack) for rec in page_records}
     primary_id_by_rid = {rec.receipt_id: int(rec.primary_driver_id) for rec in page_records}
-    secondary_by_rid = (
-        _load_secondary_drivers_for_receipts(multi_rids, primary_hack_by_rid, primary_id_by_rid)
-        if multi_rids
-        else {}
+    secondary_by_rid, future_clock_by_rid = (
+        _load_dashboard_page_enrichment(page_records, multi_rids, primary_hack_by_rid, primary_id_by_rid)
+        if page_records
+        else ({}, {})
     )
 
     rows: list[dict[str, Any]] = []
@@ -344,6 +388,15 @@ def statements_dashboard(request):
                     }
                 )
 
+        f_cnt, f_max = future_clock_by_rid.get(rec.receipt_id, (0, None))
+        anomaly = build_anomaly_dict(
+            receipt_date=rec.receipt_date,
+            taxi_id=rec.taxi_id,
+            medallion_no=rec.medallion_no,
+            future_trip_count=f_cnt,
+            max_future_date=f_max,
+        )
+
         rows.append(
             {
                 "record": rec,
@@ -352,6 +405,12 @@ def statements_dashboard(request):
                 "is_payout": rec.payment_amount < 0,
                 "payout_abs": abs(rec.payment_amount),
                 "ending_abs": abs(rec.ending_balance),
+                "anomaly": anomaly,
+                "period_display": format_period_range(
+                    rec.period_start,
+                    rec.period_end,
+                    ref_year=rec.receipt_date.year if rec.receipt_date else None,
+                ),
             }
         )
 
@@ -394,6 +453,34 @@ def statements_dashboard(request):
             "staff_email": (getattr(request.user, "email", "") or "").strip() or cfg.get("shadow_recipient_email", "kosta@qmltaxi.com"),
         },
     )
+
+
+@require_module_access("statements")
+@require_GET
+def statement_audit_detail(request, receipt_id: int):
+    """
+    Staff-only trip-level meter & CC auditability drawer (HTMX partial or full page).
+    Paginated (50/page) + searchable, strictly <= 10 SQL queries cold-cache.
+    """
+    q = (request.GET.get("q") or "").strip()
+    raw_page = (request.GET.get("page") or "1").strip()
+    try:
+        page_num = max(1, int(raw_page))
+    except ValueError:
+        page_num = 1
+
+    ctx = build_statement_audit_context(receipt_id, q=q, page=page_num, page_size=50)
+    if ctx is None:
+        raise Http404(f"Statement #{receipt_id} not found.")
+
+    is_htmx = request.headers.get("HX-Request") == "true"
+    ctx["is_htmx"] = is_htmx
+    template_name = (
+        "statements/_audit_drawer.html"
+        if is_htmx
+        else "statements/audit_detail_page.html"
+    )
+    return render(request, template_name, ctx)
 
 
 @require_module_access("statements")

@@ -27,6 +27,7 @@ from apps.statements.pdf_builder import render_statement_pdf, statement_pdf_file
 from apps.statements.services import (
     _clean_valid_email,
     build_statement_payload,
+    detect_statement_anomalies,
     list_statement_participants,
 )
 
@@ -331,6 +332,9 @@ def send_or_resend_statement_delivery(
     delivery.last_error = ""
     delivery.save()
 
+    anomalies = detect_statement_anomalies([statement])
+    anomaly = anomalies.get(statement.receipt_id, {})
+
     AuditLog.objects.create(
         actor=actor,
         module="statements",
@@ -344,6 +348,7 @@ def send_or_resend_statement_delivery(
             "is_shadow": is_shadow,
             "gmail_message_id": gmail_id,
             "resend_count": delivery.resend_count,
+            "safety_warnings": anomaly.get("reasons", []),
         },
     )
     invalidate_statements_cache()
@@ -366,14 +371,16 @@ def _recover_stale_sending_deliveries(now: datetime) -> int:
     )
 
 
-def _enqueue_eligible_statement_deliveries(cfg: StatementSettings) -> dict[str, int]:
+def _enqueue_eligible_statement_deliveries(cfg: StatementSettings) -> dict[str, Any]:
     """
     Queue StatementDelivery rows for all MATCHED statements on or after
     `cfg.auto_send_cutoff_date` that do not yet have a delivery record.
+    Excludes BOTH Primary and Secondary deliveries for any receipt flagged with
+    `Future Meter Clock` or `No Medallion`. Never blocks on `email_date is None`.
     UniqueConstraint(statement, driver_id, recipient_role) guarantees zero duplicates.
     """
     if cfg.auto_send_cutoff_date is None:
-        return {"queued": 0, "skipped_no_email": 0}
+        return {"queued": 0, "skipped_no_email": 0, "held_safety": 0, "held_safety_details": []}
 
     eligible_statements = list(
         StatementRecord.objects.filter(
@@ -384,14 +391,34 @@ def _enqueue_eligible_statement_deliveries(cfg: StatementSettings) -> dict[str, 
         .order_by("receipt_date", "receipt_id")
     )
     if not eligible_statements:
-        return {"queued": 0, "skipped_no_email": 0}
+        return {"queued": 0, "skipped_no_email": 0, "held_safety": 0, "held_safety_details": []}
 
+    anomalies_by_rid = detect_statement_anomalies(eligible_statements)
     shadow_email = _clean_valid_email(cfg.shadow_recipient_email)
     queued_count = 0
     skipped_no_email_count = 0
+    held_safety_count = 0
+    held_safety_details: list[dict[str, Any]] = []
     to_create: list[StatementDelivery] = []
 
     for stmt in eligible_statements:
+        anomaly = anomalies_by_rid.get(stmt.receipt_id) or {}
+        if anomaly.get("has_anomaly"):
+            held_safety_count += 1
+            held_safety_details.append(
+                {
+                    "receipt_id": stmt.receipt_id,
+                    "reasons": anomaly.get("reasons", []),
+                }
+            )
+            logger.warning(
+                "Statement auto-dispatch safety hold (Primary & Secondary skipped) for receipt #%s (%s): %s",
+                stmt.receipt_id,
+                stmt.medallion_no or "NO_MEDALLION",
+                anomaly.get("summary", ""),
+            )
+            continue
+
         existing_keys = {
             (int(d.driver_id), d.recipient_role)
             for d in stmt.deliveries.all()
@@ -445,7 +472,12 @@ def _enqueue_eligible_statement_deliveries(cfg: StatementSettings) -> dict[str, 
     if to_create:
         StatementDelivery.objects.bulk_create(to_create, ignore_conflicts=True)
 
-    return {"queued": queued_count, "skipped_no_email": skipped_no_email_count}
+    return {
+        "queued": queued_count,
+        "skipped_no_email": skipped_no_email_count,
+        "held_safety": held_safety_count,
+        "held_safety_details": held_safety_details,
+    }
 
 
 def run_scheduled_statement_dispatch(
@@ -490,10 +522,14 @@ def run_scheduled_statement_dispatch(
         stale_recovered = 0 if dry_run else _recover_stale_sending_deliveries(now_dt)
 
         if dry_run:
-            eligible_cnt = StatementRecord.objects.filter(
-                reconciliation_status=StatementRecord.ReconciliationStatus.MATCHED,
-                receipt_date__gte=cfg.auto_send_cutoff_date,
-            ).count()
+            eligible_stmts = list(
+                StatementRecord.objects.filter(
+                    reconciliation_status=StatementRecord.ReconciliationStatus.MATCHED,
+                    receipt_date__gte=cfg.auto_send_cutoff_date,
+                )
+            )
+            dry_anomalies = detect_statement_anomalies(eligible_stmts)
+            held_safety_cnt = sum(1 for a in dry_anomalies.values() if a.get("has_anomaly"))
             queued_cnt = StatementDelivery.objects.filter(
                 status=StatementDelivery.Status.QUEUED,
                 statement__reconciliation_status=StatementRecord.ReconciliationStatus.MATCHED,
@@ -502,9 +538,10 @@ def run_scheduled_statement_dispatch(
             return {
                 "status": "DRY_RUN",
                 "message": (
-                    f"[DRY-RUN] Cutoff {cfg.auto_send_cutoff_date}, eligible matched={eligible_cnt}, "
-                    f"already queued={queued_cnt}, shadow={cfg.shadow_mode_enabled}."
+                    f"[DRY-RUN] Cutoff {cfg.auto_send_cutoff_date}, eligible matched={len(eligible_stmts)}, "
+                    f"safety_held={held_safety_cnt}, already queued={queued_cnt}, shadow={cfg.shadow_mode_enabled}."
                 ),
+                "held_safety": held_safety_cnt,
             }
 
         enq_stats = _enqueue_eligible_statement_deliveries(cfg)
@@ -536,11 +573,74 @@ def run_scheduled_statement_dispatch(
                 "status": "NO_WORK",
                 "message": (
                     f"No queued statements to send (enqueued={enq_stats['queued']}, "
+                    f"held_safety={enq_stats['held_safety']}, "
                     f"skipped_no_email={enq_stats['skipped_no_email']}, stale_recovered={stale_recovered})."
                 ),
                 "sent": 0,
                 "failed": 0,
                 "queued": enq_stats["queued"],
+                "held_safety": enq_stats["held_safety"],
+                "held_safety_details": enq_stats["held_safety_details"],
+                "skipped_no_email": enq_stats["skipped_no_email"],
+            }
+
+        # Re-verify safety anomalies on all claimed deliveries (Primary & Secondary) BEFORE creating Gmail session
+        deliveries = list(
+            StatementDelivery.objects.select_related("statement")
+            .filter(pk__in=claimed_ids)
+            .order_by("id")
+        )
+        transmit_anomalies = detect_statement_anomalies([d.statement for d in deliveries])
+        transmit_held_safety = 0
+        held_safety_details = list(enq_stats["held_safety_details"])
+        sendable_deliveries: list[StatementDelivery] = []
+
+        for deliv in deliveries:
+            stmt = deliv.statement
+            if stmt.reconciliation_status != StatementRecord.ReconciliationStatus.MATCHED:
+                deliv.status = StatementDelivery.Status.HELD_MISMATCH
+                deliv.last_error = "Held due to statement reconciliation mismatch."
+                deliv.save(update_fields=["status", "last_error", "updated_at"])
+                continue
+            anom = transmit_anomalies.get(stmt.receipt_id) or {}
+            if anom.get("has_anomaly"):
+                transmit_held_safety += 1
+                held_safety_details.append(
+                    {
+                        "receipt_id": stmt.receipt_id,
+                        "role": deliv.recipient_role,
+                        "driver_id": int(deliv.driver_id),
+                        "reasons": anom.get("reasons", []),
+                    }
+                )
+                logger.warning(
+                    "Statement auto-dispatch transmit safety hold (%s driver %s, receipt #%s): %s",
+                    deliv.recipient_role,
+                    deliv.driver_id,
+                    stmt.receipt_id,
+                    anom.get("summary", ""),
+                )
+                deliv.status = StatementDelivery.Status.HELD_MISMATCH
+                deliv.last_error = f"Auto-dispatch safety hold: {anom.get('summary', '')}"
+                deliv.save(update_fields=["status", "last_error", "updated_at"])
+                continue
+            sendable_deliveries.append(deliv)
+
+        total_held_safety = enq_stats["held_safety"] + transmit_held_safety
+
+        if not sendable_deliveries:
+            invalidate_statements_cache()
+            return {
+                "status": "NO_WORK",
+                "message": (
+                    f"No sendable statements after safety holds (held_safety={total_held_safety}, "
+                    f"skipped_no_email={enq_stats['skipped_no_email']})."
+                ),
+                "sent": 0,
+                "failed": 0,
+                "queued": enq_stats["queued"],
+                "held_safety": total_held_safety,
+                "held_safety_details": held_safety_details,
                 "skipped_no_email": enq_stats["skipped_no_email"],
             }
 
@@ -551,32 +651,21 @@ def run_scheduled_statement_dispatch(
             gmail_session = create_gmail_api_session(sa_info, sender_email)
         except Exception as exc:  # noqa: BLE001
             err_text = f"Gmail API credentials error: {str(exc)[:300]}"
-            StatementDelivery.objects.filter(pk__in=claimed_ids).update(
+            StatementDelivery.objects.filter(pk__in=[d.pk for d in sendable_deliveries]).update(
                 status=StatementDelivery.Status.FAILED,
                 last_error=err_text,
                 updated_at=timezone.now(),
             )
             invalidate_statements_cache()
-            return {"status": "FAILED", "message": err_text, "sent": 0, "failed": len(claimed_ids)}
+            return {"status": "FAILED", "message": err_text, "sent": 0, "failed": len(sendable_deliveries)}
 
         sent_count = 0
         failed_count = 0
         shadow_email = _clean_valid_email(cfg.shadow_recipient_email)
 
         try:
-            deliveries = list(
-                StatementDelivery.objects.select_related("statement")
-                .filter(pk__in=claimed_ids)
-                .order_by("id")
-            )
-            for deliv in deliveries:
+            for deliv in sendable_deliveries:
                 stmt = deliv.statement
-                # Re-verify hard guards before transmit
-                if stmt.reconciliation_status != StatementRecord.ReconciliationStatus.MATCHED:
-                    deliv.status = StatementDelivery.Status.HELD_MISMATCH
-                    deliv.last_error = "Held due to statement reconciliation mismatch."
-                    deliv.save(update_fields=["status", "last_error", "updated_at"])
-                    continue
 
                 if cfg.shadow_mode_enabled:
                     target_email = shadow_email
@@ -657,6 +746,8 @@ def run_scheduled_statement_dispatch(
                 "sent": sent_count,
                 "failed": failed_count,
                 "queued": enq_stats["queued"],
+                "held_safety": total_held_safety,
+                "held_safety_details": held_safety_details[:50],
                 "skipped_no_email": enq_stats["skipped_no_email"],
                 "stale_recovered": stale_recovered,
                 "shadow_mode": cfg.shadow_mode_enabled,
@@ -669,12 +760,14 @@ def run_scheduled_statement_dispatch(
             "status": "SENT" if sent_count > 0 and failed_count == 0 else ("PARTIAL" if sent_count > 0 else "FAILED"),
             "message": (
                 f"Dispatched batch: sent={sent_count}, failed={failed_count}, "
-                f"newly_queued={enq_stats['queued']}, skipped_no_email={enq_stats['skipped_no_email']}, "
-                f"shadow={cfg.shadow_mode_enabled}."
+                f"newly_queued={enq_stats['queued']}, held_safety={total_held_safety}, "
+                f"skipped_no_email={enq_stats['skipped_no_email']}, shadow={cfg.shadow_mode_enabled}."
             ),
             "sent": sent_count,
             "failed": failed_count,
             "queued": enq_stats["queued"],
+            "held_safety": total_held_safety,
+            "held_safety_details": held_safety_details,
             "skipped_no_email": enq_stats["skipped_no_email"],
             "stale_recovered": stale_recovered,
         }

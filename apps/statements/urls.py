@@ -23,6 +23,11 @@ urlpatterns = [
     path("", views.statements_dashboard, name="dashboard"),
     path("reconcile/", views.statements_reconcile_now, name="reconcile_now"),
     path(
+        "<int:receipt_id>/audit/",
+        views.statement_audit_detail,
+        name="audit_detail",
+    ),
+    path(
         "<int:receipt_id>/pdf/<sint:driver_id>/<str:role>/",
         views.statement_pdf_preview,
         name="pdf_preview",
