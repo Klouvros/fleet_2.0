@@ -124,6 +124,24 @@
                         </div>
                     </div>
                 </div>
+                <div class="pt-3 border-t border-slate-100 space-y-3">
+                    <div>
+                        <div class="text-[11px] font-bold uppercase tracking-wider text-slate-700">ATIC (American Transit) Active Policy Status Tiers</div>
+                        <p class="mt-0.5 text-[11px] text-slate-500">
+                            One ATIC status per line (default: <span class="font-mono">INFORCE</span>, <span class="font-mono">UNDER NOTICE</span>). Scoped strictly to ATIC policies; Hereford policies and absent external-broker ATIC rows remain untouched. Saving automatically re-evaluates ATIC policies.
+                        </p>
+                    </div>
+                    <div class="grid grid-cols-1 gap-3">
+                        <div>
+                            <label for="id_atic_tier1_statuses" class="block text-xs font-semibold text-emerald-800 mb-1">ATIC Tier 1 &mdash; Confirmed Active (Rank 2)</label>
+                            {{ settings_form.atic_tier1_statuses }}
+                        </div>
+                        <div>
+                            <label for="id_atic_tier2_statuses" class="block text-xs font-semibold text-sky-800 mb-1">ATIC Tier 2 &mdash; Fallback Active if no Tier 1 (Rank 1)</label>
+                            {{ settings_form.atic_tier2_statuses }}
+                        </div>
+                    </div>
+                </div>
             </fieldset>
 
             {% if can_edit %}
@@ -136,14 +154,24 @@
         </form>
 
         {% if can_edit %}
-            <form method="post" action="{% url 'insurance:save_settings' %}" class="mt-3">
-                {% csrf_token %}
-                <input type="hidden" name="action" value="reset_hereford_defaults">
-                <button type="submit"
-                        class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
-                    Reset Hereford Status Tiers to Default
-                </button>
-            </form>
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+                <form method="post" action="{% url 'insurance:save_settings' %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="reset_hereford_defaults">
+                    <button type="submit"
+                            class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
+                        Reset Hereford Status Tiers to Default
+                    </button>
+                </form>
+                <form method="post" action="{% url 'insurance:save_settings' %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="reset_atic_defaults">
+                    <button type="submit"
+                            class="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
+                        Reset ATIC Status Tiers to Default
+                    </button>
+                </form>
+            </div>
         {% endif %}
 
         <div class="mt-6 pt-5 border-t border-slate-200">

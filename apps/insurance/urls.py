@@ -8,6 +8,7 @@ urlpatterns = [
     # Finance-Gated Insurance Financials (/ops/finance/insurance/)
     path("finance/insurance/", views.finance_dashboard, name="finance_dashboard"),
     path("finance/insurance/upload/", views.upload_statements_view, name="upload_statements"),
+    path("finance/insurance/atic/upload/", views.upload_atic_policy_data_view, name="upload_atic_policy_data"),
     path("finance/insurance/purge-data/", views.purge_insurance_data_view, name="purge_data"),
     path("finance/insurance/settings/save/", views.save_insurance_settings, name="save_settings"),
     path(

@@ -1975,7 +1975,7 @@ def _build_medallion_reconciliation_matrix_base(
             LiabilityPolicy,
             MedallionInsuranceLink,
             WorkersCompPolicy,
-            get_hereford_status_badge as get_hereford_badge_fn,
+            get_liability_status_badge as get_hereford_badge_fn,
             normalize_derived_policy,
             normalize_lease_type,
         )

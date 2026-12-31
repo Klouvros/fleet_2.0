@@ -162,6 +162,20 @@
                                 {{ finance_form.hereford_tier3_statuses }}
                             </div>
                         </div>
+                        <div class="pt-3 border-t border-slate-100 space-y-2.5">
+                            <div>
+                                <div class="text-[11px] font-bold uppercase tracking-wider text-slate-700">ATIC Active Policy Status Tiers</div>
+                                <p class="mt-0.5 text-[11px] text-slate-500">One status per line. Scoped strictly to ATIC policies; saving immediately re-evaluates ATIC policies.</p>
+                            </div>
+                            <div>
+                                <label for="id_atic_tier1_statuses" class="block text-xs font-semibold text-emerald-800 mb-1">ATIC Tier 1 &mdash; Confirmed Active (Rank 2)</label>
+                                {{ finance_form.atic_tier1_statuses }}
+                            </div>
+                            <div>
+                                <label for="id_atic_tier2_statuses" class="block text-xs font-semibold text-sky-800 mb-1">ATIC Tier 2 &mdash; Fallback Active (Rank 1)</label>
+                                {{ finance_form.atic_tier2_statuses }}
+                            </div>
+                        </div>
                     </fieldset>
                     {% if can_edit_finance %}
                         <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition">
@@ -170,14 +184,24 @@
                     {% endif %}
                 </form>
                 {% if can_edit_finance %}
-                    <form method="post" action="{% url 'insurance_admin_settings' %}" class="pt-1">
-                        {% csrf_token %}
-                        <input type="hidden" name="section" value="finance">
-                        <input type="hidden" name="action" value="reset_hereford_defaults">
-                        <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
-                            Reset Hereford Status Tiers to Default
-                        </button>
-                    </form>
+                    <div class="pt-1 flex flex-wrap items-center gap-2">
+                        <form method="post" action="{% url 'insurance_admin_settings' %}">
+                            {% csrf_token %}
+                            <input type="hidden" name="section" value="finance">
+                            <input type="hidden" name="action" value="reset_hereford_defaults">
+                            <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
+                                Reset Hereford Status Tiers to Default
+                            </button>
+                        </form>
+                        <form method="post" action="{% url 'insurance_admin_settings' %}">
+                            {% csrf_token %}
+                            <input type="hidden" name="section" value="finance">
+                            <input type="hidden" name="action" value="reset_atic_defaults">
+                            <button type="submit" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition">
+                                Reset ATIC Status Tiers to Default
+                            </button>
+                        </form>
+                    </div>
                 {% endif %}
             </section>
         {% else %}

@@ -401,5 +401,9 @@ JUSTCALL_FROM_NUMBER = os.getenv("JUSTCALL_FROM_NUMBER", "")
 # Optional Retell AI webhook verification fallback key (DB AfterHoursSettings preferred)
 RETELL_API_KEY = os.getenv("RETELL_API_KEY", "")
 
-# Bearer token for automated Hereford Liability PolicyListReport API imports
+# Bearer tokens for automated Liability Policy API imports
 HEREFORD_IMPORT_TOKEN = os.getenv("FLEET2_HEREFORD_IMPORT_TOKEN", "").strip()
+ATIC_IMPORT_TOKEN = (
+    os.getenv("ATIC_IMPORT_TOKEN", "").strip()
+    or os.getenv("FLEET2_ATIC_IMPORT_TOKEN", "").strip()
+)

@@ -34,7 +34,7 @@ class _StyledModelForm(forms.ModelForm):
                 field.widget.attrs.setdefault("class", INPUT_CSS)
 
 
-class HerefordStatusListField(forms.CharField):
+class StatusListField(forms.CharField):
     """Textarea field storing a list[str] as newline-delimited statuses (also accepts pasted JSON arrays)."""
 
     def prepare_value(self, value):
@@ -62,8 +62,11 @@ class HerefordStatusListField(forms.CharField):
         return clean_hereford_status_list(text)
 
 
+HerefordStatusListField = StatusListField
+
+
 class InsuranceSettingsForm(_StyledModelForm):
-    hereford_tier1_statuses = HerefordStatusListField(
+    hereford_tier1_statuses = StatusListField(
         required=False,
         widget=forms.Textarea(
             attrs={
@@ -72,7 +75,7 @@ class InsuranceSettingsForm(_StyledModelForm):
             }
         ),
     )
-    hereford_tier2_statuses = HerefordStatusListField(
+    hereford_tier2_statuses = StatusListField(
         required=False,
         widget=forms.Textarea(
             attrs={
@@ -81,12 +84,30 @@ class InsuranceSettingsForm(_StyledModelForm):
             }
         ),
     )
-    hereford_tier3_statuses = HerefordStatusListField(
+    hereford_tier3_statuses = StatusListField(
         required=False,
         widget=forms.Textarea(
             attrs={
                 "rows": 3,
                 "placeholder": "One status per line, e.g.\nLOCKED - RATING IN PROGRESS\nRating - Suspended",
+            }
+        ),
+    )
+    atic_tier1_statuses = StatusListField(
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 2,
+                "placeholder": "One status per line, e.g.\nINFORCE\nUNDER NOTICE",
+            }
+        ),
+    )
+    atic_tier2_statuses = StatusListField(
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 2,
+                "placeholder": "Optional fallback statuses (leave blank by default)",
             }
         ),
     )
@@ -113,6 +134,8 @@ class InsuranceSettingsForm(_StyledModelForm):
             "hereford_tier1_statuses",
             "hereford_tier2_statuses",
             "hereford_tier3_statuses",
+            "atic_tier1_statuses",
+            "atic_tier2_statuses",
         ]
         widgets = {
             "bekmans_surcharge_keywords": forms.Textarea(
@@ -143,6 +166,8 @@ class InsuranceSettingsForm(_StyledModelForm):
         "hereford_tier1_statuses",
         "hereford_tier2_statuses",
         "hereford_tier3_statuses",
+        "atic_tier1_statuses",
+        "atic_tier2_statuses",
     )
 
     def __init__(self, *args, **kwargs):
@@ -170,6 +195,16 @@ class InsuranceSettingsForm(_StyledModelForm):
         if "hereford_tier3_statuses" not in self.data:
             return self.instance.get_hereford_tier_statuses(3)
         return self.cleaned_data.get("hereford_tier3_statuses") or []
+
+    def clean_atic_tier1_statuses(self):
+        if "atic_tier1_statuses" not in self.data:
+            return self.instance.get_atic_tier_statuses(1)
+        return self.cleaned_data.get("atic_tier1_statuses") or []
+
+    def clean_atic_tier2_statuses(self):
+        if "atic_tier2_statuses" not in self.data:
+            return self.instance.get_atic_tier_statuses(2)
+        return self.cleaned_data.get("atic_tier2_statuses") or []
 
     def clean_base_rate_mod_under_2yr(self):
         val = self._preserve_if_omitted("base_rate_mod_under_2yr")
@@ -263,12 +298,14 @@ class LiabilityPolicyForm(_StyledModelForm):
     class Meta:
         model = LiabilityPolicy
         fields = [
+            "carrier",
             "policy_number",
             "derived_policy",
             "medallion_no",
             "insured_name",
             "lease_type",
             "effective_date",
+            "expiration_date",
             "annual_premium",
             "regular_rate_override",
             "statement_as_of",
@@ -277,6 +314,7 @@ class LiabilityPolicyForm(_StyledModelForm):
         ]
         widgets = {
             "effective_date": forms.DateInput(attrs={"type": "date"}),
+            "expiration_date": forms.DateInput(attrs={"type": "date"}),
             "statement_as_of": forms.DateInput(attrs={"type": "date"}),
         }
 

@@ -18,10 +18,12 @@ from apps.core.models import AuditLog
 from apps.core.time_utils import EASTERN_TZ, eastern_today
 from apps.insurance.models import (
     AccidentRecord,
+    AticImportRun,
     DdcComplianceItem,
     DriverWatchListEntry,
     HerefordImportRun,
     InsuranceSettings,
+    KNOWN_INACTIVE_ATIC_STATUSES,
     LiabilityPolicy,
     MedallionInsuranceLink,
     MedallionSurcharge,
@@ -30,15 +32,19 @@ from apps.insurance.models import (
     WorkersCompDueItem,
     WorkersCompPolicy,
     extract_hereford_base_policy,
+    infer_liability_carrier,
     normalize_derived_policy,
     normalize_hack_license,
     normalize_lease_type,
+    normalize_liability_status,
     normalize_medallion_excel,
     note_indicates_claim,
 )
 from apps.insurance.services import (
     load_active_pos_liability_policy_maps,
     resolve_hereford_linked_medallion,
+    resolve_liability_linked_medallion,
+    select_atic_winning_policies,
     select_hereford_winning_policies,
 )
 from apps.pos_mirror.models import PosMedallion
@@ -115,11 +121,28 @@ def _to_date(raw) -> date | None:
             return EXCEL_EPOCH + timedelta(days=int(num))
     except ValueError:
         pass
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%Y/%m/%d", "%m/%d/%Y %H:%M:%S"):
+    for fmt in (
+        "%Y-%m-%d",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+        "%m-%d-%Y",
+        "%Y/%m/%d",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ):
         try:
-            return datetime.strptime(text[:19], fmt).date()
+            return datetime.strptime(text[:22].strip(), fmt).date()
         except ValueError:
             continue
+    date_part = text.split("T", 1)[0].split(" ", 1)[0].strip()
+    if date_part and date_part != text:
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(date_part, fmt).date()
+            except ValueError:
+                continue
     return None
 
 
@@ -910,6 +933,7 @@ def _import_liability_rows(
                 obj = existing_by_pol.get(item["policy_number"]) or existing_by_derived.get(dkey)
                 if obj is None:
                     obj = LiabilityPolicy.objects.create(
+                        carrier=infer_liability_carrier(item["policy_number"]),
                         derived_policy=dkey,
                         policy_number=item["policy_number"],
                         medallion_no=item["medallion_no"],
@@ -1796,6 +1820,7 @@ def preload_insurance_workbook(
                 LiabilityPolicy.objects.update_or_create(
                     policy_number=item["policy_number"],
                     defaults={
+                        "carrier": infer_liability_carrier(item["policy_number"]),
                         "derived_policy": dkey,
                         "medallion_no": item["medallion_no"],
                         "insured_name": item["insured_name"],
@@ -2422,13 +2447,16 @@ def import_hereford_policy_list_report(
             }
         )
 
-    # Merge existing DB Hereford rows (non-blank status) sharing any touched base_policy or medallion
-    # so a partial upload can never clobber a higher-tier active policy or double-activate a medallion.
+    # Merge existing DB Hereford rows (carrier=HEREFORD & non-blank status) sharing any
+    # touched base_policy or medallion so a partial upload can never clobber a higher-tier
+    # active Hereford policy or double-activate a medallion, while strictly isolating ATIC/OTHER.
     touched_existing_hereford: list[LiabilityPolicy] = []
     merged_candidates: list[dict] = list(incoming_candidates)
     for existing_obj in existing_all:
         pno_upper = existing_obj.policy_number.upper()
         if pno_upper in parsed_by_policy:
+            continue
+        if existing_obj.carrier != LiabilityPolicy.Carrier.HEREFORD:
             continue
         if not (existing_obj.status or "").strip():
             continue
@@ -2505,6 +2533,7 @@ def import_hereford_policy_list_report(
         if existing_obj is None:
             to_create.append(
                 LiabilityPolicy(
+                    carrier=LiabilityPolicy.Carrier.HEREFORD,
                     policy_number=pno,
                     derived_policy=item["base_policy"],
                     medallion_no=item["linked_medallion"],
@@ -2534,7 +2563,8 @@ def import_hereford_policy_list_report(
                 else existing_obj.notes
             )
             changed = (
-                existing_obj.derived_policy != item["base_policy"]
+                existing_obj.carrier != LiabilityPolicy.Carrier.HEREFORD
+                or existing_obj.derived_policy != item["base_policy"]
                 or existing_obj.medallion_no != item["linked_medallion"]
                 or existing_obj.classification != item["classification"]
                 or existing_obj.status != item["status"]
@@ -2546,6 +2576,7 @@ def import_hereford_policy_list_report(
                 or (existing_obj.notes or "") != (new_notes or "")
             )
             if changed:
+                existing_obj.carrier = LiabilityPolicy.Carrier.HEREFORD
                 existing_obj.derived_policy = item["base_policy"]
                 existing_obj.medallion_no = item["linked_medallion"]
                 existing_obj.classification = item["classification"]
@@ -2570,14 +2601,16 @@ def import_hereford_policy_list_report(
             existing_obj.updated_at = now_ts
             to_update.append(existing_obj)
 
-    # Deactivate legacy blank-status active rows superseded by a winning Hereford policy
-    # (matching EITHER derived_policy OR linked medallion_no — never touching unrelated blank-status carriers)
+    # Deactivate legacy blank-status or other-carrier active rows superseded by a winning
+    # Hereford policy on the exact same derived_policy or linked medallion_no.
+    # Unrelated ATIC / OTHER / blank-status rows remain completely untouched.
     legacy_deactivated_list: list[str] = []
+    touched_hereford_pnos = {obj.policy_number.upper() for obj in touched_existing_hereford}
     for existing_obj in existing_all:
         pno_upper = existing_obj.policy_number.upper()
-        if pno_upper in parsed_by_policy or not existing_obj.is_active:
+        if pno_upper in parsed_by_policy or pno_upper in touched_hereford_pnos or not existing_obj.is_active:
             continue
-        if (existing_obj.status or "").strip():
+        if existing_obj.carrier == LiabilityPolicy.Carrier.HEREFORD and (existing_obj.status or "").strip():
             continue
         ex_base = existing_obj.derived_policy.upper()
         ex_med = (existing_obj.medallion_no or "").strip().upper()
@@ -2588,6 +2621,7 @@ def import_hereford_policy_list_report(
             legacy_deactivated_list.append(pno_upper)
 
     update_fields = [
+        "carrier",
         "derived_policy",
         "medallion_no",
         "classification",
@@ -2662,4 +2696,747 @@ def import_hereford_policy_list_report(
         "matched_medallions": matched_medallions_count,
         "unmatched_in_force": unmatched_in_force_count,
         "unrecognized_statuses": unrecognized_statuses,
+    }
+
+
+# ============================================================================
+# 5. Automated ATIC Policy_Data.xlsx Streaming Importer (Bearer API & Finance UI)
+# ============================================================================
+
+ATIC_MAX_UPLOAD_BYTES = HEREFORD_MAX_UPLOAD_BYTES
+
+
+def _norm_atic_renewal_key(raw) -> str:
+    """Normalize ATIC RenewalNumber / RenewNumber across ints, floats (e.g. 1.0), and strings."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float):
+        if math.isnan(raw) or math.isinf(raw):
+            return ""
+        if raw.is_integer():
+            return str(int(raw))
+        return str(raw).strip()
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    if text.isdigit():
+        return str(int(text))
+    return text.upper()
+
+
+def _renewal_sort_value(ren_key: str) -> tuple[int, str]:
+    if ren_key.isdigit():
+        return (int(ren_key), ren_key)
+    return (-1, ren_key)
+
+
+def _collapse_ws(raw) -> str:
+    return " ".join(str(raw or "").split()).strip()
+
+
+def _build_atic_insured_name(
+    corp_name,
+    first_name,
+    middle_name,
+    last_name,
+) -> str:
+    """Use CorporationName if non-blank; otherwise join non-empty [FirstName, MiddleName, LastName]."""
+    corp = _collapse_ws(corp_name)
+    if corp:
+        return corp[:150]
+    parts = [
+        _collapse_ws(part)
+        for part in (first_name, middle_name, last_name)
+        if _collapse_ws(part)
+    ]
+    return " ".join(parts)[:150]
+
+
+def _build_atic_notes(
+    *,
+    classification: str,
+    policy_line_item: str,
+    under_notice_date: date | None,
+    under_notice_raw: str,
+    total_due_amount: Decimal | None,
+) -> str:
+    """Build concise, deterministic, idempotent metadata string for LiabilityPolicy.notes (<= 255 chars)."""
+    parts: list[str] = []
+    if classification:
+        parts.append(f"Class: {classification}")
+    if policy_line_item:
+        parts.append(f"Line: {policy_line_item}")
+    if under_notice_date is not None:
+        parts.append(f"Under Notice: {under_notice_date.isoformat()}")
+    elif under_notice_raw:
+        parts.append(f"Under Notice: {under_notice_raw}")
+    if total_due_amount is not None:
+        parts.append(f"Due: ${total_due_amount:,.2f}")
+    return " | ".join(parts)[:255]
+
+
+def _find_sheet_name(wb, expected_norm: str) -> str | None:
+    for name in wb.sheetnames:
+        if _norm_hereford_header(name) == expected_norm:
+            return name
+    return None
+
+
+def _read_stream_header_map(row_iter) -> dict[str, int]:
+    for row in row_iter:
+        if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+            continue
+        hmap: dict[str, int] = {}
+        for idx, cell in enumerate(row):
+            nh = _norm_hereford_header(cell)
+            if nh and nh not in hmap:
+                hmap[nh] = idx
+        return hmap
+    return {}
+
+
+def _parse_atic_policy_data_workbook(
+    raw_stream,
+    *,
+    rank_map: dict[str, int],
+) -> tuple[dict[str, dict], int, list[str]]:
+    """
+    Stream ATIC Policy_Data.xlsx with openpyxl(read_only=True, data_only=True)
+    and join PolicyInsured + BillingSummary on (normalized PolicyNumber, RenewalNumber == RenewNumber).
+
+    CRITICAL:
+      - annual_premium = Decimal(GrossPremium) + Decimal(TotalFee) (quantized to 2 decimals).
+      - NEVER reads or uses GrossBilledAmount.
+      - Handles MM/DD/YYYY strings, YYYY-MM-DD strings, Excel serials, and native date/datetime cells.
+    """
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(raw_stream, read_only=True, data_only=True)
+        pi_sheet_name = _find_sheet_name(wb, "policyinsured")
+        bs_sheet_name = _find_sheet_name(wb, "billingsummary")
+        if not pi_sheet_name or not bs_sheet_name:
+            missing_sheets = []
+            if not pi_sheet_name:
+                missing_sheets.append("PolicyInsured")
+            if not bs_sheet_name:
+                missing_sheets.append("BillingSummary")
+            raise ValueError(
+                f"Missing required ATIC worksheet(s): {', '.join(missing_sheets)}."
+            )
+
+        # 1. Stream BillingSummary keyed by (normalized PolicyNumber, normalized RenewNumber)
+        bs_ws = wb[bs_sheet_name]
+        bs_iter = bs_ws.iter_rows(values_only=True)
+        bs_hdr = _read_stream_header_map(bs_iter)
+        if not bs_hdr:
+            raise ValueError("ATIC BillingSummary sheet contains no header row.")
+
+        bs_pol_idx = bs_hdr.get("policynumber")
+        bs_ren_idx = bs_hdr.get("renewnumber")
+        if bs_ren_idx is None:
+            bs_ren_idx = bs_hdr.get("renewalnumber")
+        bs_gross_idx = bs_hdr.get("grosspremium")
+        bs_fee_idx = bs_hdr.get("totalfee")
+        bs_due_idx = bs_hdr.get("totaldueamount")
+
+        missing_bs = []
+        if bs_pol_idx is None:
+            missing_bs.append("PolicyNumber")
+        if bs_gross_idx is None:
+            missing_bs.append("GrossPremium")
+        if bs_fee_idx is None:
+            missing_bs.append("TotalFee")
+        if missing_bs:
+            raise ValueError(
+                f"Missing required ATIC BillingSummary header(s): {', '.join(missing_bs)}."
+            )
+
+        billing_by_key: dict[tuple[str, str], dict] = {}
+        for row in bs_iter:
+            if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+                continue
+            rlen = len(row)
+            pno = str((row[bs_pol_idx] if bs_pol_idx < rlen else "") or "").strip().upper()
+            if not pno or pno in ("POLICYNUMBER", "POLICY NUMBER", "TOTAL", "GRAND TOTAL"):
+                continue
+            pno = pno[:40]
+            ren_key = (
+                _norm_atic_renewal_key(row[bs_ren_idx] if bs_ren_idx < rlen else None)
+                if bs_ren_idx is not None
+                else ""
+            )
+            gross_prem = _to_nullable_decimal(row[bs_gross_idx] if bs_gross_idx < rlen else None)
+            total_fee = _to_nullable_decimal(row[bs_fee_idx] if bs_fee_idx < rlen else None)
+            total_due = (
+                _to_nullable_decimal(row[bs_due_idx] if bs_due_idx < rlen else None)
+                if bs_due_idx is not None
+                else None
+            )
+            billing_by_key[(pno, ren_key)] = {
+                "gross_premium": gross_prem,
+                "total_fee": total_fee,
+                "total_due_amount": total_due,
+            }
+
+        # 2. Stream PolicyInsured and join to BillingSummary
+        pi_ws = wb[pi_sheet_name]
+        pi_iter = pi_ws.iter_rows(values_only=True)
+        pi_hdr = _read_stream_header_map(pi_iter)
+        if not pi_hdr:
+            raise ValueError("ATIC PolicyInsured sheet contains no header row.")
+
+        c_pol = pi_hdr.get("policynumber")
+        c_ren = pi_hdr.get("renewalnumber")
+        if c_ren is None:
+            c_ren = pi_hdr.get("renewnumber")
+        c_status = pi_hdr.get("policystatus")
+        if c_status is None:
+            c_status = pi_hdr.get("status")
+        c_eff = pi_hdr.get("policyeffectivedate")
+        if c_eff is None:
+            c_eff = pi_hdr.get("effectivedate")
+        c_exp = pi_hdr.get("policyexpirationdate")
+        if c_exp is None:
+            c_exp = pi_hdr.get("expirationdate")
+        c_corp = pi_hdr.get("corporationname")
+        c_first = pi_hdr.get("firstname")
+        c_mid = pi_hdr.get("middlename")
+        c_last = pi_hdr.get("lastname")
+        c_class = pi_hdr.get("classification")
+        c_line = pi_hdr.get("policylineitem")
+        c_un_dt = pi_hdr.get("undernoticedate")
+        c_ins_type = pi_hdr.get("insuredtype")
+        if c_ins_type is None:
+            c_ins_type = pi_hdr.get("policytype")
+
+        missing_pi = []
+        if c_pol is None:
+            missing_pi.append("PolicyNumber")
+        if c_status is None:
+            missing_pi.append("PolicyStatus")
+        if missing_pi:
+            raise ValueError(
+                f"Missing required ATIC PolicyInsured header(s): {', '.join(missing_pi)}."
+            )
+
+        parsed_by_policy: dict[str, tuple[tuple[int, date, tuple[int, str]], dict]] = {}
+        unrecognized_raw: dict[str, str] = {}
+        rows_read = 0
+
+        for row in pi_iter:
+            if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+                continue
+            rlen = len(row)
+            pno = str((row[c_pol] if c_pol < rlen else "") or "").strip().upper()
+            if not pno or pno in ("POLICYNUMBER", "POLICY NUMBER", "TOTAL", "GRAND TOTAL"):
+                continue
+            pno = pno[:40]
+            derived_pol = normalize_derived_policy(pno)
+            if not derived_pol:
+                continue
+
+            rows_read += 1
+            ren_key = (
+                _norm_atic_renewal_key(row[c_ren] if c_ren < rlen else None)
+                if c_ren is not None
+                else ""
+            )
+            status_val = _collapse_ws(row[c_status] if c_status < rlen else "")[:50]
+            norm_status = normalize_liability_status(status_val)
+            tier_rank = rank_map.get(norm_status, 0) if norm_status else 0
+            if norm_status and tier_rank <= 0 and norm_status not in KNOWN_INACTIVE_ATIC_STATUSES:
+                unrecognized_raw.setdefault(norm_status, status_val)
+
+            eff_date = _to_date(row[c_eff] if (c_eff is not None and c_eff < rlen) else None)
+            exp_date = _to_date(row[c_exp] if (c_exp is not None and c_exp < rlen) else None)
+            insured_name = _build_atic_insured_name(
+                row[c_corp] if (c_corp is not None and c_corp < rlen) else None,
+                row[c_first] if (c_first is not None and c_first < rlen) else None,
+                row[c_mid] if (c_mid is not None and c_mid < rlen) else None,
+                row[c_last] if (c_last is not None and c_last < rlen) else None,
+            )
+            classification = _collapse_ws(
+                row[c_class] if (c_class is not None and c_class < rlen) else ""
+            )[:120]
+            policy_line_item = _collapse_ws(
+                row[c_line] if (c_line is not None and c_line < rlen) else ""
+            )[:120]
+            insured_type = _collapse_ws(
+                row[c_ins_type] if (c_ins_type is not None and c_ins_type < rlen) else ""
+            )[:120]
+            raw_un_cell = row[c_un_dt] if (c_un_dt is not None and c_un_dt < rlen) else None
+            under_notice_date = _to_date(raw_un_cell)
+            under_notice_raw = (
+                "" if under_notice_date is not None else _collapse_ws(raw_un_cell)[:30]
+            )
+
+            bill = billing_by_key.get((pno, ren_key))
+            if bill is None and not ren_key:
+                bill = billing_by_key.get((pno, ""))
+            if bill is not None and bill["gross_premium"] is not None:
+                annual_premium: Decimal | None = _q2(
+                    bill["gross_premium"] + (bill["total_fee"] or ZERO)
+                )
+            else:
+                annual_premium = None
+            total_due_amount = bill["total_due_amount"] if bill is not None else None
+
+            notes = _build_atic_notes(
+                classification=classification,
+                policy_line_item=policy_line_item,
+                under_notice_date=under_notice_date,
+                under_notice_raw=under_notice_raw,
+                total_due_amount=total_due_amount,
+            )
+
+            term_rank = (tier_rank, eff_date or date.min, _renewal_sort_value(ren_key))
+            item = {
+                "policy_number": pno,
+                "derived_policy": derived_pol,
+                "renewal_number": ren_key,
+                "status": status_val,
+                "effective_date": eff_date,
+                "expiration_date": exp_date,
+                "insured_name": insured_name,
+                "classification": classification,
+                "insured_type": insured_type or policy_line_item,
+                "annual_premium": annual_premium,
+                "notes": notes,
+            }
+            prev = parsed_by_policy.get(pno)
+            if prev is None or term_rank > prev[0]:
+                parsed_by_policy[pno] = (term_rank, item)
+
+        if rows_read == 0:
+            raise ValueError("Uploaded ATIC PolicyInsured sheet contains no policy rows.")
+
+        return (
+            {pno: entry[1] for pno, entry in parsed_by_policy.items()},
+            rows_read,
+            sorted(unrecognized_raw.values(), key=lambda s: s.lower()),
+        )
+    except ValueError:
+        raise
+    except (InvalidFileException, zipfile.BadZipFile, ET.ParseError, OSError, KeyError) as exc:
+        raise ValueError(
+            "Uploaded .xlsx file could not be parsed as a valid ATIC Excel workbook."
+        ) from exc
+    finally:
+        if wb is not None:
+            wb.close()
+
+
+def import_atic_policy_data_report(
+    file_obj,
+    *,
+    source_filename: str = "",
+    actor=None,
+    dry_run: bool = False,
+    source: str = "API_BEARER",
+) -> dict:
+    """
+    Streaming, memory-safe ATIC Policy_Data.xlsx importer for 2 GB RAM Droplet.
+    - Reads strictly with openpyxl(read_only=True, data_only=True).
+    - Joins PolicyInsured + BillingSummary on (normalized PolicyNumber, RenewalNumber == RenewNumber).
+    - Computes annual_premium = Decimal(GrossPremium) + Decimal(TotalFee) (NEVER GrossBilledAmount).
+    - Preserves existing non-null annual_premium if an update arrives with None.
+    - Matches medallions strictly via shared load_active_pos_liability_policy_maps()
+      (PosMedallion.ins_policy + MedallionInsuranceLink; never filters by ins_company and never
+      matches by insured_name). Keeps unmatched rows strictly is_active=False.
+    - Protects absent active policies (e.g. C105420 / 2M34 under another broker code) and strictly
+      isolates carrier='HEREFORD' / 'OTHER' rows unless superseded on the same derived_policy/medallion_no.
+    - Idempotent: identical re-uploads report updated=0.
+    """
+    inferred_name = source_filename or getattr(file_obj, "name", "") or "Policy_Data.xlsx"
+    clean_name = Path(str(inferred_name)).name[:255]
+    if not clean_name.lower().endswith(".xlsx"):
+        raise ValueError("Unsupported file format. ATIC Policy_Data must be an .xlsx workbook.")
+
+    opened_local = False
+    if isinstance(file_obj, (str, Path)):
+        path_obj = Path(file_obj)
+        if path_obj.stat().st_size > ATIC_MAX_UPLOAD_BYTES:
+            raise ValueError("Uploaded file exceeds 10 MB limit.")
+        raw_stream = path_obj.open("rb")
+        opened_local = True
+    elif isinstance(file_obj, bytes):
+        if len(file_obj) > ATIC_MAX_UPLOAD_BYTES:
+            raise ValueError("Uploaded file exceeds 10 MB limit.")
+        raw_stream = io.BytesIO(file_obj)
+    else:
+        size = getattr(file_obj, "size", None)
+        if size is not None and size > ATIC_MAX_UPLOAD_BYTES:
+            raise ValueError("Uploaded file exceeds 10 MB limit.")
+        raw_stream = getattr(file_obj, "file", file_obj)
+
+    try:
+        raw_stream.seek(0)
+        head = raw_stream.read(2048)
+        raw_stream.seek(0)
+
+        if not head:
+            raise ValueError("Uploaded file is empty.")
+        if not head.startswith(b"PK\x03\x04"):
+            head_lower = head.lower()
+            if b"<html" in head_lower or b"<!doctype html" in head_lower:
+                raise ValueError(
+                    "Uploaded file appears to be HTML rather than an ATIC spreadsheet."
+                )
+            raise ValueError("Uploaded .xlsx file is not a valid Excel workbook.")
+
+        # Query 1: Fetch InsuranceSettings ATIC tier configuration
+        existing_cfg = InsuranceSettings.objects.filter(pk=1).first()
+        cfg_for_tiers = existing_cfg or InsuranceSettings()
+        rank_map = cfg_for_tiers.get_atic_tier_rank_map()
+
+        parsed_by_policy, rows_read, parse_unrecognized = _parse_atic_policy_data_workbook(
+            raw_stream,
+            rank_map=rank_map,
+        )
+    finally:
+        if opened_local:
+            raw_stream.close()
+
+    # Query 2 & 3: Shared active pos_mirror + MedallionInsuranceLink policy maps (never filters ins_company)
+    pos_maps = load_active_pos_liability_policy_maps()
+
+    # Query 4: Bulk-fetch existing LiabilityPolicy rows keyed by policy_number
+    existing_all = list(LiabilityPolicy.objects.all())
+    existing_by_pol: dict[str, LiabilityPolicy] = {
+        p.policy_number.upper(): p for p in existing_all
+    }
+
+    today = eastern_today()
+    now_ts = timezone.now()
+
+    touched_bases: set[str] = set()
+    touched_meds: set[str] = set()
+    preserved_premium_logs: list[dict] = []
+    rate_changes: list[dict] = []
+    incoming_candidates: list[dict] = []
+
+    for pno, item in parsed_by_policy.items():
+        dpol = item["derived_policy"]
+        linked_med = resolve_liability_linked_medallion(pno, dpol, pos_maps)
+        item["linked_medallion"] = linked_med
+        touched_bases.add(dpol)
+        if linked_med:
+            touched_meds.add(linked_med)
+
+        existing_obj = existing_by_pol.get(pno)
+        existing_prem = (
+            _q2(existing_obj.annual_premium)
+            if (existing_obj is not None and existing_obj.annual_premium is not None)
+            else None
+        )
+        if item["annual_premium"] is None and existing_prem is not None:
+            effective_prem = existing_prem
+            item["preserved_premium"] = True
+            preserved_premium_logs.append(
+                {
+                    "policy_number": pno,
+                    "medallion_no": linked_med,
+                    "status": item["status"],
+                    "preserved_premium": f"{existing_prem:.2f}",
+                }
+            )
+        else:
+            effective_prem = item["annual_premium"]
+            item["preserved_premium"] = False
+            if (
+                existing_obj is not None
+                and existing_prem is not None
+                and effective_prem is not None
+                and existing_prem != effective_prem
+            ):
+                rate_changes.append(
+                    {
+                        "policy_number": pno,
+                        "medallion_no": linked_med,
+                        "old_premium": f"{existing_prem:.2f}",
+                        "new_premium": f"{effective_prem:.2f}",
+                    }
+                )
+        item["effective_annual_premium"] = effective_prem
+
+        incoming_candidates.append(
+            {
+                "policy_number": pno,
+                "base_policy": dpol,
+                "linked_medallion": linked_med,
+                "status": item["status"],
+                "effective_date": item["effective_date"],
+                "annual_premium": effective_prem,
+            }
+        )
+
+    # Merge ONLY existing DB carrier=ATIC non-blank-status rows sharing a touched derived_policy
+    # or medallion_no. Absent active policies (e.g. C105420 / 2M34) and carrier=HEREFORD/OTHER
+    # rows are never pulled into ATIC evaluation unless superseded on the exact same medallion.
+    touched_existing_atic: list[LiabilityPolicy] = []
+    merged_candidates: list[dict] = list(incoming_candidates)
+    for existing_obj in existing_all:
+        pno_upper = existing_obj.policy_number.upper()
+        if pno_upper in parsed_by_policy:
+            continue
+        if existing_obj.carrier != LiabilityPolicy.Carrier.ATIC:
+            continue
+        if not (existing_obj.status or "").strip():
+            continue
+        ex_base = existing_obj.derived_policy.upper() or normalize_derived_policy(pno_upper)
+        ex_linked_med = resolve_liability_linked_medallion(pno_upper, ex_base, pos_maps)
+        if ex_base in touched_bases or (ex_linked_med and ex_linked_med in touched_meds):
+            touched_existing_atic.append(existing_obj)
+            merged_candidates.append(
+                {
+                    "policy_number": pno_upper,
+                    "base_policy": ex_base,
+                    "linked_medallion": ex_linked_med,
+                    "status": existing_obj.status,
+                    "effective_date": existing_obj.effective_date,
+                    "annual_premium": (
+                        _q2(existing_obj.annual_premium)
+                        if existing_obj.annual_premium is not None
+                        else None
+                    ),
+                }
+            )
+
+    selection = select_atic_winning_policies(merged_candidates, rank_map=rank_map)
+    winning_policies = selection["winning_policies"]
+    winning_bases = selection["winning_bases"]
+    winning_medallions = selection["winning_medallions"]
+    medallion_collisions = selection["medallion_collisions"]
+
+    unrecognized_statuses = sorted(
+        set(parse_unrecognized)
+        | set(
+            select_atic_winning_policies(incoming_candidates, rank_map=rank_map)[
+                "unrecognized_statuses"
+            ]
+        ),
+        key=lambda s: s.lower(),
+    )
+
+    winning_upload_policies = {
+        pno: cand for pno, cand in winning_policies.items() if pno in parsed_by_policy
+    }
+    in_force_count = len(winning_upload_policies)
+    total_in_force_premium = _q2(
+        sum(
+            (
+                cand["annual_premium"]
+                for cand in winning_upload_policies.values()
+                if cand["annual_premium"] is not None
+            ),
+            ZERO,
+        )
+    )
+    matched_medallions_count = len(
+        {
+            cand["linked_medallion"]
+            for cand in winning_upload_policies.values()
+            if cand["linked_medallion"]
+        }
+    )
+    unmatched_in_force_count = sum(
+        1
+        for cand in selection["unmatched_winning_by_base"].values()
+        if cand["policy_number"] in parsed_by_policy
+    )
+
+    to_create: list[LiabilityPolicy] = []
+    to_update: list[LiabilityPolicy] = []
+    created_count = 0
+    updated_count = 0
+
+    for pno, item in parsed_by_policy.items():
+        should_be_active = pno in winning_policies
+        effective_prem = item["effective_annual_premium"]
+        existing_obj = existing_by_pol.get(pno)
+        if existing_obj is None:
+            to_create.append(
+                LiabilityPolicy(
+                    carrier=LiabilityPolicy.Carrier.ATIC,
+                    policy_number=pno,
+                    derived_policy=item["derived_policy"],
+                    medallion_no=item["linked_medallion"],
+                    classification=item["classification"],
+                    status=item["status"],
+                    insured_type=item["insured_type"],
+                    insured_name=item["insured_name"],
+                    effective_date=item["effective_date"],
+                    expiration_date=item["expiration_date"],
+                    annual_premium=effective_prem,
+                    statement_as_of=today,
+                    is_active=should_be_active,
+                    notes=item["notes"],
+                    updated_at=now_ts,
+                    updated_by=actor,
+                )
+            )
+            created_count += 1
+        else:
+            existing_prem = (
+                _q2(existing_obj.annual_premium)
+                if existing_obj.annual_premium is not None
+                else None
+            )
+            new_notes = item["notes"]
+            if item["preserved_premium"] and effective_prem is not None:
+                base_note = existing_obj.notes if _PRESERVED_PREMIUM_MARKER in (existing_obj.notes or "") else new_notes
+                new_notes = _append_preserved_premium_note(
+                    base_note, effective_prem, item["status"], today
+                )
+            changed = (
+                existing_obj.carrier != LiabilityPolicy.Carrier.ATIC
+                or existing_obj.derived_policy != item["derived_policy"]
+                or existing_obj.medallion_no != item["linked_medallion"]
+                or existing_obj.classification != item["classification"]
+                or existing_obj.status != item["status"]
+                or existing_obj.insured_type != item["insured_type"]
+                or existing_obj.insured_name != item["insured_name"]
+                or existing_obj.effective_date != item["effective_date"]
+                or existing_obj.expiration_date != item["expiration_date"]
+                or existing_prem != effective_prem
+                or bool(existing_obj.is_active) != should_be_active
+                or (existing_obj.notes or "") != (new_notes or "")
+            )
+            if changed:
+                existing_obj.carrier = LiabilityPolicy.Carrier.ATIC
+                existing_obj.derived_policy = item["derived_policy"]
+                existing_obj.medallion_no = item["linked_medallion"]
+                existing_obj.classification = item["classification"]
+                existing_obj.status = item["status"]
+                existing_obj.insured_type = item["insured_type"]
+                existing_obj.insured_name = item["insured_name"]
+                existing_obj.effective_date = item["effective_date"]
+                existing_obj.expiration_date = item["expiration_date"]
+                existing_obj.annual_premium = effective_prem
+                existing_obj.statement_as_of = today
+                existing_obj.is_active = should_be_active
+                existing_obj.notes = new_notes
+                existing_obj.updated_at = now_ts
+                if actor is not None:
+                    existing_obj.updated_by = actor
+                to_update.append(existing_obj)
+                updated_count += 1
+
+    # Sync is_active on touched existing DB ATIC rows sharing a touched derived_policy/medallion
+    for existing_obj in touched_existing_atic:
+        pno_upper = existing_obj.policy_number.upper()
+        should_be_active = pno_upper in winning_policies
+        if bool(existing_obj.is_active) != should_be_active:
+            existing_obj.is_active = should_be_active
+            existing_obj.updated_at = now_ts
+            to_update.append(existing_obj)
+
+    # Deactivate any legacy blank-status / duplicate / other-carrier active row superseded on
+    # the exact same derived_policy or linked medallion_no by a winning active ATIC policy.
+    # Absent active policies (e.g. C105420 / 2M34) and unrelated HEREFORD/OTHER rows remain untouched.
+    legacy_deactivated_list: list[str] = []
+    touched_atic_pnos = {obj.policy_number.upper() for obj in touched_existing_atic}
+    for existing_obj in existing_all:
+        pno_upper = existing_obj.policy_number.upper()
+        if pno_upper in parsed_by_policy or pno_upper in touched_atic_pnos or not existing_obj.is_active:
+            continue
+        if existing_obj.carrier == LiabilityPolicy.Carrier.ATIC and (existing_obj.status or "").strip():
+            continue
+        ex_base = existing_obj.derived_policy.upper()
+        ex_med = (existing_obj.medallion_no or "").strip().upper()
+        if ex_base in winning_bases or (ex_med and ex_med in winning_medallions):
+            existing_obj.is_active = False
+            existing_obj.updated_at = now_ts
+            to_update.append(existing_obj)
+            legacy_deactivated_list.append(pno_upper)
+
+    update_fields = [
+        "carrier",
+        "derived_policy",
+        "medallion_no",
+        "classification",
+        "status",
+        "insured_type",
+        "insured_name",
+        "effective_date",
+        "expiration_date",
+        "annual_premium",
+        "statement_as_of",
+        "is_active",
+        "notes",
+        "updated_at",
+        "updated_by",
+    ]
+
+    if not dry_run:
+        with transaction.atomic():
+            if to_create:
+                LiabilityPolicy.objects.bulk_create(to_create, batch_size=2000)
+            if to_update:
+                LiabilityPolicy.objects.bulk_update(to_update, fields=update_fields, batch_size=2000)
+
+            if existing_cfg is not None:
+                InsuranceSettings.objects.filter(pk=1).update(
+                    last_liability_upload_at=now_ts,
+                    updated_at=now_ts,
+                )
+            else:
+                InsuranceSettings.objects.create(pk=1, last_liability_upload_at=now_ts)
+
+            AticImportRun.objects.create(
+                filename=clean_name,
+                rows_read=rows_read,
+                created=created_count,
+                updated=updated_count,
+                in_force_count=in_force_count,
+                total_in_force_premium=total_in_force_premium,
+                matched_medallions_count=matched_medallions_count,
+                unmatched_in_force_count=unmatched_in_force_count,
+                unrecognized_statuses=unrecognized_statuses,
+                source=source,
+            )
+
+            AuditLog.objects.create(
+                actor=actor,
+                module="insurance_finance",
+                record_id="atic_policy_data_import",
+                action="ATIC_LIABILITY_IMPORTED",
+                diff_json={
+                    "filename": clean_name,
+                    "source": source,
+                    "rows_read": rows_read,
+                    "created": created_count,
+                    "updated": updated_count,
+                    "in_force_count": in_force_count,
+                    "in_force_premium": f"{total_in_force_premium:.2f}",
+                    "matched_medallions": matched_medallions_count,
+                    "unmatched_in_force": unmatched_in_force_count,
+                    "unrecognized_statuses": unrecognized_statuses,
+                    "rate_changes": rate_changes[:25],
+                    "preserved_premium_policies": preserved_premium_logs[:25],
+                    "medallion_collisions": medallion_collisions[:25],
+                    "legacy_deactivated": legacy_deactivated_list[:25],
+                },
+            )
+            transaction.on_commit(invalidate_insurance_cache)
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "filename": clean_name,
+        "rows_read": rows_read,
+        "created": created_count,
+        "updated": updated_count,
+        "in_force_count": in_force_count,
+        "in_force_premium": f"{total_in_force_premium:.2f}",
+        "matched_medallions": matched_medallions_count,
+        "unmatched_in_force": unmatched_in_force_count,
+        "unrecognized_statuses": unrecognized_statuses,
+        "rate_changes_count": len(rate_changes),
+        "preserved_premium_count": len(preserved_premium_logs),
+        "legacy_deactivated_count": len(legacy_deactivated_list),
     }

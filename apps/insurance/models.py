@@ -40,6 +40,17 @@ KNOWN_INACTIVE_HEREFORD_STATUSES: frozenset[str] = frozenset(
     {"expired", "cancelled", "canceled"}
 )
 
+DEFAULT_ATIC_TIER1_STATUSES: tuple[str, ...] = (
+    "INFORCE",
+    "UNDER NOTICE",
+)
+DEFAULT_ATIC_TIER2_STATUSES: tuple[str, ...] = ()
+KNOWN_INACTIVE_ATIC_STATUSES: frozenset[str] = frozenset(
+    {"terminated", "cancelled", "canceled", "expired"}
+)
+
+ATIC_POLICY_PREFIXES: tuple[str, ...] = ("MED", "FPT", "C", "B")
+
 
 def default_hereford_tier1_statuses() -> list[str]:
     return list(DEFAULT_HEREFORD_TIER1_STATUSES)
@@ -53,11 +64,20 @@ def default_hereford_tier3_statuses() -> list[str]:
     return list(DEFAULT_HEREFORD_TIER3_STATUSES)
 
 
-def normalize_hereford_status(status: str | None) -> str:
+def default_atic_tier1_statuses() -> list[str]:
+    return list(DEFAULT_ATIC_TIER1_STATUSES)
+
+
+def default_atic_tier2_statuses() -> list[str]:
+    return list(DEFAULT_ATIC_TIER2_STATUSES)
+
+
+def normalize_liability_status(status: str | None) -> str:
     """
-    Normalize a Hereford PolicyListReport status string for case-insensitive matching.
+    Normalize a carrier liability policy status string for case-insensitive matching.
     Collapses whitespace, hyphens, and underscores to single spaces so variants like
-    'In-Force' vs 'In Force' and 'Rating-Suspended' vs 'Rating - Suspended' match identically.
+    'In-Force' vs 'In Force', 'Rating-Suspended' vs 'Rating - Suspended', and
+    'UNDER_NOTICE' vs 'UNDER NOTICE' match identically.
     """
     raw = (status or "").strip().lower()
     if not raw:
@@ -65,8 +85,11 @@ def normalize_hereford_status(status: str | None) -> str:
     return re.sub(r"[\s_-]+", " ", raw).strip()
 
 
-def clean_hereford_status_list(raw_values) -> list[str]:
-    """Normalize a list/iterable/string of Hereford status names, preserving order and deduping."""
+normalize_hereford_status = normalize_liability_status
+
+
+def clean_status_list(raw_values) -> list[str]:
+    """Normalize a list/iterable/string of carrier status names, preserving order and deduping."""
     if raw_values is None:
         return []
     if isinstance(raw_values, str):
@@ -79,22 +102,62 @@ def clean_hereford_status_list(raw_values) -> list[str]:
     seen: set[str] = set()
     for entry in items:
         text = re.sub(r"\s+", " ", str(entry or "").strip())
-        norm = normalize_hereford_status(text)
+        norm = normalize_liability_status(text)
         if text and norm not in seen:
             seen.add(norm)
             cleaned.append(text[:50])
     return cleaned
 
 
-def get_hereford_status_badge(status: str | None) -> dict | None:
+clean_hereford_status_list = clean_status_list
+
+
+_DEFAULT_HEREFORD_NORM_STATUSES: frozenset[str] = frozenset(
+    normalize_liability_status(s)
+    for s in (
+        *DEFAULT_HEREFORD_TIER1_STATUSES,
+        *DEFAULT_HEREFORD_TIER2_STATUSES,
+        *DEFAULT_HEREFORD_TIER3_STATUSES,
+    )
+)
+_ATIC_ONLY_NORM_STATUSES: frozenset[str] = frozenset({"inforce", "under notice", "terminated"})
+
+
+def infer_liability_carrier(
+    policy_number: str | None,
+    *,
+    status: str | None = "",
+    pos_ins_company: str | None = "",
+) -> str:
     """
-    Return compact pill metadata `{label, tone, raw}` for non-standard active Hereford statuses.
-    Returns None for standard 'In Force' or blank non-Hereford carrier rows.
+    Infer LiabilityPolicy carrier code ('HEREFORD', 'ATIC', or 'OTHER') from policy prefix,
+    status vocabulary, or Bekman's ins_company fallback.
+    """
+    pno = (policy_number or "").strip().upper()
+    norm_status = normalize_liability_status(status)
+    if pno.startswith("PCA") or norm_status in _DEFAULT_HEREFORD_NORM_STATUSES:
+        return "HEREFORD"
+    if norm_status in _ATIC_ONLY_NORM_STATUSES:
+        return "ATIC"
+    if pno and pno.startswith(ATIC_POLICY_PREFIXES):
+        return "ATIC"
+    if "AMERICAN TRANSIT" in (pos_ins_company or "").strip().upper():
+        return "ATIC"
+    return "OTHER"
+
+
+def get_liability_status_badge(status: str | None) -> dict | None:
+    """
+    Return compact pill metadata `{label, tone, raw}` for non-standard active liability statuses
+    across Hereford and ATIC policies.
+    Returns None for standard 'In Force' / 'INFORCE' or blank statuses.
     """
     raw = (status or "").strip()
-    norm = normalize_hereford_status(raw)
-    if not norm or norm == "in force":
+    norm = normalize_liability_status(raw)
+    if not norm or norm in ("in force", "inforce"):
         return None
+    if norm == "under notice":
+        return {"label": "Under Notice", "tone": "amber", "raw": raw}
     if norm == "in force (non renewed)":
         return {"label": "Non-Renewed", "tone": "amber", "raw": raw}
     if norm == "in force (pending cancellation)":
@@ -108,6 +171,9 @@ def get_hereford_status_badge(status: str | None) -> dict | None:
     if norm == "rating suspended":
         return {"label": "Rating Suspended", "tone": "amber", "raw": raw}
     return {"label": raw[:32], "tone": "slate", "raw": raw}
+
+
+get_hereford_status_badge = get_liability_status_badge
 
 
 _CLAIM_NOTE_NEGATED_RE = re.compile(
@@ -252,6 +318,14 @@ class InsuranceSettings(models.Model):
         default=default_hereford_tier3_statuses,
         blank=True,
     )
+    atic_tier1_statuses = models.JSONField(
+        default=default_atic_tier1_statuses,
+        blank=True,
+    )
+    atic_tier2_statuses = models.JSONField(
+        default=default_atic_tier2_statuses,
+        blank=True,
+    )
 
     last_liability_upload_at = models.DateTimeField(null=True, blank=True)
     last_wc_upload_at = models.DateTimeField(null=True, blank=True)
@@ -389,13 +463,70 @@ class InsuranceSettings(models.Model):
             return True
         return norm in self.get_hereford_tier_rank_map()
 
+    def get_atic_tier_statuses(self, tier: int) -> list[str]:
+        """
+        Return configured status list for ATIC precedence tier 1 or 2.
+        Explicitly empty lists `[]` are honored; only None falls back to defaults.
+        """
+        if tier == 1:
+            raw = self.atic_tier1_statuses
+            default_vals = DEFAULT_ATIC_TIER1_STATUSES
+        elif tier == 2:
+            raw = self.atic_tier2_statuses
+            default_vals = DEFAULT_ATIC_TIER2_STATUSES
+        else:
+            return []
+        if raw is None:
+            return list(default_vals)
+        return clean_status_list(raw)
+
+    def get_atic_tier_rank_map(self) -> dict[str, int]:
+        """
+        Map normalized ATIC status strings to precedence rank:
+          Tier 1 -> rank 2 (Confirmed Active, e.g. INFORCE, UNDER NOTICE)
+          Tier 2 -> rank 1 (Fallback Active if no Tier 1 on same derived_policy/medallion)
+        Higher tier wins if the same status is entered in both tiers.
+        """
+        rank_map: dict[str, int] = {}
+        for tier_num, rank in ((2, 1), (1, 2)):
+            for status_name in self.get_atic_tier_statuses(tier_num):
+                norm = normalize_liability_status(status_name)
+                if norm:
+                    rank_map[norm] = rank
+        return rank_map
+
+    def get_atic_status_tier_rank(self, status: str | None) -> int:
+        norm = normalize_liability_status(status)
+        if not norm:
+            return 0
+        return self.get_atic_tier_rank_map().get(norm, 0)
+
+    def is_atic_status_recognized(self, status: str | None) -> bool:
+        norm = normalize_liability_status(status)
+        if not norm:
+            return True
+        if norm in KNOWN_INACTIVE_ATIC_STATUSES:
+            return True
+        return norm in self.get_atic_tier_rank_map()
+
     def __str__(self) -> str:
         return "Insurance Settings"
 
 
 class LiabilityPolicy(models.Model):
-    """Commercial Auto Liability policy record (sourced from Hereford Liability statement / PolicyListReport)."""
+    """Commercial Auto Liability policy record (Hereford PolicyListReport, ATIC Policy_Data.xlsx, or Other)."""
 
+    class Carrier(models.TextChoices):
+        HEREFORD = "HEREFORD", "Hereford"
+        ATIC = "ATIC", "American Transit (ATIC)"
+        OTHER = "OTHER", "Other"
+
+    carrier = models.CharField(
+        max_length=20,
+        choices=Carrier.choices,
+        default=Carrier.OTHER,
+        db_index=True,
+    )
     derived_policy = models.CharField(max_length=20, db_index=True)
     policy_number = models.CharField(max_length=40, unique=True)
     medallion_no = models.CharField(max_length=20, blank=True, default="", db_index=True)
@@ -405,6 +536,7 @@ class LiabilityPolicy(models.Model):
     insured_name = models.CharField(max_length=150, blank=True, default="")
     lease_type = models.CharField(max_length=30, blank=True, default="", db_index=True)
     effective_date = models.DateField(null=True, blank=True)
+    expiration_date = models.DateField(null=True, blank=True)
     annual_premium = models.DecimalField(
         max_digits=12, decimal_places=2, null=True, blank=True, default=None
     )
@@ -450,6 +582,14 @@ class LiabilityPolicy(models.Model):
         self.status = (self.status or "").strip()[:50]
         self.insured_type = (self.insured_type or "").strip()[:120]
         self.lease_type = normalize_lease_type(self.lease_type)
+        # Strict carrier preservation: never overwrite explicit HEREFORD or ATIC;
+        # only auto-infer HEREFORD when carrier is left at default OTHER (e.g. legacy ORM callers).
+        if not self.carrier:
+            self.carrier = self.Carrier.OTHER
+        if self.carrier == self.Carrier.OTHER:
+            norm_st = normalize_liability_status(self.status)
+            if self.policy_number.startswith("PCA") or norm_st in _DEFAULT_HEREFORD_NORM_STATUSES:
+                self.carrier = self.Carrier.HEREFORD
         super().save(*args, **kwargs)
 
     def resolve_regular_rate(
@@ -500,6 +640,35 @@ class HerefordImportRun(models.Model):
         return (
             f"Hereford Import ({self.filename or 'upload'}) - "
             f"{self.rows_read} rows, {self.in_force_count} in-force"
+        )
+
+
+class AticImportRun(models.Model):
+    """Audit trail for automated/API and manual ATIC Policy_Data.xlsx imports."""
+
+    imported_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    filename = models.CharField(max_length=255, blank=True, default="")
+    rows_read = models.PositiveIntegerField(default=0)
+    created = models.PositiveIntegerField(default=0)
+    updated = models.PositiveIntegerField(default=0)
+    in_force_count = models.PositiveIntegerField(default=0)
+    total_in_force_premium = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    matched_medallions_count = models.PositiveIntegerField(default=0)
+    unmatched_in_force_count = models.PositiveIntegerField(default=0)
+    unrecognized_statuses = models.JSONField(default=list, blank=True)
+    source = models.CharField(max_length=32, default="API_BEARER")
+
+    class Meta:
+        ordering = ["-imported_at", "-id"]
+        verbose_name = "ATIC Import Run"
+        verbose_name_plural = "ATIC Import Runs"
+
+    def __str__(self) -> str:
+        return (
+            f"ATIC Import ({self.filename or 'upload'}) - "
+            f"{self.rows_read} rows, {self.in_force_count} active"
         )
 
 

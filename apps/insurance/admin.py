@@ -2,6 +2,7 @@ from django.contrib import admin
 
 from apps.insurance.models import (
     AccidentRecord,
+    AticImportRun,
     DdcComplianceItem,
     DriverWatchListEntry,
     HerefordImportRun,
@@ -33,6 +34,7 @@ class InsuranceSettingsAdmin(admin.ModelAdmin):
 class LiabilityPolicyAdmin(admin.ModelAdmin):
     list_display = (
         "policy_number",
+        "carrier",
         "derived_policy",
         "medallion_no",
         "status",
@@ -42,12 +44,31 @@ class LiabilityPolicyAdmin(admin.ModelAdmin):
         "annual_premium",
         "is_active",
     )
-    list_filter = ("is_active", "status", "classification", "lease_type")
+    list_filter = ("carrier", "is_active", "status", "classification", "lease_type")
     search_fields = ("derived_policy", "policy_number", "medallion_no", "insured_name")
 
 
 @admin.register(HerefordImportRun)
 class HerefordImportRunAdmin(admin.ModelAdmin):
+    list_display = (
+        "imported_at",
+        "filename",
+        "rows_read",
+        "created",
+        "updated",
+        "in_force_count",
+        "total_in_force_premium",
+        "matched_medallions_count",
+        "unmatched_in_force_count",
+        "unrecognized_statuses",
+        "source",
+    )
+    list_filter = ("source",)
+    search_fields = ("filename",)
+
+
+@admin.register(AticImportRun)
+class AticImportRunAdmin(admin.ModelAdmin):
     list_display = (
         "imported_at",
         "filename",

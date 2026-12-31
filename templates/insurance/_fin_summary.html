@@ -186,6 +186,17 @@
                     Hereford API Sync: Not run yet
                 </span>
             {% endif %}
+            {% if latest_atic_run %}
+                <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 text-sky-800 border border-sky-200"
+                      title="File: {{ latest_atic_run.filename }} &middot; +{{ latest_atic_run.created }} created / {{ latest_atic_run.updated }} updated">
+                    ATIC Sync: {{ latest_atic_run.imported_at|est_datetime }}
+                    &middot; {{ latest_atic_run.in_force_count }} active ({{ latest_atic_run.matched_medallions_count }} matched{% if latest_atic_run.unmatched_in_force_count %}, {{ latest_atic_run.unmatched_in_force_count }} unmatched{% endif %})
+                </span>
+            {% else %}
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                    ATIC Sync: Not run yet
+                </span>
+            {% endif %}
             <span>Liability upload: {% if cfg.last_liability_upload_at %}{{ cfg.last_liability_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>
             <span>WC upload: {% if cfg.last_wc_upload_at %}{{ cfg.last_wc_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>
             <span>WC Due upload: {% if cfg.last_wc_due_upload_at %}{{ cfg.last_wc_due_upload_at|est_datetime }}{% else %}Not uploaded{% endif %}</span>

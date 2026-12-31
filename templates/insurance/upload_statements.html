@@ -240,6 +240,30 @@
         </form>
     </section>
 
+    <!-- ATIC Policy_Data.xlsx Uploader (Finance EDIT) -->
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 text-sky-900">ATIC</span>
+            <h2 class="text-base font-semibold text-slate-900">Upload ATIC Policy_Data.xlsx</h2>
+        </div>
+        <p class="text-xs text-slate-500 mt-1 mb-4">
+            Streams <span class="font-mono">PolicyInsured</span> + <span class="font-mono">BillingSummary</span> (<span class="font-mono">GrossPremium + TotalFee</span>), matches active medallions strictly by policy number, keeps unmatched rows inactive, and preserves absent external-broker ATIC policies and Hereford policies untouched.
+        </p>
+
+        <form method="post" action="{% url 'insurance:upload_atic_policy_data' %}" enctype="multipart/form-data" class="flex flex-wrap items-end gap-3">
+            {% csrf_token %}
+            <input type="hidden" name="from_upload_page" value="1">
+            <div class="flex-1 min-w-[240px]">
+                <label class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">ATIC Workbook (.xlsx)</label>
+                <input type="file" name="atic_file" accept=".xlsx" required
+                       class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+            </div>
+            <button type="submit" class="px-5 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-sm font-semibold transition">
+                Import ATIC Policy_Data.xlsx
+            </button>
+        </form>
+    </section>
+
     <!-- Superuser-Only Initial Workbook Preloaders -->
     {% if is_superuser %}
         <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">

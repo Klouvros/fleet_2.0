@@ -41,8 +41,10 @@ from apps.insurance.forms import (
     WorkersCompPolicyForm,
 )
 from apps.insurance.importers import (
+    ATIC_MAX_UPLOAD_BYTES,
     HEREFORD_MAX_UPLOAD_BYTES,
     import_accidents_file,
+    import_atic_policy_data_report,
     import_hereford_policy_list_report,
     import_hereford_statement,
     preload_insurance_workbook,
@@ -50,6 +52,7 @@ from apps.insurance.importers import (
 )
 from apps.insurance.models import (
     AccidentRecord,
+    AticImportRun,
     DdcComplianceItem,
     DriverWatchListEntry,
     HerefordImportRun,
@@ -62,6 +65,8 @@ from apps.insurance.models import (
     WcPaymentBatch,
     WorkersCompDueItem,
     WorkersCompPolicy,
+    default_atic_tier1_statuses,
+    default_atic_tier2_statuses,
     default_hereford_tier1_statuses,
     default_hereford_tier2_statuses,
     default_hereford_tier3_statuses,
@@ -90,10 +95,12 @@ from apps.insurance.services import (
     evaluate_wc_compliance,
     get_bekmans_accidents_sync_status,
     get_insurance_purge_counts,
+    get_latest_atic_import_run,
     get_latest_hereford_import_run,
     get_medallion_drawer_context,
     parse_bekmans_surcharge_note,
     purge_insurance_data,
+    recompute_atic_active_policies,
     recompute_hereford_active_policies,
     sync_accidents_from_bekmans,
 )
@@ -275,6 +282,7 @@ def finance_dashboard(request):
         "is_superuser": bool(request.user.is_superuser),
         "can_view_ops_surcharges": user_can_view_insurance_ops(request.user),
         "latest_hereford_run": get_latest_hereford_import_run(),
+        "latest_atic_run": get_latest_atic_import_run(),
     }
     if tab == "settings":
         context["settings_form"] = InsuranceSettingsForm(instance=cfg)
@@ -471,6 +479,54 @@ def upload_statements_view(request):
 
 @insurance_finance_edit_required
 @require_POST
+def upload_atic_policy_data_view(request):
+    """Manual Finance-Gated ATIC Policy_Data.xlsx uploader (Finance EDIT only; READ_ONLY -> 403)."""
+    upload = request.FILES.get("atic_file") or request.FILES.get("file")
+    next_tab = (request.POST.get("next_tab") or "liability").strip().lower()
+    if next_tab not in FINANCE_TABS:
+        next_tab = "liability"
+    redirect_url = (
+        reverse("insurance:upload_statements")
+        if request.POST.get("from_upload_page") == "1"
+        else reverse("insurance:finance_dashboard") + f"?tab={next_tab}"
+    )
+
+    if upload is None:
+        messages.error(request, "Please select an ATIC Policy_Data.xlsx file to upload.")
+        return redirect(redirect_url)
+    if (getattr(upload, "size", 0) or 0) > ATIC_MAX_UPLOAD_BYTES:
+        messages.error(request, "Uploaded ATIC workbook exceeds the 10 MB limit.")
+        return redirect(redirect_url)
+
+    try:
+        res = import_atic_policy_data_report(
+            upload,
+            source_filename=upload.name or "Policy_Data.xlsx",
+            actor=request.user,
+            dry_run=False,
+            source="MANUAL_UPLOAD",
+        )
+    except ValueError as exc:
+        messages.error(request, f"ATIC Policy_Data import failed: {exc}")
+        return redirect(redirect_url)
+
+    unrec_note = (
+        f" Unrecognized status(es): {', '.join(res['unrecognized_statuses'])}."
+        if res.get("unrecognized_statuses")
+        else ""
+    )
+    messages.success(
+        request,
+        f"Imported ATIC {res['filename']}: {res['rows_read']} rows read, "
+        f"+{res['created']} created, {res['updated']} updated, "
+        f"{res['in_force_count']} active ({res['matched_medallions']} matched, "
+        f"{res['unmatched_in_force']} unmatched).{unrec_note}",
+    )
+    return redirect(reverse("insurance:finance_dashboard") + "?tab=liability")
+
+
+@insurance_finance_edit_required
+@require_POST
 def purge_insurance_data_view(request):
     """Superuser-only pre-transition purge of Insurance & Surcharges tables (preserves InsuranceSettings)."""
     if not request.user.is_superuser:
@@ -533,6 +589,8 @@ def _snapshot_insurance_settings(cfg: InsuranceSettings) -> dict:
         "hereford_tier1_statuses": cfg.get_hereford_tier_statuses(1),
         "hereford_tier2_statuses": cfg.get_hereford_tier_statuses(2),
         "hereford_tier3_statuses": cfg.get_hereford_tier_statuses(3),
+        "atic_tier1_statuses": cfg.get_atic_tier_statuses(1),
+        "atic_tier2_statuses": cfg.get_atic_tier_statuses(2),
     }
 
 
@@ -556,6 +614,16 @@ def _hereford_tiers_changed(before: dict, after: dict) -> bool:
             "hereford_tier1_statuses",
             "hereford_tier2_statuses",
             "hereford_tier3_statuses",
+        )
+    )
+
+
+def _atic_tiers_changed(before: dict, after: dict) -> bool:
+    return any(
+        before.get(k) != after.get(k)
+        for k in (
+            "atic_tier1_statuses",
+            "atic_tier2_statuses",
         )
     )
 
@@ -590,6 +658,34 @@ def _reset_hereford_statuses_to_defaults(cfg: InsuranceSettings, actor) -> dict:
     return recompute_res
 
 
+def _reset_atic_statuses_to_defaults(cfg: InsuranceSettings, actor) -> dict:
+    before = _snapshot_insurance_settings(cfg)
+    cfg.atic_tier1_statuses = default_atic_tier1_statuses()
+    cfg.atic_tier2_statuses = default_atic_tier2_statuses()
+    cfg.updated_by = actor
+    with transaction.atomic():
+        cfg.save(
+            update_fields=[
+                "atic_tier1_statuses",
+                "atic_tier2_statuses",
+                "updated_by",
+                "updated_at",
+            ]
+        )
+        after = _snapshot_insurance_settings(cfg)
+        AuditLog.objects.create(
+            actor=actor,
+            module="insurance_finance",
+            record_id="insurance_settings",
+            action="INSURANCE_ATIC_STATUSES_RESET",
+            diff_json=_diff_insurance_settings(before, after),
+        )
+    recompute_res = recompute_atic_active_policies(cfg=cfg, actor=actor)
+    invalidate_insurance_cache()
+    invalidate_csuite_cache()
+    return recompute_res
+
+
 @insurance_finance_edit_required
 @require_POST
 def save_insurance_settings(request):
@@ -600,6 +696,14 @@ def save_insurance_settings(request):
         messages.success(
             request,
             "Reset Hereford status tiers to default and re-evaluated policies "
+            f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
+        )
+        return redirect(reverse("insurance:finance_dashboard") + "?tab=settings")
+    if action == "reset_atic_defaults":
+        res = _reset_atic_statuses_to_defaults(cfg, request.user)
+        messages.success(
+            request,
+            "Reset ATIC status tiers to default and re-evaluated ATIC policies "
             f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
         )
         return redirect(reverse("insurance:finance_dashboard") + "?tab=settings")
@@ -619,18 +723,25 @@ def save_insurance_settings(request):
                 action="INSURANCE_SETTINGS_UPDATED",
                 diff_json=_diff_insurance_settings(before, after),
             )
-        recompute_msg = ""
+        recompute_parts: list[str] = []
         if _hereford_tiers_changed(before, after):
             res = recompute_hereford_active_policies(cfg=obj, actor=request.user)
-            recompute_msg = (
-                f" Re-evaluated Hereford policies (+{res['activated']} activated, "
+            recompute_parts.append(
+                f"Re-evaluated Hereford policies (+{res['activated']} activated, "
                 f"{res['deactivated']} deactivated)."
+            )
+        if _atic_tiers_changed(before, after):
+            res_atic = recompute_atic_active_policies(cfg=obj, actor=request.user)
+            recompute_parts.append(
+                f"Re-evaluated ATIC policies (+{res_atic['activated']} activated, "
+                f"{res_atic['deactivated']} deactivated)."
             )
         invalidate_insurance_cache()
         invalidate_csuite_cache()
+        recompute_msg = (" " + " ".join(recompute_parts)) if recompute_parts else ""
         messages.success(
             request,
-            f"Saved Insurance settings, Hereford status rules & Bekman's keywords.{recompute_msg}",
+            f"Saved Insurance settings, carrier status rules & Bekman's keywords.{recompute_msg}",
         )
     else:
         first_err = next(iter(form.errors.values()))[0]
@@ -2864,6 +2975,14 @@ def insurance_admin_settings_view(request):
                     f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
                 )
                 return redirect("insurance_admin_settings")
+            if action == "reset_atic_defaults":
+                res = _reset_atic_statuses_to_defaults(cfg, request.user)
+                messages.success(
+                    request,
+                    "Reset ATIC status tiers to default and re-evaluated ATIC policies "
+                    f"(+{res['activated']} activated, {res['deactivated']} deactivated).",
+                )
+                return redirect("insurance_admin_settings")
 
             before = _snapshot_insurance_settings(cfg)
             finance_form = InsuranceSettingsForm(request.POST, instance=cfg)
@@ -2880,18 +2999,25 @@ def insurance_admin_settings_view(request):
                         action="INSURANCE_SETTINGS_UPDATED",
                         diff_json=_diff_insurance_settings(before, after),
                     )
-                recompute_msg = ""
+                recompute_parts: list[str] = []
                 if _hereford_tiers_changed(before, after):
                     res = recompute_hereford_active_policies(cfg=obj, actor=request.user)
-                    recompute_msg = (
-                        f" Re-evaluated Hereford policies (+{res['activated']} activated, "
+                    recompute_parts.append(
+                        f"Re-evaluated Hereford policies (+{res['activated']} activated, "
                         f"{res['deactivated']} deactivated)."
+                    )
+                if _atic_tiers_changed(before, after):
+                    res_atic = recompute_atic_active_policies(cfg=obj, actor=request.user)
+                    recompute_parts.append(
+                        f"Re-evaluated ATIC policies (+{res_atic['activated']} activated, "
+                        f"{res_atic['deactivated']} deactivated)."
                     )
                 invalidate_insurance_cache()
                 invalidate_csuite_cache()
+                recompute_msg = (" " + " ".join(recompute_parts)) if recompute_parts else ""
                 messages.success(
                     request,
-                    f"Saved Finance base rates, commission, WC defaults & Hereford status rules.{recompute_msg}",
+                    f"Saved Finance base rates, commission, WC defaults & carrier status rules.{recompute_msg}",
                 )
                 return redirect("insurance_admin_settings")
         else:
@@ -3026,6 +3152,69 @@ def hereford_liability_import_api(request):
         summary = import_hereford_policy_list_report(
             upload,
             upload.name or "PolicyListReport.xlsx",
+        )
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+
+    return JsonResponse(summary, status=200)
+
+
+# ============================================================================
+# Automated ATIC Liability Policy_Data.xlsx API (Bearer Token Auth)
+# ============================================================================
+
+
+@csrf_exempt
+@require_POST
+def atic_liability_import_api(request):
+    """
+    POST /api/insurance/atic/import/
+    Bearer-token authenticated streaming importer for ATIC Policy_Data.xlsx.
+    Authenticates via ATIC_IMPORT_TOKEN (with fallback to HEREFORD_IMPORT_TOKEN).
+    """
+    expected_token = (
+        (getattr(settings, "ATIC_IMPORT_TOKEN", "") or "").strip()
+        or (getattr(settings, "HEREFORD_IMPORT_TOKEN", "") or "").strip()
+    )
+    if not expected_token:
+        return JsonResponse(
+            {"ok": False, "error": "ATIC import token is not configured."},
+            status=503,
+        )
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return JsonResponse(
+            {"ok": False, "error": "Missing or malformed Authorization Bearer token."},
+            status=401,
+        )
+    provided_token = parts[1].strip()
+    if not provided_token or not secrets.compare_digest(provided_token, expected_token):
+        return JsonResponse(
+            {"ok": False, "error": "Invalid bearer token."},
+            status=401,
+        )
+
+    upload = request.FILES.get("file")
+    if upload is None:
+        return JsonResponse(
+            {"ok": False, "error": "Missing multipart upload field 'file'."},
+            status=400,
+        )
+    if (getattr(upload, "size", 0) or 0) > ATIC_MAX_UPLOAD_BYTES:
+        return JsonResponse(
+            {"ok": False, "error": "Uploaded file exceeds 10 MB limit."},
+            status=400,
+        )
+
+    try:
+        summary = import_atic_policy_data_report(
+            upload,
+            source_filename=upload.name or "Policy_Data.xlsx",
+            actor=None,
+            dry_run=False,
+            source="API_BEARER",
         )
     except ValueError as exc:
         return JsonResponse({"ok": False, "error": str(exc)}, status=400)
