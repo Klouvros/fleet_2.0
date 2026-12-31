@@ -1,0 +1,192 @@
+{% extends "base.html" %}
+
+{% block title %}Tenant &amp; Branding Profile &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Tenant &amp; Branding Profile</h1>
+            <p class="mt-1 text-sm text-slate-600">
+                Centralized company name, office address, support &amp; leasing phone numbers, emergency SMS prefix, optional logo, and infrastructure identity defaults.
+            </p>
+        </div>
+
+        <form method="post"
+              action="{% url 'tenant_settings_reset' %}"
+              onsubmit="return confirm('Reset {% if actor_is_superuser %}ALL tenant &amp; infrastructure fields{% else %}Admin-editable branding &amp; contact fields{% endif %} back to QML defaults?');">
+            {% csrf_token %}
+            <button type="submit"
+                    class="inline-flex items-center px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition whitespace-nowrap">
+                Reset to Defaults
+            </button>
+        </form>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <form method="post" action="{% url 'tenant_settings' %}" class="space-y-6">
+        {% csrf_token %}
+
+        {% if form.non_field_errors %}
+            <div class="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+                {% for err in form.non_field_errors %}<div>{{ err }}</div>{% endfor %}
+            </div>
+        {% endif %}
+
+        <!-- Full Admin Section -->
+        <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-5">
+            <div class="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-slate-900">Company Branding, Contacts &amp; Alerts</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">Propagates automatically into Weekly Statement PDFs, print headers, `/apply/`, QR cards, and after-hours SMS/email alerts.</p>
+                </div>
+                <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                    Full Admin
+                </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div class="sm:col-span-2">
+                    <label for="id_company_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Company Legal / Display Name
+                    </label>
+                    {{ form.company_name }}
+                    {% for err in form.company_name.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_support_phone" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Office / Support Phone
+                    </label>
+                    {{ form.support_phone }}
+                    {% for err in form.support_phone.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_leasing_phone" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Leasing / Text Phone
+                    </label>
+                    {{ form.leasing_phone }}
+                    {% for err in form.leasing_phone.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div class="sm:col-span-2">
+                    <label for="id_office_address_full" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Full Office Address
+                    </label>
+                    {{ form.office_address_full }}
+                    {% for err in form.office_address_full.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_office_address_short" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Short Office Address (SMS / Invites)
+                    </label>
+                    {{ form.office_address_short }}
+                    {% for err in form.office_address_short.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_emergency_alert_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Default Emergency Alert Email
+                    </label>
+                    {{ form.emergency_alert_email }}
+                    {% for err in form.emergency_alert_email.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_emergency_sms_prefix" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Emergency SMS Prefix (Strict GSM-7 ASCII)
+                    </label>
+                    {{ form.emergency_sms_prefix }}
+                    <p class="mt-1 text-xs text-slate-500">
+                        Preview: <span class="font-mono font-semibold text-slate-800">[{{ tenant_cached.emergency_sms_prefix }} EMERGENCY]</span> &middot; Max 20 ASCII chars (no emojis/Unicode so SMS stays 1 segment).
+                    </p>
+                    {% for err in form.emergency_sms_prefix.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_logo_path" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Optional Logo Path (Relative to <code class="font-mono">static/</code>)
+                    </label>
+                    {{ form.logo_path }}
+                    <p class="mt-1 text-xs text-slate-500">
+                        Optional <code class="font-mono">.png/.svg/.jpg</code> file inside <code class="font-mono">static/</code> (e.g. <code class="font-mono">icons/icon-192.png</code>). Leave blank for text-only PDFs.
+                    </p>
+                    {% for err in form.logo_path.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+            </div>
+        </section>
+
+        <!-- Superuser-Only Infrastructure Section -->
+        <section class="bg-white rounded-xl border {% if actor_is_superuser %}border-slate-200{% else %}border-slate-200 bg-slate-50/70{% endif %} p-6 shadow-sm space-y-5">
+            <div class="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-slate-900">Infrastructure &amp; Identity Defaults</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">
+                        High-impact URL, short code, fallback email, and TOTP 2FA issuer settings.
+                        {% if not actor_is_superuser %}Read-only for non-Superuser Admins.{% endif %}
+                    </p>
+                </div>
+                <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-900 text-white whitespace-nowrap">
+                    Superuser Only
+                </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_short_name" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Short Name / Tag
+                    </label>
+                    {{ form.short_name }}
+                    {% for err in form.short_name.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_otp_totp_issuer" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        2FA Authenticator Issuer (TOTP)
+                    </label>
+                    {{ form.otp_totp_issuer }}
+                    {% for err in form.otp_totp_issuer.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div class="sm:col-span-2">
+                    <label for="id_public_base_url" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Public Base URL (No Trailing Slash)
+                    </label>
+                    {{ form.public_base_url }}
+                    {% for err in form.public_base_url.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_default_system_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Default System Alert Email
+                    </label>
+                    {{ form.default_system_email }}
+                    {% for err in form.default_system_email.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_default_driver_email" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Default Driver-Facing Email
+                    </label>
+                    {{ form.default_driver_email }}
+                    {% for err in form.default_driver_email.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+            </div>
+        </section>
+
+        <div class="flex items-center justify-between gap-4">
+            <span class="text-xs text-slate-500">
+                Last updated: {{ config.updated_at|date:"M j, Y g:i A T" }}
+                {% if config.updated_by %}by {{ config.updated_by.username }}{% endif %}
+            </span>
+            <button type="submit"
+                    class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                Save Tenant Configuration
+            </button>
+        </div>
+    </form>
+</div>
+{% endblock %}

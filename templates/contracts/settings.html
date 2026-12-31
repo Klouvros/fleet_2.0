@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+
+{% block title %}Owner Contracts Alert Settings &middot; Fleet 2.0 Ops{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl space-y-6">
+    <div>
+        <h1 class="text-2xl font-bold text-slate-900">Medallion Owner Contracts &mdash; Alert Settings</h1>
+        <p class="mt-1 text-sm text-slate-600">
+            Configure email and SMS escalation recipients, urgency thresholds, and weekly Monday heartbeat summaries for owner contracts.
+        </p>
+    </div>
+
+    {% include "core/_settings_nav.html" %}
+
+    <section class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+        <form method="post" action="{% url 'contracts_settings:settings' %}" class="space-y-5">
+            {% csrf_token %}
+
+            {% if form.non_field_errors %}
+                <div class="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+                    {% for err in form.non_field_errors %}<div>{{ err }}</div>{% endfor %}
+                </div>
+            {% endif %}
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1">
+                <div><strong>Transport Security:</strong> Zero API keys are stored here. Outbound emails route through centralized <strong>Email Settings</strong> (Gmail REST API over HTTPS 443), and SMS escalations route through centralized <strong>JustCall SMS Settings</strong>.</div>
+                <div>Leave any recipient field blank to fall back to <code class="font-mono">CONTRACTS_*</code> environment variables.</div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-4">
+                <div>
+                    <label for="id_ops_emails" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Operations Alert Emails (90d / 60d / 30d / 14d / 7d / Overdue)
+                    </label>
+                    {{ form.ops_emails }}
+                    {% for err in form.ops_emails.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_mgmt_emails" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Management Escalation &amp; Monday Heartbeat Emails
+                    </label>
+                    {{ form.mgmt_emails }}
+                    {% for err in form.mgmt_emails.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_mgmt_sms_numbers" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Management Urgent SMS Numbers
+                    </label>
+                    {{ form.mgmt_sms_numbers }}
+                    {% for err in form.mgmt_sms_numbers.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label for="id_urgent_window_days" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Urgent Cutoff Window (Days)
+                    </label>
+                    {{ form.urgent_window_days }}
+                    {% for err in form.urgent_window_days.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+
+                <div>
+                    <label for="id_review_window_days" class="block text-xs font-semibold uppercase tracking-wider text-slate-600 mb-1">
+                        Review Cutoff Window (Days)
+                    </label>
+                    {{ form.review_window_days }}
+                    {% for err in form.review_window_days.errors %}<p class="text-xs text-red-600 mt-1">{{ err }}</p>{% endfor %}
+                </div>
+            </div>
+
+            <div class="space-y-2.5 pt-1">
+                <label class="flex items-start gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.monday_heartbeat_enabled }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Send Weekly Monday Heartbeat Summary</span>
+                        <span class="block text-xs text-slate-500">Emails Management every Monday with total tracked, missing, urgent, and review-window counts.</span>
+                    </span>
+                </label>
+
+                <label class="flex items-start gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                    {{ form.sms_alerts_enabled }}
+                    <span>
+                        <span class="block text-sm font-medium text-slate-900">Enable Urgent SMS Escalations</span>
+                        <span class="block text-xs text-slate-500">Send SMS to Management numbers via centralized JustCall SMS settings on urgent contract milestones.</span>
+                    </span>
+                </label>
+            </div>
+
+            <div class="pt-2 flex items-center justify-between">
+                <span class="text-xs text-slate-500">
+                    Last updated: {{ config.updated_at|date:"M j, Y g:i A T" }}
+                    {% if config.updated_by %}by {{ config.updated_by.username }}{% endif %}
+                </span>
+                <button type="submit"
+                        class="px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                    Save Contract Alert Settings
+                </button>
+            </div>
+        </form>
+    </section>
+</div>
+{% endblock %}

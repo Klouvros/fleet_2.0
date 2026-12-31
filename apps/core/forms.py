@@ -3,7 +3,15 @@ from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.db.models import Q
 
-from apps.core.models import DashboardSettings, OpsModuleSettings, User
+from apps.core.models import (
+    DashboardSettings,
+    OpsModuleSettings,
+    TenantConfig,
+    User,
+    normalize_public_base_url,
+    validate_emergency_sms_prefix,
+    validate_safe_logo_path,
+)
 from apps.core.modules import (
     ACCESS_EDIT,
     ACCESS_NONE,
@@ -406,13 +414,103 @@ class OpsModuleSettingsForm(forms.ModelForm):
         fields = [
             "default_page_size",
             "auto_sync_downstream_on_bekmans",
-            "require_audit_notes_on_override",
         ]
         widgets = {
             "auto_sync_downstream_on_bekmans": forms.CheckboxInput(
                 attrs={"class": _SETTINGS_CHECKBOX_CSS}
             ),
-            "require_audit_notes_on_override": forms.CheckboxInput(
-                attrs={"class": _SETTINGS_CHECKBOX_CSS}
+        }
+
+
+class TenantConfigForm(forms.ModelForm):
+    """
+    Enterprise Tenant & Branding configuration form with strict Superuser vs. Full Admin tiering.
+    Non-superuser Admins can edit operational branding/contact fields; Superuser-only infra fields
+    are disabled in UI AND locked server-side in clean() against forged POST payloads.
+    """
+
+    public_base_url = forms.URLField(
+        max_length=255,
+        assume_scheme="https",
+        widget=forms.URLInput(
+            attrs={
+                "class": _SETTINGS_INPUT_CSS,
+                "placeholder": "https://ops.qmlfleet2.com",
+            }
+        ),
+    )
+
+    class Meta:
+        model = TenantConfig
+        fields = list(TenantConfig.ALL_CONFIG_FIELDS)
+        widgets = {
+            "company_name": forms.TextInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "short_name": forms.TextInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "public_base_url": forms.URLInput(
+                attrs={
+                    "class": _SETTINGS_INPUT_CSS,
+                    "placeholder": "https://ops.qmlfleet2.com",
+                }
+            ),
+            "support_phone": forms.TextInput(
+                attrs={"class": _SETTINGS_INPUT_CSS, "placeholder": "(718) 784-9292"}
+            ),
+            "leasing_phone": forms.TextInput(
+                attrs={"class": _SETTINGS_INPUT_CSS, "placeholder": "917-310-0331"}
+            ),
+            "office_address_full": forms.TextInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "office_address_short": forms.TextInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "default_system_email": forms.EmailInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "default_driver_email": forms.EmailInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "emergency_alert_email": forms.EmailInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "otp_totp_issuer": forms.TextInput(attrs={"class": _SETTINGS_INPUT_CSS}),
+            "emergency_sms_prefix": forms.TextInput(
+                attrs={
+                    "class": _SETTINGS_INPUT_CSS + " font-mono",
+                    "maxlength": 20,
+                    "placeholder": "QML",
+                }
+            ),
+            "logo_path": forms.TextInput(
+                attrs={
+                    "class": _SETTINGS_INPUT_CSS + " font-mono",
+                    "placeholder": "icons/icon-192.png (optional)",
+                }
             ),
         }
+
+    def __init__(self, *args, actor_is_superuser: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.actor_is_superuser = bool(actor_is_superuser)
+        if not self.actor_is_superuser:
+            for field_name in TenantConfig.SUPERUSER_ONLY_FIELDS:
+                if field_name in self.fields:
+                    self.fields[field_name].disabled = True
+                    self.fields[field_name].required = False
+
+    def clean_public_base_url(self):
+        if not self.actor_is_superuser and self.instance and self.instance.pk:
+            return normalize_public_base_url(self.instance.public_base_url)
+        val = (self.cleaned_data.get("public_base_url") or "").strip().rstrip("/")
+        if not val or not val.startswith(("http://", "https://")):
+            raise forms.ValidationError("Public Base URL must start with https:// or http://.")
+        return val
+
+    def clean_emergency_sms_prefix(self):
+        return validate_emergency_sms_prefix(
+            self.cleaned_data.get("emergency_sms_prefix") or ""
+        )
+
+    def clean_logo_path(self):
+        return validate_safe_logo_path(
+            self.cleaned_data.get("logo_path") or "",
+            require_exists=True,
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        if not self.actor_is_superuser and self.instance and self.instance.pk:
+            # Defense-in-depth: restore all Superuser-only fields verbatim from DB instance
+            for field_name in TenantConfig.SUPERUSER_ONLY_FIELDS:
+                cleaned[field_name] = getattr(self.instance, field_name)
+        return cleaned

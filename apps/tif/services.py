@@ -161,7 +161,9 @@ def send_tif_application_email(
     if not recipients:
         return {"sent": False, "error": "No TIF application notification recipients configured."}
 
-    base_url = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
+    from apps.core.models import TenantConfig
+
+    base_url = TenantConfig.get_cached_values()["public_base_url"]
     tif_url = f"{base_url}/ops/tif/"
     now = timezone.now()
     now_est = format_est_datetime(now)

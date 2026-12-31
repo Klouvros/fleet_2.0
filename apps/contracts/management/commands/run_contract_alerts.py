@@ -6,14 +6,17 @@ import urllib.request
 from collections import defaultdict
 from datetime import date, timedelta
 
+from email.utils import formataddr
+
 from django.conf import settings
-from django.core.mail import EmailMessage, get_connection
+from django.core.mail import EmailMessage, EmailMultiAlternatives, get_connection
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Q
 from django.utils import timezone
 
 from apps.contracts.models import (
     ContractAlertLog,
+    ContractAlertSettings,
     OwnerContract,
     OwnerContractExemption,
 )
@@ -67,9 +70,12 @@ class Command(BaseCommand):
         else:
             today = timezone.localdate()
 
-        ops_emails = list(getattr(settings, "CONTRACTS_OPS_EMAILS", []) or [])
-        mgmt_emails = list(getattr(settings, "CONTRACTS_MGMT_EMAILS", []) or [])
-        mgmt_sms_numbers = list(getattr(settings, "CONTRACTS_MGMT_SMS_NUMBERS", []) or [])
+        alert_cfg = ContractAlertSettings.get_solo()
+        ops_emails = alert_cfg.get_ops_email_list()
+        mgmt_emails = alert_cfg.get_mgmt_email_list()
+        mgmt_sms_numbers = (
+            alert_cfg.get_mgmt_sms_list() if alert_cfg.sms_alerts_enabled else []
+        )
 
         # Step 1: Roll forward expired auto-renewing contracts or expire non-auto-renewing ones
         rolled_over_count = 0
@@ -205,12 +211,14 @@ class Command(BaseCommand):
                     )
 
         # Monday heartbeat summary email to management
-        if today.weekday() == 0:
+        if today.weekday() == 0 and alert_cfg.monday_heartbeat_enabled:
             self._handle_monday_heartbeat(
                 today=today,
                 mgmt_emails=mgmt_emails,
                 dry_run=dry_run,
                 planned_count=planned_count,
+                urgent_window_days=alert_cfg.urgent_window_days,
+                review_window_days=alert_cfg.review_window_days,
             )
 
         mode = "DRY-RUN" if dry_run else "LIVE"
@@ -341,6 +349,14 @@ class Command(BaseCommand):
         return actions
 
     def _justcall_configured(self) -> bool:
+        try:
+            from apps.sms.models import JustCallSettings
+
+            jc = JustCallSettings.get_solo()
+            if jc.is_enabled and jc.is_configured:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
         return bool(
             getattr(settings, "JUSTCALL_API_KEY", "")
             and getattr(settings, "JUSTCALL_API_SECRET", "")
@@ -355,6 +371,39 @@ class Command(BaseCommand):
         recipient: str,
         cc: list[str],
     ) -> tuple[bool, str]:
+        from apps.core.models import TenantConfig
+        from apps.notifications.models import SmtpSettings
+        from apps.notifications.services import send_mime_message_via_gmail_api
+
+        smtp_cfg = SmtpSettings.get_solo()
+        if smtp_cfg.has_service_account_json:
+            # Gmail REST API (HTTPS 443) is configured -> never fall back to DO-blocked SMTP on error
+            try:
+                info = smtp_cfg.get_service_account_info()
+                if not info or not isinstance(info, dict):
+                    return False, "Google Service Account JSON is invalid."
+                tenant_vals = TenantConfig.get_cached_values()
+                sender_email = (smtp_cfg.from_email or "").strip() or tenant_vals["default_system_email"]
+                sender_name = (smtp_cfg.from_name or "").strip() or "Fleet 2.0 Alerts"
+                msg = EmailMultiAlternatives(
+                    subject=subject,
+                    body=body,
+                    from_email=formataddr((sender_name, sender_email)),
+                    to=[recipient],
+                    cc=cc,
+                )
+                send_mime_message_via_gmail_api(
+                    msg,
+                    service_account_info=info,
+                    delegated_user=sender_email,
+                    timeout=15,
+                    max_retries=2,
+                )
+                return True, ""
+            except Exception as exc:  # noqa: BLE001
+                return False, f"Gmail API error: {exc}"
+
+        # Unconfigured Gmail Service Account -> local dev / pytest mail.outbox fallback
         last_error = ""
         for attempt in range(1, SMTP_MAX_ATTEMPTS + 1):
             try:
@@ -376,6 +425,20 @@ class Command(BaseCommand):
         return False, last_error
 
     def _send_justcall_sms(self, *, to_number: str, body: str) -> tuple[bool, str]:
+        try:
+            from apps.sms.models import JustCallSettings
+            from apps.sms.services import call_justcall_api
+
+            jc = JustCallSettings.get_solo()
+            if jc.is_enabled and jc.is_configured:
+                res = call_justcall_api(to_number, body, settings_obj=jc)
+                if res.get("success"):
+                    return True, ""
+                return False, str(res.get("error") or "JustCall v2.1 SMS send failed.")
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Centralized SMS error: {exc}"
+
+        # Legacy .env fallback only when centralized JustCallSettings is unconfigured
         api_key = getattr(settings, "JUSTCALL_API_KEY", "")
         api_secret = getattr(settings, "JUSTCALL_API_SECRET", "")
         from_number = getattr(settings, "JUSTCALL_FROM_NUMBER", "")
@@ -415,9 +478,11 @@ class Command(BaseCommand):
         mgmt_emails: list[str],
         dry_run: bool,
         planned_count: int,
+        urgent_window_days: int = 14,
+        review_window_days: int = 60,
     ) -> None:
-        urgent_limit = today + timedelta(days=14)
-        review_limit = today + timedelta(days=60)
+        urgent_limit = today + timedelta(days=urgent_window_days)
+        review_limit = today + timedelta(days=review_window_days)
         all_contracts = OwnerContract.objects.all()
         covered_owner_ids = set(
             all_contracts.filter(

@@ -11,9 +11,14 @@ def paginate_items(
     items: list,
     request,
     *,
-    per_page: int = 50,
+    per_page: int | None = None,
     allow_show_all: bool = True,
 ) -> dict:
+    if per_page is None:
+        from apps.core.models import OpsModuleSettings
+
+        per_page = OpsModuleSettings.get_cached_values().get("default_page_size", 50)
+    per_page = max(1, int(per_page))
     total_count = len(items)
     show_all = allow_show_all and (request.GET.get("show_all") or "").strip().lower() in (
         "1",

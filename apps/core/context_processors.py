@@ -1,7 +1,8 @@
 from django.db import OperationalError, ProgrammingError
 from django.utils import timezone
+from django.utils.functional import SimpleLazyObject
 
-from apps.core.models import DashboardSettings
+from apps.core.models import DashboardSettings, TenantConfig
 from apps.core.modules import (
     ACCESS_READ_ONLY,
     FINANCE_CATEGORY,
@@ -186,6 +187,7 @@ def staff_access_context(request):
         "current_module_access_level": module_level,
         "current_module_can_edit": bool(getattr(request, "can_edit_module", False)),
         "current_module_is_readonly": module_level == ACCESS_READ_ONLY,
+        "tenant_config": SimpleLazyObject(TenantConfig.get_cached_values),
     }
     if not user or not getattr(user, "is_authenticated", False):
         return base_ctx

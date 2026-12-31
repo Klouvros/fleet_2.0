@@ -40,11 +40,12 @@ class SmsMediaAsset(models.Model):
         verbose_name_plural = "SMS Media Assets"
 
     def get_public_url(self, base_url: str | None = None) -> str:
-        base = (
-            base_url
-            if base_url is not None
-            else getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com")
-        ).rstrip("/")
+        if base_url is not None:
+            base = base_url.rstrip("/")
+        else:
+            from apps.core.models import TenantConfig
+
+            base = TenantConfig.get_cached_values()["public_base_url"]
         return f"{base}/sms-media/{self.token}/"
 
     def __str__(self) -> str:

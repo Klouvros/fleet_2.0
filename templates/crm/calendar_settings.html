@@ -61,12 +61,20 @@
                                     {% endfor %}
                                 </select>
                                 <div class="space-y-1">
+                                    <input type="hidden" name="google_sync_field_present" value="1">
                                     <input type="text" name="google_calendar_id" value="{{ row.google_calendar_id }}"
                                            placeholder="primary" {% if not can_edit %}disabled{% endif %}
                                            class="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs">
                                     <input type="email" name="google_connected_email" value="{{ row.google_connected_email }}"
                                            placeholder="Google email (optional)" {% if not can_edit %}disabled{% endif %}
                                            class="w-full rounded-lg border border-slate-300 px-2 py-1 text-xs">
+                                    <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 pt-0.5">
+                                        <input type="checkbox" name="google_sync_enabled" value="1"
+                                               {% if row.google_sync_enabled %}checked{% endif %}
+                                               {% if not can_edit %}disabled{% endif %}
+                                               class="h-3.5 w-3.5 rounded border-slate-300">
+                                        <span>Enable Google Calendar API Sync</span>
+                                    </label>
                                 </div>
                                 <div class="text-right">
                                     {% if can_edit %}

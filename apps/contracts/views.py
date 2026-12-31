@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 
 from django.contrib import messages
+from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -12,12 +13,18 @@ from django.utils import timezone
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 from django.views.decorators.http import require_GET, require_POST
 
-from apps.contracts.forms import ContractUploadForm, get_active_owner_contract
+from apps.contracts.forms import (
+    ContractAlertSettingsForm,
+    ContractUploadForm,
+    get_active_owner_contract,
+)
 from apps.contracts.models import (
+    ContractAlertSettings,
     ContractDocument,
     OwnerContract,
     OwnerContractExemption,
 )
+from apps.core.models import AuditLog
 from apps.contracts.permissions import (
     contracts_admin_required,
     contracts_write_required,
@@ -33,7 +40,7 @@ from apps.contracts.services import (
     save_contract_upload,
     toggle_contract_auto_email,
 )
-from apps.core.permissions import require_module_access
+from apps.core.permissions import admin_required, require_module_access
 from apps.core.sorting import apply_table_sort
 from apps.pos_mirror.models import PosMedallion, PosOwner
 
@@ -693,6 +700,51 @@ def stream_contract_pdf(request, doc_id: int):
     return response
 
 
+@admin_required
+def contract_alert_settings_view(request):
+    """Admin-only configuration page for Owner Contract alerts (/ops/settings/contracts/)."""
+    cfg = ContractAlertSettings.get_solo()
+    tracked_fields = (
+        "ops_emails",
+        "mgmt_emails",
+        "mgmt_sms_numbers",
+        "urgent_window_days",
+        "review_window_days",
+        "monday_heartbeat_enabled",
+        "sms_alerts_enabled",
+    )
+    if request.method == "POST":
+        before = {f: getattr(cfg, f) for f in tracked_fields}
+        form = ContractAlertSettingsForm(request.POST, instance=cfg)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                obj.updated_by = request.user
+                obj.save()
+                diff = {
+                    f: {"old": before[f], "new": getattr(obj, f)}
+                    for f in tracked_fields
+                    if before[f] != getattr(obj, f)
+                }
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="contracts",
+                    record_id="contract_alert_settings",
+                    action="CONTRACT_ALERT_SETTINGS_UPDATED",
+                    diff_json={"changed_fields": diff},
+                )
+            messages.success(request, "Saved Owner Contract alert settings.")
+            return redirect("contracts_settings:settings")
+    else:
+        form = ContractAlertSettingsForm(instance=cfg)
+
+    return render(
+        request,
+        "contracts/settings.html",
+        {"config": cfg, "form": form},
+    )
+
+
 @require_module_access("contracts")
 @require_GET
 def export_bekmans_cleanup_csv(request):
@@ -778,3 +830,48 @@ def export_bekmans_cleanup_csv(request):
         )
 
     return response
+
+
+@admin_required
+def contract_alert_settings_view(request):
+    """Admin-only configuration page for Owner Contract alerts (/ops/settings/contracts/)."""
+    cfg = ContractAlertSettings.get_solo()
+    tracked_fields = (
+        "ops_emails",
+        "mgmt_emails",
+        "mgmt_sms_numbers",
+        "urgent_window_days",
+        "review_window_days",
+        "monday_heartbeat_enabled",
+        "sms_alerts_enabled",
+    )
+    if request.method == "POST":
+        before = {f: getattr(cfg, f) for f in tracked_fields}
+        form = ContractAlertSettingsForm(request.POST, instance=cfg)
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                obj.updated_by = request.user
+                obj.save()
+                diff = {
+                    f: {"old": before[f], "new": getattr(obj, f)}
+                    for f in tracked_fields
+                    if before[f] != getattr(obj, f)
+                }
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="contracts",
+                    record_id="contract_alert_settings",
+                    action="CONTRACT_ALERT_SETTINGS_UPDATED",
+                    diff_json={"changed_fields": diff},
+                )
+            messages.success(request, "Saved Owner Contract alert settings.")
+            return redirect("contracts_settings:settings")
+    else:
+        form = ContractAlertSettingsForm(instance=cfg)
+
+    return render(
+        request,
+        "contracts/settings.html",
+        {"config": cfg, "form": form},
+    )

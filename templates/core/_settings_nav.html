@@ -5,6 +5,10 @@
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if path == '/ops/settings/' %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Overview
         </a>
+        <a href="{% url 'tenant_settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/tenant/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Tenant &amp; Branding
+        </a>
         <a href="{% url 'staff_directory' %}"
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/staff/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Staff &amp; Access
@@ -20,6 +24,10 @@
         <a href="{% url 'operations_settings' %}"
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/operations/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
             Operations
+        </a>
+        <a href="{% url 'contracts_settings:settings' %}"
+           class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/contracts/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">
+            Contracts
         </a>
         <a href="{% url 'insurance_admin_settings' %}"
            class="px-3.5 py-2.5 text-sm font-medium border-b-2 transition {% if '/ops/settings/insurance/' in path %}border-slate-900 text-slate-900{% else %}border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300{% endif %}">

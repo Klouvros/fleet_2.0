@@ -1,4 +1,7 @@
 #let data = json(bytes(sys.inputs.at("data")))
+#let company_name = data.at("company_name", default: "Queens Medallion Leasing")
+#let short_name = data.at("short_name", default: "QML")
+#let logo_typst_path = data.at("logo_typst_path", default: "")
 
 // Tailwind Slate + Emerald / Amber / Red palette
 #let slate900 = rgb("#0F172A")
@@ -35,7 +38,7 @@
       gutter: 8pt,
       [
         #text(size: 6.4pt, weight: "semibold", fill: slate700)[
-          Questions? Queens Medallion Leasing · #data.support_contact
+          Questions? #company_name · #data.support_contact
         ] \
         #text(size: 6.0pt, fill: slate500)[
           Secondary Driver Copy (NYC TLC § 58-21 & NY Tax Law Arts. 28/28-A) · Strictly your own trips, CC earnings, statutory fees & matched tolls/tickets.
@@ -104,7 +107,17 @@
   gutter: 12pt,
   align: (left + top, right + top),
   [
-    #text(size: 14pt, weight: "bold", fill: slate900)[Queens Medallion Leasing]
+    #if logo_typst_path != "" [
+      #grid(
+        columns: (auto, 1fr),
+        gutter: 8pt,
+        align: left + horizon,
+        [#image(logo_typst_path, height: 22pt)],
+        [#text(size: 14pt, weight: "bold", fill: slate900)[#company_name]],
+      )
+    ] else [
+      #text(size: 14pt, weight: "bold", fill: slate900)[#company_name]
+    ]
     #v(2pt)
     #text(size: 8.5pt, fill: slate600)[Weekly Driver Credit Card Earnings Statement · Secondary Driver Copy]
     #v(1.5pt)

@@ -290,3 +290,88 @@ class OwnerContractExemption(models.Model):
 
     def __str__(self) -> str:
         return f"Owner #{self.pos_owner_id} Exempt ({self.reason})"
+
+
+def _split_recipient_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in str(raw).replace(";", ",").replace("\n", ",").split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+class ContractAlertSettings(models.Model):
+    """
+    Singleton (pk=1) Admin-managed Medallion Owner Contract alert recipients & windows.
+    Stores ZERO API keys/secrets (SMS routes via apps/sms/ JustCallSettings; email via Gmail REST API).
+    """
+
+    ops_emails = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline-separated Operations email recipients for contract alerts (falls back to CONTRACTS_OPS_EMAILS env if blank).",
+    )
+    mgmt_emails = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline-separated Management email recipients for urgent alerts & Monday heartbeat (falls back to CONTRACTS_MGMT_EMAILS env if blank).",
+    )
+    mgmt_sms_numbers = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma or newline-separated Management SMS numbers for urgent alerts (falls back to CONTRACTS_MGMT_SMS_NUMBERS env if blank).",
+    )
+    urgent_window_days = models.PositiveSmallIntegerField(default=14)
+    review_window_days = models.PositiveSmallIntegerField(default=60)
+    monday_heartbeat_enabled = models.BooleanField(default=True)
+    sms_alerts_enabled = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+
+    class Meta:
+        verbose_name = "Contract Alert Settings"
+        verbose_name_plural = "Contract Alert Settings"
+
+    @classmethod
+    def get_solo(cls) -> "ContractAlertSettings":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def get_ops_email_list(self) -> list[str]:
+        db_vals = _split_recipient_list(self.ops_emails)
+        if db_vals:
+            return db_vals
+        return list(getattr(settings, "CONTRACTS_OPS_EMAILS", []) or [])
+
+    def get_mgmt_email_list(self) -> list[str]:
+        db_vals = _split_recipient_list(self.mgmt_emails)
+        if db_vals:
+            return db_vals
+        return list(getattr(settings, "CONTRACTS_MGMT_EMAILS", []) or [])
+
+    def get_mgmt_sms_list(self) -> list[str]:
+        db_vals = _split_recipient_list(self.mgmt_sms_numbers)
+        if db_vals:
+            return db_vals
+        return list(getattr(settings, "CONTRACTS_MGMT_SMS_NUMBERS", []) or [])
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        self.urgent_window_days = max(1, min(90, int(self.urgent_window_days or 14)))
+        self.review_window_days = max(
+            self.urgent_window_days,
+            min(365, int(self.review_window_days or 60)),
+        )
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return "Contract Alert Settings"

@@ -4,14 +4,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Drive With QML &middot; NYC Yellow Cab Leasing</title>
+    <title>Drive With {{ short_name|default:"QML" }} &middot; NYC Yellow Cab Leasing</title>
     <link rel="stylesheet" href="{% static 'css/tailwind.min.css' %}">
 </head>
 <body class="bg-slate-100 text-slate-900 min-h-screen flex flex-col justify-between">
     <header class="bg-slate-900 text-white px-4 py-4 shadow-sm">
         <div class="max-w-md mx-auto flex items-center justify-between gap-2">
             <div>
-                <div class="text-xs font-bold uppercase tracking-wider text-amber-400">Queens Medallion Leasing</div>
+                <div class="text-xs font-bold uppercase tracking-wider text-amber-400">{{ company_name|default:"Queens Medallion Leasing" }}</div>
                 <div class="text-lg font-bold tracking-tight">NYC Yellow Cab Driver Inquiry</div>
             </div>
             <a href="tel:{{ office_phone }}"
@@ -32,10 +32,10 @@
                 </div>
                 <h1 class="text-xl font-bold text-slate-900">Thank You{% if applicant_name %}, {{ applicant_name }}{% endif %}!</h1>
                 <p class="text-sm text-slate-600 leading-relaxed">
-                    Your QML Driver Leasing inquiry has been received. A leasing specialist will call you shortly to schedule your office visit.
+                    Your {{ short_name|default:"QML" }} Driver Leasing inquiry has been received. A leasing specialist will call you shortly to schedule your office visit.
                 </p>
                 <div class="rounded-xl bg-slate-50 border border-slate-200 p-4 text-left text-xs space-y-1.5">
-                    <div class="font-bold text-slate-900 uppercase tracking-wider text-[11px]">QML Leasing Office</div>
+                    <div class="font-bold text-slate-900 uppercase tracking-wider text-[11px]">{{ short_name|default:"QML" }} Leasing Office</div>
                     <div class="text-slate-700"><strong>Address:</strong> {{ office_address }}</div>
                     <div class="text-slate-700"><strong>Phone:</strong> <a href="tel:{{ office_phone }}" class="text-blue-700 font-semibold underline">{{ office_phone }}</a></div>
                     <div class="text-slate-600 pt-1">Please bring your active <strong>TLC Hack License</strong> and <strong>NYS Driver License</strong> when visiting.</div>
@@ -125,7 +125,7 @@
     </main>
 
     <footer class="px-4 py-4 text-center text-[11px] text-slate-500">
-        Queens Medallion Leasing &middot; {{ office_address }} &middot; {{ office_phone }}
+        {{ company_name|default:"Queens Medallion Leasing" }} &middot; {{ office_address }} &middot; {{ office_phone }}
     </footer>
 </body>
 </html>

@@ -85,7 +85,11 @@ def build_statement_email_message(
     date_disp = payload.get("receipt_date_display") or ""
     driver_name = payload.get("driver", {}).get("name") or "Driver"
 
-    support_line = payload.get("support_contact") or "Office (718) 784-9292 · Text (917) 310-0331"
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
+    company_name = payload.get("company_name") or tenant_vals["company_name"]
+    support_line = payload.get("support_contact") or tenant_vals["support_contact"]
 
     if norm_role == StatementDelivery.RecipientRole.SECONDARY:
         base_subject = f"Weekly Driver Earnings Statement #{stmt_num} ({med_no} · {date_disp})"
@@ -99,7 +103,7 @@ def build_statement_email_message(
             f"Net Driver CC Earnings: {payload['summary']['net_driver_cc_earnings_display']}\n"
             f"Informational Cash: {payload['summary']['cash_total_display']} ({payload['summary']['cash_note']})\n\n"
             f"Questions? {support_line}\n"
-            "Queens Medallion Leasing\n"
+            f"{company_name}\n"
         )
     else:
         base_subject = f"Weekly Medallion Statement #{stmt_num} — {med_no} ({date_disp})"
@@ -118,7 +122,7 @@ def build_statement_email_message(
             f"Ending Balance: {payload['bridge']['ending_balance_display']}\n"
             f"{savings_line}\n"
             f"Questions? {support_line}\n"
-            "Queens Medallion Leasing\n"
+            f"{company_name}\n"
         )
 
     subject = f"{subject_prefix}{base_subject}"[:255]

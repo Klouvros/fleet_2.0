@@ -3,7 +3,11 @@ import hashlib
 from django import forms
 from django.utils import timezone
 
-from apps.contracts.models import ContractDocument, OwnerContract
+from apps.contracts.models import (
+    ContractAlertSettings,
+    ContractDocument,
+    OwnerContract,
+)
 from apps.contracts.permissions import user_is_contract_admin
 
 
@@ -199,4 +203,75 @@ class ContractUploadForm(forms.Form):
 
         cleaned["doc_effective_date"] = effective_date
         cleaned["doc_expiration_date"] = expiration_date
+        return cleaned
+
+
+_CONTRACT_SETTINGS_INPUT_CSS = (
+    "w-full rounded-lg border border-slate-300 px-3 py-2 text-sm "
+    "focus:outline-none focus:ring-2 focus:ring-slate-900"
+)
+_CONTRACT_SETTINGS_CHECKBOX_CSS = (
+    "h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+)
+
+
+class ContractAlertSettingsForm(forms.ModelForm):
+    class Meta:
+        model = ContractAlertSettings
+        fields = [
+            "ops_emails",
+            "mgmt_emails",
+            "mgmt_sms_numbers",
+            "urgent_window_days",
+            "review_window_days",
+            "monday_heartbeat_enabled",
+            "sms_alerts_enabled",
+        ]
+        widgets = {
+            "ops_emails": forms.Textarea(
+                attrs={
+                    "class": _CONTRACT_SETTINGS_INPUT_CSS,
+                    "rows": 2,
+                    "placeholder": "ops@company.com, contracts@company.com",
+                }
+            ),
+            "mgmt_emails": forms.Textarea(
+                attrs={
+                    "class": _CONTRACT_SETTINGS_INPUT_CSS,
+                    "rows": 2,
+                    "placeholder": "exec@company.com",
+                }
+            ),
+            "mgmt_sms_numbers": forms.Textarea(
+                attrs={
+                    "class": _CONTRACT_SETTINGS_INPUT_CSS + " font-mono",
+                    "rows": 2,
+                    "placeholder": "+19175550101, +17185550102",
+                }
+            ),
+            "urgent_window_days": forms.NumberInput(
+                attrs={"class": _CONTRACT_SETTINGS_INPUT_CSS, "min": 1, "max": 90}
+            ),
+            "review_window_days": forms.NumberInput(
+                attrs={"class": _CONTRACT_SETTINGS_INPUT_CSS, "min": 1, "max": 365}
+            ),
+            "monday_heartbeat_enabled": forms.CheckboxInput(
+                attrs={"class": _CONTRACT_SETTINGS_CHECKBOX_CSS}
+            ),
+            "sms_alerts_enabled": forms.CheckboxInput(
+                attrs={"class": _CONTRACT_SETTINGS_CHECKBOX_CSS}
+            ),
+        }
+
+    def clean(self):
+        cleaned = super().clean()
+        urgent = int(cleaned.get("urgent_window_days") or 14)
+        review = int(cleaned.get("review_window_days") or 60)
+        if urgent < 1 or urgent > 90:
+            self.add_error("urgent_window_days", "Urgent window must be between 1 and 90 days.")
+        if review < urgent or review > 365:
+            self.add_error(
+                "review_window_days",
+                "Review window must be >= Urgent window and <= 365 days.",
+            )
         return cleaned

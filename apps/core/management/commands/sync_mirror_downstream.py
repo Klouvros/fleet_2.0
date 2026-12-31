@@ -19,12 +19,15 @@ Pre-warming (enabled by default; disable with `--no-warm`):
 
 from __future__ import annotations
 
+import logging
 import time
 
 from django.conf import settings
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
 from django.db import DatabaseError
+
+logger = logging.getLogger("fleet2.downstream")
 
 from apps.core.cache_utils import (
     invalidate_crm_cache,
@@ -92,6 +95,12 @@ class Command(BaseCommand):
             action="store_true",
             default=False,
             help="Skip automated NYC Open Data TLC background check for CRM Contacts/Drivers.",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            default=False,
+            help="Run even when Operations Settings 'auto_sync_downstream_on_bekmans' is disabled.",
         )
 
     def _warm_hot_caches(self) -> tuple[int, int, list[str]]:
@@ -189,9 +198,24 @@ class Command(BaseCommand):
         send_emails = not bool(options.get("no_emails"))
         should_warm = bool(options.get("warm", True))
         flush_caches = bool(options.get("flush_caches"))
+        force_run = bool(options.get("force"))
         any_changed = False
         parts: list[str] = []
         errors: list[str] = []
+
+        if not force_run and not flush_caches:
+            from apps.core.models import OpsModuleSettings
+
+            ops_vals = OpsModuleSettings.get_cached_values()
+            if not ops_vals.get("auto_sync_downstream_on_bekmans", True):
+                msg = (
+                    "[SKIP] sync_mirror_downstream paused because "
+                    "OpsModuleSettings.auto_sync_downstream_on_bekmans is OFF "
+                    "(pass --force to override)."
+                )
+                logger.warning(msg)
+                self.stdout.write(self.style.WARNING(msg))
+                return
 
         # 0. Lock newly completed C-Suite weeks BEFORE updating medallion distributions
         try:

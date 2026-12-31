@@ -216,9 +216,14 @@
 
     <div class="sheet">
         <header class="header">
-            <div>
-                <h1 class="brand">QML Fleet Management</h1>
-                <p class="subtitle">Driver Savings Account Statement</p>
+            <div style="display:flex;align-items:center;gap:10px;">
+                {% if tenant_config.logo_static_url %}
+                    <img src="{{ tenant_config.logo_static_url }}" alt="{{ tenant_config.short_name }}" style="height:28px;width:auto;">
+                {% endif %}
+                <div>
+                    <h1 class="brand">{{ tenant_config.short_name|default:"QML" }} Fleet Management</h1>
+                    <p class="subtitle">Driver Savings Account Statement</p>
+                </div>
             </div>
             <div class="meta">
                 <div><strong>Statement Date:</strong> {{ statement_date|date:"Y-m-d" }}</div>

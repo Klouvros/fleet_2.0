@@ -195,7 +195,10 @@ def _build_dispute_modal_payload(dispute_group_param: str) -> dict | None:
             f"- {dt_str} | Inv: {inv_str} | Medallion: {med_str} | Qty: {ln.quantity.normalize()} | "
             f"Paid: {act_str} vs Expected: {exp_str} | Credit Requested: ${var_val:.2f}"
         )
-    copy_lines.extend(["", f"Total Credit Requested: ${total_credit:,.2f}", "Thank you,", "Queens Medallion Leasing Parts Desk"])
+    from apps.core.models import TenantConfig
+
+    company_name = TenantConfig.get_cached_values()["company_name"]
+    copy_lines.extend(["", f"Total Credit Requested: ${total_credit:,.2f}", "Thank you,", f"{company_name} Parts Desk"])
     return {
         "vendor_name": first.vendor_name,
         "inventory_desc": first.inventory_desc,

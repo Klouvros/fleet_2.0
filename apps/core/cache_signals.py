@@ -37,13 +37,34 @@ def _invalidate_on_model_change(sender, **kwargs) -> None:
     if meta is None:
         return
     app_label = meta.app_label
+    model_name = meta.model_name
+    if app_label == "core":
+        if model_name == "tenantconfig":
+            from apps.core.models import TenantConfig
+
+            TenantConfig.clear_cache()
+        elif model_name == "opsmodulesettings":
+            from apps.core.models import OpsModuleSettings
+
+            OpsModuleSettings.clear_cache()
+        elif model_name == "dashboardsettings":
+            from django.core.cache import cache
+            from apps.core.models import DASHBOARD_SETTINGS_CACHE_KEY
+
+            cache.delete(DASHBOARD_SETTINGS_CACHE_KEY)
+            invalidate_ops_dashboard_cache()
+        return
     if app_label == "csuite":
-        if meta.model_name in ("csuitereportemailconfig", "csuitereportemaillog"):
+        if model_name in ("csuitereportemailconfig", "csuitereportemaillog"):
             return
         invalidate_csuite_cache()
     elif app_label == "insurance":
         invalidate_insurance_cache()
     elif app_label == "tif":
+        if model_name == "tifsettings":
+            from apps.tif.models import TifSettings
+
+            TifSettings.clear_cache()
         invalidate_tif_cache()
     elif app_label == "crm":
         invalidate_crm_cache()

@@ -7,7 +7,7 @@
     <div>
         <h1 class="text-2xl font-bold text-slate-900">Operations Default Settings</h1>
         <p class="mt-1 text-sm text-slate-600">
-            Configure fleet-wide table pagination defaults, automatic downstream sync behavior, and override guardrails.
+            Configure fleet-wide table pagination defaults and automatic Bekman's downstream sync behavior.
         </p>
     </div>
 
@@ -22,7 +22,7 @@
                     Default Table Page Size
                 </label>
                 {{ form.default_page_size }}
-                <p class="mt-1 text-xs text-slate-500">Default number of rows per page across paginated Operations boards.</p>
+                <p class="mt-1 text-xs text-slate-500">Default number of rows per page (25–100) across paginated Operations &amp; Finance boards.</p>
             </div>
 
             <div class="space-y-3 pt-1">
@@ -30,17 +30,13 @@
                     {{ form.auto_sync_downstream_on_bekmans }}
                     <span>
                         <span class="block text-sm font-medium text-slate-900">Auto-Sync Downstream Modules After Bekman's Refresh</span>
-                        <span class="block text-xs text-slate-500">Keep C-Suite Medallions, TIF enrollments, and Insurance Accidents aligned whenever Bekman's sync runs.</span>
+                        <span class="block text-xs text-slate-500">Keep C-Suite Medallions, TIF enrollments, Insurance Accidents, Parts Audit, Weekly Statements, and CRM auto-win attribution aligned whenever the downstream timer runs.</span>
                     </span>
                 </label>
 
-                <label class="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
-                    {{ form.require_audit_notes_on_override }}
-                    <span>
-                        <span class="block text-sm font-medium text-slate-900">Require Audit Notes on Manual Overrides</span>
-                        <span class="block text-xs text-slate-500">Enforce explanatory notes when staff override automated reconciliation flags.</span>
-                    </span>
-                </label>
+                <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                    <strong>Warning:</strong> Unchecking <em>Auto-Sync Downstream Modules</em> pauses the scheduled <code class="font-mono">sync_mirror_downstream</code> timer (Weekly Statements reconciliation, Parts Drift, CRM Auto-Win, C-Suite Medallions, TIF WAVs, and Accidents) until re-enabled or overridden manually with <code class="font-mono">--force</code>.
+                </div>
             </div>
 
             <div class="pt-2 flex items-center justify-between">

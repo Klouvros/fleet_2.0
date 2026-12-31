@@ -195,7 +195,13 @@ def hack_up_create(request):
             )
             return redirect("hack_ups:dashboard")
     else:
-        form = HackUpVehicleForm()
+        hu_cfg = HackUpSettings.get_solo()
+        form = HackUpVehicleForm(
+            initial={
+                "hack_type": hu_cfg.default_hack_type,
+                "vehicle_type": hu_cfg.default_vehicle_type,
+            }
+        )
 
     return render(
         request,

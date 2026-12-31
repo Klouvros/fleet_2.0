@@ -605,7 +605,10 @@ def _truncate_gsm7_septets(text: str, max_septets: int) -> str:
 
 def build_emergency_alert_sms(log: AfterHoursCallLog) -> str:
     """Build a guaranteed 1-segment (<=160 septets) GSM-7 alert SMS for emergency escalations."""
-    prefix = "[QML LE EMERGENCY]" if log.is_law_enforcement else "[QML EMERGENCY]"
+    from apps.core.models import TenantConfig
+
+    sms_tag = TenantConfig.get_cached_values()["emergency_sms_prefix"]
+    prefix = f"[{sms_tag} LE EMERGENCY]" if log.is_law_enforcement else f"[{sms_tag} EMERGENCY]"
     cat_key = (
         ALL_ELSE_LAW_ENFORCEMENT_KEY
         if log.is_law_enforcement and log.category == CallCategory.ALL_ELSE
@@ -763,8 +766,10 @@ def build_alert_email_payload(log: AfterHoursCallLog) -> tuple[str, str, str]:
     med = log.effective_medallion or "Unknown Medallion"
     subject = f"[After-Hours {tier_tag}] {log.category_display} — {med}"
 
+    from apps.core.models import TenantConfig
+
     started_est = format_est_datetime(log.started_at or log.created_at) or "N/A"
-    base_url = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
+    base_url = TenantConfig.get_cached_values()["public_base_url"]
     review_url = f"{base_url}/ops/after-hours/"
 
     text_lines = [

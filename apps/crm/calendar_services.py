@@ -98,13 +98,18 @@ def build_appointment_confirmation_sms(
     callback_phone: str | None = None,
 ) -> str:
     """Build a strictly <= 160 septet (1-segment) GSM-7 confirmation SMS for the lead."""
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
+    short_name = _force_gsm7(tenant_vals["short_name"]) or "QML"
+    short_addr = _force_gsm7(tenant_vals["office_address_short"]) or QML_SHORT_ADDRESS
     cb = callback_phone
     if cb is None:
         cb = CrmSettings.get_solo().effective_leasing_callback_phone
     cb_clean = _force_gsm7(cb or "")
     slot = _format_est_compact_slot(appt.scheduled_at)
     base = (
-        f"QML Leasing: Appt confirmed {slot} at {QML_SHORT_ADDRESS}. "
+        f"{short_name} Leasing: Appt confirmed {slot} at {short_addr}. "
         "Bring TLC Hack & NYS Driver License."
     )
     if cb_clean:
@@ -120,13 +125,18 @@ def build_appointment_reminder_2h_sms(
     callback_phone: str | None = None,
 ) -> str:
     """Build a strictly <= 160 septet (1-segment) GSM-7 2-hour show-rate reminder SMS."""
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
+    short_name = _force_gsm7(tenant_vals["short_name"]) or "QML"
+    short_addr = _force_gsm7(tenant_vals["office_address_short"]) or QML_SHORT_ADDRESS
     cb = callback_phone
     if cb is None:
         cb = CrmSettings.get_solo().effective_leasing_callback_phone
     cb_clean = _force_gsm7(cb or "")
     time_lbl = _format_est_time_only(appt.scheduled_at)
     base = (
-        f"QML Leasing Reminder: Appt today at {time_lbl}, {QML_SHORT_ADDRESS}. "
+        f"{short_name} Leasing Reminder: Appt today at {time_lbl}, {short_addr}. "
         "Bring TLC Hack & NYS Driver License."
     )
     if cb_clean:
@@ -303,8 +313,11 @@ def send_appointment_rep_email(
     if not rep_email:
         raise ValueError(f"Sales rep '{rep.username}' has no email address configured.")
 
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
     cfg = smtp_config or SmtpSettings.get_solo()
-    sender_email = (cfg.from_email or "").strip() or "kosta@qmltaxi.com"
+    sender_email = (cfg.from_email or "").strip() or tenant_vals["default_system_email"]
     info = cfg.get_service_account_info()
     if not info or not isinstance(info, dict):
         raise ValueError("Google Service Account JSON is not configured in Email Settings.")
@@ -315,7 +328,7 @@ def send_appointment_rep_email(
     sched_est = format_est_datetime(appt.scheduled_at) or str(appt.scheduled_at)
     tlc_exp = lead.tlc_expiration_date.isoformat() if lead.tlc_expiration_date else "Not verified"
     gcal_url = build_google_calendar_url(appt)
-    base_url = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
+    base_url = tenant_vals["public_base_url"]
     board_url = f"{base_url}/ops/crm/appointments/"
 
     subject = f"[QML Leasing Appt] {lead_name} ({lease_lbl}) — {sched_est}"

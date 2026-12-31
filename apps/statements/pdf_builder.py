@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from django.conf import settings
 import typst
 
 from apps.statements.models import StatementDelivery
@@ -36,6 +37,7 @@ def render_statement_pdf(
     raw_json = json.dumps(payload, default=str, ensure_ascii=False)
     pdf_bytes = typst.compile(
         str(template_path),
+        root=str(settings.BASE_DIR),
         sys_inputs={"data": raw_json},
         font_paths=[str(FONTS_DIR)],
     )

@@ -1,4 +1,7 @@
 #let data = json(bytes(sys.inputs.at("data")))
+#let company_name = data.at("company_name", default: "Queens Medallion Leasing")
+#let short_name = data.at("short_name", default: "QML")
+#let logo_typst_path = data.at("logo_typst_path", default: "")
 
 // Tailwind Slate + Emerald / Amber / Red palette
 #let slate900 = rgb("#0F172A")
@@ -36,7 +39,7 @@
       gutter: 8pt,
       [
         #text(size: 6.4pt, weight: "semibold", fill: slate700)[
-          Questions? Queens Medallion Leasing · #data.support_contact
+          Questions? #company_name · #data.support_contact
         ] \
         #text(size: 6.0pt, fill: slate500)[
           NYC TLC § 58-21 & NY Tax Law Arts. 28/28-A · MTA, TIF (IMP), Congestion, CRZ (CBDT) & Airport Fees are statutory pass-through remittances.
@@ -110,7 +113,17 @@
   gutter: 12pt,
   align: (left + top, right + top),
   [
-    #text(size: 14pt, weight: "bold", fill: slate900)[Queens Medallion Leasing]
+    #if logo_typst_path != "" [
+      #grid(
+        columns: (auto, 1fr),
+        gutter: 8pt,
+        align: left + horizon,
+        [#image(logo_typst_path, height: 22pt)],
+        [#text(size: 14pt, weight: "bold", fill: slate900)[#company_name]],
+      )
+    ] else [
+      #text(size: 14pt, weight: "bold", fill: slate900)[#company_name]
+    ]
     #v(2pt)
     #text(size: 8.5pt, fill: slate600)[Weekly Medallion Settlement Statement · Primary Driver Copy]
     #v(1.5pt)
@@ -337,7 +350,7 @@
   )
   #v(2pt)
   #text(size: 6.4pt, style: "italic", fill: slate500)[
-    \*Cash kept by driver (informational — not settled by QML). Statutory fees: MTA = MTA State Surcharge, IMP = Taxi Improvement Fund (TIF), CONG = NYS Congestion Surcharge, CRZ = Congestion Relief Zone (CBDT), AIR = Airport Access Fee.
+    \*Cash kept by driver (informational — not settled by #short_name). Statutory fees: MTA = MTA State Surcharge, IMP = Taxi Improvement Fund (TIF), CONG = NYS Congestion Surcharge, CRZ = Congestion Relief Zone (CBDT), AIR = Airport Access Fee.
   ]
 ]
 
@@ -760,6 +773,6 @@
   ]
   #v(2.5pt)
   #text(size: 6.3pt, style: "italic", fill: slate500)[
-    \*Cash kept by driver (informational — not settled by QML). Credit card trips appear in CC Amt on the statement in which they settle#if data.trip_detail_has_pending_cc [ (unsettled rows show CC (Pend) with their statutory fees)].
+    \*Cash kept by driver (informational — not settled by #short_name). Credit card trips appear in CC Amt on the statement in which they settle#if data.trip_detail_has_pending_cc [ (unsettled rows show CC (Pend) with their statutory fees)].
   ]
 ]

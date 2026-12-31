@@ -2129,15 +2129,25 @@ def build_statement_payload(
             else ((target_driver.hack_license or "").strip().upper() if target_driver else "")
         )
 
+        from apps.core.models import TenantConfig
+
+        tenant_vals = TenantConfig.get_cached_values()
+        company_name = tenant_vals["company_name"]
+        short_name = tenant_vals["short_name"]
+        support_contact = tenant_vals["support_contact"]
+
         return {
             "role": "SECONDARY",
+            "company_name": company_name,
+            "short_name": short_name,
+            "logo_typst_path": tenant_vals["logo_typst_path"],
             "statement_number": str(receipt.receipt_id),
             "receipt_id": int(receipt.receipt_id),
             "receipt_date_display": _format_clean_date(receipt.receipt_day),
             "period_label": period_label,
             "medallion_no": med_no,
             "plate": plate,
-            "support_contact": QML_SUPPORT_CONTACT,
+            "support_contact": support_contact,
             "compliance": cab_compliance,
             "driver": {
                 "driver_id": target_driver_id,
@@ -2188,7 +2198,7 @@ def build_statement_payload(
                 "cash_trips_count": own_cash_trips,
                 "cash_total": str(own_cash_total),
                 "cash_total_display": _fmt_currency(own_cash_total),
-                "cash_note": "Cash kept by driver (informational — not settled by QML)",
+                "cash_note": f"Cash kept by driver (informational — not settled by {short_name})",
                 "unassigned_note": "Unassigned cab tolls/tickets (driver unknown) are excluded from this total; confirm with your primary lessee.",
             },
             "trip_fee_row": {
@@ -2275,6 +2285,13 @@ def build_statement_payload(
         else:
             prev_balance_ref = f"Carried from Statement #{prev_receipt_id}"
 
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
+    company_name = tenant_vals["company_name"]
+    short_name = tenant_vals["short_name"]
+    support_contact = tenant_vals["support_contact"]
+
     method_short = "ACH" if (ach_batch_num or "ach" in payment_method_label.lower()) else payment_method_label
 
     if ending_bal > ZERO:
@@ -2288,7 +2305,7 @@ def build_statement_payload(
         elif payment_val > ZERO:
             hero_subtitle = f"Payment received from you: {_fmt_currency(payment_val, show_plus=True)} · Credit held on account"
         else:
-            hero_subtitle = "Credit balance held on your account by Queens Medallion Leasing"
+            hero_subtitle = f"Credit balance held on your account by {company_name}"
     elif payment_val < ZERO and ending_bal == ZERO:
         payout_amt = abs(payment_val)
         hero_label = f"Paid to You ({method_short})"
@@ -2300,15 +2317,15 @@ def build_statement_payload(
             else f"{payment_method_label} · Settlement completed"
         )
     elif ending_bal < ZERO:
-        hero_label = "Balance Owed to QML"
+        hero_label = f"Balance Owed to {short_name}"
         hero_amount_display = _fmt_currency(abs(ending_bal))
         hero_tone = "red"
         if payment_val > ZERO:
-            hero_subtitle = f"Payment received from you: {_fmt_currency(payment_val, show_plus=True)} · Remaining balance owed to QML"
+            hero_subtitle = f"Payment received from you: {_fmt_currency(payment_val, show_plus=True)} · Remaining balance owed to {short_name}"
         elif payment_val < ZERO:
-            hero_subtitle = f"Paid to you ({method_short}): {_fmt_currency(abs(payment_val), show_plus=True)} · Remaining balance owed to QML"
+            hero_subtitle = f"Paid to you ({method_short}): {_fmt_currency(abs(payment_val), show_plus=True)} · Remaining balance owed to {short_name}"
         else:
-            hero_subtitle = "Carry-forward balance owed to Queens Medallion Leasing"
+            hero_subtitle = f"Carry-forward balance owed to {company_name}"
     elif payment_val > ZERO and ending_bal == ZERO:
         hero_label = "Statement Settled"
         hero_amount_display = "$0.00"
@@ -2579,6 +2596,9 @@ def build_statement_payload(
 
     return {
         "role": "PRIMARY",
+        "company_name": company_name,
+        "short_name": short_name,
+        "logo_typst_path": tenant_vals["logo_typst_path"],
         "statement_number": str(receipt.receipt_id),
         "receipt_id": int(receipt.receipt_id),
         "receipt_date_display": _format_clean_date(receipt.receipt_day),
@@ -2586,7 +2606,7 @@ def build_statement_payload(
         "medallion_no": med_no,
         "plate": plate,
         "vehicle_desc": vehicle_desc,
-        "support_contact": QML_SUPPORT_CONTACT,
+        "support_contact": support_contact,
         "driver": {
             "driver_id": primary_driver_id,
             "name": _driver_display_name(primary_driver, primary_driver_id),

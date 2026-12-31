@@ -37,6 +37,7 @@ from apps.core.forms import (
     StaffCreateForm,
     StaffEditForm,
     StaffPasswordResetForm,
+    TenantConfigForm,
     count_other_active_admins,
     get_user_staff_role,
     parse_module_matrix_from_post,
@@ -47,6 +48,7 @@ from apps.core.models import (
     DashboardSettings,
     OpsModuleSettings,
     StaffModuleAccess,
+    TenantConfig,
     User,
 )
 from apps.core.services import (
@@ -1682,6 +1684,7 @@ def account_password_change(request):
 def settings_hub(request):
     """Unified Admin Settings Hub (/ops/settings/) organizing System, Modules, and Integrations."""
     from apps.after_hours.models import AfterHoursSettings
+    from apps.contracts.models import ContractAlertSettings
     from apps.driver_requests.models import CurbApiSettings
     from apps.garage_check_in.models import GarageCheckInSettings
     from apps.hack_ups.models import HackUpSettings, VehicleModel
@@ -1693,8 +1696,10 @@ def settings_hub(request):
     from apps.tif.models import TifSettings
     from apps.tolls.models import TollSettings
 
+    tenant_cfg = TenantConfig.get_solo()
     dash_cfg = DashboardSettings.get_solo()
     ops_cfg = OpsModuleSettings.get_solo()
+    contracts_cfg = ContractAlertSettings.get_solo()
     hu_cfg = HackUpSettings.get_solo()
     garage_cfg = GarageCheckInSettings.get_solo()
     parts_cfg = PartsAuditSettings.get_solo()
@@ -1711,6 +1716,13 @@ def settings_hub(request):
     toll_cfg = TollSettings.get_solo() if can_tolls else None
 
     system_cards = [
+        {
+            "title": "Tenant & Branding Profile",
+            "description": "Centralized company name, office address, support/leasing phones, emergency SMS prefix, logo, and (Superuser) domain, email fallbacks & 2FA issuer.",
+            "url": reverse("tenant_settings"),
+            "badge": tenant_cfg.short_name,
+            "badge_tone": "indigo",
+        },
         {
             "title": "Users & Permissions",
             "description": "Manage staff accounts, roles, per-module None / Read-Only / Edit access, and Finance Gate grants.",
@@ -1734,7 +1746,7 @@ def settings_hub(request):
         },
         {
             "title": "Operations Defaults",
-            "description": "Set fleet-wide pagination page size, downstream Bekman's auto-sync toggle, and override audit rules.",
+            "description": "Set fleet-wide pagination page size and downstream Bekman's auto-sync pause switch.",
             "url": reverse("operations_settings"),
             "badge": f"{ops_cfg.default_page_size} rows / page",
             "badge_tone": "slate",
@@ -1756,6 +1768,13 @@ def settings_hub(request):
     ]
 
     module_cards = [
+        {
+            "title": "Owner Contracts Alerts",
+            "description": "Configure contract expiration alert recipients (email & SMS), urgent/review windows, and Monday heartbeat.",
+            "url": reverse("contracts_settings:settings"),
+            "badge": f"{contracts_cfg.urgent_window_days}d / {contracts_cfg.review_window_days}d windows",
+            "badge_tone": "slate",
+        },
         {
             "title": "Insurance",
             "description": "Edit Bekman's lease-note surcharge keywords, test sample notes live, and (Finance Gate) configure liability base rates & commission.",
@@ -1928,16 +1947,134 @@ def dashboard_settings_view(request):
 
 
 @admin_required
+def tenant_settings_view(request):
+    """Enterprise Tenant & Branding configuration (/ops/settings/tenant/) with Superuser vs. Admin tiering."""
+    cfg = TenantConfig.get_solo()
+    actor_is_superuser = bool(request.user.is_superuser)
+
+    if request.method == "POST":
+        before_snapshot = {
+            f: getattr(cfg, f) for f in TenantConfig.ALL_CONFIG_FIELDS
+        }
+        form = TenantConfigForm(
+            request.POST,
+            instance=cfg,
+            actor_is_superuser=actor_is_superuser,
+        )
+        if form.is_valid():
+            with transaction.atomic():
+                obj = form.save(commit=False)
+                if not actor_is_superuser:
+                    for field_name in TenantConfig.SUPERUSER_ONLY_FIELDS:
+                        setattr(obj, field_name, before_snapshot[field_name])
+                obj.updated_by = request.user
+                obj.save()
+
+                diff = {}
+                for field_name in TenantConfig.ALL_CONFIG_FIELDS:
+                    old_val = before_snapshot[field_name]
+                    new_val = getattr(obj, field_name)
+                    if old_val != new_val:
+                        diff[field_name] = {"old": old_val, "new": new_val}
+
+                AuditLog.objects.create(
+                    actor=request.user,
+                    module="core",
+                    record_id="tenant_config",
+                    action="TENANT_CONFIG_UPDATED",
+                    diff_json={
+                        "changed_fields": diff,
+                        "actor_is_superuser": actor_is_superuser,
+                    },
+                )
+            messages.success(request, "Saved Tenant & Branding configuration.")
+            return redirect("tenant_settings")
+    else:
+        form = TenantConfigForm(
+            instance=cfg,
+            actor_is_superuser=actor_is_superuser,
+        )
+
+    return render(
+        request,
+        "core/settings_tenant.html",
+        {
+            "config": cfg,
+            "form": form,
+            "actor_is_superuser": actor_is_superuser,
+            "superuser_fields": TenantConfig.SUPERUSER_ONLY_FIELDS,
+            "admin_fields": TenantConfig.ADMIN_EDITABLE_FIELDS,
+            "tenant_cached": TenantConfig.get_cached_values(),
+        },
+    )
+
+
+@admin_required
+@require_POST
+def tenant_settings_reset(request):
+    """1-click Reset to Default for TenantConfig (Admin resets Admin fields; Superuser resets all fields)."""
+    cfg = TenantConfig.get_solo()
+    actor_is_superuser = bool(request.user.is_superuser)
+    fields_to_reset = (
+        TenantConfig.ALL_CONFIG_FIELDS
+        if actor_is_superuser
+        else TenantConfig.ADMIN_EDITABLE_FIELDS
+    )
+
+    before_snapshot = {f: getattr(cfg, f) for f in fields_to_reset}
+    with transaction.atomic():
+        diff = {}
+        for field_name in fields_to_reset:
+            default_val = TenantConfig.DEFAULT_VALUES[field_name]
+            old_val = before_snapshot[field_name]
+            if old_val != default_val:
+                diff[field_name] = {"old": old_val, "new": default_val}
+            setattr(cfg, field_name, default_val)
+        cfg.updated_by = request.user
+        cfg.save()
+
+        AuditLog.objects.create(
+            actor=request.user,
+            module="core",
+            record_id="tenant_config",
+            action="TENANT_CONFIG_RESET",
+            diff_json={
+                "scope": "all" if actor_is_superuser else "admin_only",
+                "changed_fields": diff,
+            },
+        )
+
+    messages.success(
+        request,
+        (
+            "Reset all Tenant & Branding fields to QML defaults."
+            if actor_is_superuser
+            else "Reset Admin-editable branding & contact fields to QML defaults (Superuser infrastructure fields unchanged)."
+        ),
+    )
+    return redirect("tenant_settings")
+
+
+@admin_required
 def operations_settings_view(request):
     """Admin-only configuration page for fleet-wide Operations defaults (/ops/settings/operations/)."""
     cfg = OpsModuleSettings.get_solo()
     if request.method == "POST":
+        before_snapshot = {
+            "default_page_size": cfg.default_page_size,
+            "auto_sync_downstream_on_bekmans": cfg.auto_sync_downstream_on_bekmans,
+        }
         form = OpsModuleSettingsForm(request.POST, instance=cfg)
         if form.is_valid():
             with transaction.atomic():
                 obj = form.save(commit=False)
                 obj.updated_by = request.user
                 obj.save()
+                diff = {}
+                for field_name, old_val in before_snapshot.items():
+                    new_val = getattr(obj, field_name)
+                    if old_val != new_val:
+                        diff[field_name] = {"old": old_val, "new": new_val}
                 AuditLog.objects.create(
                     actor=request.user,
                     module="core",
@@ -1946,7 +2083,7 @@ def operations_settings_view(request):
                     diff_json={
                         "default_page_size": obj.default_page_size,
                         "auto_sync_downstream_on_bekmans": obj.auto_sync_downstream_on_bekmans,
-                        "require_audit_notes_on_override": obj.require_audit_notes_on_override,
+                        "changed_fields": diff,
                     },
                 )
             messages.success(request, "Saved Operations default settings.")

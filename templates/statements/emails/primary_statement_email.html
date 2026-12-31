@@ -4,7 +4,7 @@
   <div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
     <div style="background:#0f172a;color:#ffffff;padding:18px 20px;">
       <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#94a3b8;font-weight:600;">
-        Queens Medallion Leasing &middot; Weekly Medallion Statement
+        {{ payload.company_name|default:"Queens Medallion Leasing" }} &middot; Weekly Medallion Statement
       </div>
       <div style="font-size:18px;font-weight:700;margin-top:4px;">
         Medallion {{ payload.medallion_no }} &middot; Statement #{{ payload.statement_number }}
@@ -94,7 +94,7 @@
         Questions? {{ payload.support_contact }}
       </p>
       <p style="margin:0;font-size:11px;color:#64748b;line-height:1.45;">
-        Queens Medallion Leasing &middot; Issued per NYC TLC § 58-21 &amp; NY Tax Law Arts. 28/28-A.
+        {{ payload.company_name|default:"Queens Medallion Leasing" }} &middot; Issued per NYC TLC § 58-21 &amp; NY Tax Law Arts. 28/28-A.
       </p>
     </div>
   </div>

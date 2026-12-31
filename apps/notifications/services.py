@@ -22,6 +22,12 @@ from apps.pos_mirror.models import PosMedallion, PosOwner, PosSyncHeartbeat
 
 logger = logging.getLogger(__name__)
 
+def get_ops_dashboard_link() -> str:
+    from apps.core.models import TenantConfig
+
+    return f"{TenantConfig.get_cached_values()['public_base_url']}/ops/"
+
+
 OPS_DASHBOARD_LINK = "https://ops.qmlfleet2.com/ops/"
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
@@ -229,17 +235,25 @@ def send_configured_email(
 
 
 def _heartbeat_is_fresh(now) -> tuple[bool, str]:
+    from apps.core.models import DashboardSettings
+
     heartbeat = PosSyncHeartbeat.get_primary()
     if not heartbeat or not heartbeat.last_success_at:
         return False, "Bekman's sync heartbeat is missing."
     if (heartbeat.status or "").strip().upper() != "OK":
         return False, f"Bekman's sync heartbeat status is '{heartbeat.status}'."
+    threshold_minutes = int(
+        DashboardSettings.get_cached_values().get(
+            "bekmans_stale_minutes", SYNC_FRESHNESS_THRESHOLD_MINUTES
+        )
+        or SYNC_FRESHNESS_THRESHOLD_MINUTES
+    )
     age_seconds = max(0, (now - heartbeat.last_success_at).total_seconds())
-    if age_seconds > SYNC_FRESHNESS_THRESHOLD_MINUTES * 60:
+    if age_seconds > threshold_minutes * 60:
         age_minutes = int(age_seconds // 60)
         return (
             False,
-            f"Bekman's sync heartbeat is stale ({age_minutes}m old; threshold {SYNC_FRESHNESS_THRESHOLD_MINUTES}m).",
+            f"Bekman's sync heartbeat is stale ({age_minutes}m old; threshold {threshold_minutes}m).",
         )
     return True, ""
 
@@ -282,7 +296,8 @@ def _build_roster_change_email(
             )
         text_lines.append("")
 
-    text_lines.append(f"Open Fleet 2.0 Operations: {OPS_DASHBOARD_LINK}")
+    dashboard_link = get_ops_dashboard_link()
+    text_lines.append(f"Open Fleet 2.0 Operations: {dashboard_link}")
     text_body = "\n".join(text_lines)
 
     html_sections: list[str] = []
@@ -333,7 +348,7 @@ def _build_roster_change_email(
         "<h2 style='margin:0 0 6px;font-size:18px;color:#0f172a;'>Fleet 2.0 &middot; Medallion Roster Update</h2>"
         f"<p style='margin:0 0 12px;font-size:13px;color:#475569;'>Changes were detected in Bekman's active medallion roster ({html.escape(detected_at_est)}).</p>"
         + "".join(html_sections)
-        + f"<p style='margin:20px 0 0;font-size:13px;'><a href='{OPS_DASHBOARD_LINK}' style='display:inline-block;padding:8px 14px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;'>Open Fleet 2.0 Operations &rarr;</a></p>"
+        + f"<p style='margin:20px 0 0;font-size:13px;'><a href='{dashboard_link}' style='display:inline-block;padding:8px 14px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;'>Open Fleet 2.0 Operations &rarr;</a></p>"
         "</body></html>"
     )
 

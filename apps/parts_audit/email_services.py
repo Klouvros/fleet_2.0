@@ -108,7 +108,9 @@ def build_parts_audit_digest_context(*, now: datetime | None = None) -> dict[str
         per_page=10,
     )["groups"]
 
-    public_base = getattr(settings, "PUBLIC_BASE_URL", "https://ops.qmlfleet2.com").rstrip("/")
+    from apps.core.models import TenantConfig
+
+    public_base = TenantConfig.get_cached_values()["public_base_url"]
     return {
         "as_of_date": today,
         "as_of_est": format_est_datetime(now_et),

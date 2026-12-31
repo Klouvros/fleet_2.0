@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from django.conf import settings
 from django.contrib import messages
@@ -15,7 +16,7 @@ from django_otp import login as otp_login
 from django_otp.plugins.otp_static.models import StaticDevice
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
-from apps.core.models import AuditLog, User
+from apps.core.models import AuditLog, TenantConfig, User
 from apps.core.permissions import admin_required, staff_required
 from apps.core.security import (
     format_totp_secret_b32,
@@ -142,15 +143,35 @@ def account_mfa_setup(request):
         else:
             error_message = "Invalid 6-digit code. Check your authenticator clock and try again."
 
+    tenant_vals = TenantConfig.get_cached_values()
+    issuer = (
+        tenant_vals.get("otp_totp_issuer")
+        or getattr(settings, "OTP_TOTP_ISSUER", "Fleet 2.0 (QML)")
+    ).strip()
+
+    # Override otpauth:// issuer query param + label with TenantConfig.otp_totp_issuer
+    parsed_uri = urlsplit(device.config_url)
+    q_pairs = [
+        (k, issuer if k == "issuer" else v)
+        for k, v in parse_qsl(parsed_uri.query, keep_blank_values=True)
+    ]
+    if not any(k == "issuer" for k, _ in q_pairs):
+        q_pairs.append(("issuer", issuer))
+    account_label = user.username
+    otpauth_path = f"/{quote(f'{issuer}:{account_label}', safe=':')}"
+    effective_config_url = urlunsplit(
+        (parsed_uri.scheme, parsed_uri.netloc, otpauth_path, urlencode(q_pairs), "")
+    )
+
     response = render(
         request,
         "core/mfa_setup.html",
         {
             "enrolled_now": False,
-            "qr_svg": generate_totp_qr_svg(device.config_url),
+            "qr_svg": generate_totp_qr_svg(effective_config_url),
             "secret_key_display": format_totp_secret_b32(device),
             "secret_key_raw": format_totp_secret_raw(device),
-            "issuer": getattr(settings, "OTP_TOTP_ISSUER", "Fleet 2.0 (QML)"),
+            "issuer": issuer,
             "next_url": next_url,
             "error_message": error_message,
             "mfa_required": user_requires_mfa(user),

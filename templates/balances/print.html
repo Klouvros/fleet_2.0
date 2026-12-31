@@ -235,14 +235,19 @@
 
     <div class="sheet">
         <header class="header">
-            <div>
-                <h1 class="title">QML Fleet Management &mdash; Driver Balances</h1>
-                <p class="subtitle">
-                    {% if selected_sheet %}{{ selected_sheet.title }} ({{ selected_sheet.week_date|date:"Y-m-d" }}){% else %}No Weekly Sheet Selected{% endif %}
-                    {% if active_filters_summary %}
-                        &middot; {{ active_filters_summary|join:" &middot; " }}
-                    {% endif %}
-                </p>
+            <div style="display:flex;align-items:center;gap:10px;">
+                {% if tenant_config.logo_static_url %}
+                    <img src="{{ tenant_config.logo_static_url }}" alt="{{ tenant_config.short_name }}" style="height:28px;width:auto;">
+                {% endif %}
+                <div>
+                    <h1 class="title">{{ tenant_config.short_name|default:"QML" }} Fleet Management &mdash; Driver Balances</h1>
+                    <p class="subtitle">
+                        {% if selected_sheet %}{{ selected_sheet.title }} ({{ selected_sheet.week_date|date:"Y-m-d" }}){% else %}No Weekly Sheet Selected{% endif %}
+                        {% if active_filters_summary %}
+                            &middot; {{ active_filters_summary|join:" &middot; " }}
+                        {% endif %}
+                    </p>
+                </div>
             </div>
             <div class="meta">
                 <div><strong>Printed:</strong> {{ printed_at|date:"M j, Y g:i A T" }}</div>

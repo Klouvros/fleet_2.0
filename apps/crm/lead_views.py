@@ -1530,7 +1530,16 @@ def calendar_settings_save(request, user_id: int):
         prof.calendar_sync_mode = mode
         prof.google_calendar_id = (request.POST.get("google_calendar_id") or "primary").strip()[:255]
         prof.google_connected_email = (request.POST.get("google_connected_email") or "").strip()
-        prof.google_sync_enabled = request.POST.get("google_sync_enabled") in ("1", "true", "on", "yes")
+        if (
+            "google_sync_field_present" in request.POST
+            or "google_sync_enabled" in request.POST
+        ):
+            prof.google_sync_enabled = request.POST.get("google_sync_enabled") in (
+                "1",
+                "true",
+                "on",
+                "yes",
+            )
         prof.save()
 
         AuditLog.objects.create(
@@ -1551,7 +1560,15 @@ def calendar_settings_save(request, user_id: int):
 
 
 def _resolve_public_apply_base_url(request) -> str:
-    configured = (getattr(settings, "PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
+    from apps.core.models import TenantConfig
+
+    tenant_base = TenantConfig.get_cached_values()["public_base_url"].rstrip("/")
+    env_base = (getattr(settings, "PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
+    default_base = TenantConfig.DEFAULT_VALUES["public_base_url"].rstrip("/")
+    if tenant_base and tenant_base != default_base:
+        configured = tenant_base
+    else:
+        configured = env_base
     if configured:
         return f"{configured}{reverse('public_lead_apply')}"
     return request.build_absolute_uri(reverse("public_lead_apply"))
@@ -1598,6 +1615,9 @@ def lead_channel_qr_card(request):
     target_url = build_public_apply_url(apply_base, src=src, campaign=campaign)
     svg_xml = build_channel_qr_svg(target_url, scale=8, border=2)
 
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
     cfg = CrmSettings.get_solo()
     dl_params = {"download": "1"}
     if src:
@@ -1615,8 +1635,9 @@ def lead_channel_qr_card(request):
             "target_url": target_url,
             "qr_svg_markup": svg_xml,
             "download_svg_url": f"{reverse('crm:lead_channel_qr_svg')}?{urlencode(dl_params)}",
-            "office_address": DEFAULT_QML_OFFICE_LOCATION,
-            "office_phone": cfg.effective_leasing_callback_phone,
+            "office_address": tenant_vals["office_address_full"],
+            "office_phone": (cfg.leasing_callback_phone or "").strip() or tenant_vals["leasing_phone"],
+            "tenant_config": tenant_vals,
         },
     )
 
@@ -1651,9 +1672,12 @@ def public_lead_apply(request):
     raw_campaign = (request.POST.get("campaign") or request.GET.get("campaign") or "").strip()[:80]
     resolved_source = resolve_public_source(raw_src)
 
+    from apps.core.models import TenantConfig
+
+    tenant_vals = TenantConfig.get_cached_values()
     cfg = CrmSettings.get_solo()
-    office_phone = cfg.effective_leasing_callback_phone
-    office_address = DEFAULT_QML_OFFICE_LOCATION
+    office_phone = (cfg.leasing_callback_phone or "").strip() or tenant_vals["leasing_phone"]
+    office_address = tenant_vals["office_address_full"]
 
     base_ctx = {
         "src": raw_src,
@@ -1661,6 +1685,9 @@ def public_lead_apply(request):
         "lease_choices": PUBLIC_LEASE_CHOICES,
         "office_phone": office_phone,
         "office_address": office_address,
+        "company_name": tenant_vals["company_name"],
+        "short_name": tenant_vals["short_name"],
+        "tenant_config": tenant_vals,
         "submitted": False,
         "error_message": "",
         "form_values": {},

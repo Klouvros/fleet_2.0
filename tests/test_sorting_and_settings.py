@@ -234,7 +234,7 @@ def test_unified_admin_settings_hub_dashboard_and_operations_settings(
     assert 'data-sync-status="fresh"' in ops_fresh_html
     assert "Scheduled maintenance tonight at 11 PM EST" in ops_fresh_html
 
-    # Operations Defaults settings save cleanly
+    # Operations Defaults settings save cleanly with before/after AuditLog diff
     ops_cfg_resp = client.post(
         reverse("operations_settings"),
         {
@@ -247,10 +247,11 @@ def test_unified_admin_settings_hub_dashboard_and_operations_settings(
     ops_cfg = OpsModuleSettings.get_solo()
     assert ops_cfg.default_page_size == 100
     assert ops_cfg.auto_sync_downstream_on_bekmans is True
-    assert ops_cfg.require_audit_notes_on_override is False
-    assert AuditLog.objects.filter(
+    ops_log = AuditLog.objects.filter(
         module="core", action="OPS_MODULE_SETTINGS_UPDATED", actor=admin
-    ).exists()
+    ).first()
+    assert ops_log is not None
+    assert ops_log.diff_json["changed_fields"]["default_page_size"] == {"old": 50, "new": 100}
 
 
 @pytest.mark.django_db

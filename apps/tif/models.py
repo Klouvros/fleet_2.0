@@ -6,6 +6,9 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 
+TIF_SETTINGS_CACHE_KEY = "fleet2:tif_settings:v1"
+
+
 class TifSettings(models.Model):
     """Singleton (pk=1) Admin-managed NYC TLC TIF Payments configuration stored in ops schema."""
 
@@ -80,6 +83,28 @@ class TifSettings(models.Model):
         self.wav_model_keywords = (self.wav_model_keywords or "").strip() or "Sienna, Transit, NV200"
         self.app_notification_recipients = (self.app_notification_recipients or "").strip()
         super().save(*args, **kwargs)
+        self.clear_cache()
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        from django.core.cache import cache
+
+        cache.delete(TIF_SETTINGS_CACHE_KEY)
+
+    @classmethod
+    def get_cached_trip_threshold(cls) -> int:
+        from django.core.cache import cache
+
+        cached = cache.get(TIF_SETTINGS_CACHE_KEY)
+        if cached is not None and "trip_threshold" in cached:
+            return int(cached["trip_threshold"])
+        try:
+            row = cls.objects.filter(pk=1).values("trip_threshold").first()
+            threshold = int(row["trip_threshold"]) if (row and row["trip_threshold"]) else 750
+        except Exception:
+            threshold = 750
+        cache.set(TIF_SETTINGS_CACHE_KEY, {"trip_threshold": threshold}, timeout=300)
+        return threshold
 
     @classmethod
     def get_solo(cls) -> "TifSettings":
@@ -317,7 +342,7 @@ class TifQuarterRecord(models.Model):
 
     @property
     def meets_threshold(self) -> bool:
-        return self.effective_trips >= 750
+        return self.effective_trips >= TifSettings.get_cached_trip_threshold()
 
     def __str__(self) -> str:
         return f"{self.enrollment.medallion_no} {self.quarter_label} (#{self.quarter_number})"
