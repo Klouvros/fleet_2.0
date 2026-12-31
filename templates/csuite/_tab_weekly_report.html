@@ -121,7 +121,7 @@
     <!-- Main 2-Column Executive Weekly Report -->
     <div class="grid grid-cols-1 xl:grid-cols-12 gap-6">
         <!-- Left 7 Cols: Structured Weekly P&L Statement -->
-        <section class="xl:col-span-7 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <section class="xl:col-span-7 min-w-0 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
                 <h2 class="text-sm font-semibold text-slate-900">Executive Weekly P&amp;L Statement</h2>
                 <span class="text-xs text-slate-500">{{ w.week_start|date:"M j" }} &ndash; {{ w.week_end|date:"M j, Y" }}</span>
@@ -217,7 +217,7 @@
         </section>
 
         <!-- Right 5 Cols: Comparative, Growth Trajectory & Forward-Looking -->
-        <div class="xl:col-span-5 space-y-6">
+        <div class="xl:col-span-5 min-w-0 space-y-6">
             <!-- Comparative Performance -->
             <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
                 <div class="px-5 py-3.5 border-b border-slate-200">

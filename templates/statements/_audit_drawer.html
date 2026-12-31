@@ -87,6 +87,7 @@
             <span class="text-xs font-bold uppercase tracking-wider text-slate-700">Statutory Taxes &amp; Surcharges</span>
             <span class="font-mono text-xs font-bold text-slate-900">{{ statutory_tax_summary.total_display }}</span>
         </div>
+        <div class="overflow-x-auto w-full">
         <table class="min-w-full divide-y divide-slate-100 text-xs">
             <thead class="bg-slate-50/70 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
@@ -109,6 +110,7 @@
                 {% endfor %}
             </tbody>
         </table>
+        </div>
         {% if statutory_tax_summary.activity_note %}
         <div class="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-600">
             {{ statutory_tax_summary.activity_note }}

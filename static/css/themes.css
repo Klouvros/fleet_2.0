@@ -399,330 +399,682 @@ html[data-theme]:not([data-theme="fleet_blue"]) #mobile-bottom-nav .f2-mobile-ac
 
 /* ============================================================================
  * Global Dark Mode Utility Overrides (All 19 Apps + HTMX Partials/Drawers)
+ * Scoped to @media screen so Print Preview / Save-to-PDF stays strictly light.
  * ============================================================================ */
 
-html[data-resolved-mode="dark"] body {
-  background-color: var(--f2-bg-page) !important;
-  color: var(--f2-text-primary) !important;
-}
+@media screen {
+  html[data-resolved-mode="dark"] body {
+    background-color: var(--f2-bg-page) !important;
+    color: var(--f2-text-primary) !important;
+  }
 
-/* Sticky top header & mobile bottom quick-nav */
-html[data-resolved-mode="dark"] #app-top-header,
-html[data-resolved-mode="dark"] #mobile-bottom-nav {
-  background-color: var(--f2-header-bg) !important;
-  border-color: var(--f2-border) !important;
-}
+  /* Sticky top header & mobile bottom quick-nav */
+  html[data-resolved-mode="dark"] #app-top-header,
+  html[data-resolved-mode="dark"] #mobile-bottom-nav {
+    background-color: var(--f2-header-bg) !important;
+    border-color: var(--f2-border) !important;
+  }
 
-/* Core neutral surfaces (excluding QR safe boxes & sidebar) */
-html[data-resolved-mode="dark"] .bg-white:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-white\/95:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-white\/90:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  background-color: var(--f2-bg-card) !important;
-}
+  /* Core neutral surfaces (excluding QR safe boxes & sidebar) */
+  html[data-resolved-mode="dark"] .bg-white:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-white\/95:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-white\/90:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-white\/85:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-white\/80:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .md\:bg-white:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .odd\:bg-white:nth-child(odd):not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .even\:bg-white:nth-child(even):not(.f2-qr-safe):not(.f2-qr-safe *) {
+    background-color: var(--f2-bg-card) !important;
+  }
 
-html[data-resolved-mode="dark"] .bg-slate-50:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-slate-50\/90:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-slate-50\/70:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-gray-50:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  background-color: var(--f2-bg-muted) !important;
-}
+  html[data-resolved-mode="dark"] .bg-slate-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/90:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/80:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/70:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/60:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-50\/40:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-gray-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-zinc-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-neutral-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-stone-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .even\:bg-slate-50:nth-child(even):not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .odd\:bg-slate-50:nth-child(odd):not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .even\:bg-gray-50:nth-child(even):not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .odd\:bg-gray-50:nth-child(odd):not(.f2-qr-safe):not(.f2-qr-safe *) {
+    background-color: var(--f2-bg-muted) !important;
+  }
 
-html[data-resolved-mode="dark"] .bg-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-slate-100\/90:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .bg-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  background-color: var(--f2-bg-hover) !important;
-}
+  html[data-resolved-mode="dark"] .bg-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-100\/90:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-100\/80:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-100\/70:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-zinc-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-neutral-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-stone-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .even\:bg-slate-100:nth-child(even):not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .odd\:bg-slate-100:nth-child(odd):not(.f2-qr-safe):not(.f2-qr-safe *) {
+    background-color: var(--f2-bg-hover) !important;
+  }
 
-html[data-resolved-mode="dark"] .bg-slate-200:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  background-color: var(--f2-border-strong) !important;
-}
+  html[data-resolved-mode="dark"] .bg-slate-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-slate-200\/80:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-gray-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-zinc-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-neutral-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .bg-stone-200:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    background-color: var(--f2-border-strong) !important;
+  }
 
-/* Primary filled slate-900/800 buttons & active pills in main content */
-html[data-resolved-mode="dark"] main button.bg-slate-900,
-html[data-resolved-mode="dark"] main a.bg-slate-900,
-html[data-resolved-mode="dark"] #entity-drawer-panel button.bg-slate-900,
-html[data-resolved-mode="dark"] #entity-drawer-panel a.bg-slate-900,
-html[data-resolved-mode="dark"] main button.bg-indigo-600,
-html[data-resolved-mode="dark"] main a.bg-indigo-600,
-html[data-resolved-mode="dark"] main button.bg-indigo-700,
-html[data-resolved-mode="dark"] main a.bg-indigo-700 {
-  background-color: var(--f2-accent-btn-bg) !important;
-  color: var(--f2-accent-btn-text) !important;
-  border-color: transparent !important;
-}
-html[data-resolved-mode="dark"] main button.bg-slate-900:hover,
-html[data-resolved-mode="dark"] main a.bg-slate-900:hover,
-html[data-resolved-mode="dark"] main button.bg-indigo-600:hover,
-html[data-resolved-mode="dark"] main a.bg-indigo-600:hover,
-html[data-resolved-mode="dark"] main button.bg-indigo-700:hover,
-html[data-resolved-mode="dark"] main a.bg-indigo-700:hover {
-  background-color: var(--f2-accent-btn-hover) !important;
-}
+  /* Defensive dark gradient stop overrides for light gradient cards */
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].from-white:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].from-slate-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].from-gray-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].from-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].from-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    --tw-gradient-from: var(--f2-bg-card) var(--tw-gradient-from-position) !important;
+    --tw-gradient-to: rgba(17, 24, 39, 0) var(--tw-gradient-to-position) !important;
+    --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to) !important;
+  }
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].to-white:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].to-slate-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].to-gray-50:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].to-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] [class*="bg-gradient-to-"].to-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    --tw-gradient-to: var(--f2-bg-muted) var(--tw-gradient-to-position) !important;
+  }
 
-/* Active tab pills using bg-slate-900/slate-800 inside nav/toolbars */
-html[data-resolved-mode="dark"] main .bg-slate-900:not(button):not(a) {
-  background-color: var(--f2-bg-hover) !important;
-  border-color: var(--f2-border-strong) !important;
-}
+  /* Primary filled slate-900/indigo buttons & active pills in main content */
+  html[data-resolved-mode="dark"] main button.bg-slate-900,
+  html[data-resolved-mode="dark"] main a.bg-slate-900,
+  html[data-resolved-mode="dark"] #entity-drawer-panel button.bg-slate-900,
+  html[data-resolved-mode="dark"] #entity-drawer-panel a.bg-slate-900,
+  html[data-resolved-mode="dark"] main button.bg-indigo-600,
+  html[data-resolved-mode="dark"] main a.bg-indigo-600,
+  html[data-resolved-mode="dark"] main button.bg-indigo-700,
+  html[data-resolved-mode="dark"] main a.bg-indigo-700 {
+    background-color: var(--f2-accent-btn-bg) !important;
+    color: var(--f2-accent-btn-text) !important;
+    border-color: transparent !important;
+  }
+  html[data-resolved-mode="dark"] main button.bg-slate-900:hover,
+  html[data-resolved-mode="dark"] main a.bg-slate-900:hover,
+  html[data-resolved-mode="dark"] #entity-drawer-panel button.bg-slate-900:hover,
+  html[data-resolved-mode="dark"] #entity-drawer-panel a.bg-slate-900:hover,
+  html[data-resolved-mode="dark"] main button.bg-indigo-600:hover,
+  html[data-resolved-mode="dark"] main a.bg-indigo-600:hover,
+  html[data-resolved-mode="dark"] main button.bg-indigo-700:hover,
+  html[data-resolved-mode="dark"] main a.bg-indigo-700:hover {
+    background-color: var(--f2-accent-btn-hover) !important;
+  }
 
-/* Hover states on neutral backgrounds */
-html[data-resolved-mode="dark"] .hover\:bg-slate-50:hover,
-html[data-resolved-mode="dark"] .hover\:bg-slate-100:hover,
-html[data-resolved-mode="dark"] .hover\:bg-gray-50:hover,
-html[data-resolved-mode="dark"] .hover\:bg-gray-100:hover {
-  background-color: var(--f2-bg-hover) !important;
-}
+  /* Active non-button pills/badges using bg-slate-900 inside nav/toolbars */
+  html[data-resolved-mode="dark"] main .bg-slate-900:not(button):not(a) {
+    background-color: var(--f2-bg-hover) !important;
+    border-color: var(--f2-border-strong) !important;
+  }
 
-/* Text hierarchy */
-html[data-resolved-mode="dark"] .text-slate-950:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-slate-900:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-gray-900:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-slate-800:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-gray-800:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  color: var(--f2-text-primary) !important;
-}
+  /* Hover & active states on neutral backgrounds */
+  html[data-resolved-mode="dark"] .hover\:bg-white:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-50\/90:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-50\/80:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-50\/70:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-100\/80:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-slate-300:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-gray-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-gray-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-gray-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-zinc-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-zinc-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-neutral-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-neutral-100:hover,
+  html[data-resolved-mode="dark"] .active\:bg-slate-200:active {
+    background-color: var(--f2-bg-hover) !important;
+  }
 
-html[data-resolved-mode="dark"] .text-slate-700:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-gray-700:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-slate-600:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-gray-600:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  color: var(--f2-text-secondary) !important;
-}
+  /* Text hierarchy */
+  html[data-resolved-mode="dark"] .text-black:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-slate-950:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-slate-900:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-950:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-900:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-950:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-900:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-neutral-900:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-stone-900:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-slate-800:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-800:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-800:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-neutral-800:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-stone-800:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    color: var(--f2-text-primary) !important;
+  }
 
-html[data-resolved-mode="dark"] .text-slate-500:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-gray-500:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .text-slate-400:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  color: var(--f2-text-muted) !important;
-}
+  html[data-resolved-mode="dark"] .text-slate-700:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-700:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-700:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-neutral-700:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-stone-700:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-slate-600:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-600:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-600:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-neutral-600:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-stone-600:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .sm\:text-slate-600:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    color: var(--f2-text-secondary) !important;
+  }
 
-html[data-resolved-mode="dark"] .hover\:text-slate-900:hover,
-html[data-resolved-mode="dark"] .hover\:text-slate-800:hover {
-  color: var(--f2-text-primary) !important;
-}
+  html[data-resolved-mode="dark"] .text-slate-500:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-500:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-zinc-500:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-neutral-500:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-stone-500:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-slate-400:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .text-gray-400:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .sm\:text-slate-500:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    color: var(--f2-text-muted) !important;
+  }
 
-/* Borders & Dividers */
-html[data-resolved-mode="dark"] .border-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .border-slate-200:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .border-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .border-gray-200:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  border-color: var(--f2-border) !important;
-}
+  html[data-resolved-mode="dark"] .hover\:text-slate-900:hover,
+  html[data-resolved-mode="dark"] .hover\:text-slate-800:hover,
+  html[data-resolved-mode="dark"] .hover\:text-slate-700:hover,
+  html[data-resolved-mode="dark"] .group:hover .group-hover\:text-slate-700,
+  html[data-resolved-mode="dark"] .group:hover .group-hover\:text-slate-500 {
+    color: var(--f2-text-primary) !important;
+  }
 
-html[data-resolved-mode="dark"] .border-slate-300:not(.f2-qr-safe):not(.f2-qr-safe *),
-html[data-resolved-mode="dark"] .border-gray-300:not(.f2-qr-safe):not(.f2-qr-safe *) {
-  border-color: var(--f2-border-strong) !important;
-}
+  /* Bright accent pills that intentionally carry dark ink (prevent white-on-yellow) */
+  html[data-resolved-mode="dark"] .bg-amber-400.text-slate-950,
+  html[data-resolved-mode="dark"] .bg-yellow-400.text-slate-900,
+  html[data-resolved-mode="dark"] .bg-yellow-400.text-slate-950 {
+    color: #0f172a !important;
+  }
+  html[data-resolved-mode="dark"] .bg-yellow-400.hover\:bg-yellow-300:hover {
+    background-color: #fde047 !important;
+    color: #0f172a !important;
+  }
 
-html[data-resolved-mode="dark"] .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
-html[data-resolved-mode="dark"] .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
-html[data-resolved-mode="dark"] .divide-gray-100 > :not([hidden]) ~ :not([hidden]),
-html[data-resolved-mode="dark"] .divide-gray-200 > :not([hidden]) ~ :not([hidden]) {
-  border-color: var(--f2-border) !important;
-}
+  /* Borders, Dividers & Scoped Active-Tab Underlines */
+  html[data-resolved-mode="dark"] .border-slate-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-slate-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-slate-200\/80:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-gray-100:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-gray-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-zinc-200:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-neutral-200:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    border-color: var(--f2-border) !important;
+  }
 
-html[data-resolved-mode="dark"] .ring-slate-200,
-html[data-resolved-mode="dark"] .ring-slate-300 {
-  --tw-ring-color: var(--f2-border-strong) !important;
-}
+  html[data-resolved-mode="dark"] .border-slate-300:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-gray-300:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-zinc-300:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .border-neutral-300:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] .hover\:border-slate-300:hover {
+    border-color: var(--f2-border-strong) !important;
+  }
 
-/* Form Controls (inputs, selects, textareas) */
-html[data-resolved-mode="dark"] input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="hidden"]):not([type="range"]),
-html[data-resolved-mode="dark"] select,
-html[data-resolved-mode="dark"] textarea {
-  background-color: var(--f2-bg-input) !important;
-  color: var(--f2-text-primary) !important;
-  border-color: var(--f2-border-strong) !important;
-}
+  /* Scoped strictly to active tab underlines (border-b-2 + border-slate-900) */
+  html[data-resolved-mode="dark"] .border-b-2.border-slate-900 {
+    border-bottom-color: var(--f2-accent) !important;
+  }
 
-html[data-resolved-mode="dark"] input::placeholder,
-html[data-resolved-mode="dark"] textarea::placeholder {
-  color: var(--f2-text-muted) !important;
-}
+  /* Restrained highlight for active filter KPI cards using border-slate-900 + ring-slate-900 */
+  html[data-resolved-mode="dark"] .border-slate-900.ring-slate-900 {
+    border-color: var(--f2-border-strong) !important;
+    --tw-ring-color: var(--f2-accent-ring) !important;
+  }
 
-html[data-resolved-mode="dark"] input:focus,
-html[data-resolved-mode="dark"] select:focus,
-html[data-resolved-mode="dark"] textarea:focus {
-  border-color: var(--f2-accent) !important;
-  --tw-ring-color: var(--f2-accent-ring) !important;
-}
+  html[data-resolved-mode="dark"] .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+  html[data-resolved-mode="dark"] .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+  html[data-resolved-mode="dark"] .divide-slate-200\/80 > :not([hidden]) ~ :not([hidden]),
+  html[data-resolved-mode="dark"] .divide-slate-300\/70 > :not([hidden]) ~ :not([hidden]),
+  html[data-resolved-mode="dark"] .divide-gray-100 > :not([hidden]) ~ :not([hidden]),
+  html[data-resolved-mode="dark"] .divide-gray-200 > :not([hidden]) ~ :not([hidden]) {
+    border-color: var(--f2-border) !important;
+  }
 
-/* AutoField helper states in dark mode */
-html[data-resolved-mode="dark"] .af-trigger {
-  background-color: rgba(14, 165, 233, 0.14) !important;
-  border-color: rgba(56, 189, 248, 0.45) !important;
-}
-html[data-resolved-mode="dark"] .af-locked-lookup,
-html[data-resolved-mode="dark"] .af-locked-calc {
-  background-color: var(--f2-bg-muted) !important;
-  color: var(--f2-text-secondary) !important;
-}
-html[data-resolved-mode="dark"] .af-override {
-  background-color: var(--f2-bg-input) !important;
-  border-color: rgba(251, 191, 36, 0.65) !important;
-  color: var(--f2-text-primary) !important;
-}
+  html[data-resolved-mode="dark"] .ring-slate-200,
+  html[data-resolved-mode="dark"] .ring-slate-300 {
+    --tw-ring-color: var(--f2-border-strong) !important;
+  }
 
-/* Tables & Sticky Headers */
-html[data-resolved-mode="dark"] table thead,
-html[data-resolved-mode="dark"] table thead th {
-  background-color: var(--f2-bg-muted);
-  color: var(--f2-text-secondary);
-}
-html[data-resolved-mode="dark"] table tbody tr:hover {
-  background-color: rgba(148, 163, 184, 0.06);
-}
+  /* Form Controls (inputs, selects, textareas & placeholders) */
+  html[data-resolved-mode="dark"] input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="hidden"]):not([type="range"]),
+  html[data-resolved-mode="dark"] select,
+  html[data-resolved-mode="dark"] textarea {
+    background-color: var(--f2-bg-input) !important;
+    color: var(--f2-text-primary) !important;
+    border-color: var(--f2-border-strong) !important;
+  }
 
-/* ============================================================================
- * Semantic Status Badges, Pills & Alerts in Dark Mode (Crisp WCAG-AA Legibility)
- * ============================================================================ */
+  html[data-resolved-mode="dark"] input::placeholder,
+  html[data-resolved-mode="dark"] textarea::placeholder,
+  html[data-resolved-mode="dark"] .placeholder-slate-400::placeholder,
+  html[data-resolved-mode="dark"] .placeholder-gray-400::placeholder,
+  html[data-resolved-mode="dark"] .placeholder\:text-slate-400::placeholder {
+    color: var(--f2-text-muted) !important;
+  }
 
-/* Emerald / Green (Success / Fresh / Paid) */
-html[data-resolved-mode="dark"] .bg-emerald-50,
-html[data-resolved-mode="dark"] .bg-emerald-50\/50,
-html[data-resolved-mode="dark"] .bg-emerald-50\/80,
-html[data-resolved-mode="dark"] .bg-emerald-100,
-html[data-resolved-mode="dark"] .bg-green-50,
-html[data-resolved-mode="dark"] .bg-green-100 {
-  background-color: rgba(16, 185, 129, 0.16) !important;
-}
-html[data-resolved-mode="dark"] .border-emerald-200,
-html[data-resolved-mode="dark"] .border-emerald-300,
-html[data-resolved-mode="dark"] .border-green-200 {
-  border-color: rgba(52, 211, 153, 0.35) !important;
-}
-html[data-resolved-mode="dark"] .text-emerald-700,
-html[data-resolved-mode="dark"] .text-emerald-800,
-html[data-resolved-mode="dark"] .text-emerald-900,
-html[data-resolved-mode="dark"] .text-green-700,
-html[data-resolved-mode="dark"] .text-green-800 {
-  color: #6ee7b7 !important;
-}
+  html[data-resolved-mode="dark"] input:focus,
+  html[data-resolved-mode="dark"] select:focus,
+  html[data-resolved-mode="dark"] textarea:focus {
+    border-color: var(--f2-accent) !important;
+    --tw-ring-color: var(--f2-accent-ring) !important;
+  }
 
-/* Red / Rose (Danger / Overdue / Error / Stale) */
-html[data-resolved-mode="dark"] .bg-red-50,
-html[data-resolved-mode="dark"] .bg-red-100,
-html[data-resolved-mode="dark"] .bg-rose-50,
-html[data-resolved-mode="dark"] .bg-rose-50\/60,
-html[data-resolved-mode="dark"] .bg-rose-100 {
-  background-color: rgba(239, 68, 68, 0.18) !important;
-}
-html[data-resolved-mode="dark"] .border-red-200,
-html[data-resolved-mode="dark"] .border-red-300,
-html[data-resolved-mode="dark"] .border-rose-200,
-html[data-resolved-mode="dark"] .border-rose-300 {
-  border-color: rgba(248, 113, 113, 0.38) !important;
-}
-html[data-resolved-mode="dark"] .text-red-600,
-html[data-resolved-mode="dark"] .text-red-700,
-html[data-resolved-mode="dark"] .text-red-800,
-html[data-resolved-mode="dark"] .text-red-900,
-html[data-resolved-mode="dark"] .text-rose-700,
-html[data-resolved-mode="dark"] .text-rose-800,
-html[data-resolved-mode="dark"] .text-rose-900 {
-  color: #fca5a5 !important;
-}
+  /* AutoField inputs & @apply-compiled badge pills in dark mode */
+  html[data-resolved-mode="dark"] .af-trigger {
+    background-color: rgba(14, 165, 233, 0.14) !important;
+    border-color: rgba(56, 189, 248, 0.45) !important;
+  }
+  html[data-resolved-mode="dark"] .af-locked-lookup,
+  html[data-resolved-mode="dark"] .af-locked-calc {
+    background-color: var(--f2-bg-muted) !important;
+    color: var(--f2-text-secondary) !important;
+  }
+  html[data-resolved-mode="dark"] .af-override {
+    background-color: var(--f2-bg-input) !important;
+    border-color: rgba(251, 191, 36, 0.65) !important;
+    color: var(--f2-text-primary) !important;
+  }
+  html[data-resolved-mode="dark"] .af-pill-trigger {
+    background-color: rgba(56, 189, 248, 0.18) !important;
+    color: #7dd3fc !important;
+    border-color: rgba(56, 189, 248, 0.35) !important;
+  }
+  html[data-resolved-mode="dark"] .af-pill-lookup,
+  html[data-resolved-mode="dark"] .af-pill-manual {
+    background-color: var(--f2-bg-hover) !important;
+    color: var(--f2-text-secondary) !important;
+    border-color: var(--f2-border-strong) !important;
+  }
+  html[data-resolved-mode="dark"] .af-pill-filled {
+    background-color: rgba(16, 185, 129, 0.18) !important;
+    color: #6ee7b7 !important;
+    border-color: rgba(52, 211, 153, 0.35) !important;
+  }
+  html[data-resolved-mode="dark"] .af-pill-calc {
+    background-color: rgba(139, 92, 246, 0.2) !important;
+    color: #c4b5fd !important;
+    border-color: rgba(167, 139, 250, 0.38) !important;
+  }
+  html[data-resolved-mode="dark"] .af-pill-override {
+    background-color: rgba(245, 158, 11, 0.2) !important;
+    color: #fcd34d !important;
+    border-color: rgba(251, 191, 36, 0.4) !important;
+  }
+  html[data-resolved-mode="dark"] .af-reset-btn {
+    color: #7dd3fc !important;
+  }
+  html[data-resolved-mode="dark"] .af-reset-btn:hover {
+    color: #bae6fd !important;
+  }
 
-/* Amber / Yellow (Warning / Due Soon / Read-Only / Pending) */
-html[data-resolved-mode="dark"] .bg-amber-50,
-html[data-resolved-mode="dark"] .bg-amber-50\/80,
-html[data-resolved-mode="dark"] .bg-amber-100,
-html[data-resolved-mode="dark"] .bg-amber-100\/60,
-html[data-resolved-mode="dark"] .bg-yellow-50,
-html[data-resolved-mode="dark"] .bg-yellow-100 {
-  background-color: rgba(245, 158, 11, 0.18) !important;
-}
-html[data-resolved-mode="dark"] .border-amber-200,
-html[data-resolved-mode="dark"] .border-amber-300,
-html[data-resolved-mode="dark"] .border-yellow-200 {
-  border-color: rgba(251, 191, 36, 0.38) !important;
-}
-html[data-resolved-mode="dark"] .text-amber-700,
-html[data-resolved-mode="dark"] .text-amber-800,
-html[data-resolved-mode="dark"] .text-amber-900,
-html[data-resolved-mode="dark"] .text-amber-950,
-html[data-resolved-mode="dark"] .text-yellow-800 {
-  color: #fcd34d !important;
-}
+  /* Tables & Sticky Headers */
+  html[data-resolved-mode="dark"] table thead:not(.f2-qr-safe):not(.f2-qr-safe *),
+  html[data-resolved-mode="dark"] table thead th:not(.f2-qr-safe):not(.f2-qr-safe *) {
+    background-color: var(--f2-bg-muted) !important;
+    color: var(--f2-text-secondary) !important;
+  }
+  html[data-resolved-mode="dark"] table tbody tr:hover {
+    background-color: rgba(148, 163, 184, 0.06);
+  }
 
-/* Blue / Sky (Info / Messados / Dials) */
-html[data-resolved-mode="dark"] .bg-blue-50,
-html[data-resolved-mode="dark"] .bg-blue-100,
-html[data-resolved-mode="dark"] .bg-sky-50,
-html[data-resolved-mode="dark"] .bg-sky-100 {
-  background-color: rgba(56, 189, 248, 0.16) !important;
-}
-html[data-resolved-mode="dark"] .border-blue-200,
-html[data-resolved-mode="dark"] .border-blue-300,
-html[data-resolved-mode="dark"] .border-sky-200,
-html[data-resolved-mode="dark"] .border-sky-300 {
-  border-color: rgba(56, 189, 248, 0.35) !important;
-}
-html[data-resolved-mode="dark"] .text-blue-600,
-html[data-resolved-mode="dark"] .text-blue-700,
-html[data-resolved-mode="dark"] .text-blue-800,
-html[data-resolved-mode="dark"] .text-sky-700,
-html[data-resolved-mode="dark"] .text-sky-800,
-html[data-resolved-mode="dark"] .text-sky-900 {
-  color: #7dd3fc !important;
-}
+  /* ============================================================================
+   * Semantic Status Badges, Callouts, Row Tints & Alerts in Dark Mode (14 Hues)
+   * ============================================================================ */
 
-/* Indigo / Violet (Accents / Links / Overrides) */
-html[data-resolved-mode="dark"] .bg-indigo-50,
-html[data-resolved-mode="dark"] .bg-indigo-50\/50,
-html[data-resolved-mode="dark"] .bg-indigo-100,
-html[data-resolved-mode="dark"] .bg-violet-50,
-html[data-resolved-mode="dark"] .bg-violet-100 {
-  background-color: var(--f2-accent-soft) !important;
-}
-html[data-resolved-mode="dark"] .border-indigo-200,
-html[data-resolved-mode="dark"] .border-indigo-300,
-html[data-resolved-mode="dark"] .border-violet-200,
-html[data-resolved-mode="dark"] .border-violet-300 {
-  border-color: rgba(165, 180, 252, 0.38) !important;
-}
-html[data-resolved-mode="dark"] .text-indigo-600,
-html[data-resolved-mode="dark"] .text-indigo-700,
-html[data-resolved-mode="dark"] .text-indigo-800,
-html[data-resolved-mode="dark"] .text-indigo-950,
-html[data-resolved-mode="dark"] .text-violet-700,
-html[data-resolved-mode="dark"] .text-violet-800 {
-  color: var(--f2-accent-text) !important;
-}
+  /* 1. Emerald / Green (Success / Fresh / Paid / CC Covering) */
+  html[data-resolved-mode="dark"] .bg-emerald-50,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/20,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/30,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/40,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/50,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/60,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/70,
+  html[data-resolved-mode="dark"] .bg-emerald-50\/80,
+  html[data-resolved-mode="dark"] .bg-emerald-100,
+  html[data-resolved-mode="dark"] .bg-emerald-200,
+  html[data-resolved-mode="dark"] .bg-green-50,
+  html[data-resolved-mode="dark"] .bg-green-100,
+  html[data-resolved-mode="dark"] .bg-green-200 {
+    background-color: rgba(16, 185, 129, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-emerald-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-emerald-50\/60:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-emerald-50\/80:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-emerald-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-emerald-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-green-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-green-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-green-200\/80:hover {
+    background-color: rgba(16, 185, 129, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-emerald-200,
+  html[data-resolved-mode="dark"] .border-emerald-200\/60,
+  html[data-resolved-mode="dark"] .border-emerald-200\/70,
+  html[data-resolved-mode="dark"] .border-emerald-300,
+  html[data-resolved-mode="dark"] .hover\:border-emerald-300:hover,
+  html[data-resolved-mode="dark"] .border-green-200,
+  html[data-resolved-mode="dark"] .border-green-300 {
+    border-color: rgba(52, 211, 153, 0.36) !important;
+  }
+  html[data-resolved-mode="dark"] .text-emerald-600,
+  html[data-resolved-mode="dark"] .text-emerald-700,
+  html[data-resolved-mode="dark"] .text-emerald-800,
+  html[data-resolved-mode="dark"] .text-emerald-800\/80,
+  html[data-resolved-mode="dark"] .text-emerald-900,
+  html[data-resolved-mode="dark"] .text-emerald-950,
+  html[data-resolved-mode="dark"] .hover\:text-emerald-900:hover,
+  html[data-resolved-mode="dark"] .text-green-600,
+  html[data-resolved-mode="dark"] .text-green-700,
+  html[data-resolved-mode="dark"] .text-green-800,
+  html[data-resolved-mode="dark"] .text-green-900 {
+    color: #6ee7b7 !important;
+  }
 
-/* Orange (Urgent / High) */
-html[data-resolved-mode="dark"] .bg-orange-50,
-html[data-resolved-mode="dark"] .bg-orange-100 {
-  background-color: rgba(249, 115, 22, 0.18) !important;
-}
-html[data-resolved-mode="dark"] .border-orange-200,
-html[data-resolved-mode="dark"] .border-orange-300 {
-  border-color: rgba(251, 146, 60, 0.38) !important;
-}
-html[data-resolved-mode="dark"] .text-orange-700,
-html[data-resolved-mode="dark"] .text-orange-800 {
-  color: #fdba74 !important;
-}
+  /* 2. Teal / Cyan (Hack-Ups / Stage Badges) */
+  html[data-resolved-mode="dark"] .bg-teal-50,
+  html[data-resolved-mode="dark"] .bg-teal-100,
+  html[data-resolved-mode="dark"] .bg-teal-200,
+  html[data-resolved-mode="dark"] .bg-cyan-50,
+  html[data-resolved-mode="dark"] .bg-cyan-50\/40,
+  html[data-resolved-mode="dark"] .bg-cyan-100,
+  html[data-resolved-mode="dark"] .bg-cyan-200 {
+    background-color: rgba(20, 184, 166, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-teal-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-cyan-100:hover {
+    background-color: rgba(20, 184, 166, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-teal-200,
+  html[data-resolved-mode="dark"] .border-teal-300,
+  html[data-resolved-mode="dark"] .border-cyan-200,
+  html[data-resolved-mode="dark"] .border-cyan-300 {
+    border-color: rgba(45, 212, 191, 0.36) !important;
+  }
+  html[data-resolved-mode="dark"] .text-teal-700,
+  html[data-resolved-mode="dark"] .text-teal-800,
+  html[data-resolved-mode="dark"] .text-teal-900,
+  html[data-resolved-mode="dark"] .text-cyan-700,
+  html[data-resolved-mode="dark"] .text-cyan-800,
+  html[data-resolved-mode="dark"] .text-cyan-900 {
+    color: #5eead4 !important;
+  }
 
-/* Omni-Search keyboard active row highlight in dark mode */
-html[data-resolved-mode="dark"] #omni-search-results [data-omni-item].bg-slate-100 {
-  background-color: var(--f2-bg-hover) !important;
-}
+  /* 3. Red / Rose (Danger / Overdue / Error / Stale / Unpaid Action Needed) */
+  html[data-resolved-mode="dark"] .bg-red-50,
+  html[data-resolved-mode="dark"] .bg-red-50\/20,
+  html[data-resolved-mode="dark"] .bg-red-50\/30,
+  html[data-resolved-mode="dark"] .bg-red-50\/35,
+  html[data-resolved-mode="dark"] .bg-red-50\/40,
+  html[data-resolved-mode="dark"] .bg-red-50\/50,
+  html[data-resolved-mode="dark"] .bg-red-50\/60,
+  html[data-resolved-mode="dark"] .bg-red-50\/70,
+  html[data-resolved-mode="dark"] .bg-red-50\/80,
+  html[data-resolved-mode="dark"] .bg-red-100,
+  html[data-resolved-mode="dark"] .bg-red-200,
+  html[data-resolved-mode="dark"] .bg-rose-50,
+  html[data-resolved-mode="dark"] .bg-rose-50\/15,
+  html[data-resolved-mode="dark"] .bg-rose-50\/20,
+  html[data-resolved-mode="dark"] .bg-rose-50\/40,
+  html[data-resolved-mode="dark"] .bg-rose-50\/50,
+  html[data-resolved-mode="dark"] .bg-rose-50\/60,
+  html[data-resolved-mode="dark"] .bg-rose-50\/70,
+  html[data-resolved-mode="dark"] .bg-rose-100,
+  html[data-resolved-mode="dark"] .bg-rose-200 {
+    background-color: rgba(239, 68, 68, 0.2) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-red-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-50\/30:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-50\/60:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-50\/70:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-100\/60:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-100\/70:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-red-200\/80:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-rose-50\/30:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-rose-100:hover {
+    background-color: rgba(239, 68, 68, 0.3) !important;
+  }
+  html[data-resolved-mode="dark"] .border-red-200,
+  html[data-resolved-mode="dark"] .border-red-300,
+  html[data-resolved-mode="dark"] .hover\:border-red-300:hover,
+  html[data-resolved-mode="dark"] .border-rose-200,
+  html[data-resolved-mode="dark"] .border-rose-300 {
+    border-color: rgba(248, 113, 113, 0.4) !important;
+  }
+  html[data-resolved-mode="dark"] .ring-red-100 {
+    --tw-ring-color: rgba(248, 113, 113, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .text-red-600,
+  html[data-resolved-mode="dark"] .text-red-700,
+  html[data-resolved-mode="dark"] .text-red-800,
+  html[data-resolved-mode="dark"] .text-red-900,
+  html[data-resolved-mode="dark"] .text-red-900\/80,
+  html[data-resolved-mode="dark"] .text-red-950,
+  html[data-resolved-mode="dark"] .hover\:text-red-950:hover,
+  html[data-resolved-mode="dark"] .text-rose-600,
+  html[data-resolved-mode="dark"] .text-rose-700,
+  html[data-resolved-mode="dark"] .text-rose-800,
+  html[data-resolved-mode="dark"] .text-rose-900 {
+    color: #fca5a5 !important;
+  }
 
-/* C-Suite Profit Flow Inline SVG Sankey Dark-Mode Polish */
-html[data-resolved-mode="dark"] .pf-sankey-link {
-  opacity: 0.44;
-}
-html[data-resolved-mode="dark"] .pf-sankey-link:hover {
-  opacity: 0.74;
-}
-html[data-resolved-mode="dark"] .pf-sankey-node-box {
-  fill: var(--f2-bg-muted) !important;
-}
-html[data-resolved-mode="dark"] .pf-sankey-node-title {
-  fill: var(--f2-text-secondary) !important;
-}
-html[data-resolved-mode="dark"] .pf-sankey-node-value {
-  fill: var(--f2-text-primary) !important;
+  /* 4. Amber (Warning / Due Soon / Read-Only / Pending) */
+  html[data-resolved-mode="dark"] .bg-amber-50,
+  html[data-resolved-mode="dark"] .bg-amber-50\/20,
+  html[data-resolved-mode="dark"] .bg-amber-50\/25,
+  html[data-resolved-mode="dark"] .bg-amber-50\/30,
+  html[data-resolved-mode="dark"] .bg-amber-50\/35,
+  html[data-resolved-mode="dark"] .bg-amber-50\/40,
+  html[data-resolved-mode="dark"] .bg-amber-50\/50,
+  html[data-resolved-mode="dark"] .bg-amber-50\/60,
+  html[data-resolved-mode="dark"] .bg-amber-50\/70,
+  html[data-resolved-mode="dark"] .bg-amber-50\/75,
+  html[data-resolved-mode="dark"] .bg-amber-50\/80,
+  html[data-resolved-mode="dark"] .bg-amber-100,
+  html[data-resolved-mode="dark"] .bg-amber-100\/60,
+  html[data-resolved-mode="dark"] .bg-amber-200 {
+    background-color: rgba(245, 158, 11, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-amber-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-amber-100\/70:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-amber-200:hover {
+    background-color: rgba(245, 158, 11, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-amber-200,
+  html[data-resolved-mode="dark"] .border-amber-300,
+  html[data-resolved-mode="dark"] .hover\:border-amber-300:hover {
+    border-color: rgba(251, 191, 36, 0.38) !important;
+  }
+  html[data-resolved-mode="dark"] .text-amber-600,
+  html[data-resolved-mode="dark"] .text-amber-700,
+  html[data-resolved-mode="dark"] .text-amber-800,
+  html[data-resolved-mode="dark"] .text-amber-900,
+  html[data-resolved-mode="dark"] .text-amber-900\/90,
+  html[data-resolved-mode="dark"] .text-amber-950,
+  html[data-resolved-mode="dark"] .hover\:text-amber-700:hover,
+  html[data-resolved-mode="dark"] .hover\:text-amber-950:hover {
+    color: #fcd34d !important;
+  }
+
+  /* 5. Yellow (Distinct Warm Gold Tint — Balances Paid-Full Row State) */
+  html[data-resolved-mode="dark"] .bg-yellow-50,
+  html[data-resolved-mode="dark"] .bg-yellow-50\/60,
+  html[data-resolved-mode="dark"] .bg-yellow-100,
+  html[data-resolved-mode="dark"] .bg-yellow-200 {
+    background-color: rgba(234, 179, 8, 0.24) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-yellow-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-yellow-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-yellow-300\/80:hover {
+    background-color: rgba(234, 179, 8, 0.34) !important;
+  }
+  html[data-resolved-mode="dark"] .border-yellow-200,
+  html[data-resolved-mode="dark"] .border-yellow-300 {
+    border-color: rgba(250, 204, 21, 0.42) !important;
+  }
+  html[data-resolved-mode="dark"] .text-yellow-700,
+  html[data-resolved-mode="dark"] .text-yellow-800,
+  html[data-resolved-mode="dark"] .text-yellow-900 {
+    color: #fde047 !important;
+  }
+
+  /* 6. Blue / Sky (Info / Messados / Dials / Balances Partial Payment Row) */
+  html[data-resolved-mode="dark"] .bg-blue-50,
+  html[data-resolved-mode="dark"] .bg-blue-50\/30,
+  html[data-resolved-mode="dark"] .bg-blue-50\/40,
+  html[data-resolved-mode="dark"] .bg-blue-50\/50,
+  html[data-resolved-mode="dark"] .bg-blue-100,
+  html[data-resolved-mode="dark"] .bg-blue-200,
+  html[data-resolved-mode="dark"] .bg-sky-50,
+  html[data-resolved-mode="dark"] .bg-sky-50\/20,
+  html[data-resolved-mode="dark"] .bg-sky-50\/50,
+  html[data-resolved-mode="dark"] .bg-sky-100,
+  html[data-resolved-mode="dark"] .bg-sky-200 {
+    background-color: rgba(56, 189, 248, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-blue-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-blue-200:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-blue-200\/80:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-sky-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-sky-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-sky-200:hover {
+    background-color: rgba(56, 189, 248, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-blue-200,
+  html[data-resolved-mode="dark"] .border-blue-200\/80,
+  html[data-resolved-mode="dark"] .border-blue-300,
+  html[data-resolved-mode="dark"] .border-sky-200,
+  html[data-resolved-mode="dark"] .border-sky-200\/60,
+  html[data-resolved-mode="dark"] .border-sky-200\/70,
+  html[data-resolved-mode="dark"] .border-sky-300,
+  html[data-resolved-mode="dark"] .hover\:border-sky-300:hover {
+    border-color: rgba(56, 189, 248, 0.36) !important;
+  }
+  html[data-resolved-mode="dark"] .text-blue-600,
+  html[data-resolved-mode="dark"] .text-blue-700,
+  html[data-resolved-mode="dark"] .text-blue-800,
+  html[data-resolved-mode="dark"] .text-blue-900,
+  html[data-resolved-mode="dark"] .hover\:text-blue-800:hover,
+  html[data-resolved-mode="dark"] .text-sky-600,
+  html[data-resolved-mode="dark"] .text-sky-700,
+  html[data-resolved-mode="dark"] .text-sky-800,
+  html[data-resolved-mode="dark"] .text-sky-900,
+  html[data-resolved-mode="dark"] .hover\:text-sky-700:hover {
+    color: #7dd3fc !important;
+  }
+
+  /* 7. Indigo (Accents / Links / Overrides) */
+  html[data-resolved-mode="dark"] .bg-indigo-50,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/30,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/40,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/50,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/60,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/70,
+  html[data-resolved-mode="dark"] .bg-indigo-50\/90,
+  html[data-resolved-mode="dark"] .bg-indigo-100,
+  html[data-resolved-mode="dark"] .bg-indigo-200 {
+    background-color: var(--f2-accent-soft) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-indigo-50:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-indigo-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-indigo-200:hover {
+    background-color: rgba(129, 140, 248, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-indigo-200,
+  html[data-resolved-mode="dark"] .border-indigo-200\/80,
+  html[data-resolved-mode="dark"] .border-indigo-300,
+  html[data-resolved-mode="dark"] .hover\:border-indigo-300:hover {
+    border-color: rgba(165, 180, 252, 0.38) !important;
+  }
+  html[data-resolved-mode="dark"] .text-indigo-600,
+  html[data-resolved-mode="dark"] .text-indigo-700,
+  html[data-resolved-mode="dark"] .text-indigo-800,
+  html[data-resolved-mode="dark"] .text-indigo-900,
+  html[data-resolved-mode="dark"] .text-indigo-950,
+  html[data-resolved-mode="dark"] .hover\:text-indigo-700:hover,
+  html[data-resolved-mode="dark"] .hover\:text-indigo-900:hover {
+    color: var(--f2-accent-text) !important;
+  }
+
+  /* 8. Purple / Violet (Role Badges / Monthly Outreach / Budget) */
+  html[data-resolved-mode="dark"] .bg-purple-50,
+  html[data-resolved-mode="dark"] .bg-purple-50\/40,
+  html[data-resolved-mode="dark"] .bg-purple-100,
+  html[data-resolved-mode="dark"] .bg-purple-200,
+  html[data-resolved-mode="dark"] .bg-violet-50,
+  html[data-resolved-mode="dark"] .bg-violet-100,
+  html[data-resolved-mode="dark"] .bg-violet-200 {
+    background-color: rgba(168, 85, 247, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-purple-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-violet-100:hover {
+    background-color: rgba(168, 85, 247, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-purple-200,
+  html[data-resolved-mode="dark"] .border-purple-300,
+  html[data-resolved-mode="dark"] .border-violet-200,
+  html[data-resolved-mode="dark"] .border-violet-300 {
+    border-color: rgba(192, 132, 252, 0.38) !important;
+  }
+  html[data-resolved-mode="dark"] .text-purple-700,
+  html[data-resolved-mode="dark"] .text-purple-800,
+  html[data-resolved-mode="dark"] .text-purple-900,
+  html[data-resolved-mode="dark"] .text-violet-700,
+  html[data-resolved-mode="dark"] .text-violet-800,
+  html[data-resolved-mode="dark"] .text-violet-900 {
+    color: #d8b4fe !important;
+  }
+
+  /* 9. Orange (Urgent / High) */
+  html[data-resolved-mode="dark"] .bg-orange-50,
+  html[data-resolved-mode="dark"] .bg-orange-50\/50,
+  html[data-resolved-mode="dark"] .bg-orange-100,
+  html[data-resolved-mode="dark"] .bg-orange-200 {
+    background-color: rgba(249, 115, 22, 0.18) !important;
+  }
+  html[data-resolved-mode="dark"] .hover\:bg-orange-100:hover,
+  html[data-resolved-mode="dark"] .hover\:bg-orange-200:hover {
+    background-color: rgba(249, 115, 22, 0.28) !important;
+  }
+  html[data-resolved-mode="dark"] .border-orange-200,
+  html[data-resolved-mode="dark"] .border-orange-300 {
+    border-color: rgba(251, 146, 60, 0.38) !important;
+  }
+  html[data-resolved-mode="dark"] .text-orange-700,
+  html[data-resolved-mode="dark"] .text-orange-800,
+  html[data-resolved-mode="dark"] .text-orange-900 {
+    color: #fdba74 !important;
+  }
+
+  /* Omni-Search keyboard active row highlight in dark mode */
+  html[data-resolved-mode="dark"] #omni-search-results [data-omni-item].bg-slate-100 {
+    background-color: var(--f2-bg-hover) !important;
+  }
+
+  /* C-Suite Profit Flow Inline SVG Sankey Dark-Mode Polish */
+  html[data-resolved-mode="dark"] .pf-sankey-link {
+    opacity: 0.44;
+  }
+  html[data-resolved-mode="dark"] .pf-sankey-link:hover {
+    opacity: 0.74;
+  }
+  html[data-resolved-mode="dark"] .pf-sankey-node-box {
+    fill: var(--f2-bg-muted) !important;
+  }
+  html[data-resolved-mode="dark"] .pf-sankey-node-title {
+    fill: var(--f2-text-secondary) !important;
+  }
+  html[data-resolved-mode="dark"] .pf-sankey-node-value {
+    fill: var(--f2-text-primary) !important;
+  }
 }
 
 /* Theme Picker UI helpers */

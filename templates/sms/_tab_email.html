@@ -475,14 +475,14 @@
         if (!imgUrl) return "";
         const safeUrl = escapeHtml(imgUrl);
         const safeAlt = escapeHtml(altText || "Driver notice picture");
-        return '<div style="margin:10px 0;"><img src="' + safeUrl + '" alt="' + safeAlt + '" style="display:block;max-width:100%;max-height:320px;width:auto;height:auto;border-radius:8px;border:1px solid #e2e8f0;"></div>';
+        return '<div class="my-2.5"><img src="' + safeUrl + '" alt="' + safeAlt + '" class="block max-w-full max-h-80 w-auto h-auto rounded-lg border border-slate-200"></div>';
     }
 
     function renderParagraphHtml(textBlock) {
         const trimmed = (textBlock || "").trim();
         if (!trimmed) return "";
         return trimmed.split(/\r?\n\s*\r?\n/).map(p => {
-            return '<p style="margin:0 0 8px 0;line-height:1.5;color:#1e293b;">' + escapeHtml(p).replace(/\r?\n/g, "<br>") + "</p>";
+            return '<p class="mb-2 leading-relaxed text-slate-800">' + escapeHtml(p).replace(/\r?\n/g, "<br>") + "</p>";
         }).join("");
     }
 

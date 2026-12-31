@@ -386,6 +386,45 @@ def test_compiled_css_and_theme_js_guardrails_present():
     assert "Max-Age=0" in theme_js
     assert "localStorage.removeItem(THEME_COOKIE)" in theme_js
 
+    # Dark-mode utility completeness, scoped tab underlines & dynamic Balances row tints
+    assert "@media screen" in compiled_css
+    assert ".border-b-2.border-slate-900" in compiled_css
+    assert "main .border-slate-900" not in compiled_css
+    for token in (
+        ".bg-yellow-200",
+        ".hover\\:bg-yellow-300\\/80:hover",
+        ".bg-blue-100",
+        ".hover\\:bg-blue-200\\/80:hover",
+        ".bg-green-100",
+        ".hover\\:bg-green-200\\/80:hover",
+        ".bg-red-100",
+        ".hover\\:bg-red-200\\/80:hover",
+        ".bg-amber-50\\/75",
+        ".bg-emerald-50\\/40",
+        ".bg-red-50\\/80",
+        ".bg-slate-50\\/80",
+        ".bg-purple-50",
+        ".bg-cyan-50",
+        ".bg-teal-50",
+        ".af-pill-filled",
+        ".af-pill-override",
+        ".bg-amber-400.text-slate-950",
+        ".bg-yellow-400.text-slate-900",
+        ".overflow-x-clip",
+    ):
+        assert token in compiled_css, f"Missing compiled CSS rule for {token}"
+
+    # Live Driver Email preview must not inject hardcoded dark ink
+    sms_email_tpl = (base_dir / "templates" / "sms" / "_tab_email.html").read_text(
+        encoding="utf-8"
+    )
+    assert "color:#1e293b" not in sms_email_tpl
+
+    # App shell uses overflow-x-clip (preserves position: sticky) + min-w-0 on main
+    base_tpl = (base_dir / "templates" / "base.html").read_text(encoding="utf-8")
+    assert "overflow-x-clip" in base_tpl
+    assert 'class="flex-1 min-w-0 w-full max-w-none' in base_tpl
+
 
 def test_typst_statement_pdfs_compile_with_non_default_theme_and_fallback():
     cfg = TenantConfig.get_solo()
